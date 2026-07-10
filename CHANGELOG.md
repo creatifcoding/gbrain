@@ -2,6 +2,14 @@
 
 All notable changes to GBrain will be documented in this file.
 
+## Unreleased
+
+### Added
+- **A reusable structured PII scanner is now available at `gbrain/privacy`.** It reports only category and offset metadata for email addresses, phone numbers, Social Security numbers, Luhn-valid payment cards, JWTs, and bearer tokens; matched values never enter findings. The scanner also provides deterministic redaction while preserving the existing `scrubPii` compatibility behavior used by eval capture.
+
+### Changed
+- **The public-export guard now pins the privacy scanner subpath.** Package-name resolution and canary tests cover the additive export so downstream admission services fail at CI time instead of discovering a missing scanner at runtime.
+
 ## [0.42.58.0] - 2026-07-06
 
 **gbrain now runs cleanly on the stack you already have — a local Ollama box, a self-hosted LiteLLM proxy, llama.cpp's llama-server, or gbrain running as a Claude Code MCP subprocess — instead of silently degrading or hard-failing when you're not on a raw OpenAI/Anthropic key.** A provider-agnostic plumbing pass across the AI gateway: environment handling, base-URL normalization, and embedding-dimension validation all stop tripping on the non-frontier-vendor setups that used to fail without a clear signal.

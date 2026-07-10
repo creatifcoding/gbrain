@@ -26,7 +26,8 @@
     "./ai/gateway": "./src/core/ai/gateway.ts",
     "./extract": "./src/commands/extract.ts",
     "./ingestion": "./src/core/ingestion/index.ts",
-    "./ingestion/test-harness": "./src/core/ingestion/test-harness.ts"
+    "./ingestion/test-harness": "./src/core/ingestion/test-harness.ts",
+    "./privacy": "./src/core/privacy/index.ts"
   },
   "scripts": {
     "dev": "bun run src/cli.ts",

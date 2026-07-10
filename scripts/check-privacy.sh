@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 #
 # check-privacy.sh — CLAUDE.md:550 enforcement.
 #
