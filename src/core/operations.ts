@@ -21,6 +21,7 @@ import { isFactsBackstopEligible } from './facts/eligibility.ts';
 import { stripTakesFence } from './takes-fence.ts';
 import { stripFactsFence } from './facts-fence.ts';
 import { getContentFlag } from './quarantine.ts';
+import { readHostedWritePolicy } from './hosted-capability.ts';
 import { bumpLastRetrievedAt } from './last-retrieved.ts';
 import { isSearchMode } from './search/mode.ts';
 import { stampEvidence } from './search/evidence.ts';
@@ -299,6 +300,12 @@ export interface OperationContext {
    * remote/untrusted (defense in depth in case the type is bypassed via cast).
    */
   remote: boolean;
+  /**
+   * Hosted HTTP admission-only mode. This is deliberately public on the
+   * context so generic dispatch can mark the boundary, but only the private
+   * WeakMap capability can authorize put_page.
+   */
+  hostedAdmissionOnly?: boolean;
   /**
    * Subagent runtime context (v0.16+). Set by the subagent tool dispatcher when
    * dispatching an op as a tool call from an LLM loop. Used to enforce per-op
@@ -742,29 +749,27 @@ const put_page: Operation = {
   handler: async (ctx, p) => {
     const slug = p.slug as string;
 
+    const hostedPolicy = readHostedWritePolicy(ctx);
+    if (ctx.hostedAdmissionOnly && !hostedPolicy) {
+      throw new OperationError('permission_denied', 'put_page is unavailable on the hosted admission-only path');
+    }
+
     // v0.39.3.0 CV6 trust gate for provenance write-through (WARN-8).
-    // Only trusted LOCAL callers (ctx.remote === false — capture CLI,
-    // autopilot, dream cycle, file watcher) may populate source_kind /
-    // source_uri / ingested_via from their own state. Anything else
-    // (HTTP MCP, stdio MCP, subagent) gets the server-stamped
-    // `mcp:put_page` regardless of what was passed.
-    //
-    // Closes the spoofing surface CV6 identified: pre-fix a write-scope
-    // OAuth token could send `source_kind: 'capture-cli'` to poison the
-    // audit trail. Fail-closed: `ctx.remote === false` is the ONLY truthy
-    // condition that admits client-supplied provenance.
+    // Hosted admitted writes use the private, server-validated capability.
+    // Ordinary remote callers remain server-stamped and cannot spoof these
+    // fields through MCP parameters.
     let provenanceKind: string | null;
     let provenanceUri: string | null;
     let provenanceVia: string | null;
-    if (ctx.remote === false) {
-      // Trusted local caller: honor the client params (may be null/undefined
-      // for legacy local callers that don't set them).
+    if (hostedPolicy) {
+      provenanceKind = hostedPolicy.sourceKind;
+      provenanceUri = hostedPolicy.sourceUri;
+      provenanceVia = hostedPolicy.ingestedVia;
+    } else if (ctx.remote === false) {
       provenanceKind = (p.source_kind as string | undefined) ?? null;
       provenanceUri = (p.source_uri as string | undefined) ?? null;
       provenanceVia = (p.ingested_via as string | undefined) ?? null;
     } else {
-      // Remote caller or unset trust: server stamps. Mirrors the existing
-      // write-through stamping at the file-side (~:637).
       provenanceKind = 'mcp:put_page';
       provenanceUri = null;
       provenanceVia = 'mcp:put_page';
@@ -808,7 +813,7 @@ const put_page: Operation = {
     // Checks all auth env vars for the resolved provider, not just OPENAI_API_KEY,
     // so Gemini / Ollama / Voyage brains don't silently drop embeddings (Codex C2).
     const { isAvailable } = await import('./ai/gateway.ts');
-    const noEmbed = !isAvailable('embedding');
+    const noEmbed = hostedPolicy?.noEmbed ?? !isAvailable('embedding');
     // v0.31.8 (D7 / codex OV-1): thread ctx.sourceId so put_page on a
     // multi-source brain lands in the intended source instead of the
     // default-source clobber path. importFromContent already accepts
@@ -851,6 +856,9 @@ const put_page: Operation = {
       source_uri: provenanceUri,
       ingested_via: provenanceVia,
     });
+    if (hostedPolicy && result.status === 'error') {
+      throw new OperationError('storage_error', 'Hosted admitted import failed');
+    }
 
     // v0.39 T13 — auto-prompt on first unknown-type write.
     //
@@ -902,7 +910,6 @@ const put_page: Operation = {
       && !(Array.isArray(ctx.allowedSlugPrefixes) && ctx.allowedSlugPrefixes.length > 0);
     if (!ctx.dryRun && result.status !== 'error' && !isSandboxSubagent) {
       const sourceId = ctx.sourceId ?? 'default';
-      const provenanceVia = ctx.remote === false ? 'put_page' : 'mcp:put_page';
       // Shared canonical write-through (also used by `gbrain brainstorm/lsd
       // --save`). Renders the file from the saved DB row and writes it
       // atomically; never throws (failures land in skipped/error).
@@ -911,7 +918,8 @@ const put_page: Operation = {
         frontmatterOverrides: {
           ingested_via: provenanceVia,
           ingested_at: new Date().toISOString(),
-          source_kind: provenanceVia,
+          source_kind: provenanceKind,
+          ...(provenanceUri !== null ? { source_uri: provenanceUri } : {}),
         },
         logger: ctx.logger,
       });
@@ -919,6 +927,9 @@ const put_page: Operation = {
       writeThrough = { written: false, skipped: 'subagent_sandbox' };
     } else if (ctx.dryRun) {
       writeThrough = { written: false, skipped: 'dry_run' };
+    }
+    if (hostedPolicy && (!writeThrough || !writeThrough.written)) {
+      throw new OperationError('storage_error', 'Hosted admitted write-through failed');
     }
 
     // Auto-link post-hook: runs AFTER importFromContent (which is its own
@@ -1001,6 +1012,9 @@ const put_page: Operation = {
     // (MEDIUM facts wait for the dream cycle but DO land via put_page,
     // matching the pre-fix behavior on this surface).
     let factsQueued: { queued: boolean } | { skipped: string } | undefined;
+    if (hostedPolicy) {
+      factsQueued = { skipped: 'hosted_admission' };
+    } else {
     try {
       const { runFactsBackstop } = await import('./facts/backstop.ts');
       const r = await runFactsBackstop(
@@ -1032,6 +1046,7 @@ const put_page: Operation = {
       }
     } catch {
       factsQueued = { skipped: 'backstop_error' };
+    }
     }
 
     // v0.42.x (#2390): Life Chronicle backstop. ONLY on a real import
@@ -1068,6 +1083,9 @@ const put_page: Operation = {
     // ingest_log + ~/.gbrain/validator-lint.jsonl. Does NOT reject the
     // write — that's the deferred strict-mode flip after the 7-day soak.
     let writerLint: { error_count: number; warning_count: number } | { skipped: string } | undefined;
+    if (hostedPolicy) {
+      writerLint = { skipped: 'hosted_admission' };
+    } else {
     try {
       const { runPostWriteLint } = await import('./output/post-write.ts');
       const lint = await runPostWriteLint(ctx.engine, result.slug);
@@ -1081,6 +1099,7 @@ const put_page: Operation = {
       }
     } catch {
       // Non-fatal; never blocks put_page.
+    }
     }
 
     return {
@@ -2498,6 +2517,12 @@ const get_versions: Operation = {
     // historical compiled_truth verbatim, including the takes fence, so
     // a remote token bypassing get_page via /history would re-introduce
     // the same leak across every prior version.
+    if (ctx.remote === true) {
+      return versions.map(v => ({
+        ...v,
+        compiled_truth: stripFactsFence(stripTakesFence(v.compiled_truth), { keepVisibility: ['world'] }),
+      }));
+    }
     if (!ctx.takesHoldersAllowList) return versions;
     return versions.map(v => ({ ...v, compiled_truth: stripTakesFence(v.compiled_truth) }));
   },
@@ -3137,6 +3162,7 @@ const pause_job: Operation = {
   params: {
     id: { type: 'number', required: true, description: 'Job ID' },
   },
+  mutating: true,
   scope: 'admin',
   handler: async (ctx, p) => {
     const { MinionQueue } = await import('./minions/queue.ts');
@@ -3153,6 +3179,7 @@ const resume_job: Operation = {
   params: {
     id: { type: 'number', required: true, description: 'Job ID' },
   },
+  mutating: true,
   scope: 'admin',
   handler: async (ctx, p) => {
     const { MinionQueue } = await import('./minions/queue.ts');
@@ -3170,6 +3197,7 @@ const replay_job: Operation = {
     id: { type: 'number', required: true, description: 'Source job ID to replay' },
     data_overrides: { type: 'object', required: false, description: 'Data fields to override (merged with original)' },
   },
+  mutating: true,
   scope: 'admin',
   handler: async (ctx, p) => {
     if (ctx.dryRun) return { dry_run: true, action: 'replay_job', id: p.id };
@@ -3189,6 +3217,7 @@ const send_job_message: Operation = {
     payload: { type: 'object', required: true, description: 'Message payload (arbitrary JSON)' },
     sender: { type: 'string', required: false, description: 'Sender identity (default: admin)' },
   },
+  mutating: true,
   scope: 'admin',
   handler: async (ctx, p) => {
     if (ctx.dryRun) return { dry_run: true, action: 'send_job_message', id: p.id };
@@ -4809,7 +4838,7 @@ const reload_schema_pack: Operation = {
     pack: { type: 'string', description: 'Pack name to invalidate (omit to flush all)' },
   },
   scope: 'admin',
-  mutating: false,  // no DB writes
+  mutating: true,
   handler: async (_ctx, p) => {
     const { invalidatePackCache } = await import('./schema-pack/registry.ts');
     return invalidatePackCache(p.pack as string | undefined);

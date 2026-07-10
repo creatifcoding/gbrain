@@ -20,6 +20,7 @@ import type {
   DomainBankSampleOpts, CorpusSampleOpts, DomainBankRow,
   AdjacencyRow,
   EnrichCandidatesOpts, EnrichCandidate,
+  LiveQueryEngine,
 } from './types.ts';
 
 /**
@@ -662,6 +663,9 @@ export interface BrainEngine {
    * for parity so the call is never a silent no-op.
    */
   reconnect(ctx?: { error?: unknown }): Promise<void>;
+  /** Optional live-query capability owned by this engine connection. */
+  getLiveQueryEngine?(): LiveQueryEngine | undefined;
+
   initSchema(): Promise<void>;
   transaction<T>(fn: (engine: BrainEngine) => Promise<T>): Promise<T>;
   /**

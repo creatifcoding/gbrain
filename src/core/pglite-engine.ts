@@ -1,7 +1,7 @@
 import { PGlite } from '@electric-sql/pglite';
 import { vector } from '@electric-sql/pglite/vector';
 import { pg_trgm } from '@electric-sql/pglite/contrib/pg_trgm';
-import type { Transaction } from '@electric-sql/pglite';
+import type { Extensions, Transaction } from '@electric-sql/pglite';
 import type {
   BrainEngine,
   BatchOpts,
@@ -44,6 +44,7 @@ import type {
   EmotionalWeightInputRow, EmotionalWeightWriteRow,
   DomainBankSampleOpts, CorpusSampleOpts, DomainBankRow,
   EnrichCandidatesOpts, EnrichCandidate,
+  LiveQueryEngine,
 } from './types.ts';
 import { validateSlug, contentHash, rowToPage, rowToStalePage, rowToChunk, rowToSearchResult, takeRowToTake, isUndefinedTableError, warnOncePerProcess } from './utils.ts';
 import { deriveResolutionTuple, finalizeScorecard } from './takes-resolution.ts';
@@ -65,6 +66,30 @@ import {
 import { hasCJK, escapeLikePattern } from './cjk.ts';
 
 type PGLiteDB = PGlite;
+
+interface LiveQueryResult<Row> {
+  rows: Row[];
+}
+
+interface LiveQueryHandle<Row> {
+  initialResults: LiveQueryResult<Row>;
+  unsubscribe(): Promise<void>;
+  refresh(): Promise<void>;
+}
+
+interface LiveNamespace {
+  query<Row>(
+    query: string,
+    params?: unknown[] | null,
+    callback?: (results: LiveQueryResult<Row>) => void,
+  ): Promise<LiveQueryHandle<Row>>;
+}
+
+type PGliteWithLive = PGLiteDB & { live: LiveNamespace };
+
+function isPGliteWithLive(db: PGLiteDB): db is PGliteWithLive {
+  return 'live' in db;
+}
 
 // Tier 3 snapshot fast-restore. Reads a tar dump produced by
 // `bun run scripts/build-pglite-snapshot.ts`. Snapshot is matched against
@@ -256,10 +281,53 @@ export class PGLiteEngine implements BrainEngine {
   // PGlite.create(loadDataDir), initSchema is a no-op (schema is already
   // present + migrations already applied). Saves ~1-3s per fresh test PGLite.
   private _snapshotLoaded = false;
+  private _liveQueryEngine: LiveQueryEngine | undefined;
+  private _liveSubscriptionFinalizers = new Set<() => Promise<void>>();
 
   get db(): PGLiteDB {
     if (!this._db) throw new Error('PGLite not connected. Call connect() first.');
     return this._db;
+  }
+
+  getLiveQueryEngine(): LiveQueryEngine | undefined {
+    return this._liveQueryEngine;
+  }
+
+  private makeLiveQueryEngine(db: PGliteWithLive): LiveQueryEngine {
+    return {
+      query: async <Row>(
+        query: string,
+        params: readonly unknown[] = [],
+        callback?: (rows: readonly Row[]) => void,
+      ) => {
+        let latestRows: readonly Row[] = [];
+        const onUpdate = (results: LiveQueryResult<Row>): void => {
+          latestRows = results.rows;
+          callback?.(results.rows);
+        };
+        const liveQuery = await db.live.query<Row>(query, [...params], onUpdate);
+        latestRows = liveQuery.initialResults.rows;
+        let active = true;
+        const finalize = async (): Promise<void> => {
+          if (!active) return;
+          active = false;
+          try {
+            await liveQuery.unsubscribe();
+          } finally {
+            this._liveSubscriptionFinalizers.delete(finalize);
+          }
+        };
+        this._liveSubscriptionFinalizers.add(finalize);
+        return {
+          initialResults: liveQuery.initialResults.rows,
+          refresh: async (): Promise<readonly Row[]> => {
+            await liveQuery.refresh();
+            return latestRows;
+          },
+          unsubscribe: finalize,
+        };
+      },
+    };
   }
 
   // Lifecycle
@@ -295,13 +363,27 @@ export class PGLiteEngine implements BrainEngine {
     // why the CLI's exit paths read gbrain's own verdict
     // (cli-force-exit.ts currentExitCode), never ambient process.exitCode.
     try {
+      const extensions: Extensions = { vector, pg_trgm };
+      if (config.liveQueries === true) {
+        // Avoid loading the optional extension for ordinary PGlite connections.
+        const liveExtension = await import('@electric-sql/pglite/live');
+        extensions.live = liveExtension.live;
+      }
+      this._liveQueryEngine = undefined;
       this._db = await preservingProcessExitCode(() =>
         PGlite.create({
           dataDir,
           loadDataDir,
-          extensions: { vector, pg_trgm },
+          extensions,
         }),
       );
+      if (config.liveQueries === true) {
+        const liveDb = this._db;
+        if (!liveDb || !isPGliteWithLive(liveDb)) {
+          throw new Error('PGlite live extension did not initialize');
+        }
+        this._liveQueryEngine = this.makeLiveQueryEngine(liveDb);
+      }
     } catch (err) {
       // v0.13.1: any PGLite.create() failure becomes actionable. v0.41.8.0
       // (#1340): the previous error hint hardcoded the macOS 26.3 link, but
@@ -312,11 +394,24 @@ export class PGLiteEngine implements BrainEngine {
       const original = err instanceof Error ? err.message : String(err);
       const verdict = classifyPgliteInitError(original);
       const wrapped = new Error(buildPgliteInitErrorMessage(verdict, original));
-      // Release the lock so a fresh process can try again; leaking the lock
-      // here turns a recoverable init error into a stuck-brain state.
-      if (this._lock?.acquired) {
-        try { await releaseLock(this._lock); } catch { /* ignore cleanup error */ }
-        this._lock = null;
+      const db = this._db;
+      this._db = null;
+      this._liveQueryEngine = undefined;
+      this._liveSubscriptionFinalizers.clear();
+      this._snapshotLoaded = false;
+      try {
+        await db?.close();
+      } catch {
+        // Preserve the startup failure if failed-client cleanup rejects.
+      }
+      const lock = this._lock;
+      this._lock = null;
+      if (lock?.acquired) {
+        try {
+          await releaseLock(lock);
+        } catch {
+          // Preserve the startup failure.
+        }
       }
       throw wrapped;
     }
@@ -339,6 +434,10 @@ export class PGLiteEngine implements BrainEngine {
     this._db = null;
     const lock = this._lock;
     this._lock = null;
+    const finalizers = [...this._liveSubscriptionFinalizers];
+    this._liveSubscriptionFinalizers.clear();
+    this._liveQueryEngine = undefined;
+    const finalizerResults = await Promise.allSettled(finalizers.map(finalizer => finalizer()));
     try {
       if (db) {
         // Deliberately NOT wrapped in preservingProcessExitCode: close's
@@ -349,6 +448,10 @@ export class PGLiteEngine implements BrainEngine {
         // (setCliExitVerdict/currentExitCode in cli-force-exit.ts).
         await db.close();
       }
+      const failedFinalizer = finalizerResults.find(
+        (result): result is PromiseRejectedResult => result.status === 'rejected',
+      );
+      if (failedFinalizer) throw failedFinalizer.reason;
     } finally {
       if (lock?.acquired) {
         await releaseLock(lock);

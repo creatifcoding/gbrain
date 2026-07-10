@@ -1,3 +1,7 @@
+import type { IngestionContentType } from './ingestion/types.ts';
+
+export type { IngestionContentType } from './ingestion/types.ts';
+
 // Page types
 // v0.38: `PageType` opens from a closed 23-element union to `string`. The
 // closed union was always a fiction — every gbrain user accumulated organic
@@ -1635,6 +1639,91 @@ export interface EngineConfig {
   database_url?: string;
   database_path?: string;
   engine?: 'postgres' | 'pglite';
+  /** Load PGlite's live-query extension on the owning client. */
+  liveQueries?: boolean;
+}
+
+/**
+ * The bounded, content-bearing request admitted by a hosted runtime.
+ *
+ * `body` is deliberately byte-oriented: gbrain must not decode or hash it
+ * before the host's privacy/admission boundary has accepted it. `client` is
+ * server-validated OAuth identity and scope data; `source` is the exhaustive
+ * client-controlled metadata surface for this route.
+ */
+export interface HostedIngestionRequest {
+  body: Uint8Array;
+  contentType: IngestionContentType;
+  client: {
+    clientId: string;
+    clientName?: string;
+    scopes: readonly string[];
+    sourceId?: string;
+    allowedSources?: readonly string[];
+  };
+  source: {
+    sourceUri: string;
+    sourceId: string;
+    slug?: string;
+  };
+}
+
+export type HostedIngestionResult =
+  | {
+      status: 'accepted';
+      jobId: string;
+      replayed: boolean;
+    }
+  | {
+      status: 'rejected';
+      code: string;
+      message: string;
+      statusCode: 400 | 409 | 413 | 422 | 429 | 503;
+    };
+
+export interface HostedIngestionRuntime {
+  submit(request: HostedIngestionRequest): Promise<HostedIngestionResult>;
+  close?(): Promise<void>;
+}
+
+export interface HostedRuntimeFactory {
+  (context: {
+    writePort: HostedWritePort;
+    liveQuery?: LiveQueryEngine;
+  }): Promise<HostedIngestionRuntime>;
+}
+
+export interface HostedWriteRequest {
+  slug: string;
+  content: string;
+  sourceId: string;
+  sourceKind: string;
+  sourceUri?: string;
+  ingestedVia?: string;
+}
+
+export interface HostedWriteResult {
+  slug: string;
+  status: 'created_or_updated' | 'skipped';
+  chunks: number;
+}
+
+export interface HostedWritePort {
+  putPage(request: HostedWriteRequest): Promise<HostedWriteResult>;
+}
+
+export interface LiveQuerySubscription<Row = Record<string, unknown>> {
+  initialResults: readonly Row[];
+  refresh(): Promise<readonly Row[]>;
+  unsubscribe(): Promise<void>;
+}
+
+export interface LiveQueryEngine {
+  query<Row = Record<string, unknown>>(
+    query: string,
+    params?: readonly unknown[],
+    callback?: (rows: readonly Row[]) => void,
+  ): Promise<LiveQuerySubscription<Row>>;
 }
 
 // Errors

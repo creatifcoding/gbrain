@@ -30,6 +30,11 @@ export interface ToolResult {
 export interface DispatchOpts {
   /** Defaults to true (remote/untrusted). Local CLI callers (`gbrain call`) pass false. */
   remote?: boolean;
+  /**
+   * Hosted HTTP admission-only mode. This marker is not a write grant;
+   * put_page requires the private in-process capability.
+   */
+  hostedAdmissionOnly?: boolean;
   /** Override the default stderr logger (e.g. CLI uses console.* directly). */
   logger?: OperationContext['logger'];
   /**
@@ -198,6 +203,7 @@ export function buildOperationContext(
   opts: DispatchOpts = {},
 ): OperationContext {
   return {
+    hostedAdmissionOnly: opts.hostedAdmissionOnly,
     engine,
     config: loadConfig() || { engine: 'postgres' },
     logger: opts.logger || stderrLogger,
@@ -234,6 +240,16 @@ export async function dispatchToolCall(
     // transport bug.
     return {
       content: [{ type: 'text', text: JSON.stringify({ error: 'unknown_tool', message: `Unknown tool: ${name}` }, null, 2) }],
+      isError: true,
+    };
+  }
+
+  if (opts.hostedAdmissionOnly && (opts.remote ?? true) && op.mutating) {
+    const message = name === 'put_page'
+      ? 'put_page is unavailable on the hosted admission-only path'
+      : `${name} is unavailable on the hosted admission-only path`;
+    return {
+      content: [{ type: 'text', text: JSON.stringify({ error: 'permission_denied', message }, null, 2) }],
       isError: true,
     };
   }

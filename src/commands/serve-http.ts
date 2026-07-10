@@ -11,7 +11,8 @@
  */
 
 import express from 'express';
-import type { Request, Response, NextFunction } from 'express';
+import type { Application, Request, Response, NextFunction } from 'express';
+import type { Server as HttpServer } from 'node:http';
 import cookieParser from 'cookie-parser';
 import cors from 'cors';
 import rateLimit from 'express-rate-limit';
@@ -23,6 +24,13 @@ import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprot
 import { mcpAuthRouter } from '@modelcontextprotocol/sdk/server/auth/router.js';
 import { requireBearerAuth } from '@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js';
 import type { BrainEngine } from '../core/engine.ts';
+import type {
+  HostedIngestionRequest,
+  HostedIngestionRuntime,
+  HostedRuntimeFactory,
+  LiveQueryEngine,
+} from '../core/types.ts';
+import { createHostedWritePort } from '../core/hosted-write-port.ts';
 import { operations, OperationError } from '../core/operations.ts';
 import type { OperationContext, AuthInfo } from '../core/operations.ts';
 import { GBrainOAuthProvider, validateTokenEndpointAuthMethod } from '../core/oauth-provider.ts';
@@ -32,6 +40,7 @@ import { summarizeMcpParams, dispatchToolCall } from '../mcp/dispatch.ts';
 import { paramDefToSchema } from '../mcp/tool-defs.ts';
 import { getBrainHotMemoryMeta } from '../core/facts/meta-hook.ts';
 import { loadConfig } from '../core/config.ts';
+import { setCliExitVerdict } from '../core/cli-force-exit.ts';
 import { buildError, serializeError } from '../core/errors.ts';
 import { VERSION } from '../version.ts';
 import * as db from '../core/db.ts';
@@ -255,7 +264,7 @@ export function resolveCorsOrigin(allowlist: Set<string> | null): cors.CorsOptio
   };
 }
 
-interface ServeHttpOptions {
+export interface ServeHttpOptions {
   port: number;
   tokenTtl: number;
   enableDcr: boolean;
@@ -304,6 +313,35 @@ interface ServeHttpOptions {
    * tracking the regenerated value through other means.
    */
   suppressBootstrapToken?: boolean;
+  /** Optional hosted admission runtime. Omit to retain legacy behavior. */
+  hostedRuntimeFactory?: HostedRuntimeFactory;
+  /** Register owner-scoped routes before the listener is marked ready. */
+  registerHostedRoutes?: (context: HostedRouteRegistrarContext) => void | Promise<void>;
+}
+
+export interface HostedRouteRegistrarContext {
+  app: Application;
+  engine: BrainEngine;
+  liveQuery?: LiveQueryEngine;
+}
+
+export interface ServeHttpHandle {
+  app: Application;
+  server: HttpServer;
+  hosted?: {
+    runtime: HostedIngestionRuntime;
+    liveQuery?: LiveQueryEngine;
+  };
+  close(): Promise<void>;
+}
+
+export function createServeHttpOptions(overrides: Partial<ServeHttpOptions> = {}): ServeHttpOptions {
+  return {
+    port: 3131,
+    tokenTtl: 3600,
+    enableDcr: false,
+    ...overrides,
+  };
 }
 
 /**
@@ -400,7 +438,10 @@ export function skillPublishStatus(publishSkills: boolean): { bannerValue: strin
   };
 }
 
-export async function runServeHttp(engine: BrainEngine, options: ServeHttpOptions) {
+export async function runServeHttp(
+  engine: BrainEngine,
+  options: ServeHttpOptions = createServeHttpOptions(),
+): Promise<ServeHttpHandle> {
   const { port, tokenTtl, enableDcr, enableDcrInsecure, publicUrl, logFullParams } = options;
   // v0.34.1 (#864, D11): default bind flipped from 0.0.0.0 to 127.0.0.1.
   // gbrain's primary use case is a personal-knowledge brain on a laptop;
@@ -411,7 +452,125 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
   // than silently binding loopback only.
   const bind = options.bind ?? '127.0.0.1';
   const config = loadConfig() || { engine: 'pglite' as const };
+  const liveQuery = engine.getLiveQueryEngine?.();
+  let hostedRuntime: HostedIngestionRuntime | undefined;
+  // Own the listener lifecycle in this HTTP path. The close promise is shared
+  // by callers and signals so concurrent shutdown requests do not duplicate
+  // runtime or engine cleanup.
+  const sseClients = new Set<Response>();
+  let httpServer: HttpServer | undefined;
+  let closePromise: Promise<void> | undefined;
+  let signalHandlersInstalled = false;
+  let signalHandler: (() => void) | undefined;
 
+  const removeOwnSignalHandlers = (): void => {
+    if (!signalHandlersInstalled || !signalHandler) return;
+    process.off('SIGTERM', signalHandler);
+    process.off('SIGINT', signalHandler);
+    signalHandlersInstalled = false;
+  };
+
+  const closeHttpAndSse = async (): Promise<void> => {
+    let firstFailure: unknown;
+    let failed = false;
+    const rememberFailure = (error: unknown): void => {
+      if (!failed) {
+        firstFailure = error;
+        failed = true;
+      }
+    };
+
+    let listenerClosed: Promise<void> | undefined;
+    if (httpServer?.listening) {
+      try {
+        listenerClosed = new Promise<void>((resolve, reject) => {
+          httpServer!.close(error => (error ? reject(error) : resolve()));
+        });
+      } catch (error) {
+        rememberFailure(error);
+      }
+    }
+
+    for (const client of sseClients) {
+      try {
+        client.end();
+      } catch (error) {
+        rememberFailure(error);
+      }
+    }
+    sseClients.clear();
+
+    try {
+      httpServer?.closeAllConnections();
+    } catch (error) {
+      rememberFailure(error);
+    }
+
+    if (listenerClosed) {
+      try {
+        await listenerClosed;
+      } catch (error) {
+        rememberFailure(error);
+      }
+    }
+
+    if (failed) throw firstFailure;
+  };
+
+  const close = (): Promise<void> => {
+    if (closePromise) return closePromise;
+
+    closePromise = (async () => {
+      removeOwnSignalHandlers();
+      let firstFailure: unknown;
+      let failed = false;
+      const runStage = async (stage: () => Promise<void>): Promise<void> => {
+        try {
+          await stage();
+        } catch (error) {
+          if (!failed) {
+            firstFailure = error;
+            failed = true;
+          }
+        }
+      };
+
+      await runStage(closeHttpAndSse);
+      const closeHostedRuntime = hostedRuntime?.close;
+      if (closeHostedRuntime) {
+        await runStage(() => closeHostedRuntime.call(hostedRuntime));
+      }
+      await runStage(async () => engine.disconnect());
+
+      if (failed) throw firstFailure;
+    })();
+    return closePromise;
+  };
+
+  signalHandler = () => {
+    void close().catch(() => {
+      setCliExitVerdict(1);
+      process.stderr.write('[serve-http] shutdown cleanup failed\n');
+    });
+  };
+
+  if (options.hostedRuntimeFactory) {
+    try {
+      hostedRuntime = await options.hostedRuntimeFactory({
+        writePort: createHostedWritePort(engine),
+        liveQuery,
+      });
+    } catch (error) {
+      try {
+        await engine.disconnect();
+      } catch {
+        // Preserve the factory failure while still attempting engine cleanup.
+      }
+      throw error;
+    }
+  }
+
+  try {
   if (logFullParams) {
     console.error(
       '[serve-http] WARNING: --log-full-params writes raw request payloads to mcp_request_log + SSE feed. Disable for shared dashboards or production.',
@@ -534,7 +693,6 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
   const adminSessions = new Map<string, number>(); // sessionId → expiresAt
 
   // SSE clients for live activity feed
-  const sseClients = new Set<express.Response>();
 
   // Broadcast MCP request event to all SSE clients
   function broadcastEvent(event: Record<string, unknown>) {
@@ -1626,6 +1784,7 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
       try {
         toolResult = await dispatchToolCall(engine, name, params as Record<string, unknown> | undefined, {
           remote: true,
+          hostedAdmissionOnly: hostedRuntime !== undefined,
           takesHoldersAllowList: tokenAllowList,
           sourceId: tokenSourceId,
           metaHook: getBrainHotMemoryMeta,
@@ -1887,6 +2046,57 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
         return;
       }
 
+      if (hostedRuntime) {
+        try {
+          const sourceUri = (req.header('x-gbrain-source-uri') || `mcp-webhook:${authInfo.clientId}`).slice(0, 1024);
+          const sourceId = (authInfo.sourceId || req.header('x-gbrain-source-id') || `webhook-${authInfo.clientId}`).slice(0, 256);
+          const callerSlug = req.header('x-gbrain-slug')?.slice(0, 255);
+          const hostedRequest: HostedIngestionRequest = {
+            body,
+            contentType,
+            client: {
+              clientId: authInfo.clientId.slice(0, 256),
+              ...(authInfo.clientName ? { clientName: authInfo.clientName.slice(0, 256) } : {}),
+              scopes: authInfo.scopes.slice(0, 32).map(scope => scope.slice(0, 64)),
+              ...(authInfo.sourceId ? { sourceId: authInfo.sourceId.slice(0, 256) } : {}),
+              ...(authInfo.allowedSources
+                ? { allowedSources: authInfo.allowedSources.slice(0, 64).map(source => source.slice(0, 256)) }
+                : {}),
+            },
+            source: {
+              sourceUri,
+              sourceId,
+              ...(callerSlug ? { slug: callerSlug } : {}),
+            },
+          };
+          const outcome = await hostedRuntime.submit(hostedRequest);
+          if (outcome.status === 'accepted') {
+            res.status(202).json({
+              status: 'accepted',
+              jobId: outcome.jobId.slice(0, 128),
+              replayed: outcome.replayed === true,
+            });
+          } else {
+            const safeCode = outcome.code.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64) || 'admission_rejected';
+            const safeMessage = outcome.message.replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 256);
+            res.status(outcome.statusCode).json({
+              status: 'rejected',
+              code: safeCode,
+              message: safeMessage,
+            });
+          }
+        } catch {
+          res.status(503).json({
+            status: 'rejected',
+            code: 'runtime_failure',
+            message: 'Hosted ingestion is unavailable',
+          });
+        } finally {
+          body.fill(0);
+        }
+        return;
+      }
+
       const content = body.toString('utf8');
       const contentHash = computeContentHash(content);
       const sourceUri = (req.header('x-gbrain-source-uri') || `mcp-webhook:${authInfo.clientId}:${Date.now()}`).slice(0, 1024);
@@ -2143,12 +2353,14 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
     },
   );
 
+  await options.registerHostedRoutes?.({ app, engine, liveQuery });
+
   // ---------------------------------------------------------------------------
   // Start server
   // ---------------------------------------------------------------------------
   const clientCount = await sql`SELECT count(*)::int as count FROM oauth_clients`;
 
-  app.listen(port, bind, () => {
+  const server = (httpServer = app.listen(port, bind, () => {
     console.error(`
 ╔══════════════════════════════════════════════════════╗
 ║  GBrain MCP Server v${VERSION.padEnd(37)}║
@@ -2172,5 +2384,46 @@ ${suppressBootstrapPrint
     ? '║  Admin Token: from $GBRAIN_ADMIN_BOOTSTRAP_TOKEN     ║\n╚══════════════════════════════════════════════════════╝'
     : `║  Admin Token (paste into /admin login):              ║\n║  ${bootstrapToken.substring(0, 50)}  ║\n║  ${bootstrapToken.substring(50).padEnd(50)}  ║\n╚══════════════════════════════════════════════════════╝`}
 `);
-  });
+  }));
+
+  if (!server.listening) {
+    await new Promise<void>((resolve, reject) => {
+      const onListening = (): void => {
+        server.off('error', onError);
+        resolve();
+      };
+      const onError = (error: Error): void => {
+        server.off('listening', onListening);
+        reject(error);
+      };
+      server.once('listening', onListening);
+      server.once('error', onError);
+    });
+  }
+
+  process.on('SIGTERM', signalHandler);
+  process.on('SIGINT', signalHandler);
+  signalHandlersInstalled = true;
+
+  return {
+    app,
+    server,
+    ...(hostedRuntime
+      ? {
+          hosted: {
+            runtime: hostedRuntime,
+            ...(liveQuery ? { liveQuery } : {}),
+          },
+        }
+      : {}),
+    close,
+  };
+  } catch (error) {
+    try {
+      await close();
+    } catch {
+      // The startup failure is authoritative; cleanup was still attempted.
+    }
+    throw error;
+  }
 }

@@ -98,7 +98,7 @@ done <<< "$FOUND_FILES"
 # leaks localOnly ops.
 SERVE_HTTP="src/commands/serve-http.ts"
 if [ -f "$SERVE_HTTP" ]; then
-  if ! grep -qE 'operations\.filter\(\s*op\s*=>\s*!op\.localOnly\s*\)' "$SERVE_HTTP"; then
+  if ! grep -qE 'operations\.filter\(\s*\(?\s*op\s*\)?\s*=>\s*!op\.localOnly\s*\)' "$SERVE_HTTP"; then
     echo "FAIL: $SERVE_HTTP no longer contains the canonical"
     echo "      operations.filter(op => !op.localOnly) expression. The HTTP MCP"
     echo "      surface depends on this filter to enforce localOnly. Restore"
