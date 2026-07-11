@@ -53,6 +53,81 @@ import {
   type IngestionEvent,
 } from '../core/ingestion/types.ts';
 
+const HOSTED_IDEMPOTENCY_KEY_MAX_BYTES = 255;
+const HOSTED_IDEMPOTENCY_KEY_TOO_LONG = {
+  code: 'idempotency_key_too_long',
+  message: 'Idempotency key exceeds 255 UTF-8 bytes',
+} as const;
+const HOSTED_SOURCE_SCOPE_DENIED = {
+  code: 'source_scope_denied',
+  message: 'Hosted ingestion source is not authorized',
+} as const;
+const HOSTED_ACCEPTED_JOB_ID_PATTERN =
+  /^job-[0-9a-f]{16}-[0-9a-f]{16}$/;
+
+/**
+ * This is an HTTP-boundary projection, not an assertion about the hosted
+ * runtime. Rejected runtime results are untrusted and must not control an HTTP
+ * status, response code, or response text.
+ */
+const HOSTED_INGESTION_REJECTION_PROJECTIONS = {
+  missing_idempotency_key: { statusCode: 400, message: 'Idempotency key is required' },
+  privacy_policy_unconfigured: { statusCode: 503, message: 'Hosted ingestion privacy policy is unavailable' },
+  idempotency_conflict: { statusCode: 409, message: 'Idempotency key conflicts with an existing ingestion' },
+  pii_detected: { statusCode: 422, message: 'Hosted ingestion contains restricted personal data' },
+  unsafe_metadata: { statusCode: 422, message: 'Hosted ingestion metadata is not accepted' },
+  encoded_secret_rejected: { statusCode: 422, message: 'Hosted ingestion contains an encoded secret' },
+  semantic_scan_unavailable: { statusCode: 503, message: 'Hosted ingestion privacy scanning is unavailable' },
+  model_egress_denied: { statusCode: 503, message: 'Hosted ingestion model access is unavailable' },
+  scan_limit_exceeded: { statusCode: 413, message: 'Hosted ingestion exceeds the scan limit' },
+  scan_timeout: { statusCode: 503, message: 'Hosted ingestion privacy scanning timed out' },
+  invalid_utf8: { statusCode: 400, message: 'Hosted ingestion must be valid UTF-8' },
+  unknown_commitment_key: { statusCode: 503, message: 'Hosted ingestion commitment key is unavailable' },
+  commitment_mismatch: { statusCode: 422, message: 'Hosted ingestion commitment could not be verified' },
+  staging_quota_exceeded: { statusCode: 429, message: 'Hosted ingestion staging capacity is exhausted' },
+  staging_inconsistent: { statusCode: 503, message: 'Hosted ingestion staging is unavailable' },
+  queue_backpressure: { statusCode: 429, message: 'Hosted ingestion queue is full' },
+  workflow_unavailable: { statusCode: 503, message: 'Hosted ingestion workflow is unavailable' },
+  worker_drain_timeout: { statusCode: 503, message: 'Hosted ingestion workers are unavailable' },
+  provider_failure: { statusCode: 503, message: 'Hosted ingestion provider is unavailable' },
+  internal_failure: { statusCode: 503, message: 'Hosted ingestion is unavailable' },
+  runtime_failure: { statusCode: 503, message: 'Hosted ingestion is unavailable' },
+  publish_inconsistent: { statusCode: 503, message: 'Hosted ingestion publication is unavailable' },
+  admission_lease_lost: { statusCode: 503, message: 'Hosted ingestion admission lease was lost' },
+} as const;
+
+type HostedIngestionRejectionCode =
+  keyof typeof HOSTED_INGESTION_REJECTION_PROJECTIONS;
+
+const GENERIC_HOSTED_INGESTION_REJECTION = {
+  code: 'admission_rejected',
+  statusCode: 422,
+  message: 'Hosted ingestion was rejected',
+} as const;
+
+function projectHostedIngestionRejection(code: unknown): {
+  code: HostedIngestionRejectionCode | typeof GENERIC_HOSTED_INGESTION_REJECTION.code;
+  statusCode: 400 | 409 | 413 | 422 | 429 | 503;
+  message: string;
+} {
+  if (
+    typeof code !== 'string' ||
+    !Object.prototype.hasOwnProperty.call(
+      HOSTED_INGESTION_REJECTION_PROJECTIONS,
+      code,
+    )
+  ) {
+    return GENERIC_HOSTED_INGESTION_REJECTION;
+  }
+
+  const safeCode = code as HostedIngestionRejectionCode;
+  return {
+    code: safeCode,
+    ...HOSTED_INGESTION_REJECTION_PROJECTIONS[safeCode],
+  };
+}
+
+
 /**
  * /health endpoint timeout. 3s rather than 5s: Fly.io's default
  * health-check timeout is 5s, so returning 503 right at the orchestrator
@@ -462,6 +537,9 @@ export async function runServeHttp(
   let closePromise: Promise<void> | undefined;
   let signalHandlersInstalled = false;
   let signalHandler: (() => void) | undefined;
+  let signalCloseAttemptActive = false;
+  let signalCloseRetryTimer: NodeJS.Timeout | undefined;
+  let signalCloseFailed = false;
 
   const removeOwnSignalHandlers = (): void => {
     if (!signalHandlersInstalled || !signalHandler) return;
@@ -517,10 +595,16 @@ export async function runServeHttp(
     if (failed) throw firstFailure;
   };
 
+  const isWorkerDrainTimeout = (error: unknown): boolean =>
+    error !== null &&
+    typeof error === 'object' &&
+    'reasonCode' in error &&
+    error.reasonCode === 'worker_drain_timeout';
+
   const close = (): Promise<void> => {
     if (closePromise) return closePromise;
 
-    closePromise = (async () => {
+    const pending = (async () => {
       removeOwnSignalHandlers();
       let firstFailure: unknown;
       let failed = false;
@@ -538,20 +622,61 @@ export async function runServeHttp(
       await runStage(closeHttpAndSse);
       const closeHostedRuntime = hostedRuntime?.close;
       if (closeHostedRuntime) {
-        await runStage(() => closeHostedRuntime.call(hostedRuntime));
+        try {
+          await closeHostedRuntime.call(hostedRuntime);
+        } catch (error) {
+          // A worker that has not settled still owns the engine. Preserve the
+          // engine for a later drain retry instead of disconnecting underneath it.
+          if (isWorkerDrainTimeout(error)) throw error;
+          if (!failed) {
+            firstFailure = error;
+            failed = true;
+          }
+        }
       }
       await runStage(async () => engine.disconnect());
 
       if (failed) throw firstFailure;
     })();
-    return closePromise;
+    closePromise = pending;
+    void pending.catch((error) => {
+      if (isWorkerDrainTimeout(error) && closePromise === pending) {
+        closePromise = undefined;
+      }
+    });
+    return pending;
+  };
+
+  const startSignalClose = (): void => {
+    if (signalCloseAttemptActive) return;
+    signalCloseAttemptActive = true;
+    void close().then(
+      () => {
+        signalCloseAttemptActive = false;
+        // PGlite shutdown can overwrite process.exitCode. Restore the owned
+        // failure verdict after a successful retry releases the engine.
+        if (signalCloseFailed) setCliExitVerdict(1);
+      },
+      (error) => {
+        signalCloseAttemptActive = false;
+        signalCloseFailed = true;
+        setCliExitVerdict(1);
+        process.stderr.write('[serve-http] shutdown cleanup failed\n');
+        if (isWorkerDrainTimeout(error) && signalCloseRetryTimer === undefined) {
+          // Keep this referenced timer to retain shutdown ownership while the
+          // runtime's next close() waits unboundedly for its worker to drain.
+          signalCloseRetryTimer = setTimeout(() => {
+            signalCloseRetryTimer = undefined;
+            startSignalClose();
+          }, 25);
+        }
+      },
+    );
   };
 
   signalHandler = () => {
-    void close().catch(() => {
-      setCliExitVerdict(1);
-      process.stderr.write('[serve-http] shutdown cleanup failed\n');
-    });
+    if (signalCloseAttemptActive || signalCloseRetryTimer !== undefined) return;
+    startSignalClose();
   };
 
   if (options.hostedRuntimeFactory) {
@@ -2049,16 +2174,42 @@ export async function runServeHttp(
       if (hostedRuntime) {
         try {
           const sourceUri = (req.header('x-gbrain-source-uri') || `mcp-webhook:${authInfo.clientId}`).slice(0, 1024);
-          const sourceId = (authInfo.sourceId || req.header('x-gbrain-source-id') || `webhook-${authInfo.clientId}`).slice(0, 256);
+          const sourceId = authInfo.sourceId ?? 'default';
+          const requestedSourceId = req.header('x-gbrain-source-id');
+          if (
+            sourceId.length === 0 ||
+            sourceId.length > 256 ||
+            (requestedSourceId !== undefined && requestedSourceId !== sourceId)
+          ) {
+            res.status(403).json({
+              status: 'rejected',
+              ...HOSTED_SOURCE_SCOPE_DENIED,
+            });
+            return;
+          }
           const callerSlug = req.header('x-gbrain-slug')?.slice(0, 255);
+          const idempotencyKey =
+            req.header('idempotency-key') ??
+            req.header('x-gbrain-idempotency-key');
+          if (
+            idempotencyKey !== undefined &&
+            Buffer.byteLength(idempotencyKey, 'utf8') > HOSTED_IDEMPOTENCY_KEY_MAX_BYTES
+          ) {
+            res.status(400).json({
+              status: 'rejected',
+              ...HOSTED_IDEMPOTENCY_KEY_TOO_LONG,
+            });
+            return;
+          }
           const hostedRequest: HostedIngestionRequest = {
             body,
             contentType,
+            ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
             client: {
               clientId: authInfo.clientId.slice(0, 256),
               ...(authInfo.clientName ? { clientName: authInfo.clientName.slice(0, 256) } : {}),
               scopes: authInfo.scopes.slice(0, 32).map(scope => scope.slice(0, 64)),
-              ...(authInfo.sourceId ? { sourceId: authInfo.sourceId.slice(0, 256) } : {}),
+              sourceId,
               ...(authInfo.allowedSources
                 ? { allowedSources: authInfo.allowedSources.slice(0, 64).map(source => source.slice(0, 256)) }
                 : {}),
@@ -2071,18 +2222,25 @@ export async function runServeHttp(
           };
           const outcome = await hostedRuntime.submit(hostedRequest);
           if (outcome.status === 'accepted') {
-            res.status(202).json({
-              status: 'accepted',
-              jobId: outcome.jobId.slice(0, 128),
-              replayed: outcome.replayed === true,
-            });
+            if (!HOSTED_ACCEPTED_JOB_ID_PATTERN.test(outcome.jobId)) {
+              res.status(503).json({
+                status: 'rejected',
+                code: 'runtime_failure',
+                message: 'Hosted ingestion is unavailable',
+              });
+            } else {
+              res.status(202).json({
+                status: 'accepted',
+                jobId: outcome.jobId,
+                replayed: outcome.replayed === true,
+              });
+            }
           } else {
-            const safeCode = outcome.code.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64) || 'admission_rejected';
-            const safeMessage = outcome.message.replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 256);
-            res.status(outcome.statusCode).json({
+            const rejection = projectHostedIngestionRejection(outcome.code);
+            res.status(rejection.statusCode).json({
               status: 'rejected',
-              code: safeCode,
-              message: safeMessage,
+              code: rejection.code,
+              message: rejection.message,
             });
           }
         } catch {

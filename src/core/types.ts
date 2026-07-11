@@ -1654,6 +1654,12 @@ export interface EngineConfig {
 export interface HostedIngestionRequest {
   body: Uint8Array;
   contentType: IngestionContentType;
+  /**
+   * Opaque caller retry material. The HTTP host bounds and forwards it without
+   * logging, persisting, hashing, or interpreting it; the owner admission
+   * boundary must privacy-scan and commit it before durable use.
+   */
+  idempotencyKey?: string;
   client: {
     clientId: string;
     clientName?: string;

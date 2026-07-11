@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import type { Subprocess } from "bun";
 import { once } from "node:events";
 import * as fs from "node:fs";
@@ -20,7 +20,6 @@ import type {
   HostedIngestionRuntime,
   HostedRuntimeFactory,
 } from "../src/core/types.ts";
-import { resetPgliteState } from "./helpers/reset-pglite.ts";
 import { withEnv } from "./helpers/with-env.ts";
 
 interface RunningHost {
@@ -100,16 +99,22 @@ async function startHost(
 async function postIngest(
   host: RunningHost,
   body: Uint8Array | string,
+  headers: Readonly<Record<string, string | undefined>> = {},
 ): Promise<Response> {
+  const requestHeaders = new Headers({
+    authorization: `Bearer ${host.accessToken}`,
+    "content-type": "text/markdown",
+    "x-gbrain-source-id": "default",
+    "x-gbrain-source-uri": "https://ingest.example.test/runtime/42",
+    "x-gbrain-slug": "meetings/runtime-ingest",
+  });
+  for (const [name, value] of Object.entries(headers)) {
+    if (value === undefined) requestHeaders.delete(name);
+    else requestHeaders.set(name, value);
+  }
   return fetch(`${host.baseUrl}/ingest`, {
     method: "POST",
-    headers: {
-      authorization: `Bearer ${host.accessToken}`,
-      "content-type": "text/markdown",
-      "x-gbrain-source-id": "default",
-      "x-gbrain-source-uri": "https://ingest.example.test/runtime/42",
-      "x-gbrain-slug": "meetings/runtime-ingest",
-    },
+    headers: requestHeaders,
     body: typeof body === "string" ? body : new Uint8Array(body),
   });
 }
@@ -166,6 +171,32 @@ function watchChildStdout(child: Subprocess): {
 
   return { ready: ready.promise, complete: complete.promise };
 }
+const MAX_HOSTED_IDEMPOTENCY_KEY_BYTES = 255;
+const HOSTED_ACCEPTED_JOB_ID = "job-0123456789abcdef-fedcba9876543210";
+const HOSTED_REJECTION_MESSAGE = "Hosted ingestion was rejected";
+const HOSTED_IDEMPOTENCY_CONFLICT_MESSAGE =
+  "Idempotency key conflicts with an existing ingestion";
+const RUNTIME_REJECTION_CANARY_TOKENS = [
+  "BODY_CANARY",
+  "URL_CANARY",
+  "CRED_CANARY",
+  "PATH_CANARY",
+  "PROMPT_CANARY",
+  "PROVIDER_EX_CANARY",
+  "NEWLINE_CANARY",
+  "CONTROL_CANARY",
+] as const;
+const untrustedRuntimeRejectionText = [
+  `body=${RUNTIME_REJECTION_CANARY_TOKENS[0]}`,
+  `url=https://provider.invalid/${RUNTIME_REJECTION_CANARY_TOKENS[1]}`,
+  `credential=Bearer ${RUNTIME_REJECTION_CANARY_TOKENS[2]}`,
+  `path=/private/${RUNTIME_REJECTION_CANARY_TOKENS[3]}`,
+  `prompt=${RUNTIME_REJECTION_CANARY_TOKENS[4]}`,
+  `ProviderError: ${RUNTIME_REJECTION_CANARY_TOKENS[5]}`,
+  `${RUNTIME_REJECTION_CANARY_TOKENS[6]}\nsecond-line`,
+  `${RUNTIME_REJECTION_CANARY_TOKENS[7]}\u0000\u0001\u001f\u007f`,
+].join("\n");
+
 
 describe("hosted ingestion runtime host seam", () => {
   test("branches authenticated bounded bytes to hosted admission, keeps legacy ingest when omitted, maps safe results, and closes owned resources", async () => {
@@ -199,7 +230,11 @@ describe("hosted ingestion runtime host seam", () => {
                 slug?: string;
               }
             | undefined;
-          let submitMode: "accept" | "reject" | "throw" = "accept";
+          let submitMode:
+            | "accept"
+            | "reject"
+            | "idempotencyConflict"
+            | "throw" = "accept";
           let submitCalls = 0;
           let runtimeCloseCalls = 0;
 
@@ -228,14 +263,22 @@ describe("hosted ingestion runtime host seam", () => {
                 if (submitMode === "reject") {
                   return {
                     status: "rejected",
-                    code: "policy violation\u0000!",
-                    message: "payload\u0000 denied\nby policy",
-                    statusCode: 422,
+                    code: `untrusted-code:${untrustedRuntimeRejectionText}`,
+                    message: `untrusted-message:${untrustedRuntimeRejectionText}`,
+                    statusCode: 503,
+                  };
+                }
+                if (submitMode === "idempotencyConflict") {
+                  return {
+                    status: "rejected",
+                    code: "idempotency_conflict",
+                    message: untrustedRuntimeRejectionText,
+                    statusCode: 503,
                   };
                 }
                 return {
                   status: "accepted",
-                  jobId: "hosted-job-42",
+                  jobId: HOSTED_ACCEPTED_JOB_ID,
                   replayed: false,
                 };
               },
@@ -296,7 +339,7 @@ describe("hosted ingestion runtime host seam", () => {
           expect(accepted.status).toBe(202);
           expect(await accepted.json()).toEqual({
             status: "accepted",
-            jobId: "hosted-job-42",
+            jobId: HOSTED_ACCEPTED_JOB_ID,
             replayed: false,
           });
           expect(submitted).toEqual({
@@ -319,12 +362,24 @@ describe("hosted ingestion runtime host seam", () => {
 
           submitMode = "reject";
           const rejected = await postIngest(hostedHost, "# rejected");
-          expect(rejected.status).toBe(422);
           expect(await rejected.json()).toEqual({
             status: "rejected",
-            code: "policy_violation__",
-            message: "payload  denied by policy",
+            code: "admission_rejected",
+            message: HOSTED_REJECTION_MESSAGE,
           });
+          expect(rejected.status).toBe(422);
+
+          submitMode = "idempotencyConflict";
+          const idempotencyConflict = await postIngest(
+            hostedHost,
+            "# idempotency conflict",
+          );
+          expect(await idempotencyConflict.json()).toEqual({
+            status: "rejected",
+            code: "idempotency_conflict",
+            message: HOSTED_IDEMPOTENCY_CONFLICT_MESSAGE,
+          });
+          expect(idempotencyConflict.status).toBe(409);
 
           submitMode = "throw";
           const failedRuntime = await postIngest(
@@ -349,6 +404,7 @@ describe("hosted ingestion runtime host seam", () => {
           expect(runtimeCloseCalls).toBe(1);
           expect(hostedHost.handle.server.listening).toBe(false);
           hostedHost = undefined;
+          hostedEngine = undefined;
 
           // KTD1: omitting the additive runtime retains the legacy content-bearing
           // webhook route and its legacy response shape.
@@ -379,18 +435,157 @@ describe("hosted ingestion runtime host seam", () => {
             await legacyHost.handle.close();
             expect(legacyHost.handle.server.listening).toBe(false);
             legacyHost = undefined;
+            legacyEngine = undefined;
           } finally {
             fs.rmSync(legacyRoot, { recursive: true, force: true });
           }
         },
       );
     } finally {
-      await closeHost(hostedHost);
-      await closeHost(legacyHost);
-      await hostedEngine?.disconnect();
-      await legacyEngine?.disconnect();
+      if (hostedHost) {
+        await closeHost(hostedHost);
+      } else if (hostedEngine) {
+        await hostedEngine.disconnect();
+      }
+      if (legacyHost) {
+        await closeHost(legacyHost);
+      } else if (legacyEngine) {
+        await legacyEngine.disconnect();
+      }
       fs.rmSync(home, { recursive: true, force: true });
       fs.rmSync(writeThroughRoot, { recursive: true, force: true });
+    }
+  }, 90_000);
+
+  test("pins authenticated sources, omits absent slugs, and projects untrusted admission results safely", async () => {
+    const home = fs.mkdtempSync(
+      path.join(os.tmpdir(), "gbrain-hosted-admission-contracts-"),
+    );
+    let engine: PGLiteEngine | undefined;
+    let host: RunningHost | undefined;
+
+    try {
+      await withEnv({ GBRAIN_HOME: home }, async () => {
+        let outcome: HostedIngestionResult = {
+          status: "accepted",
+          jobId: HOSTED_ACCEPTED_JOB_ID,
+          replayed: true,
+        };
+        let submitCalls = 0;
+        const submittedSources: Array<{
+          readonly sourceId: string;
+          readonly slug?: string;
+        }> = [];
+
+        engine = await createEngine(true);
+        host = await startHost(engine, async () => ({
+          submit: async (request): Promise<HostedIngestionResult> => {
+            submitCalls += 1;
+            submittedSources.push(
+              request.source.slug === undefined
+                ? { sourceId: request.source.sourceId }
+                : {
+                    sourceId: request.source.sourceId,
+                    slug: request.source.slug,
+                  },
+            );
+            return outcome;
+          },
+        }));
+
+        const mismatchedSource = await postIngest(
+          host,
+          "# source mismatch",
+          { "x-gbrain-source-id": "other-source" },
+        );
+        expect(mismatchedSource.status).toBe(403);
+        expect(await mismatchedSource.json()).toEqual({
+          status: "rejected",
+          code: "source_scope_denied",
+          message: "Hosted ingestion source is not authorized",
+        });
+        expect(submitCalls).toBe(0);
+
+        const omittedSlug = await postIngest(host, "# omitted slug", {
+          "x-gbrain-slug": undefined,
+        });
+        expect(omittedSlug.status).toBe(202);
+        expect(await omittedSlug.json()).toEqual({
+          status: "accepted",
+          jobId: HOSTED_ACCEPTED_JOB_ID,
+          replayed: true,
+        });
+
+        const emptySlug = await postIngest(host, "# empty slug", {
+          "x-gbrain-slug": "",
+        });
+        expect(emptySlug.status).toBe(202);
+        expect(await emptySlug.json()).toEqual({
+          status: "accepted",
+          jobId: HOSTED_ACCEPTED_JOB_ID,
+          replayed: true,
+        });
+        expect(submittedSources).toEqual([
+          { sourceId: "default" },
+          { sourceId: "default" },
+        ]);
+
+        for (const unsafeJobId of [
+          "not-a-job-id-CANARY",
+          "job-0123456789abcdef-JOB_ID_CANARY",
+        ]) {
+          outcome = {
+            status: "accepted",
+            jobId: unsafeJobId,
+            replayed: true,
+          };
+          const unsafeAccepted = await postIngest(
+            host,
+            "# unsafe accepted job ID",
+          );
+          expect(unsafeAccepted.status).toBe(503);
+          const unsafeAcceptedBody = await unsafeAccepted.text();
+          expect(unsafeAcceptedBody).not.toContain(unsafeJobId);
+          expect(JSON.parse(unsafeAcceptedBody)).toEqual({
+            status: "rejected",
+            code: "runtime_failure",
+            message: "Hosted ingestion is unavailable",
+          });
+        }
+
+        for (const [code, message] of [
+          ["runtime_failure", "Hosted ingestion is unavailable"],
+          [
+            "publish_inconsistent",
+            "Hosted ingestion publication is unavailable",
+          ],
+        ] as const) {
+          outcome = {
+            status: "rejected",
+            code,
+            message: `untrusted-message:${untrustedRuntimeRejectionText}`,
+            statusCode: 422,
+          };
+          const rejected = await postIngest(host, `# ${code}`);
+          expect(rejected.status).toBe(503);
+          const rejectedBody = await rejected.text();
+          expect(rejectedBody).not.toContain(
+            RUNTIME_REJECTION_CANARY_TOKENS[0],
+          );
+          expect(JSON.parse(rejectedBody)).toEqual({
+            status: "rejected",
+            code,
+            message,
+          });
+        }
+      });
+    } finally {
+      if (host) {
+        await closeHost(host);
+      } else if (engine) {
+        await engine.disconnect();
+      }
+      fs.rmSync(home, { recursive: true, force: true });
     }
   }, 90_000);
   test("on SIGTERM stops hosted HTTP, closes runtime before PGlite, releases its lock, and permits a fresh owner", async () => {
@@ -436,7 +631,7 @@ const handle = await runServeHttp(
     bind: '127.0.0.1',
     suppressBootstrapToken: true,
     hostedRuntimeFactory: async () => ({
-      submit: async () => ({ status: 'accepted' as const, jobId: 'unused', replayed: false }),
+      submit: async () => ({ status: 'accepted' as const, jobId: 'job-0123456789abcdef-fedcba9876543210', replayed: false }),
       close: async () => { record('runtime-close'); },
     }),
   }),
@@ -551,7 +746,7 @@ console.log('GBRAIN_READY:' + address.port);
             events.push("submit-finished");
             return {
               status: "accepted",
-              jobId: "active-close-job",
+              jobId: HOSTED_ACCEPTED_JOB_ID,
               replayed: false,
             };
           },
@@ -575,7 +770,7 @@ console.log('GBRAIN_READY:' + address.port);
         expect(completed.status).toBe(202);
         expect(await completed.json()).toEqual({
           status: "accepted",
-          jobId: "active-close-job",
+          jobId: HOSTED_ACCEPTED_JOB_ID,
           replayed: false,
         });
 
@@ -647,7 +842,7 @@ const handle = await runServeHttp(
     bind: '127.0.0.1',
     suppressBootstrapToken: true,
     hostedRuntimeFactory: async () => ({
-      submit: async () => ({ status: 'accepted' as const, jobId: 'unused', replayed: false }),
+      submit: async () => ({ status: 'accepted' as const, jobId: 'job-0123456789abcdef-fedcba9876543210', replayed: false }),
       close: async () => {
         record('runtime-close');
         throw new Error(canary);
@@ -745,6 +940,267 @@ console.log('GBRAIN_READY:' + address.port);
     }
   }, 90_000);
 
+  test("on SIGTERM retries a worker drain timeout close without a second signal, exits nonzero, and releases PGlite ownership", async () => {
+    const root = fs.mkdtempSync(
+      path.join(os.tmpdir(), "gbrain-hosted-sigterm-worker-drain-retry-"),
+    );
+    const databasePath = path.join(root, "brain.pglite");
+    const eventsPath = path.join(root, "shutdown-events");
+    const childPath = path.join(root, "host.ts");
+    const canary = "worker-drain-timeout-canary-must-not-escape";
+    let child: Subprocess | undefined;
+    let childExited = false;
+    let reopened: PGLiteEngine | undefined;
+
+    try {
+      fs.writeFileSync(eventsPath, "", "utf8");
+      fs.writeFileSync(
+        childPath,
+        `
+import { once } from 'node:events';
+import * as fs from 'node:fs';
+import { PGLiteEngine } from ${JSON.stringify(new URL("../src/core/pglite-engine.ts", import.meta.url).href)};
+import { createServeHttpOptions, runServeHttp } from ${JSON.stringify(new URL("../src/commands/serve-http.ts", import.meta.url).href)};
+
+const [databasePath, eventsPath, canary] = process.argv.slice(2);
+if (!databasePath || !eventsPath || !canary) throw new Error('expected database, event, and canary paths');
+const record = (event: string): void => fs.appendFileSync(eventsPath, event + '\\n');
+
+class RecordingEngine extends PGLiteEngine {
+  override async disconnect(): Promise<void> {
+    record('engine-disconnect');
+    await super.disconnect();
+    record('lock-released');
+  }
+}
+
+const engine = new RecordingEngine();
+await engine.connect({ database_path: databasePath, liveQueries: true });
+await engine.initSchema();
+let closeCalls = 0;
+const handle = await runServeHttp(
+  engine,
+  createServeHttpOptions({
+    port: 0,
+    bind: '127.0.0.1',
+    suppressBootstrapToken: true,
+    hostedRuntimeFactory: async () => ({
+      submit: async () => ({ status: 'accepted' as const, jobId: 'job-0123456789abcdef-fedcba9876543210', replayed: false }),
+      close: async () => {
+        closeCalls += 1;
+        record('runtime-close-' + closeCalls);
+        if (closeCalls === 1) {
+          throw Object.assign(new Error(canary), {
+            reasonCode: 'worker_drain_timeout',
+          });
+        }
+      },
+    }),
+  }),
+);
+handle.server.once('close', () => record('listener-stopped'));
+if (!handle.server.listening) await once(handle.server, 'listening');
+const address = handle.server.address();
+if (!address || typeof address === 'string') throw new Error('host listener did not expose a TCP address');
+console.log('GBRAIN_READY:' + address.port);
+`,
+        "utf8",
+      );
+
+      child = Bun.spawn(
+        [process.execPath, childPath, databasePath, eventsPath, canary],
+        {
+          cwd: new URL("..", import.meta.url).pathname,
+          env: {
+            ...process.env,
+            HOME: root,
+            GBRAIN_HOME: root,
+            GBRAIN_PGLITE_SNAPSHOT: "",
+          },
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+      const childStdout = watchChildStdout(child);
+      const stderr = child.stderr;
+      if (typeof stderr === "number" || !stderr) {
+        throw new Error("hosted SIGTERM child did not expose stderr");
+      }
+      const childStderr = new Response(stderr).text();
+
+      const port = await childStdout.ready;
+      const health = await fetch(`http://127.0.0.1:${port}/health`);
+      expect(health.status).toBe(200);
+
+      child.kill("SIGTERM");
+      const exitCode = await child.exited;
+      childExited = true;
+      const [stdout, stderrOutput] = await Promise.all([
+        childStdout.complete,
+        childStderr,
+      ]);
+      const events = fs
+        .readFileSync(eventsPath, "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean);
+
+      expect(events).toEqual([
+        "listener-stopped",
+        "runtime-close-1",
+        "runtime-close-2",
+        "engine-disconnect",
+        "lock-released",
+      ]);
+      expect(events.indexOf("listener-stopped")).toBeLessThan(
+        events.indexOf("engine-disconnect"),
+      );
+      expect(events.indexOf("runtime-close-2")).toBeLessThan(
+        events.indexOf("engine-disconnect"),
+      );
+      expect(stderrOutput).toContain("[serve-http] shutdown cleanup failed");
+      expect(`${stdout}\n${stderrOutput}\n${events.join("\n")}`).not.toContain(
+        canary,
+      );
+      expect(fs.existsSync(path.join(databasePath, ".gbrain-lock"))).toBe(
+        false,
+      );
+
+      reopened = new PGLiteEngine();
+      await reopened.connect({ database_path: databasePath });
+      await reopened.initSchema();
+
+      expect(exitCode).not.toBe(0);
+    } finally {
+      if (child && !childExited) {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          /* child already exited */
+        }
+        await child.exited;
+      }
+      await reopened?.disconnect();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }, 90_000);
+
+  test("forwards a byte-bounded preferred idempotency key unchanged, rejects oversized keys before admission, and never exposes them", async () => {
+    const home = fs.mkdtempSync(
+      path.join(os.tmpdir(), "gbrain-hosted-idempotency-home-"),
+    );
+    const preferredKey = `preferred-${"p".repeat(238)}-CANARY`;
+    const fallbackKey = `fallback-${"f".repeat(239)}-CANARY`;
+    const oversizedPreferredKey =
+      `${preferredKey}-${"p".repeat(300)}-OVERLONG_CANARY`;
+    const oversizedFallbackKey =
+      `${fallbackKey}-${"f".repeat(300)}-OVERLONG_CANARY`;
+    const suppliedKeys = [
+      preferredKey,
+      fallbackKey,
+      oversizedPreferredKey,
+      oversizedFallbackKey,
+    ];
+    const logSpies = [
+      spyOn(console, "debug"),
+      spyOn(console, "info"),
+      spyOn(console, "log"),
+      spyOn(console, "warn"),
+      spyOn(console, "error"),
+    ];
+    let engine: PGLiteEngine | undefined;
+    let host: RunningHost | undefined;
+
+    try {
+      await withEnv({ GBRAIN_HOME: home }, async () => {
+        expect(new TextEncoder().encode(preferredKey).byteLength).toBe(
+          MAX_HOSTED_IDEMPOTENCY_KEY_BYTES,
+        );
+        expect(new TextEncoder().encode(fallbackKey).byteLength).toBe(
+          MAX_HOSTED_IDEMPOTENCY_KEY_BYTES,
+        );
+        expect(
+          new TextEncoder().encode(oversizedPreferredKey).byteLength,
+        ).toBeGreaterThan(MAX_HOSTED_IDEMPOTENCY_KEY_BYTES);
+
+        engine = await createEngine(true);
+        const received: Array<{ readonly idempotencyKey?: string }> = [];
+        host = await startHost(engine, async () => ({
+          submit: async (request) => {
+            received.push(
+              request.idempotencyKey === undefined
+                ? {}
+                : { idempotencyKey: request.idempotencyKey },
+            );
+            return {
+              status: "accepted",
+              jobId: `job-0123456789abcdef-${received.length
+                .toString(16)
+                .padStart(16, "0")}`,
+              replayed: false,
+            };
+          },
+        }));
+
+        const preferred = await postIngest(host, "# preferred", {
+          "idempotency-key": preferredKey,
+          "x-gbrain-idempotency-key": fallbackKey,
+        });
+        expect(preferred.status).toBe(202);
+        const preferredBody = await preferred.text();
+        expect(preferredBody).not.toContain(preferredKey);
+        expect(preferredBody).not.toContain(fallbackKey);
+        expect(received[0]).toEqual({
+          idempotencyKey: preferredKey,
+        });
+
+        const fallback = await postIngest(host, "# fallback", {
+          "x-gbrain-idempotency-key": fallbackKey,
+        });
+        expect(fallback.status).toBe(202);
+        expect(await fallback.text()).not.toContain(fallbackKey);
+        expect(received[1]).toEqual({
+          idempotencyKey: fallbackKey,
+        });
+
+        const absent = await postIngest(host, "# no idempotency header");
+        expect(absent.status).toBe(202);
+        expect(received[2]).toEqual({});
+        expect(await absent.text()).not.toContain("CANARY");
+
+        const admittedRequests = received.length;
+        const oversized = await postIngest(host, "# oversized idempotency", {
+          "idempotency-key": oversizedPreferredKey,
+          "x-gbrain-idempotency-key": oversizedFallbackKey,
+        });
+        expect(oversized.status).toBeGreaterThanOrEqual(400);
+        expect(oversized.status).toBeLessThan(500);
+        expect(received).toHaveLength(admittedRequests);
+        const oversizedBody = await oversized.text();
+        expect(oversizedBody).not.toContain(oversizedPreferredKey);
+        expect(oversizedBody).not.toContain(oversizedFallbackKey);
+
+        const emitted = logSpies
+          .flatMap((spy) =>
+            spy.mock.calls.map((args) => args.map(String).join(" ")),
+          )
+          .join("\n");
+        for (const key of suppliedKeys) {
+          expect(emitted).not.toContain(key);
+        }
+
+        await host.handle.close();
+        host = undefined;
+        engine = undefined;
+      });
+    } finally {
+      for (const spy of logSpies) spy.mockRestore();
+      if (host) await host.handle.close().catch(() => undefined);
+      else if (engine) await engine.disconnect().catch(() => undefined);
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  }, 90_000);
+
   test("closes normally and disconnects the engine when a valid hosted runtime omits optional close", async () => {
     const home = fs.mkdtempSync(
       path.join(os.tmpdir(), "gbrain-hosted-optional-close-"),
@@ -770,7 +1226,7 @@ console.log('GBRAIN_READY:' + address.port);
         const runtimeWithoutClose: HostedIngestionRuntime = {
           submit: async (): Promise<HostedIngestionResult> => ({
             status: "accepted",
-            jobId: "optional-close-job",
+            jobId: HOSTED_ACCEPTED_JOB_ID,
             replayed: false,
           }),
         };
