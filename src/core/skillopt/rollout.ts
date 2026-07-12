@@ -22,6 +22,7 @@ import { paramDefToSchema } from '../../mcp/tool-defs.ts';
 import { operations, type OperationContext } from '../operations.ts';
 import { loadConfig } from '../config.ts';
 import type { BrainEngine } from '../engine.ts';
+import { operationServicesFor, runHandler } from '../effect/operation-runtime.ts';
 import type { BenchmarkTask, Trajectory } from './types.ts';
 
 /**
@@ -197,7 +198,7 @@ function buildReadOnlyToolRegistry(ctx: OperationContext): ToolRegistry {
     handlers.set(toolName, {
       idempotent: true, // All read-only ops are idempotent by construction.
       execute: async (input: unknown) => {
-        return op.handler(ctx, (input as Record<string, unknown>) ?? {});
+        return runHandler(operationServicesFor(ctx.engine), op, ctx, (input as Record<string, unknown>) ?? {});
       },
     });
   }

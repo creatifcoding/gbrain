@@ -6,6 +6,7 @@ import { sanitizeTakeForPrompt, renderTakesBlock } from '../src/core/think/sanit
 import { resolveCitations, parseInlineCitations, normalizeStructuredCitations } from '../src/core/think/cite-render.ts';
 import { runGather } from '../src/core/think/gather.ts';
 import { withoutAnthropicKey } from './helpers/no-anthropic-key.ts';
+import { runOp } from './helpers/operations.ts';
 
 let engine: PGLiteEngine;
 let alicePageId: number;
@@ -360,7 +361,7 @@ describe('think MCP op — #1698 C3 + #10', () => {
     const op = operationsByName['think'];
     expect(op).toBeDefined();
     await expect(
-      op.handler(baseCtx(true) as any, { question: 'q', model: 'bogusprovider:foo' }),
+      runOp(engine, op, baseCtx(true) as any, { question: 'q', model: 'bogusprovider:foo' }),
     ).rejects.toThrow(/not usable.*unknown_provider/);
   });
 
@@ -369,7 +370,12 @@ describe('think MCP op — #1698 C3 + #10', () => {
     // Hermetic no-key: synthesisOk=false → persistSynthesis returns
     // SYNTHESIS_EMPTY_NOT_PERSISTED deterministically (was previously at the
     // mercy of whatever a live LLM returned for this prompt).
-    const res: any = await withoutAnthropicKey(() => op.handler(baseCtx(false) as any, { question: 'op empty save test', save: true }));
+    const res: any = await withoutAnthropicKey(() => runOp(
+      engine,
+      op,
+      baseCtx(false) as any,
+      { question: 'op empty save test', save: true },
+    ));
     expect(res.saved_slug).toBeNull();
     expect(res.warnings).toContain('SYNTHESIS_EMPTY_NOT_PERSISTED');
   });

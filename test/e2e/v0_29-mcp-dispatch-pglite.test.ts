@@ -119,9 +119,12 @@ describe('v0.29 E2E — dispatchToolCall for the three new ops', () => {
 
     expect(result.isError).toBe(true);
     const err = JSON.parse(result.content[0].text);
-    // OperationError.toJSON() serializes the code as `error:`, not `code:`.
-    expect(err.error).toBe('permission_denied');
-    expect(err.message.toLowerCase()).toContain('local-only');
+    // OperationError's runtime _tag is intentionally not serialized: MCP keeps
+    // the established toJSON envelope after dispatch moves through runHandler.
+    expect(err).toEqual({
+      error: 'permission_denied',
+      message: 'get_recent_transcripts is local-only — call via the gbrain CLI.',
+    });
   });
 
   test('get_recent_transcripts succeeds when ctx.remote === false (CLI path)', async () => {

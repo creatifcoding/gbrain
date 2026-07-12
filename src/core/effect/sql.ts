@@ -151,7 +151,7 @@ function executeSql(
   });
 }
 
-function makeBrainSql(engine: BrainEngine, boundarySignal?: AbortSignal): BrainSqlService {
+export function makeBrainSql(engine: BrainEngine, boundarySignal?: AbortSignal): BrainSqlService {
   return {
     query: (statement, parameters, options) =>
       executeSql('query', engine.executeRaw.bind(engine), statement, parameters, options, boundarySignal),
@@ -227,7 +227,7 @@ function runCapturedBody<A, E, R>(
   return Effect.runPromiseExitWith(context)(body, { signal });
 }
 
-function withTransaction<A, E, R>(
+export function withTransaction<A, E, R>(
   engine: BrainEngine,
   body: Effect.Effect<A, E, BrainSql | R>,
   options: TransactionOptions | undefined,
@@ -294,7 +294,7 @@ function withTransaction<A, E, R>(
   );
 }
 
-function withReserved<A, E, R>(
+export function withReserved<A, E, R>(
   engine: BrainEngine,
   body: Effect.Effect<A, E, BrainReservedSql | R>,
 ): Effect.Effect<A, E | BrainEngineError, R> {

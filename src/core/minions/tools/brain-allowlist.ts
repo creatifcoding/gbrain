@@ -28,6 +28,7 @@ import { operations } from '../../operations.ts';
 import type { Operation, OperationContext } from '../../operations.ts';
 import { paramDefToSchema } from '../../../mcp/tool-defs.ts';
 import type { ToolCtx, ToolDef } from '../types.ts';
+import { operationServicesFor, runHandler } from '../../effect/operation-runtime.ts';
 
 /**
  * v0.15 brain-tool allow-list. Review carefully when extending. Op names
@@ -272,7 +273,7 @@ export function buildBrainTools(opts: BuildBrainToolsOpts): ToolDef[] {
           allowedSlugPrefixes: opts.allowedSlugPrefixes,
         });
         const params = (input && typeof input === 'object') ? input as Record<string, unknown> : {};
-        return op.handler(opCtx, params);
+        return runHandler(operationServicesFor(ctx.engine), op, opCtx, params);
       },
     };
   });

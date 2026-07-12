@@ -17,6 +17,7 @@ import { resetPgliteState } from './helpers/reset-pglite.ts';
 import { operationsByName } from '../src/core/operations.ts';
 import { configureGateway, resetGateway } from '../src/core/ai/gateway.ts';
 import { recordSpend, getTodaySpendCents } from '../src/core/spend-log.ts';
+import { runOp } from './helpers/operations.ts';
 
 let engine: PGLiteEngine;
 let tmpRoot: string;
@@ -75,7 +76,9 @@ describe('search_by_image op — D18 remote image_path ban', () => {
   test('rejects image_path when ctx.remote=true', async () => {
     const path = join(tmpRoot, 'test.png');
     writeFileSync(path, PNG_BYTES);
-    const err = await op().handler(
+    const err = await runOp(
+      engine,
+      op(),
       { engine, remote: true, auth: { token: 't', clientId: 'c1', scopes: ['read'] } } as any,
       { image_path: path },
     ).catch((e: any) => e as Error);
@@ -86,7 +89,9 @@ describe('search_by_image op — D18 remote image_path ban', () => {
   test('accepts image_path when ctx.remote=false (local CLI)', async () => {
     const path = join(tmpRoot, 'test.png');
     writeFileSync(path, PNG_BYTES);
-    const results = await op().handler(
+    const results = await runOp(
+      engine,
+      op(),
       { engine, remote: false } as any,
       { image_path: path },
     );
@@ -96,7 +101,9 @@ describe('search_by_image op — D18 remote image_path ban', () => {
 
 describe('search_by_image op — input validation', () => {
   test('rejects missing all three inputs', async () => {
-    const err = await op().handler(
+    const err = await runOp(
+      engine,
+      op(),
       { engine, remote: false } as any,
       {},
     ).catch((e: any) => e as Error);
@@ -107,7 +114,9 @@ describe('search_by_image op — input validation', () => {
   test('rejects multiple inputs together', async () => {
     const path = join(tmpRoot, 'test.png');
     writeFileSync(path, PNG_BYTES);
-    const err = await op().handler(
+    const err = await runOp(
+      engine,
+      op(),
       { engine, remote: false } as any,
       { image_path: path, image_data: PNG_BYTES.toString('base64') },
     ).catch((e: any) => e as Error);
@@ -130,7 +139,9 @@ describe('search_by_image op — D23-#6 spend cap', () => {
     const spent = await getTodaySpendCents(engine, 'client_a');
     expect(spent).toBeGreaterThanOrEqual(5);
 
-    const err = await op().handler(
+    const err = await runOp(
+      engine,
+      op(),
       { engine, remote: true, auth: { token: 't', clientId: 'client_a', scopes: ['read'] } } as any,
       { image_data: PNG_BYTES.toString('base64') },
     ).catch((e: any) => e as Error);
@@ -141,7 +152,9 @@ describe('search_by_image op — D23-#6 spend cap', () => {
   test('allows remote call when under budget', async () => {
     await engine.setConfig('search.image_query.daily_budget_usd_per_client', '5');
     // No prior spend recorded.
-    const results = await op().handler(
+    const results = await runOp(
+      engine,
+      op(),
       { engine, remote: true, auth: { token: 't', clientId: 'client_b', scopes: ['read'] } } as any,
       { image_data: PNG_BYTES.toString('base64') },
     );
@@ -159,7 +172,9 @@ describe('search_by_image op — D23-#6 spend cap', () => {
     await recordSpend(engine, { clientId: 'somebody', operation: 'search_by_image', spendCents: 100 });
     const path = join(tmpRoot, 'local.png');
     writeFileSync(path, PNG_BYTES);
-    const results = await op().handler(
+    const results = await runOp(
+      engine,
+      op(),
       { engine, remote: false } as any,
       { image_path: path },
     );

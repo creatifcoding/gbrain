@@ -6,6 +6,7 @@ import { operations } from '../core/operations.ts';
 import { VERSION } from '../version.ts';
 import { buildToolDefs } from './tool-defs.ts';
 import { dispatchToolCall, validateParams, buildOperationContext } from './dispatch.ts';
+import { operationServicesFor, runHandler } from '../core/effect/operation-runtime.ts';
 import { getBrainHotMemoryMeta } from '../core/facts/meta-hook.ts';
 import { loadConfig } from '../core/config.ts';
 import {
@@ -144,5 +145,5 @@ export async function handleToolCall(
     ...(opts?.sourceId ? { sourceId: opts.sourceId } : {}),
   });
 
-  return op.handler(ctx, params);
+  return runHandler(operationServicesFor(engine), op, ctx, params);
 }

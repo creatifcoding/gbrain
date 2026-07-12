@@ -26,6 +26,7 @@ import type { BrainEngine } from './core/engine.ts';
 import { operations, OperationError } from './core/operations.ts';
 import { formatVolunteeredPage } from './core/context/volunteer.ts';
 import type { Operation, OperationContext } from './core/operations.ts';
+import { operationServicesFor, runHandler } from './core/effect/operation-runtime.ts';
 import { shouldForceExitAfterMain, finishCliTeardown, flushThenExit, currentExitCode, setCliExitVerdict } from './core/cli-force-exit.ts';
 import { serializeMarkdown } from './core/markdown.ts';
 import { parseGlobalFlags, setCliOptions, getCliOptions } from './core/cli-options.ts';
@@ -424,7 +425,7 @@ async function main() {
     if (op.scope === 'read') {
       try {
         rawResult = await withTimeout(
-          op.handler(ctx, params),
+          runHandler(operationServicesFor(engine), op, ctx, params),
           wallclockMs,
           `gbrain ${command}`,
         );
@@ -436,7 +437,7 @@ async function main() {
         throw e;
       }
     } else {
-      rawResult = await op.handler(ctx, params);
+      rawResult = await runHandler(operationServicesFor(engine), op, ctx, params);
     }
     // ENG-2 (renderer parity by data shape): JSON-round-trip the local-engine
     // path's return value so renderers see the same shape they'd see on the

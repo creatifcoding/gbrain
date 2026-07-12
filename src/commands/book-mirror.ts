@@ -48,6 +48,7 @@ import type { MinionJobInput, SubagentHandlerData } from '../core/minions/types.
 import { operations } from '../core/operations.ts';
 import { loadConfig } from '../core/config.ts';
 import { getCliOptions } from '../core/cli-options.ts';
+import { operationServicesFor, runHandler } from '../core/effect/operation-runtime.ts';
 
 const COST_PER_CHAPTER_OPUS = 0.30;     // rough; depends on chapter length
 const COST_PER_CHAPTER_SONNET = 0.06;
@@ -509,7 +510,9 @@ export async function runBookMirrorCmd(engine: BrainEngine, args: string[]): Pro
     throw new Error('internal: put_page operation not registered');
   }
 
-  await putPageOp.handler(
+  await runHandler(
+    operationServicesFor(engine),
+    putPageOp,
     {
       engine,
       config: loadConfig() || { engine: 'postgres' },

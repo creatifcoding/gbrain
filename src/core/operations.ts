@@ -5,6 +5,15 @@
 
 import { lstatSync, realpathSync } from 'fs';
 import { resolve, relative, sep } from 'path';
+import type { Effect } from 'effect';
+import type { GbrainError } from './effect/errors.ts';
+import type {
+  BrainEngineResource,
+  BrainReservedSession,
+  BrainSql,
+  BrainStore,
+  BrainTransactor,
+} from './effect/services.ts';
 import type { BrainEngine } from './engine.ts';
 import { clampSearchLimit } from './engine.ts';
 import type { GBrainConfig } from './config.ts';
@@ -84,6 +93,8 @@ export class OperationError extends Error {
     super(message);
     this.name = 'OperationError';
   }
+  readonly _tag = 'OperationError' as const;
+
 
   toJSON() {
     return {
@@ -94,6 +105,15 @@ export class OperationError extends Error {
     };
   }
 }
+
+export type OperationFailure = OperationError | GbrainError;
+
+export type OperationServices =
+  | BrainEngineResource
+  | BrainStore
+  | BrainSql
+  | BrainTransactor
+  | BrainReservedSession;
 
 // --- Upload validators (Fix 1 / B5 / H5 / M4) ---
 
@@ -598,7 +618,10 @@ export interface Operation {
   name: string;
   description: string;
   params: Record<string, ParamDef>;
-  handler: (ctx: OperationContext, params: Record<string, unknown>) => Promise<unknown>;
+  handler: (
+    ctx: OperationContext,
+    params: Record<string, unknown>,
+  ) => Promise<unknown> | Effect.Effect<unknown, OperationFailure, OperationServices>;
   mutating?: boolean;
   /**
    * Capability scope required to invoke this op over an authenticated

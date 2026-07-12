@@ -33,6 +33,7 @@ import type { BrainEngine } from '../core/engine.ts';
 import type { EnrichCandidate, PageType } from '../core/types.ts';
 import { operations } from '../core/operations.ts';
 import type { OperationContext } from '../core/operations.ts';
+import { operationServicesFor, runHandler } from '../core/effect/operation-runtime.ts';
 import { isAvailable, chat, getChatModel, withBudgetTracker } from '../core/ai/gateway.ts';
 import { BudgetTracker, BudgetExhausted } from '../core/budget/budget-tracker.ts';
 import { hybridSearch } from '../core/search/hybrid.ts';
@@ -387,7 +388,7 @@ async function enrichOneLocked(ctx: EnrichOneCtx, candidate: EnrichCandidate): P
     remote: false,
     sourceId,
   };
-  await putPageOp.handler(opCtx, { slug, content });
+  await runHandler(operationServicesFor(engine), putPageOp, opCtx, { slug, content });
 
   ctx.result.pages_enriched++;
   ctx.done.add(completedKey(sourceId, slug));

@@ -8,6 +8,7 @@ import { operations, OperationError } from './operations.ts';
 import type { Logger, OperationContext } from './operations.ts';
 import { loadConfig } from './config.ts';
 import { grantHostedWritePolicy } from './hosted-capability.ts';
+import { operationServicesFor, runHandler } from './effect/operation-runtime.ts';
 
 const hostedLogger: Logger = {
   info: () => {},
@@ -53,6 +54,7 @@ export function createHostedWritePort(
   engine: BrainEngine,
   logger: Logger = hostedLogger,
 ): HostedWritePort {
+  const services = operationServicesFor(engine);
   return {
     async putPage(request: HostedWriteRequest): Promise<HostedWriteResult> {
       const operation = operations.find(
@@ -84,7 +86,7 @@ export function createHostedWritePort(
         ingestedVia,
       }, ingestedAt);
 
-      const result = await operation.handler(context, {
+      const result = await runHandler(services, operation, context, {
         slug: request.slug,
         content: request.content,
         source_kind: sourceKind,

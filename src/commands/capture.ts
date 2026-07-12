@@ -39,6 +39,7 @@ import { computeContentHash } from '../core/ingestion/types.ts';
 import { operations } from '../core/operations.ts';
 import type { OperationContext } from '../core/operations.ts';
 import { resolveSourceWithTier } from '../core/source-resolver.ts';
+import { operationServicesFor, runHandler } from '../core/effect/operation-runtime.ts';
 
 interface RunOpts {
   content?: string;
@@ -590,7 +591,7 @@ export async function runCapture(engine: BrainEngine | null, args: string[]): Pr
       : parsed.stdin
         ? 'stdin'
         : 'cli-positional';
-    const result = (await putPageOp.handler(ctx, {
+    const result = (await runHandler(operationServicesFor(engine), putPageOp, ctx, {
       slug,
       content: fullContent,
       source_kind: 'capture-cli',
