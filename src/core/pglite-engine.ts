@@ -1004,12 +1004,42 @@ export class PGLiteEngine implements BrainEngine {
 
   async withReservedConnection<T>(fn: (conn: ReservedConnection) => Promise<T>): Promise<T> {
     // PGLite has no connection pool. The single backing connection is
-    // always effectively reserved — pass it through.
+    // always effectively reserved, but WASM cannot cancel an in-flight query.
     const db = this.db;
     const conn: ReservedConnection = {
-      async executeRaw<R = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<R[]> {
-        const { rows } = await db.query(sql, params);
-        return rows as R[];
+      async executeRaw<R = Record<string, unknown>>(
+        sql: string,
+        params?: unknown[],
+        opts?: { signal?: AbortSignal },
+      ): Promise<R[]> {
+        const signal = opts?.signal;
+        if (signal?.aborted) {
+          throw signal.reason;
+        }
+
+        const query = db.query(sql, params).then((result) => result.rows as R[]);
+        if (signal === undefined) {
+          return query;
+        }
+
+        let onAbort!: () => void;
+        const aborted = new Promise<never>((_resolve, reject) => {
+          onAbort = () => reject(signal.reason);
+          signal.addEventListener('abort', onAbort, { once: true });
+        });
+        if (signal.aborted) {
+          onAbort();
+        }
+
+        try {
+          const rows = await Promise.race([query, aborted]);
+          if (signal.aborted) {
+            throw signal.reason;
+          }
+          return rows;
+        } finally {
+          signal.removeEventListener('abort', onAbort);
+        }
       },
     };
     return fn(conn);

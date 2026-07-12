@@ -1,5 +1,5 @@
 import { Context, type Effect, type Redacted } from 'effect';
-import type { BrainEngine } from '../engine.ts';
+import type { BrainEngine, TransactionOptions } from '../engine.ts';
 
 import type {
   AiError,
@@ -35,9 +35,34 @@ export class BrainSql extends Context.Service<BrainSql, BrainSqlService>()(
   '@gbrain/core/storage/BrainSql',
 ) {}
 
+export interface BrainReservedSqlService {
+  readonly executeRaw: (
+    statement: string,
+    parameters?: ReadonlyArray<unknown>,
+    options?: BrainSqlOptions,
+  ) => Effect.Effect<BrainSqlRows, BrainEngineError>;
+}
+
+export class BrainReservedSql extends Context.Service<BrainReservedSql, BrainReservedSqlService>()(
+  '@gbrain/core/storage/BrainReservedSql',
+) {}
+
+export interface BrainReservedSessionService {
+  readonly withReserved: <A, E, R>(
+    body: Effect.Effect<A, E, BrainReservedSql | R>,
+  ) => Effect.Effect<A, E | BrainEngineError, R>;
+}
+
+export class BrainReservedSession extends Context.Service<
+  BrainReservedSession,
+  BrainReservedSessionService
+>()('@gbrain/core/storage/BrainReservedSession') {}
+
+
 export interface BrainTransactorService {
   readonly withTransaction: <A, E, R>(
     body: Effect.Effect<A, E, BrainSql | R>,
+    options?: TransactionOptions,
   ) => Effect.Effect<A, E | BrainEngineError, R>;
 }
 

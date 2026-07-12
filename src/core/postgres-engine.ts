@@ -903,15 +903,36 @@ export class PostgresEngine implements BrainEngine {
           params?: unknown[],
           opts?: { signal?: AbortSignal },
         ): Promise<R[]> {
-          // ReservedConnection.executeRaw doesn't wire AbortSignal today
-          // (the only use site is migrations + cycle-lock writes that don't
-          // want cancellation). Signature matches the interface so callers
-          // that pass opts don't typecheck-break; opts.signal is ignored.
-          void opts;
-          const rows = params === undefined
-            ? await reserved.unsafe(query)
-            : await reserved.unsafe(query, params as Parameters<typeof reserved.unsafe>[1]);
-          return rows as unknown as R[];
+          const signal = opts?.signal;
+          if (signal?.aborted) {
+            throw signal.reason;
+          }
+
+          const pending = params === undefined
+            ? reserved.unsafe(query)
+            : reserved.unsafe(query, params as Parameters<typeof reserved.unsafe>[1]);
+          if (signal === undefined) {
+            return await pending as unknown as R[];
+          }
+
+          const onAbort = () => {
+            pending.cancel();
+          };
+          signal.addEventListener('abort', onAbort, { once: true });
+          try {
+            const rows = await pending;
+            if (signal.aborted) {
+              throw signal.reason;
+            }
+            return rows as unknown as R[];
+          } catch (error) {
+            if (signal.aborted) {
+              throw signal.reason;
+            }
+            throw error;
+          } finally {
+            signal.removeEventListener('abort', onAbort);
+          }
         },
       };
       return await fn(conn);

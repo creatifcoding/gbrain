@@ -1042,6 +1042,70 @@ describe('PGLiteEngine: Transactions', () => {
 
     expect(await engine.getPage('test/read-only-write')).toBeNull();
   });
+
+  test('reserved PGLite queries reject an already-aborted signal with its original reason and settle the callback once', async () => {
+    const controller = new AbortController();
+    const reason = new Error('reserved PGLite query cancelled before execution');
+    controller.abort(reason);
+    let callbackFinalizers = 0;
+
+    await expect(
+      engine.withReservedConnection(async (connection) => {
+        try {
+          return await connection.executeRaw('SELECT 1 AS ignored', [], {
+            signal: controller.signal,
+          });
+        } finally {
+          callbackFinalizers += 1;
+        }
+      }),
+    ).rejects.toBe(reason);
+
+    expect(callbackFinalizers).toBe(1);
+  });
+
+  test('reserved PGLite query wrappers stop awaiting a blocked in-process query when cancelled without claiming kernel cancellation', async () => {
+    const controller = new AbortController();
+    const reason = new Error('reserved PGLite query cancelled while pending');
+    const database = Reflect.get(engine, 'db') as {
+      query: (sql: string, params?: unknown[]) => Promise<{ rows: unknown[] }>;
+    };
+    const originalQuery = database.query;
+    let callbackFinalizers = 0;
+    let notifyQueryStarted!: () => void;
+    const queryStarted = new Promise<void>((resolve) => {
+      notifyQueryStarted = resolve;
+    });
+
+    database.query = async () => {
+      notifyQueryStarted();
+      return await new Promise<{ rows: unknown[] }>((resolve) => {
+        controller.signal.addEventListener('abort', () => {
+          queueMicrotask(() => resolve({ rows: [{ arrivedAfterAbort: true }] }));
+        }, { once: true });
+      });
+    };
+
+    try {
+      const running = engine.withReservedConnection(async (connection) => {
+        try {
+          return await connection.executeRaw('SELECT blocked_in_wasm', [], {
+            signal: controller.signal,
+          });
+        } finally {
+          callbackFinalizers += 1;
+        }
+      });
+
+      await queryStarted;
+      controller.abort(reason);
+
+      await expect(running).rejects.toBe(reason);
+      expect(callbackFinalizers).toBe(1);
+    } finally {
+      database.query = originalQuery;
+    }
+  });
 });
 
 // ─────────────────────────────────────────────────────────────────

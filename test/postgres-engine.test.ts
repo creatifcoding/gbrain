@@ -185,3 +185,89 @@ describe('PostgresEngine transaction snapshot options', () => {
     expect(beginCalled).toBe(false);
   });
 });
+
+describe('PostgresEngine reserved connection cancellation', () => {
+  test('rejects an already-aborted reserved query with the original reason and releases once', async () => {
+    const engine = new PostgresEngine();
+    const controller = new AbortController();
+    const reason = new Error('reserved Postgres query cancelled before execution');
+    controller.abort(reason);
+    let releases = 0;
+    const reserved = {
+      async unsafe() {
+        return [{ ignored: true }];
+      },
+      release() {
+        releases += 1;
+      },
+    };
+    Object.defineProperty(engine, 'sql', {
+      configurable: true,
+      get: () => ({
+        reserve: async () => reserved,
+      }),
+    });
+
+    await expect(
+      engine.withReservedConnection((connection) =>
+        connection.executeRaw('SELECT 1 AS ignored', [], {
+          signal: controller.signal,
+        }),
+      ),
+    ).rejects.toBe(reason);
+
+    expect(releases).toBe(1);
+  });
+
+  test('cancels a blocked reserved query and releases the reserved backend once', async () => {
+    const engine = new PostgresEngine();
+    const controller = new AbortController();
+    const reason = new Error('reserved Postgres query cancelled while pending');
+    let releases = 0;
+    let cancelCalls = 0;
+    let notifyUnsafeStarted!: () => void;
+    const unsafeStarted = new Promise<void>((resolve) => {
+      notifyUnsafeStarted = resolve;
+    });
+    let rejectPending!: (error: unknown) => void;
+    const pending = new Promise<unknown[]>((_resolve, reject) => {
+      rejectPending = reject;
+    });
+    const cancellablePending = Object.assign(pending, {
+      cancel() {
+        cancelCalls += 1;
+      },
+    });
+    controller.signal.addEventListener('abort', () => {
+      queueMicrotask(() => rejectPending(reason));
+    }, { once: true });
+    const reserved = {
+      unsafe() {
+        notifyUnsafeStarted();
+        return cancellablePending;
+      },
+      release() {
+        releases += 1;
+      },
+    };
+    Object.defineProperty(engine, 'sql', {
+      configurable: true,
+      get: () => ({
+        reserve: async () => reserved,
+      }),
+    });
+
+    const running = engine.withReservedConnection((connection) =>
+      connection.executeRaw('SELECT waits_for_cancel', [], {
+        signal: controller.signal,
+      }),
+    );
+
+    await unsafeStarted;
+    controller.abort(reason);
+
+    await expect(running).rejects.toBe(reason);
+    expect(cancelCalls).toBe(1);
+    expect(releases).toBe(1);
+  });
+});

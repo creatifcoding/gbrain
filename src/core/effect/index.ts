@@ -13,6 +13,8 @@ export type { GbrainError as GbrainErrorType } from './errors.ts';
 export {
   BrainSql,
   BrainTransactor,
+  BrainReservedSql,
+  BrainReservedSession,
   BrainEngineResource,
   GbrainFileSystem,
   GbrainProcess,
@@ -26,6 +28,8 @@ export type {
   BrainSqlService,
   BrainEngineResourceService,
   BrainTransactorService,
+  BrainReservedSqlService,
+  BrainReservedSessionService,
   GbrainFileSystemService,
   GbrainProcessRequest,
   GbrainProcessResult,
@@ -38,3 +42,9 @@ export type {
 
 export { makeBrainEngineResourceLayer } from './engine-layers.ts';
 export type { BrainEngineFactory } from './engine-layers.ts';
+export {
+  makeBrainReservedSessionLayer,
+  makeBrainSqlLayer,
+  makeBrainStorageSqlLayer,
+  makeBrainTransactorLayer,
+} from './sql.ts';
