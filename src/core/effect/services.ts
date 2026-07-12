@@ -1,0 +1,116 @@
+import { Context, type Effect, type Redacted } from 'effect';
+
+import type {
+  AiError,
+  BrainEngineError,
+  GbrainConfigError,
+  GitError,
+} from './errors.ts';
+
+export interface BrainSqlRow {
+  readonly [column: string]: unknown;
+}
+
+export type BrainSqlRows = ReadonlyArray<BrainSqlRow>;
+
+export interface BrainSqlOptions {
+  readonly signal?: AbortSignal;
+}
+
+export interface BrainSqlService {
+  readonly query: (
+    statement: string,
+    parameters?: ReadonlyArray<unknown>,
+    options?: BrainSqlOptions,
+  ) => Effect.Effect<BrainSqlRows, BrainEngineError>;
+  readonly queryDirect: (
+    statement: string,
+    parameters?: ReadonlyArray<unknown>,
+    options?: BrainSqlOptions,
+  ) => Effect.Effect<BrainSqlRows, BrainEngineError>;
+}
+
+export class BrainSql extends Context.Service<BrainSql, BrainSqlService>()(
+  '@gbrain/core/storage/BrainSql',
+) {}
+
+export interface BrainTransactorService {
+  readonly withTransaction: <A, E, R>(
+    body: Effect.Effect<A, E, BrainSql | R>,
+  ) => Effect.Effect<A, E | BrainEngineError, R>;
+}
+
+export class BrainTransactor extends Context.Service<BrainTransactor, BrainTransactorService>()(
+  '@gbrain/core/storage/BrainTransactor',
+) {}
+
+export interface GbrainFileSystemService {
+  readonly readFile: (path: string) => Effect.Effect<Uint8Array, GbrainConfigError>;
+  readonly writeFileAtomic: (
+    path: string,
+    contents: Uint8Array,
+  ) => Effect.Effect<void, GbrainConfigError>;
+  readonly realpath: (path: string) => Effect.Effect<string, GbrainConfigError>;
+}
+
+export class GbrainFileSystem extends Context.Service<GbrainFileSystem, GbrainFileSystemService>()(
+  '@gbrain/core/filesystem/GbrainFileSystem',
+) {}
+
+export interface GbrainProcessRequest {
+  readonly executable: string;
+  readonly args: ReadonlyArray<string>;
+  readonly cwd?: string;
+  readonly env?: Readonly<Record<string, string>>;
+  readonly signal?: AbortSignal;
+}
+
+export interface GbrainProcessResult {
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+}
+
+export interface GbrainProcessService {
+  readonly run: (
+    request: GbrainProcessRequest,
+  ) => Effect.Effect<GbrainProcessResult, GitError>;
+}
+
+export class GbrainProcess extends Context.Service<GbrainProcess, GbrainProcessService>()(
+  '@gbrain/core/process/GbrainProcess',
+) {}
+
+export interface ProviderCredentialStoreService {
+  readonly get: (provider: string) => Effect.Effect<Redacted.Redacted<string>, AiError>;
+}
+
+export class ProviderCredentialStore extends Context.Service<
+  ProviderCredentialStore,
+  ProviderCredentialStoreService
+>()('@gbrain/core/ai/ProviderCredentialStore') {}
+
+export interface ProviderHttpRequest {
+  readonly url: string;
+  readonly method: string;
+  readonly headers: Readonly<Record<string, string>>;
+  readonly body?: Uint8Array;
+  readonly signal?: AbortSignal;
+}
+
+export interface ProviderHttpResponse {
+  readonly status: number;
+  readonly headers: Readonly<Record<string, string>>;
+  readonly body: Uint8Array;
+}
+
+export interface ProviderHttpClientService {
+  readonly request: (
+    request: ProviderHttpRequest,
+  ) => Effect.Effect<ProviderHttpResponse, AiError>;
+}
+
+export class ProviderHttpClient extends Context.Service<
+  ProviderHttpClient,
+  ProviderHttpClientService
+>()('@gbrain/core/ai/ProviderHttpClient') {}
