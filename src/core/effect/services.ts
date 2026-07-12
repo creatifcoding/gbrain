@@ -80,6 +80,25 @@ export class BrainEngineResource extends Context.Service<
   BrainEngineResourceService
 >()('@gbrain/core/storage/BrainEngineResource') {}
 
+export interface BrainMigrationRunResult {
+  readonly applied: number;
+  readonly current: number;
+}
+
+export type BrainMigrationTryResult =
+  | (BrainMigrationRunResult & { readonly status: 'applied' | 'up_to_date' })
+  | { readonly status: 'race_resolved' };
+
+export interface BrainMigrationsService {
+  readonly hasPending: () => Effect.Effect<boolean, BrainEngineError>;
+  readonly runPending: () => Effect.Effect<BrainMigrationRunResult, BrainEngineError, unknown>;
+  readonly tryRunPending: () => Effect.Effect<BrainMigrationTryResult, BrainEngineError, unknown>;
+}
+
+export class BrainMigrations extends Context.Service<BrainMigrations, BrainMigrationsService>()(
+  '@gbrain/core/storage/BrainMigrations',
+) {}
+
 export interface GbrainFileSystemService {
   readonly readFile: (path: string) => Effect.Effect<Uint8Array, GbrainConfigError>;
   readonly writeFileAtomic: (

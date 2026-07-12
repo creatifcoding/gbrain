@@ -16,6 +16,7 @@ export {
   BrainReservedSql,
   BrainReservedSession,
   BrainEngineResource,
+  BrainMigrations,
   GbrainFileSystem,
   GbrainProcess,
   ProviderCredentialStore,
@@ -30,6 +31,9 @@ export type {
   BrainTransactorService,
   BrainReservedSqlService,
   BrainReservedSessionService,
+  BrainMigrationRunResult,
+  BrainMigrationTryResult,
+  BrainMigrationsService,
   GbrainFileSystemService,
   GbrainProcessRequest,
   GbrainProcessResult,
@@ -48,3 +52,9 @@ export {
   makeBrainStorageSqlLayer,
   makeBrainTransactorLayer,
 } from './sql.ts';
+export { makeBrainMigrationsLayer } from './migrations.ts';
+export type {
+  BrainMigrationPlan,
+  BrainMigrationPlanOptions,
+  BrainMigrationPlanStep,
+} from './migrations.ts';
