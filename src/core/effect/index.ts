@@ -58,3 +58,7 @@ export type {
   BrainMigrationPlanOptions,
   BrainMigrationPlanStep,
 } from './migrations.ts';
+export {
+  brainProductionMigrationPlan,
+  makeBrainProductionMigrationsLayer,
+} from './production-migrations.ts';

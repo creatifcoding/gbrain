@@ -25,6 +25,7 @@ export interface BrainMigrationPlanStep {
   readonly sql: string;
   readonly sqlFor?: Partial<Record<BrainEngine['kind'], string>>;
   readonly transaction?: boolean;
+  readonly idempotent?: boolean;
   readonly handler?: (engine: BrainEngine) => Effect.Effect<void, unknown, unknown>;
   readonly verify?: (engine: BrainEngine) => Effect.Effect<boolean, unknown, unknown>;
 }
