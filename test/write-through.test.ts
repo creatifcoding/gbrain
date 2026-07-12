@@ -8,15 +8,17 @@
  */
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
+import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { resetPgliteState } from './helpers/reset-pglite.ts';
 import { resetGateway } from '../src/core/ai/gateway.ts';
-import { writePageThrough } from '../src/core/write-through.ts';
+import { writePageThrough, type WriteThroughResult } from '../src/core/write-through.ts';
 import { importFromContent } from '../src/core/import-file.ts';
-import { serializePageToMarkdown, resolvePageFilePath } from '../src/core/markdown.ts';
+import { serializePageToMarkdown } from '../src/core/markdown.ts';
+import type { BrainEngine, TransactionOptions } from '../src/core/engine.ts';
 
 let engine: PGLiteEngine;
 let tmpRoot: string;
@@ -72,24 +74,23 @@ describe('writePageThrough', () => {
     const slug = 'wiki/ideas/2026-01-01-lsd-foo-abc123';
     await seedPage(slug);
 
-    const res = await writePageThrough(engine, slug, {
-      sourceId: 'default',
-      frontmatterOverrides: { source_kind: 'lsd' },
-    });
+    const res = await writePageThrough(engine, slug, { sourceId: 'default' });
 
-    expect(res.written).toBe(true);
-    const expectedPath = resolvePageFilePath(brainDir, slug, 'default');
-    expect(res.path).toBe(expectedPath);
+    const expectedPath = path.join(brainDir, `${slug}.md`);
     expect(fs.existsSync(expectedPath)).toBe(true);
+    const canonicalBytes = fs.readFileSync(expectedPath);
+    expect(res).toEqual({
+      written: true,
+      canonicalRelativePath: `${slug}.md`,
+      contentDigest: createHash('sha256').update(canonicalBytes).digest('hex'),
+    });
 
     // Content is the canonical serialization of the saved row (the file is
     // rendered FROM the row, so the sinks can't diverge).
     const page = await engine.getPage(slug, { sourceId: 'default' });
     const tags = await engine.getTags(slug, { sourceId: 'default' });
-    const expected = serializePageToMarkdown(page!, tags, {
-      frontmatterOverrides: { source_kind: 'lsd' },
-    });
-    expect(fs.readFileSync(expectedPath, 'utf8')).toBe(expected);
+    const expected = serializePageToMarkdown(page!, tags);
+    expect(canonicalBytes.toString('utf8')).toBe(expected);
 
     // Atomic write left no temp sibling.
     const dir = path.dirname(expectedPath);
@@ -163,11 +164,14 @@ describe('writePageThrough', () => {
     });
 
     const res = await writePageThrough(engine, slug, { sourceId: 'alpha' });
-
-    expect(res.written).toBe(true);
-    // File at the source's tree ROOT, never nested under `.sources/<id>/`.
-    expect(res.path).toBe(path.join(alphaDir, `${slug}.md`));
-    expect(fs.existsSync(path.join(alphaDir, `${slug}.md`))).toBe(true);
+    const expectedPath = path.join(alphaDir, `${slug}.md`);
+    expect(fs.existsSync(expectedPath)).toBe(true);
+    const canonicalBytes = fs.readFileSync(expectedPath);
+    expect(res).toEqual({
+      written: true,
+      canonicalRelativePath: `${slug}.md`,
+      contentDigest: createHash('sha256').update(canonicalBytes).digest('hex'),
+    });
     // The global repo path is untouched.
     expect(walkFiles(globalDir).some((f) => f.endsWith('.md'))).toBe(false);
   });
@@ -188,4 +192,153 @@ describe('writePageThrough', () => {
     expect(files.some((f) => f.endsWith('.md'))).toBe(false);
     expect(files.some((f) => f.includes('.tmp.'))).toBe(false);
   });
+  test('publishes its snapshot receipt before a staged page mutation can become canonical', async () => {
+    await engine.setConfig('sync.repo_path', brainDir);
+    const slug = 'wiki/ideas/same-slug-current-row';
+    await seedPage(slug);
+
+    const originalGetPage = engine.getPage;
+    const snapshotRead = Promise.withResolvers<void>();
+    const releaseSnapshot = Promise.withResolvers<void>();
+    const mutationStaged = Promise.withResolvers<void>();
+    const releaseMutation = Promise.withResolvers<void>();
+    let snapshotPaused = false;
+    let mutationCompleted = false;
+    engine.getPage = async function (requestedSlug, options) {
+      const page = await originalGetPage.call(this, requestedSlug, options);
+      if (!snapshotPaused && requestedSlug === slug) {
+        snapshotPaused = true;
+        snapshotRead.resolve();
+        await releaseSnapshot.promise;
+      }
+      return page;
+    };
+
+    let snapshotReceipt: WriteThroughResult | undefined;
+    let currentReceipt: WriteThroughResult | undefined;
+    let mutation: Promise<void> | undefined;
+    try {
+      const snapshotWrite = writePageThrough(engine, slug, { sourceId: 'default' });
+      await snapshotRead.promise;
+
+      mutation = (async () => {
+        mutationStaged.resolve();
+        await releaseMutation.promise;
+        await importFromContent(
+          engine,
+          slug,
+          '---\ntitle: Newer saved row\ntype: note\n---\n\nThe newer row must become canonical after the snapshot receipt.\n',
+          {
+            noEmbed: true,
+            sourceId: 'default',
+            sourcePath: `${slug}.md`,
+          },
+        );
+        mutationCompleted = true;
+      })();
+      await mutationStaged.promise;
+      expect(mutationCompleted).toBe(false);
+
+      releaseSnapshot.resolve();
+      snapshotReceipt = await snapshotWrite;
+      expect(mutationCompleted).toBe(false);
+      if (!snapshotReceipt.written) {
+        throw new Error('snapshot writer must produce a receipt before the staged mutation');
+      }
+      const snapshotBytes = fs.readFileSync(path.join(brainDir, `${slug}.md`));
+      expect(snapshotReceipt).toEqual({
+        written: true,
+        canonicalRelativePath: `${slug}.md`,
+        contentDigest: createHash('sha256').update(snapshotBytes).digest('hex'),
+      });
+
+      releaseMutation.resolve();
+      await mutation;
+      currentReceipt = await writePageThrough(engine, slug, { sourceId: 'default' });
+    } finally {
+      releaseSnapshot.resolve();
+      releaseMutation.resolve();
+      engine.getPage = originalGetPage;
+      await mutation;
+    }
+
+    if (!currentReceipt?.written) {
+      throw new Error('post-mutation writer must produce the current canonical receipt');
+    }
+    const currentPage = await engine.getPage(slug, { sourceId: 'default' });
+    if (!currentPage) throw new Error('newer page row was not persisted');
+    expect(currentPage.compiled_truth).toBe(
+      'The newer row must become canonical after the snapshot receipt.',
+    );
+    const currentMarkdown = serializePageToMarkdown(
+      currentPage,
+      await engine.getTags(slug, { sourceId: 'default' }),
+    );
+    const currentBytes = fs.readFileSync(path.join(brainDir, `${slug}.md`));
+    expect(currentBytes.toString('utf8')).toBe(currentMarkdown);
+    expect(currentReceipt).toEqual({
+      written: true,
+      canonicalRelativePath: `${slug}.md`,
+      contentDigest: createHash('sha256').update(currentBytes).digest('hex'),
+    });
+  });
+
+  test('renders each page-and-tag revision through a repeatable-read transaction snapshot', async () => {
+    await engine.setConfig('sync.repo_path', brainDir);
+    const slug = 'wiki/ideas/transactional-page-tag-revision';
+    await seedPage(slug);
+
+    const originalTransaction = engine.transaction;
+    const originalGetPage = engine.getPage;
+    const originalGetTags = engine.getTags;
+    let activeSnapshotReads = 0;
+    engine.transaction = async function <T>(
+      fn: (tx: BrainEngine) => Promise<T>,
+      options?: TransactionOptions,
+    ): Promise<T> {
+      if (
+        options?.isolation !== 'repeatable_read' ||
+        options.readOnly !== true
+      ) {
+        throw new Error('write-through page-and-tag reads require a repeatable-read read-only snapshot');
+      }
+      return originalTransaction.call(this, async (tx) => {
+        activeSnapshotReads += 1;
+        try {
+          return await fn(tx);
+        } finally {
+          activeSnapshotReads -= 1;
+        }
+      }, options) as Promise<T>;
+    };
+    engine.getPage = async function (requestedSlug, options) {
+      if (requestedSlug === slug && activeSnapshotReads === 0) {
+        throw new Error('page read escaped its snapshot revision');
+      }
+      return originalGetPage.call(this, requestedSlug, options);
+    };
+    engine.getTags = async function (requestedSlug, options) {
+      if (requestedSlug === slug && activeSnapshotReads === 0) {
+        throw new Error('tag read escaped its snapshot revision');
+      }
+      return originalGetTags.call(this, requestedSlug, options);
+    };
+
+    let receipt: WriteThroughResult;
+    try {
+      receipt = await writePageThrough(engine, slug, { sourceId: 'default' });
+    } finally {
+      engine.transaction = originalTransaction;
+      engine.getPage = originalGetPage;
+      engine.getTags = originalGetTags;
+    }
+
+    expect(receipt.written).toBe(true);
+    expect(receipt.canonicalRelativePath).toBe(`${slug}.md`);
+    const canonicalBytes = fs.readFileSync(path.join(brainDir, `${slug}.md`));
+    expect(receipt.contentDigest).toBe(
+      createHash('sha256').update(canonicalBytes).digest('hex'),
+    );
+  });
+
 });

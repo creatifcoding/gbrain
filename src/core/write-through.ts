@@ -22,9 +22,10 @@
  */
 
 import { existsSync, statSync, mkdirSync, writeFileSync, renameSync, unlinkSync } from 'fs';
-import { dirname, join } from 'path';
-import { randomBytes } from 'crypto';
+import { dirname, join, relative, sep } from 'path';
+import { createHash, randomBytes } from 'crypto';
 import type { BrainEngine } from './engine.ts';
+import type { Page } from './types.ts';
 import { serializePageToMarkdown, resolvePageFilePath } from './markdown.ts';
 import { isWriteTargetContained } from './path-confine.ts';
 
@@ -35,7 +36,10 @@ export interface WriteThroughLogger {
 
 export interface WriteThroughResult {
   written: boolean;
-  path?: string;
+  /** Canonical path relative to the brain root; never expose a host path. */
+  canonicalRelativePath?: string;
+  /** SHA-256 of the exact UTF-8 bytes atomically renamed into place. */
+  contentDigest?: string;
   /**
    * Non-error reasons the file was not written:
    *   - no_repo_configured: the resolved target (source `local_path` or, for a
@@ -48,17 +52,98 @@ export interface WriteThroughResult {
    *     DB write failed or targeted a different source).
    *   - path_escapes_source_root: the computed file path resolves outside the
    *     source's working tree (hostile slug row / symlinked subtree) — refused.
+   *   - subagent_sandbox / dry_run: operation-owned internal skip states.
    */
-  skipped?: 'no_repo_configured' | 'repo_not_found' | 'source_repo_belongs_to_other_source' | 'page_not_found_after_write' | 'path_escapes_source_root';
+  skipped?: 'no_repo_configured' | 'repo_not_found' | 'source_repo_belongs_to_other_source' | 'page_not_found_after_write' | 'path_escapes_source_root' | 'subagent_sandbox' | 'dry_run';
   /** Set when the render/write/rename itself threw (EACCES, ENOTDIR, disk full). */
   error?: string;
 }
 
 export interface WritePageThroughOpts {
   sourceId?: string;
-  /** Merged over the page's own frontmatter at render time (e.g. provenance). */
-  frontmatterOverrides?: Record<string, unknown>;
   logger?: WriteThroughLogger;
+}
+
+const PROVENANCE_FRONTMATTER_KEYS = [
+  'source_kind',
+  'source_uri',
+  'ingested_via',
+  'ingested_at',
+] as const;
+
+const writeCommitTails = new Map<string, Promise<void>>();
+
+async function withWriteCommitMutex<T>(
+  key: string,
+  operation: () => Promise<T>,
+): Promise<T> {
+  const preceding = writeCommitTails.get(key) ?? Promise.resolve();
+  let release: () => void = () => {};
+  const completion = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  writeCommitTails.set(key, completion);
+  await preceding;
+  try {
+    return await operation();
+  } finally {
+    release();
+    if (writeCommitTails.get(key) === completion) {
+      writeCommitTails.delete(key);
+    }
+  }
+}
+
+function renderCanonicalPage(page: Page, tags: string[]): Buffer {
+  const frontmatter: Record<string, unknown> = {
+    ...((page.frontmatter ?? {}) as Record<string, unknown>),
+  };
+  for (const key of PROVENANCE_FRONTMATTER_KEYS) {
+    delete frontmatter[key];
+  }
+  const canonicalProvenance = {
+    ...(page.source_kind ? { source_kind: page.source_kind } : {}),
+    ...(page.source_uri ? { source_uri: page.source_uri } : {}),
+    ...(page.ingested_via ? { ingested_via: page.ingested_via } : {}),
+    ...(page.ingested_at ? { ingested_at: page.ingested_at.toISOString() } : {}),
+  };
+  return Buffer.from(
+    serializePageToMarkdown({ ...page, frontmatter }, tags, {
+      frontmatterOverrides: canonicalProvenance,
+    }),
+    'utf8',
+  );
+}
+
+async function renderCurrentPage(
+  engine: BrainEngine,
+  slug: string,
+  sourceId: string,
+): Promise<Buffer | null> {
+  return engine.transaction(async (tx) => {
+    const page = await tx.getPage(slug, { sourceId });
+    if (!page) return null;
+    const tags = await tx.getTags(slug, { sourceId });
+    return renderCanonicalPage(page, tags);
+  }, {
+    isolation: 'repeatable_read',
+    readOnly: true,
+  });
+}
+
+function renameCanonicalBytes(filePath: string, bytes: Buffer): void {
+  const tmpPath = `${filePath}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
+  try {
+    writeFileSync(tmpPath, bytes);
+    renameSync(tmpPath, filePath);
+  } catch (writeErr) {
+    try {
+      if (existsSync(tmpPath)) unlinkSync(tmpPath);
+    } catch {
+      // best-effort cleanup; surface the original write error below
+    }
+    throw writeErr;
+  }
 }
 
 /**
@@ -128,36 +213,48 @@ export async function writePageThrough(
       return { written: false, skipped: 'path_escapes_source_root' };
     }
 
-    const writtenPage = await engine.getPage(slug, { sourceId });
-    if (!writtenPage) {
+    // Snapshot before acquiring the commit mutex. In particular, a caller can
+    // pause here while another write commits; locking earlier would deadlock
+    // that deterministic interleaving. The critical section re-renders below.
+    const snapshot = await renderCurrentPage(engine, slug, sourceId);
+    if (!snapshot) {
       return { written: false, skipped: 'page_not_found_after_write' };
     }
 
-    const tags = await engine.getTags(slug, { sourceId });
-    const md = serializePageToMarkdown(writtenPage, tags, {
-      frontmatterOverrides: opts.frontmatterOverrides,
-    });
-
     mkdirSync(dirname(filePath), { recursive: true });
+    return await withWriteCommitMutex(`${sourceId}\u0000${slug}`, async () => {
+      let candidate = snapshot;
+      // A current-row comparison happens immediately before every rename, and
+      // a post-rename comparison catches a DB writer that raced that boundary.
+      // Two attempts bound the work while never issuing a receipt for stale
+      // bytes.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const current = await renderCurrentPage(engine, slug, sourceId);
+        if (!current) {
+          return { written: false, skipped: 'page_not_found_after_write' };
+        }
+        if (!current.equals(candidate)) {
+          candidate = current;
+        }
 
-    // Atomic write: unique temp sibling + rename. Unique name (pid + random)
-    // so two concurrent saves to the same target can't clobber each other's
-    // temp file. Clean up the temp on any failure so we never leak a stray
-    // `.tmp` next to the real file.
-    const tmpPath = `${filePath}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
-    try {
-      writeFileSync(tmpPath, md, 'utf8');
-      renameSync(tmpPath, filePath);
-    } catch (writeErr) {
-      try {
-        if (existsSync(tmpPath)) unlinkSync(tmpPath);
-      } catch {
-        // best-effort cleanup; surface the original write error below
+        renameCanonicalBytes(filePath, candidate);
+
+        const verified = await renderCurrentPage(engine, slug, sourceId);
+        if (!verified) {
+          return { written: false, skipped: 'page_not_found_after_write' };
+        }
+        if (verified.equals(candidate)) {
+          return {
+            written: true,
+            canonicalRelativePath: relative(writeRoot, filePath).split(sep).join('/'),
+            contentDigest: createHash('sha256').update(candidate).digest('hex'),
+          };
+        }
+        candidate = verified;
       }
-      throw writeErr;
-    }
 
-    return { written: true, path: filePath };
+      throw new Error('page changed during write-through commit');
+    });
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     opts.logger?.warn(`[write-through] failed for ${slug}: ${msg}`);

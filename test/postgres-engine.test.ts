@@ -24,6 +24,7 @@
 import { describe, test, expect } from 'bun:test';
 import { readFileSync } from 'fs';
 import { join } from 'path';
+import { PostgresEngine } from '../src/core/postgres-engine.ts';
 
 const SRC = readFileSync(
   join(import.meta.dir, '..', 'src', 'core', 'postgres-engine.ts'),
@@ -125,3 +126,62 @@ function extractMethod(source: string, name: string): string {
   }
   throw new Error(`unbalanced braces in ${name}`);
 }
+
+describe('PostgresEngine transaction snapshot options', () => {
+  test('passes a repeatable-read read-only snapshot scope to the Postgres transaction boundary', async () => {
+    const engine = new PostgresEngine();
+    let observedBeginScope: unknown;
+    const fakeSql = {
+      begin: async (
+        scope: unknown,
+        callback: (tx: unknown) => Promise<unknown>,
+      ) => {
+        observedBeginScope = scope;
+        return callback({});
+      },
+    };
+    Object.defineProperty(engine, 'sql', {
+      configurable: true,
+      get: () => fakeSql,
+    });
+
+    const result = await engine.transaction(
+      async () => 'snapshot read completed',
+      { isolation: 'repeatable_read', readOnly: true },
+    );
+
+    expect(result).toBe('snapshot read completed');
+    expect(observedBeginScope).toBe('isolation level repeatable read read only');
+  });
+
+  test('does not open a Postgres snapshot after its signal has already aborted', async () => {
+    const engine = new PostgresEngine();
+    const controller = new AbortController();
+    const reason = new Error('snapshot cancelled by caller');
+    controller.abort(reason);
+    let beginCalled = false;
+    const fakeSql = {
+      begin: async (...args: unknown[]) => {
+        beginCalled = true;
+        const callback = args.at(-1) as (tx: unknown) => Promise<unknown>;
+        return callback({});
+      },
+    };
+    Object.defineProperty(engine, 'sql', {
+      configurable: true,
+      get: () => fakeSql,
+    });
+
+    await expect(
+      engine.transaction(
+        async () => 'must not run',
+        {
+          isolation: 'repeatable_read',
+          readOnly: true,
+          signal: controller.signal,
+        },
+      ),
+    ).rejects.toBe(reason);
+    expect(beginCalled).toBe(false);
+  });
+});

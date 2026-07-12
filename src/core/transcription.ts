@@ -34,6 +34,21 @@ export interface TranscriptionConfig {
   model?: string;
   language?: string;
   diarize?: boolean;
+  /** Cancels the provider request without replacing the caller's abort reason. */
+  signal?: AbortSignal;
+}
+
+/** Provider response failure that never carries request headers or secrets. */
+export class TranscriptionProviderError extends Error {
+  readonly provider: string;
+  readonly status: number;
+
+  constructor(provider: string, status: number) {
+    super(`Transcription failed (${provider} ${status})`);
+    this.name = 'TranscriptionProviderError';
+    this.provider = provider;
+    this.status = status;
+  }
 }
 
 const MAX_FILE_SIZE = 25 * 1024 * 1024; // 25MB
@@ -66,7 +81,11 @@ export async function transcribe(
   const provider = config.provider || detectProvider();
   const apiKey = config.apiKey || getApiKey(provider);
   if (!apiKey) {
-    const envVar = provider === 'groq' ? 'GROQ_API_KEY' : 'OPENAI_API_KEY';
+    const envVar = provider === 'groq'
+      ? 'GROQ_API_KEY'
+      : provider === 'deepgram'
+        ? 'DEEPGRAM_API_KEY'
+        : 'OPENAI_API_KEY';
     throw new Error(
       `${provider} API key not set. Set ${envVar} environment variable. ` +
       (provider === 'groq' ? 'Or set OPENAI_API_KEY to use OpenAI Whisper as fallback.' : '')
@@ -105,18 +124,96 @@ function getApiKey(provider: string): string | undefined {
 // Single file transcription
 // ---------------------------------------------------------------------------
 
+function audioMimeType(audioPath: string): string {
+  switch (extname(audioPath).toLowerCase()) {
+    case '.mp3':
+    case '.mpeg':
+    case '.mpga':
+      return 'audio/mpeg';
+    case '.mp4':
+    case '.m4a':
+      return 'audio/mp4';
+    case '.wav':
+      return 'audio/wav';
+    case '.webm':
+      return 'audio/webm';
+    case '.ogg':
+      return 'audio/ogg';
+    case '.flac':
+      return 'audio/flac';
+    default:
+      throw new Error(`Unsupported audio format: ${extname(audioPath)}`);
+  }
+}
+
+async function transcribeDeepgram(
+  audioPath: string,
+  apiKey: string,
+  config: TranscriptionConfig,
+): Promise<TranscriptionResult> {
+  const query = new URLSearchParams({
+    model: config.model || 'nova-3',
+    ...(config.language ? { language: config.language } : {}),
+    smart_format: 'true',
+  });
+  // Keep the credential-bearing request pinned to Deepgram's exact HTTPS host.
+  // User-controlled model/language values are query components, never URL text.
+  const response = await fetch(
+    `https://api.deepgram.com/v1/listen?${query.toString()}`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Token ${apiKey}`,
+        'Content-Type': audioMimeType(audioPath),
+      },
+      body: readFileSync(audioPath),
+      signal: config.signal,
+    },
+  );
+  if (!response.ok) {
+    throw new TranscriptionProviderError('deepgram', response.status);
+  }
+
+  const data = await response.json() as {
+    metadata?: { duration?: unknown };
+    results?: {
+      channels?: Array<{
+        detected_language?: unknown;
+        alternatives?: Array<{ transcript?: unknown }>;
+      }>;
+    };
+  };
+  const channel = data.results?.channels?.[0];
+  const transcript = channel?.alternatives?.[0]?.transcript;
+  const detectedLanguage = channel?.detected_language;
+  const duration = data.metadata?.duration;
+  return {
+    text: typeof transcript === 'string' ? transcript : '',
+    segments: [],
+    language: typeof detectedLanguage === 'string'
+      ? detectedLanguage
+      : config.language || 'unknown',
+    duration: typeof duration === 'number' ? duration : 0,
+    provider: 'deepgram',
+  };
+}
+
 async function transcribeFile(
   audioPath: string,
   provider: string,
   apiKey: string,
   config: TranscriptionConfig,
 ): Promise<TranscriptionResult> {
+  if (provider === 'deepgram') {
+    return transcribeDeepgram(audioPath, apiKey, config);
+  }
+
   const model = config.model || (provider === 'groq' ? 'whisper-large-v3' : 'whisper-1');
   const baseUrl = provider === 'groq'
     ? 'https://api.groq.com/openai/v1'
     : 'https://api.openai.com/v1';
 
-  // Both Groq and OpenAI use the same API format
+  // Groq and OpenAI use the same multipart API format.
   const fileData = readFileSync(audioPath);
   const formData = new FormData();
   formData.append('file', new Blob([fileData]), basename(audioPath));
@@ -128,24 +225,29 @@ async function transcribeFile(
     method: 'POST',
     headers: { 'Authorization': `Bearer ${apiKey}` },
     body: formData,
+    signal: config.signal,
   });
 
   if (!response.ok) {
-    const errorText = await response.text();
-    throw new Error(`Transcription failed (${provider} ${response.status}): ${errorText}`);
+    throw new TranscriptionProviderError(provider, response.status);
   }
 
-  const data = await response.json() as any;
+  const data = await response.json() as {
+    text?: unknown;
+    segments?: Array<{ start?: unknown; end?: unknown; text?: unknown }>;
+    language?: unknown;
+    duration?: unknown;
+  };
 
   return {
-    text: data.text || '',
-    segments: (data.segments || []).map((s: any) => ({
-      start: s.start || 0,
-      end: s.end || 0,
-      text: s.text || '',
+    text: typeof data.text === 'string' ? data.text : '',
+    segments: (data.segments || []).map((segment) => ({
+      start: typeof segment.start === 'number' ? segment.start : 0,
+      end: typeof segment.end === 'number' ? segment.end : 0,
+      text: typeof segment.text === 'string' ? segment.text : '',
     })),
-    language: data.language || config.language || 'unknown',
-    duration: data.duration || 0,
+    language: typeof data.language === 'string' ? data.language : config.language || 'unknown',
+    duration: typeof data.duration === 'number' ? data.duration : 0,
     provider,
   };
 }

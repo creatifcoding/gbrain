@@ -12,7 +12,9 @@ import type {
   FactRow, FactKind, FactVisibility, FactInsertStatus,
   NewFact, FactListOpts, FactsHealth,
   SourceRow,
+  TransactionOptions,
 } from './engine.ts';
+import { throwIfTransactionAborted } from './engine.ts';
 import { withRetry, BULK_RETRY_OPTS, resolveBulkRetryOpts, computeNextDelay, type BatchAuditSite } from './retry.ts';
 import { logBatchRetry as auditLogBatchRetry, logBatchExhausted as auditLogBatchExhausted } from './audit/batch-retry-audit.ts';
 import type {
@@ -54,6 +56,7 @@ import type {
   EmotionalWeightInputRow, EmotionalWeightWriteRow,
   EnrichCandidatesOpts, EnrichCandidate,
 } from './types.ts';
+import { readAdmittedTimestamp } from './admitted-timestamp.ts';
 import { GBrainError, PAGE_SORT_SQL, ENRICH_ORDER_SQL } from './types.ts';
 import { finalizeLastSeen } from './chronicle/last-seen.ts';
 import { computeAnomaliesFromBuckets } from './cycle/anomaly.ts';
@@ -862,15 +865,32 @@ export class PostgresEngine implements BrainEngine {
     }
   }
 
-  async transaction<T>(fn: (engine: BrainEngine) => Promise<T>): Promise<T> {
+  async transaction<T>(
+    fn: (engine: BrainEngine) => Promise<T>,
+    options: TransactionOptions = {},
+  ): Promise<T> {
+    throwIfTransactionAborted(options.signal);
     const conn = this.sql;
-    return conn.begin(async (tx) => {
-      // Create a scoped engine with tx as its connection, no shared state mutation
+    const scope = [
+      options.isolation ? `isolation level ${options.isolation.replace('_', ' ')}` : '',
+      options.readOnly ? 'read only' : '',
+    ].filter(Boolean).join(' ');
+    const callback = async (tx: postgres.TransactionSql): Promise<T> => {
+      throwIfTransactionAborted(options.signal);
+      // Create a scoped engine with tx as its connection, no shared state mutation.
+      // postgres.js reserves this backend for the full begin callback.
       const txEngine = Object.create(this) as PostgresEngine;
       Object.defineProperty(txEngine, 'sql', { get: () => tx });
-      Object.defineProperty(txEngine, '_sql', { value: tx as unknown as ReturnType<typeof postgres>, writable: false });
-      return fn(txEngine);
-    }) as Promise<T>;
+      Object.defineProperty(txEngine, '_sql', { value: tx, writable: false });
+      const result = await fn(txEngine);
+      // Rejecting from the callback rolls back the reserved transaction and
+      // preserves the original AbortSignal reason for the caller.
+      throwIfTransactionAborted(options.signal);
+      return result;
+    };
+    return (scope
+      ? conn.begin(scope, callback)
+      : conn.begin(callback)) as Promise<T>;
   }
 
   async withReservedConnection<T>(fn: (conn: ReservedConnection) => Promise<T>): Promise<T> {
@@ -977,15 +997,17 @@ export class PostgresEngine implements BrainEngine {
     // v0.32.7 CJK wave: chunker_version + source_path columns.
     const chunkerVersion = page.chunker_version ?? null;
     const sourcePath = page.source_path ?? null;
-    // v0.39.3.0 provenance write-through (WARN-8 + CV12). Server stamps
-    // `ingested_at = now()` ONLY when any provenance is being written —
-    // null `source_kind` / `source_uri` / `ingested_via` means no provenance
-    // write fired this call, and COALESCE-preserve UPDATE keeps the prior
-    // first-write timestamp intact (audit trail survives routine edits).
+    // Provenance uses first-write semantics: only the private admitted
+    // timestamp capability is persisted verbatim. A public runtime cast of an
+    // `ingested_at` property is ignored; ordinary provenance writes receive a
+    // server-stamped instant. COALESCE preserves the original record.
     const sourceKind = page.source_kind ?? null;
     const sourceUri = page.source_uri ?? null;
     const ingestedVia = page.ingested_via ?? null;
-    const ingestedAt = (sourceKind || sourceUri || ingestedVia) ? new Date() : null;
+    const admittedTimestamp = readAdmittedTimestamp(page);
+    const ingestedAt = admittedTimestamp
+      ? admittedTimestamp
+      : (sourceKind || sourceUri || ingestedVia) ? new Date() : null;
     const rows = await sql`
       INSERT INTO pages (source_id, slug, type, page_kind, title, compiled_truth, timeline, frontmatter, content_hash, updated_at, effective_date, effective_date_source, import_filename, chunker_version, source_path, source_kind, source_uri, ingested_via, ingested_at)
       VALUES (${sourceId}, ${slug}, ${page.type}, ${pageKind}, ${page.title}, ${page.compiled_truth}, ${page.timeline || ''}, ${sql.json(frontmatter as Parameters<typeof sql.json>[0])}, ${hash}, now(), ${effectiveDate}, ${effectiveDateSource}, ${importFilename}, COALESCE(${chunkerVersion}::smallint, 1), ${sourcePath}, ${sourceKind}, ${sourceUri}, ${ingestedVia}, ${ingestedAt})

@@ -21,6 +21,7 @@
  */
 
 import type { MinionJobContext, ChildDoneMessage, ChildOutcome } from '../types.ts';
+import { isChildOutcome } from '../types.ts';
 import type { AggregatorHandlerData } from '../types.ts';
 
 export interface AggregatorResult {
@@ -80,7 +81,7 @@ export async function subagentAggregatorHandler(ctx: MinionJobContext): Promise<
         result: null,
       };
     }
-    const outcome: ChildOutcome = msg.outcome ?? 'complete';
+    const outcome: ChildOutcome = isChildOutcome(msg.outcome) ? msg.outcome : 'complete';
     summary[outcome] = (summary[outcome] ?? 0) + 1;
     return {
       child_id: childId,
@@ -117,12 +118,16 @@ function parseChildDone(payload: unknown): ChildDoneMessage | null {
   if (!obj || typeof obj !== 'object') return null;
   const rec = obj as Record<string, unknown>;
   if (rec.type !== 'child_done' || typeof rec.child_id !== 'number') return null;
+  // Inbox payloads are untrusted JSON. Legacy producers omit outcome, but a
+  // supplied value outside the frozen terminal vocabulary must never become
+  // an implicit success or expose its result payload.
+  if (rec.outcome !== undefined && !isChildOutcome(rec.outcome)) return null;
   return {
     type: 'child_done',
     child_id: rec.child_id,
     job_name: typeof rec.job_name === 'string' ? rec.job_name : '',
     result: rec.result,
-    outcome: typeof rec.outcome === 'string' ? rec.outcome as ChildOutcome : undefined,
+    outcome: typeof rec.outcome === 'string' ? rec.outcome : undefined,
     error: typeof rec.error === 'string' ? rec.error : null,
   };
 }

@@ -10,7 +10,7 @@ import { clampSearchLimit } from './engine.ts';
 import type { GBrainConfig } from './config.ts';
 import type { PageType } from './types.ts';
 import { importFromContent } from './import-file.ts';
-import { writePageThrough } from './write-through.ts';
+import { writePageThrough, type WriteThroughResult } from './write-through.ts';
 import { hybridSearch, hybridSearchCached, stampContentFlags } from './search/hybrid.ts';
 import { expandQuery } from './search/expansion.ts';
 import { dedupResults } from './search/dedup.ts';
@@ -22,6 +22,7 @@ import { stripTakesFence } from './takes-fence.ts';
 import { stripFactsFence } from './facts-fence.ts';
 import { getContentFlag } from './quarantine.ts';
 import { readHostedWritePolicy } from './hosted-capability.ts';
+import { attachAdmittedTimestamp, readAdmittedTimestamp } from './admitted-timestamp.ts';
 import { bumpLastRetrievedAt } from './last-retrieved.ts';
 import { isSearchMode } from './search/mode.ts';
 import { stampEvidence } from './search/evidence.ts';
@@ -809,11 +810,10 @@ const put_page: Operation = {
     }
 
     if (ctx.dryRun) return { dry_run: true, action: 'put_page', slug: p.slug };
-    // Skip embedding when the AI gateway has no embedding provider configured.
-    // Checks all auth env vars for the resolved provider, not just OPENAI_API_KEY,
-    // so Gemini / Ollama / Voyage brains don't silently drop embeddings (Codex C2).
+    // Hosted admissions are lexical-only by contract, regardless of provider
+    // availability or caller intent. Other paths keep their existing behavior.
     const { isAvailable } = await import('./ai/gateway.ts');
-    const noEmbed = hostedPolicy?.noEmbed ?? !isAvailable('embedding');
+    const noEmbed = hostedPolicy ? true : !isAvailable('embedding');
     // v0.31.8 (D7 / codex OV-1): thread ctx.sourceId so put_page on a
     // multi-source brain lands in the intended source instead of the
     // default-source clobber path. importFromContent already accepts
@@ -837,7 +837,7 @@ const put_page: Operation = {
       // Pack load failed; fall through to legacy inferType behavior.
       activePack = undefined;
     }
-    const result = await importFromContent(ctx.engine, slug, p.content as string, {
+    const importOpts = {
       noEmbed,
       // v0.42 (#1699): untrusted callers can't smuggle gate-owned frontmatter
       // markers (quarantine/content_flag/embed_skip). Fail-closed — anything
@@ -847,15 +847,18 @@ const put_page: Operation = {
       // v0.39.0.0 T1.5: pack-aware type inference (loaded above; legacy
       // inferType behavior when undefined).
       ...(activePack ? { activePack } : {}),
-      // v0.39.3.0 provenance write-through (WARN-8). Trust-filtered values
-      // computed above; ingested_at is server-stamped at the engine layer.
-      // Null-valued fields signal "no provenance write this call" and the
-      // engine's COALESCE-preserve UPDATE keeps the prior first-write
-      // record intact (CV12 audit-trail survival).
       source_kind: provenanceKind,
       source_uri: provenanceUri,
       ingested_via: provenanceVia,
-    });
+    };
+    if (hostedPolicy) {
+      const admittedTimestamp = readAdmittedTimestamp(hostedPolicy);
+      if (!admittedTimestamp) {
+        throw new OperationError('storage_error', 'Hosted write lost its admission timestamp');
+      }
+      attachAdmittedTimestamp(importOpts, admittedTimestamp);
+    }
+    const result = await importFromContent(ctx.engine, slug, p.content as string, importOpts);
     if (hostedPolicy && result.status === 'error') {
       throw new OperationError('storage_error', 'Hosted admitted import failed');
     }
@@ -905,7 +908,7 @@ const put_page: Operation = {
     // Trust gating:
     //   - Subagent sandbox (viaSubagent without allowedSlugPrefixes) → DB-only.
     //   - All other writes → write-through.
-    let writeThrough: { written: boolean; path?: string; skipped?: string; error?: string } | undefined;
+    let writeThrough: WriteThroughResult | undefined;
     const isSandboxSubagent = ctx.viaSubagent === true
       && !(Array.isArray(ctx.allowedSlugPrefixes) && ctx.allowedSlugPrefixes.length > 0);
     if (!ctx.dryRun && result.status !== 'error' && !isSandboxSubagent) {
@@ -915,12 +918,6 @@ const put_page: Operation = {
       // atomically; never throws (failures land in skipped/error).
       writeThrough = await writePageThrough(ctx.engine, result.slug, {
         sourceId,
-        frontmatterOverrides: {
-          ingested_via: provenanceVia,
-          ingested_at: new Date().toISOString(),
-          source_kind: provenanceKind,
-          ...(provenanceUri !== null ? { source_uri: provenanceUri } : {}),
-        },
         logger: ctx.logger,
       });
     } else if (isSandboxSubagent) {

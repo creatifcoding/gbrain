@@ -282,12 +282,6 @@ export interface PageInput {
    * + indexable separately per migration v81's documented intent).
    */
   ingested_via?: string | null;
-  /**
-   * Always server-stamped at put_page time when any provenance is being
-   * written (NEVER client-controlled — keeps the audit timestamp truthful).
-   * NULL on historical rows that pre-date v0.38.
-   */
-  ingested_at?: Date | null;
 }
 
 export interface PageFilters {
@@ -1706,12 +1700,17 @@ export interface HostedWriteRequest {
   sourceKind: string;
   sourceUri?: string;
   ingestedVia?: string;
+  /** Canonical admission timestamp, validated by the private hosted port. */
+  ingestedAt: string;
 }
 
+/**
+ * The hosted write port exposes only the canonical artifact receipt. Admission
+ * details and import accounting remain internal to the adapter.
+ */
 export interface HostedWriteResult {
-  slug: string;
-  status: 'created_or_updated' | 'skipped';
-  chunks: number;
+  canonicalRelativePath: string;
+  contentDigest: string;
 }
 
 export interface HostedWritePort {

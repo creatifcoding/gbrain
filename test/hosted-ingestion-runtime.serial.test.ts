@@ -1,6 +1,7 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import type { Subprocess } from "bun";
 import { once } from "node:events";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -309,7 +310,28 @@ describe("hosted ingestion runtime host seam", () => {
             throw new Error(
               "hosted route registrar was not called before the listener became ready",
             );
-          expect(typeof factoryContext.writePort.putPage).toBe("function");
+          const writePortSlug = "meetings/runtime-write-port-receipt";
+          const writeReceipt = await factoryContext.writePort.putPage({
+            slug: writePortSlug,
+            content:
+              "---\ntype: meeting\ntitle: Runtime write-port receipt\n---\n\nThe runtime owns this admitted write.\n",
+            sourceId: "default",
+            sourceKind: "runtime-fixture",
+            sourceUri: "https://ingest.example.test/runtime/write-port",
+            ingestedVia: "hosted-runtime-fixture",
+            ingestedAt: "2026-07-11T10:15:33.789Z",
+          });
+          const canonicalWritePath = path.join(
+            writeThroughRoot,
+            `${writePortSlug}.md`,
+          );
+          const canonicalWriteBytes = fs.readFileSync(canonicalWritePath);
+          expect(writeReceipt).toEqual({
+            canonicalRelativePath: `${writePortSlug}.md`,
+            contentDigest: createHash("sha256")
+              .update(canonicalWriteBytes)
+              .digest("hex"),
+          });
           expect(factoryContext.liveQuery).toBe(
             hostedEngine.getLiveQueryEngine(),
           );

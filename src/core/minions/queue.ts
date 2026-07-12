@@ -19,7 +19,7 @@ import { isProtectedJobName } from './protected-names.ts';
 import { defaultTimeoutMsFor } from './handler-timeouts.ts';
 import {
   withRetry, BULK_RETRY_OPTS, resolveBulkRetryOpts, computeNextDelay,
-  isRetryableConnError,
+  isDeadlockError, isRetryableConnError,
 } from '../retry.ts';
 import {
   logBatchRetry as auditLogBatchRetry,
@@ -401,6 +401,15 @@ export class MinionQueue {
             FROM minion_jobs m
             JOIN descendants ON m.parent_job_id = descendants.id
             WHERE descendants.d < 100
+        ),
+        locked AS (
+          -- Every terminal parent/child path locks the older parent row
+          -- before child rows. Sorting prevents cross-tree lock inversions.
+          SELECT job.id
+          FROM minion_jobs job
+          JOIN descendants ON descendants.id = job.id
+          ORDER BY job.id
+          FOR UPDATE
         )
         UPDATE minion_jobs SET
           status = 'cancelled',
@@ -408,7 +417,7 @@ export class MinionQueue {
           lock_until = NULL,
           finished_at = now(),
           updated_at = now()
-         WHERE id IN (SELECT id FROM descendants)
+         WHERE id IN (SELECT id FROM locked)
            AND status IN ('waiting','active','delayed','waiting-children','paused')
          RETURNING *`,
         [id]
@@ -646,6 +655,24 @@ export class MinionQueue {
    */
   async handleTimeouts(): Promise<MinionJob[]> {
     return this.engine.transaction(async (tx) => {
+      // Lock all affected parents before any child terminalization. This
+      // matches completeJob/failJob's parent-then-child order and makes
+      // timeout sweeps serialize rather than deadlock under sibling races.
+      await tx.executeRaw(
+        `SELECT parent.id
+           FROM minion_jobs parent
+          WHERE parent.id IN (
+            SELECT DISTINCT child.parent_job_id
+              FROM minion_jobs child
+             WHERE child.status = 'active'
+               AND child.timeout_at IS NOT NULL
+               AND child.timeout_at < now()
+               AND child.lock_until > now()
+               AND child.parent_job_id IS NOT NULL
+          )
+          ORDER BY parent.id
+          FOR UPDATE`,
+      );
       const rows = await tx.executeRaw<Record<string, unknown>>(
         // #1737: count the timed-out run as a spent attempt (terminal, no retry),
         // mirroring handleWallClockTimeouts + handleStalled. handleTimeouts is the
@@ -728,6 +755,26 @@ export class MinionQueue {
    */
   async handleWallClockTimeouts(lockDurationMs: number): Promise<MinionJob[]> {
     return this.engine.transaction(async (tx) => {
+      // Keep the parent-before-child lock order used by every terminal path.
+      await tx.executeRaw(
+        `SELECT parent.id
+           FROM minion_jobs parent
+          WHERE parent.id IN (
+            SELECT DISTINCT child.parent_job_id
+              FROM minion_jobs child
+             WHERE child.status = 'active'
+               AND child.started_at IS NOT NULL
+               AND EXTRACT(EPOCH FROM (now() - child.started_at)) * 1000 >
+                 CASE
+                   WHEN child.timeout_ms IS NOT NULL THEN child.timeout_ms * 2
+                   ELSE $1::double precision * 2 * GREATEST(child.max_stalled, 1)
+                 END
+               AND child.parent_job_id IS NOT NULL
+          )
+          ORDER BY parent.id
+          FOR UPDATE`,
+        [lockDurationMs],
+      );
       const rows = await tx.executeRaw<Record<string, unknown>>(
         `UPDATE minion_jobs SET
           status = 'dead',
@@ -1114,7 +1161,10 @@ export class MinionQueue {
    * PGLite has no pooler reaping so reconnect is absent and the retry is a
    * cheap pass-through.
    */
-  private async lockRetry<T>(fn: () => Promise<T>): Promise<T> {
+  private async lockRetry<T>(
+    fn: () => Promise<T>,
+    shouldRetry: (error: unknown) => boolean = isRetryableConnError,
+  ): Promise<T> {
     const reconnect = (this.engine as { reconnect?: () => Promise<void> }).reconnect;
     const opts = resolveBulkRetryOpts();
     let prevDelay = 0;
@@ -1125,16 +1175,19 @@ export class MinionQueue {
         delayMaxMs: opts.delayMaxMs,
         jitter: BULK_RETRY_OPTS.jitter,
         auditSite: 'minion-lock',
+        shouldRetry,
         onRetry: (attempt, err) => {
           const delay = computeNextDelay(attempt - 1, prevDelay, opts.delayMs, opts.delayMaxMs, BULK_RETRY_OPTS.jitter);
           prevDelay = delay;
           auditLogBatchRetry('minion-lock', 1, attempt, delay, err);
         },
-        reconnect: reconnect ? () => reconnect.call(this.engine) : undefined,
+        reconnect: reconnect
+          ? (ctx) => isRetryableConnError(ctx?.error) ? reconnect.call(this.engine) : Promise.resolve()
+          : undefined,
       });
     } catch (err) {
       if (err instanceof Error && err.name === 'RetryAbortError') throw err;
-      if (isRetryableConnError(err)) auditLogBatchExhausted('minion-lock', 1, opts.maxRetries + 1, err);
+      if (shouldRetry(err)) auditLogBatchExhausted('minion-lock', 1, opts.maxRetries + 1, err);
       throw err;
     }
   }
@@ -1150,39 +1203,136 @@ export class MinionQueue {
     return rows.map(rowToMinionJob);
   }
 
-  /** Detect and handle stalled jobs. Single CTE, no off-by-one. Returns affected jobs. */
+  /**
+   * Detect and handle stalled jobs. Terminal stalls perform their child
+   * completion bookkeeping in the same CTE as dead-lettering, so a sweep
+   * cannot leave an aggregator stranded between the two transitions.
+   */
   async handleStalled(): Promise<{ requeued: MinionJob[]; dead: MinionJob[] }> {
-    const rows = await this.engine.executeRaw<Record<string, unknown> & { action: string }>(
-      `WITH stalled AS (
-        SELECT id, stalled_counter, max_stalled
+    const rows = await this.lockRetry(
+      () => this.engine.executeRaw<Record<string, unknown> & { action: string }>(
+      `WITH candidates AS (
+        SELECT id, parent_job_id
         FROM minion_jobs
         WHERE status = 'active' AND lock_until < now()
+      ),
+      locked_parents AS (
+        SELECT id
+        FROM minion_jobs
+        WHERE id IN (
+          SELECT parent_job_id
+          FROM candidates
+          WHERE parent_job_id IS NOT NULL
+        )
+        ORDER BY id
+        FOR UPDATE SKIP LOCKED
+      ),
+      stalled AS (
+        SELECT job.id, job.stalled_counter, job.max_stalled,
+               job.parent_job_id AS original_parent_id
+        FROM minion_jobs job
+        WHERE job.id IN (SELECT id FROM candidates)
+          AND (job.parent_job_id IS NULL OR job.parent_job_id IN (SELECT id FROM locked_parents))
+          AND job.status = 'active'
+          AND job.lock_until < now()
+        ORDER BY job.id
         FOR UPDATE SKIP LOCKED
       ),
       requeued AS (
-        UPDATE minion_jobs SET
-          status = 'waiting', stalled_counter = stalled_counter + 1,
+        UPDATE minion_jobs job SET
+          status = 'waiting', stalled_counter = job.stalled_counter + 1,
           lock_token = NULL, lock_until = NULL, updated_at = now()
-        WHERE id IN (SELECT id FROM stalled WHERE stalled_counter + 1 < max_stalled)
-        RETURNING *, 'requeued' as action
+        FROM stalled
+        WHERE job.id = stalled.id
+          AND stalled.stalled_counter + 1 < stalled.max_stalled
+        RETURNING job.*, NULL::integer AS original_parent_id, 'requeued' AS action
       ),
       dead_lettered AS (
-        UPDATE minion_jobs SET
-          status = 'dead', stalled_counter = stalled_counter + 1,
-          attempts_made = attempts_made + 1,
+        UPDATE minion_jobs job SET
+          status = 'dead', stalled_counter = job.stalled_counter + 1,
+          attempts_made = job.attempts_made + 1,
           error_text = 'max stalled count exceeded',
+          parent_job_id = CASE
+            WHEN job.on_child_fail = 'remove_dep' THEN NULL
+            ELSE job.parent_job_id
+          END,
           lock_token = NULL, lock_until = NULL, finished_at = now(), updated_at = now()
-        WHERE id IN (SELECT id FROM stalled WHERE stalled_counter + 1 >= max_stalled)
-        RETURNING *, 'dead' as action
+        FROM stalled
+        WHERE job.id = stalled.id
+          AND stalled.stalled_counter + 1 >= stalled.max_stalled
+        RETURNING job.*, stalled.original_parent_id, 'dead' AS action
+      ),
+      child_done AS (
+        INSERT INTO minion_inbox (job_id, sender, payload)
+        SELECT dead.original_parent_id, 'minions',
+          jsonb_build_object(
+            'type', 'child_done',
+            'child_id', dead.id,
+            'job_name', dead.name,
+            'result', NULL,
+            'outcome', 'dead',
+            'error', 'max stalled count exceeded'
+          )
+        FROM dead_lettered dead
+        WHERE dead.original_parent_id IS NOT NULL
+          AND EXISTS (
+            SELECT 1
+            FROM minion_jobs parent
+            WHERE parent.id = dead.original_parent_id
+              AND parent.status NOT IN ('completed', 'failed', 'dead', 'cancelled')
+          )
+        RETURNING job_id
+      ),
+      failed_parents AS (
+        UPDATE minion_jobs parent SET
+          status = 'failed',
+          error_text = 'child job stalled past max_stalled',
+          finished_at = now(),
+          updated_at = now()
+        WHERE parent.id IN (
+          SELECT original_parent_id
+          FROM dead_lettered
+          WHERE original_parent_id IS NOT NULL
+            AND on_child_fail = 'fail_parent'
+        )
+          AND parent.status = 'waiting-children'
+        RETURNING parent.id
+      ),
+      resolved_parents AS (
+        UPDATE minion_jobs parent SET status = 'waiting', updated_at = now()
+        WHERE parent.id IN (
+          SELECT original_parent_id
+          FROM dead_lettered
+          WHERE original_parent_id IS NOT NULL
+        )
+          AND parent.id NOT IN (
+            SELECT original_parent_id
+            FROM dead_lettered
+            WHERE original_parent_id IS NOT NULL
+              AND on_child_fail = 'fail_parent'
+          )
+          AND parent.status = 'waiting-children'
+          AND NOT EXISTS (
+            SELECT 1
+            FROM minion_jobs child
+            WHERE child.parent_job_id = parent.id
+              AND child.status NOT IN ('completed', 'failed', 'dead', 'cancelled')
+              AND child.id NOT IN (SELECT id FROM dead_lettered)
+          )
+        RETURNING parent.id
       )
-      SELECT * FROM requeued UNION ALL SELECT * FROM dead_lettered`
+      SELECT * FROM requeued
+      UNION ALL
+      SELECT * FROM dead_lettered`,
+      ),
+      (error) => isRetryableConnError(error) || isDeadlockError(error),
     );
 
     const requeued: MinionJob[] = [];
     const dead: MinionJob[] = [];
-    for (const r of rows) {
-      const job = rowToMinionJob(r);
-      if (r.action === 'requeued') requeued.push(job);
+    for (const row of rows) {
+      const job = rowToMinionJob(row);
+      if (row.action === 'requeued') requeued.push(job);
       else dead.push(job);
     }
     return { requeued, dead };

@@ -11,6 +11,7 @@ import { extractCodeRefs, imageOfCandidates } from './link-extraction.ts';
 import { embedBatch, embedMultimodal, currentEmbeddingSignature } from './embedding.ts';
 import { slugifyPath, slugifyCodePath, isCodeFilePath } from './sync.ts';
 import type { ChunkInput, PageInput, PageType } from './types.ts';
+import { attachAdmittedTimestamp, readAdmittedTimestamp } from './admitted-timestamp.ts';
 import { computeEffectiveDate } from './effective-date.ts';
 import { MARKDOWN_CHUNKER_VERSION } from './chunkers/recursive.ts';
 import { logSlugFallback } from './audit-slug-fallback.ts';
@@ -255,16 +256,7 @@ export async function importFromContent(
      * NEVER per file inside sync (codex perf finding #7).
      */
     activePack?: { page_types: ReadonlyArray<{ name: string; path_prefixes: ReadonlyArray<string> }> };
-    /**
-     * v0.39.3.0 provenance write-through (WARN-8). When set, threaded to
-     * `tx.putPage` so the page's `source_kind`, `source_uri`,
-     * `ingested_via` DB columns get populated. The trust gate lives at the
-     * `put_page` op layer — by the time importFromContent sees these, the
-     * caller is already trusted (capture CLI sets them; remote MCP callers
-     * had theirs overridden to `mcp:put_page` upstream). `ingested_at` is
-     * NOT a caller-controllable param; the engine's putPage stamps it
-     * server-side via now() when any provenance write fires.
-     */
+    /** Provenance selected at the operation boundary. */
     source_kind?: string | null;
     source_uri?: string | null;
     ingested_via?: string | null;
@@ -304,19 +296,29 @@ export async function importFromContent(
   }
 
   const parsed = parseMarkdown(content, slug + '.md', { activePack: opts.activePack });
+  const admittedTimestamp = readAdmittedTimestamp(opts);
 
   // v0.42 (#1699 trust boundary): strip gate-owned markers from UNTRUSTED
   // input. parseMarkdown preserves every frontmatter key except type/title/
   // tags/slug, so a remote MCP put_page (ctx.remote !== false, threaded as
   // opts.remote) could otherwise plant `quarantine` (hide a page from search +
   // suppress chunks) or `content_flag.detail` (inject text into the agent's
-  // trusted "this looks odd" channel) on clean content. Only the content-
-  // sanity gate (below) and trusted local CLIs may set these. Fail-closed:
-  // strip whenever opts.remote === true.
+  // trusted "this looks odd" channel. Only the content-sanity gate can set
+  // these. Fail-closed: strip whenever opts.remote === true.
   if (opts.remote === true && parsed.frontmatter) {
     delete parsed.frontmatter[QUARANTINE_KEY];
     delete parsed.frontmatter[CONTENT_FLAG_KEY];
     delete parsed.frontmatter[EMBED_SKIP_KEY];
+  }
+
+  // Hosted admission owns provenance. Caller frontmatter is never an
+  // authority channel: strip every provenance key before persistence and keep
+  // the admitted values only in the row columns threaded below.
+  if (admittedTimestamp && parsed.frontmatter) {
+    delete parsed.frontmatter.source_kind;
+    delete parsed.frontmatter.source_uri;
+    delete parsed.frontmatter.ingested_via;
+    delete parsed.frontmatter.ingested_at;
   }
 
   // Vendor-neutral guardrail seam (observe-only, fail-open). Runs AFTER
@@ -749,7 +751,7 @@ export async function importFromContent(
       createdAt: existing?.created_at ?? nowDate,
     });
 
-    await tx.putPage(slug, {
+    const pageInput: PageInput = {
       type: parsed.type,
       title: parsed.title,
       compiled_truth: parsed.compiled_truth,
@@ -765,15 +767,16 @@ export async function importFromContent(
       // code can resolve frontmatter-fallback slugs back to their files.
       chunker_version: MARKDOWN_CHUNKER_VERSION,
       source_path: opts.sourcePath ?? null,
-      // v0.39.3.0 provenance write-through (WARN-8). Engine layer applies
-      // COALESCE-preserve UPDATE so omitting these on a later put_page
-      // doesn't erase the original ingestion's audit trail.
+      // Engine layer applies COALESCE-preserve UPDATE so omitting provenance
+      // on a later put_page doesn't erase the original ingestion audit trail.
       source_kind: opts.source_kind ?? null,
       source_uri: opts.source_uri ?? null,
       ingested_via: opts.ingested_via ?? null,
-      // ingested_at is server-stamped at the engine layer when any
-      // provenance write fires; never client-controlled.
-    }, txOpts);
+    };
+    if (admittedTimestamp) {
+      attachAdmittedTimestamp(pageInput, admittedTimestamp);
+    }
+    await tx.putPage(slug, pageInput, txOpts);
 
     // v0.40.3.0: stamp the contextual retrieval state columns alongside
     // the page write. updatePageContextualRetrievalState is a narrow

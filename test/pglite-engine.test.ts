@@ -74,6 +74,22 @@ describe('PGLiteEngine: Pages', () => {
     expect(fetched!.title).toBe('Test Page');
     expect(fetched!.content_hash).toBeTruthy();
   });
+  test('public BrainEngine.putPage cannot persist a runtime-cast admitted timestamp', async () => {
+    const publicEngine: BrainEngine = engine;
+    const forgedIngestedAt = new Date('2001-02-03T04:05:06.789Z');
+    const persisted = await publicEngine.putPage(
+      'test/runtime-cast-ingested-at',
+      {
+        ...testPage,
+        source_kind: 'runtime-cast-caller',
+        ingested_at: forgedIngestedAt,
+      } as unknown as PageInput,
+    );
+
+    expect(persisted.ingested_at?.toISOString()).not.toBe(
+      forgedIngestedAt.toISOString(),
+    );
+  });
 
   test('putPage upserts on conflict', async () => {
     await engine.putPage('test/upsert', testPage);
@@ -990,6 +1006,41 @@ describe('PGLiteEngine: Transactions', () => {
 
     const page = await engine.getPage('test/tx-fail');
     expect(page).toBeNull();
+  });
+
+  test('rejects an already-aborted repeatable-read snapshot before the callback runs', async () => {
+    const controller = new AbortController();
+    const reason = new Error('snapshot cancelled by caller');
+    controller.abort(reason);
+    let callbackRan = false;
+
+    await expect(
+      engine.transaction(
+        async () => {
+          callbackRan = true;
+          return 'must not run';
+        },
+        {
+          isolation: 'repeatable_read',
+          readOnly: true,
+          signal: controller.signal,
+        },
+      ),
+    ).rejects.toBe(reason);
+    expect(callbackRan).toBe(false);
+  });
+
+  test('rejects writes inside a read-only transaction and leaves no row behind', async () => {
+    await expect(
+      engine.transaction(
+        async (tx) => {
+          await tx.putPage('test/read-only-write', testPage);
+        },
+        { readOnly: true },
+      ),
+    ).rejects.toThrow();
+
+    expect(await engine.getPage('test/read-only-write')).toBeNull();
   });
 });
 

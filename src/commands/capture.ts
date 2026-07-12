@@ -355,7 +355,8 @@ interface CaptureResult {
   chunks?: number;
   content_hash: string;
   written?: boolean;
-  path?: string;
+  canonicalRelativePath?: string;
+  contentDigest?: string;
   source_kind: string;
   captured_at: string;
 }
@@ -373,8 +374,11 @@ function printReceipt(result: CaptureResult, quiet: boolean, json: boolean): voi
   console.log(`  slug:          ${result.slug}`);
   console.log(`  status:        ${result.status ?? 'unknown'}`);
   console.log(`  content_hash:  ${result.content_hash.slice(0, 16)}…`);
-  if (result.path) {
-    console.log(`  file:          ${result.path}`);
+  if (result.canonicalRelativePath) {
+    console.log(`  file:          ${result.canonicalRelativePath}`);
+  }
+  if (result.contentDigest) {
+    console.log(`  content_digest:${result.contentDigest}`);
   }
   console.log(`  captured_at:   ${result.captured_at}`);
 }
@@ -525,7 +529,11 @@ export async function runCapture(engine: BrainEngine | null, args: string[]): Pr
       slug: string;
       status?: string;
       chunks?: number;
-      write_through?: { written: boolean; path?: string };
+      write_through?: {
+        written: boolean;
+        canonicalRelativePath?: string;
+        contentDigest?: string;
+      };
     }>(raw);
     const result: CaptureResult = {
       slug: remoteResult.slug,
@@ -533,7 +541,8 @@ export async function runCapture(engine: BrainEngine | null, args: string[]): Pr
       chunks: remoteResult.chunks,
       content_hash: contentHash,
       written: remoteResult.write_through?.written ?? false,
-      path: remoteResult.write_through?.path,
+      canonicalRelativePath: remoteResult.write_through?.canonicalRelativePath,
+      contentDigest: remoteResult.write_through?.contentDigest,
       // CV3: source_kind ALWAYS 'capture-cli' for capture invocations,
       // regardless of --source. --source maps to source_id (the DB FK),
       // not the ingestion-channel taxonomy. Conflating these was the
@@ -591,7 +600,12 @@ export async function runCapture(engine: BrainEngine | null, args: string[]): Pr
       slug: string;
       status?: string;
       chunks?: number;
-      write_through?: { written: boolean; path?: string; skipped?: string };
+      write_through?: {
+        written: boolean;
+        canonicalRelativePath?: string;
+        contentDigest?: string;
+        skipped?: string;
+      };
     };
     printReceipt(
       {
@@ -600,7 +614,8 @@ export async function runCapture(engine: BrainEngine | null, args: string[]): Pr
         chunks: result.chunks,
         content_hash: contentHash,
         written: result.write_through?.written ?? false,
-        path: result.write_through?.path,
+        canonicalRelativePath: result.write_through?.canonicalRelativePath,
+        contentDigest: result.write_through?.contentDigest,
         // CV3: source_kind is the channel taxonomy, NOT the DB source FK.
         source_kind: 'capture-cli',
         captured_at: capturedAt,

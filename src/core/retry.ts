@@ -63,9 +63,9 @@
  * surfaces immediately, not at first retry.
  */
 
-import { isRetryableConnError } from './retry-matcher.ts';
+import { isDeadlockError, isRetryableConnError } from './retry-matcher.ts';
 
-export { isRetryableConnError };
+export { isDeadlockError, isRetryableConnError };
 
 /**
  * Closed list of every site that emits batch-retry audit events. Add new
@@ -119,6 +119,12 @@ export interface WithRetryOpts {
   signal?: AbortSignal;
   /** Audit-site label for observability. Must be in BATCH_AUDIT_SITES. */
   auditSite?: BatchAuditSite;
+  /**
+   * Overrides the connection-error predicate for a bounded retry boundary.
+   * The callback receives the original error and must return true only when
+   * rerunning the whole supplied operation preserves correctness.
+   */
+  shouldRetry?: (error: unknown) => boolean;
   /**
    * Per-attempt callback fires on each retry (attempt is 1-based).
    *
@@ -233,11 +239,11 @@ export function computeNextDelay(
 }
 
 /**
- * Retry wrapper for transient connection errors.
+ * Retry wrapper for a caller-defined transient error class.
  *
  * - Default `maxRetries=1` preserves v0.41.2.1's "single 500ms retry" contract.
  * - Pass `BULK_RETRY_OPTS` for the Supavisor-tuned 3-retry exponential shape.
- * - Non-retryable errors (per `isRetryableConnError`) throw immediately.
+ * - Without `shouldRetry`, only retryable connection errors qualify.
  * - AbortSignal triggers `RetryAbortError` mid-sleep.
  * - v0.41.25.0: optional `reconnect` callback runs between attempts AFTER
  *   classification but BEFORE the sleep. Fail-loud — a reconnect throw
@@ -260,7 +266,7 @@ export async function withRetry<T>(
     try {
       return await fn();
     } catch (err) {
-      if (!isRetryableConnError(err)) throw err;
+      if (!(opts.shouldRetry ?? isRetryableConnError)(err)) throw err;
       lastErr = err;
       if (attempt >= maxRetries) break;
       // v0.41.25.0: onRetry is now awaited so async observability + audit

@@ -90,6 +90,19 @@ export function isLockTimeoutError(err: unknown): boolean {
 }
 
 /**
+ * SQLSTATE 40P01: deadlock_detected.
+ *
+ * PostgreSQL aborts precisely one participant in a lock cycle. The failed
+ * transaction is safe to retry from its boundary; callers must not retry an
+ * individual statement after a deadlock because that transaction is already
+ * aborted.
+ */
+export function isDeadlockError(err: unknown): boolean {
+  if (getCode(err) === '40P01') return true;
+  return /deadlock detected/i.test(getMessage(err));
+}
+
+/**
  * Connection-level errors that are typically transient: TCP resets,
  * pooler restarts, server-starting-up, auth race during DNS failover.
  * Distinguish from statement_timeout / lock_timeout via the dedicated

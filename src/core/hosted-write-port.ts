@@ -15,6 +15,36 @@ const hostedLogger: Logger = {
   error: () => {},
 };
 
+function validateHostedTimestamp(input: string): Date {
+  const parsed = new Date(input);
+  if (
+    Number.isNaN(parsed.valueOf()) ||
+    parsed.toISOString() !== input
+  ) {
+    throw new OperationError(
+      'invalid_params',
+      'Hosted write timestamp is invalid',
+    );
+  }
+  return parsed;
+}
+
+function requireHostedProvenance(value: string, field: string): string {
+  const normalized = value.trim();
+  if (normalized.length === 0) {
+    throw new OperationError(
+      'invalid_params',
+      `Hosted write ${field} is required`,
+    );
+  }
+  return normalized;
+}
+
+function normalizeOptionalHostedProvenance(value: string | undefined): string | null {
+  const normalized = value?.trim();
+  return normalized ? normalized : null;
+}
+
 /**
  * Construct the in-process admitted-write capability. This module is private
  * to gbrain's HTTP host and intentionally has no package export.
@@ -30,6 +60,15 @@ export function createHostedWritePort(
       );
       if (!operation) throw new Error('put_page operation is unavailable');
 
+      const ingestedAt = validateHostedTimestamp(request.ingestedAt);
+      const sourceKind = requireHostedProvenance(
+        request.sourceKind,
+        'sourceKind',
+      );
+      const ingestedVia = request.ingestedVia === undefined
+        ? sourceKind
+        : requireHostedProvenance(request.ingestedVia, 'ingestedVia');
+      const sourceUri = normalizeOptionalHostedProvenance(request.sourceUri);
       const context: OperationContext = {
         engine,
         config: loadConfig() || { engine: 'pglite' },
@@ -40,41 +79,42 @@ export function createHostedWritePort(
         sourceId: request.sourceId,
       };
       grantHostedWritePolicy(context, {
-        sourceKind: request.sourceKind,
-        sourceUri: request.sourceUri ?? null,
-        ingestedVia: request.ingestedVia ?? request.sourceKind,
-        noEmbed: true,
-        suppressPostHooks: true,
-        requireWriteThrough: true,
-      });
+        sourceKind,
+        sourceUri,
+        ingestedVia,
+      }, ingestedAt);
 
       const result = await operation.handler(context, {
         slug: request.slug,
         content: request.content,
-        source_kind: request.sourceKind,
-        source_uri: request.sourceUri,
-        ingested_via: request.ingestedVia ?? request.sourceKind,
+        source_kind: sourceKind,
+        ...(sourceUri ? { source_uri: sourceUri } : {}),
+        ingested_via: ingestedVia,
       });
       if (
         !result ||
         typeof result !== 'object' ||
-        !('slug' in result) ||
-        !('status' in result) ||
-        !('chunks' in result)
+        !('write_through' in result) ||
+        !result.write_through ||
+        typeof result.write_through !== 'object' ||
+        !('written' in result.write_through) ||
+        result.write_through.written !== true ||
+        !('canonicalRelativePath' in result.write_through) ||
+        typeof result.write_through.canonicalRelativePath !== 'string' ||
+        result.write_through.canonicalRelativePath.length === 0 ||
+        !('contentDigest' in result.write_through) ||
+        typeof result.write_through.contentDigest !== 'string' ||
+        !/^[a-f0-9]{64}$/.test(result.write_through.contentDigest)
       ) {
-        throw new OperationError('storage_error', 'Hosted write returned no result');
+        throw new OperationError(
+          'storage_error',
+          'Hosted write returned an invalid result',
+        );
       }
-      const { slug, status, chunks } = result;
-      if (
-        typeof slug !== 'string' ||
-        typeof status !== 'string' ||
-        (status !== 'created_or_updated' && status !== 'skipped') ||
-        typeof chunks !== 'number' ||
-        !Number.isFinite(chunks)
-      ) {
-        throw new OperationError('storage_error', 'Hosted write returned an invalid result');
-      }
-      return { slug, status, chunks };
+      return {
+        canonicalRelativePath: result.write_through.canonicalRelativePath,
+        contentDigest: result.write_through.contentDigest,
+      };
     },
   };
 }

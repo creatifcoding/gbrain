@@ -15,8 +15,9 @@ import type {
   FactRow, FactKind, FactVisibility, FactInsertStatus,
   NewFact, FactListOpts, FactsHealth,
   SourceRow,
+  TransactionOptions,
 } from './engine.ts';
-import { MAX_SEARCH_LIMIT, clampSearchLimit } from './engine.ts';
+import { MAX_SEARCH_LIMIT, clampSearchLimit, throwIfTransactionAborted } from './engine.ts';
 import { withRetry, BULK_RETRY_OPTS, resolveBulkRetryOpts, computeNextDelay, type BatchAuditSite } from './retry.ts';
 import { logBatchRetry as auditLogBatchRetry, logBatchExhausted as auditLogBatchExhausted } from './audit/batch-retry-audit.ts';
 import { runMigrations } from './migrate.ts';
@@ -46,6 +47,7 @@ import type {
   EnrichCandidatesOpts, EnrichCandidate,
   LiveQueryEngine,
 } from './types.ts';
+import { readAdmittedTimestamp } from './admitted-timestamp.ts';
 import { validateSlug, contentHash, rowToPage, rowToStalePage, rowToChunk, rowToSearchResult, takeRowToTake, isUndefinedTableError, warnOncePerProcess } from './utils.ts';
 import { deriveResolutionTuple, finalizeScorecard } from './takes-resolution.ts';
 import { normalizeWeightForStorage } from './takes-fence.ts';
@@ -1013,11 +1015,38 @@ export class PGLiteEngine implements BrainEngine {
     return fn(conn);
   }
 
-  async transaction<T>(fn: (engine: BrainEngine) => Promise<T>): Promise<T> {
+  async transaction<T>(
+    fn: (engine: BrainEngine) => Promise<T>,
+    options: TransactionOptions = {},
+  ): Promise<T> {
+    // PGLite's native transaction boundary provides the in-process snapshot;
+    // unlike Postgres it has no pool/session option to configure separately.
+    throwIfTransactionAborted(options.signal);
     return this.db.transaction(async (tx) => {
+      throwIfTransactionAborted(options.signal);
+      if (options.isolation === 'read_committed') {
+        await tx.exec(options.readOnly
+          ? 'SET TRANSACTION ISOLATION LEVEL READ COMMITTED READ ONLY'
+          : 'SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
+      } else if (options.isolation === 'repeatable_read') {
+        await tx.exec(options.readOnly
+          ? 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY'
+          : 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+      } else if (options.isolation === 'serializable') {
+        await tx.exec(options.readOnly
+          ? 'SET TRANSACTION ISOLATION LEVEL SERIALIZABLE READ ONLY'
+          : 'SET TRANSACTION ISOLATION LEVEL SERIALIZABLE');
+      } else if (options.readOnly) {
+        await tx.exec('SET TRANSACTION READ ONLY');
+      }
+      throwIfTransactionAborted(options.signal);
       const txEngine = Object.create(this) as PGLiteEngine;
       Object.defineProperty(txEngine, 'db', { get: () => tx });
-      return fn(txEngine);
+      const result = await fn(txEngine);
+      // Throwing here makes PGLite roll back instead of committing a callback
+      // that completed after its caller withdrew the snapshot request.
+      throwIfTransactionAborted(options.signal);
+      return result;
     });
   }
 
@@ -1095,14 +1124,17 @@ export class PGLiteEngine implements BrainEngine {
     // v0.32.7 CJK wave: chunker_version + source_path columns.
     const chunkerVersion = page.chunker_version ?? null;
     const sourcePath = page.source_path ?? null;
-    // v0.39.3.0 provenance write-through (WARN-8 + CV12). Mirrors postgres-engine.ts.
-    // Server stamps `ingested_at = now()` ONLY when any provenance field is being
-    // written this call. COALESCE-preserve UPDATE keeps the prior first-write
-    // timestamp intact so the audit trail survives routine edits.
+    // Provenance uses first-write semantics: only the private admitted
+    // timestamp capability is persisted verbatim. A public runtime cast of an
+    // `ingested_at` property is ignored; ordinary provenance writes receive a
+    // server-stamped instant. COALESCE preserves the original record.
     const sourceKind = page.source_kind ?? null;
     const sourceUri = page.source_uri ?? null;
     const ingestedVia = page.ingested_via ?? null;
-    const ingestedAt = (sourceKind || sourceUri || ingestedVia) ? new Date().toISOString() : null;
+    const admittedTimestamp = readAdmittedTimestamp(page);
+    const ingestedAt = admittedTimestamp
+      ? admittedTimestamp.toISOString()
+      : (sourceKind || sourceUri || ingestedVia) ? new Date().toISOString() : null;
     const { rows } = await this.db.query(
       `INSERT INTO pages (source_id, slug, type, page_kind, title, compiled_truth, timeline, frontmatter, content_hash, updated_at, effective_date, effective_date_source, import_filename, chunker_version, source_path, source_kind, source_uri, ingested_via, ingested_at)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, now(), $10::timestamptz, $11, $12, COALESCE($13, 1), $14, $15, $16, $17, $18::timestamptz)

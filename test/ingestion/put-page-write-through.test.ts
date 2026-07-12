@@ -8,6 +8,7 @@
  */
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
+import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
@@ -83,6 +84,27 @@ function makeCtx(overrides: Partial<OperationContext> = {}): OperationContext {
 }
 
 const putPage = operations.find((o) => o.name === 'put_page')!;
+type WriteThroughReceipt = {
+  written: boolean;
+  canonicalRelativePath?: string;
+  contentDigest?: string;
+  skipped?: string;
+  error?: string;
+};
+
+function expectCanonicalWrite(
+  receipt: WriteThroughReceipt | undefined,
+  canonicalRelativePath: string,
+): string {
+  const canonicalBytes = fs.readFileSync(path.join(brainDir, canonicalRelativePath));
+  expect(receipt).toEqual({
+    written: true,
+    canonicalRelativePath,
+    contentDigest: createHash('sha256').update(canonicalBytes).digest('hex'),
+  });
+  return canonicalBytes.toString('utf8');
+}
+
 
 describe('put_page write-through — happy path', () => {
   test('writes the markdown file to disk at brainDir/<slug>.md', async () => {
@@ -90,39 +112,52 @@ describe('put_page write-through — happy path', () => {
     const content = '---\ntitle: Test\n---\n\n# WT body';
     const result = (await putPage.handler(ctx, { slug: 'inbox/test-wt-1', content })) as {
       slug: string;
-      write_through?: { written: boolean; path?: string };
+      write_through?: WriteThroughReceipt;
     };
-    expect(result.write_through?.written).toBe(true);
-    const expectedPath = path.join(brainDir, 'inbox/test-wt-1.md');
-    expect(result.write_through?.path).toBe(expectedPath);
-    expect(fs.existsSync(expectedPath)).toBe(true);
-    const onDisk = fs.readFileSync(expectedPath, 'utf8');
+    const onDisk = expectCanonicalWrite(
+      result.write_through,
+      'inbox/test-wt-1.md',
+    );
     expect(onDisk).toContain('WT body');
   });
 
-  test('stamps provenance frontmatter (ingested_via=put_page for local CLI)', async () => {
+  test('preserves explicit local provenance in the canonical artifact', async () => {
     const ctx = makeCtx({ remote: false });
     const result = (await putPage.handler(ctx, {
       slug: 'inbox/provenance',
       content: '---\ntitle: P\n---\n\nbody',
-    })) as { write_through?: { written: boolean; path?: string } };
-    expect(result.write_through?.written).toBe(true);
-    const onDisk = fs.readFileSync(result.write_through!.path!, 'utf8');
-    expect(onDisk).toMatch(/ingested_via:\s*put_page/);
-    expect(onDisk).toMatch(/ingested_at:/);
+      source_kind: 'capture-cli',
+      source_uri: 'cli-positional',
+      ingested_via: 'capture-cli',
+    })) as { write_through?: WriteThroughReceipt };
+    const onDisk = expectCanonicalWrite(
+      result.write_through,
+      'inbox/provenance.md',
+    );
+    expect(onDisk).toMatch(/source_kind:\s*capture-cli/);
+    expect(onDisk).toMatch(/source_uri:\s*cli-positional/);
+    expect(onDisk).toMatch(/ingested_via:\s*capture-cli/);
   });
-
-  test('MCP/remote callers get ingested_via=mcp:put_page', async () => {
+  test('remote callers cannot forge provenance in their canonical artifact', async () => {
     const ctx = makeCtx({ remote: true });
     const result = (await putPage.handler(ctx, {
       slug: 'inbox/mcp-prov',
       content: '---\ntitle: Q\n---\n\nbody',
-    })) as { write_through?: { written: boolean; path?: string } };
-    expect(result.write_through?.written).toBe(true);
-    const onDisk = fs.readFileSync(result.write_through!.path!, 'utf8');
-    // YAML quotes strings containing `:` so the literal frontmatter line
-    // is `ingested_via: 'mcp:put_page'`. Match the value substring.
+      source_kind: 'forged-kind',
+      source_uri: 'https://forged.example.test/receipt',
+      ingested_via: 'forged-via',
+    })) as { write_through?: WriteThroughReceipt };
+    const onDisk = expectCanonicalWrite(
+      result.write_through,
+      'inbox/mcp-prov.md',
+    );
+    // Remote entrypoints stamp their own authority rather than persisting
+    // caller-controlled provenance.
+    expect(onDisk).toMatch(/source_kind:\s*['"]?mcp:put_page['"]?/);
     expect(onDisk).toMatch(/ingested_via:\s*['"]?mcp:put_page['"]?/);
+    expect(onDisk).not.toContain('forged-kind');
+    expect(onDisk).not.toContain('forged-via');
+    expect(onDisk).not.toContain('forged.example.test');
   });
 });
 
@@ -153,9 +188,11 @@ describe('put_page write-through — trust gating', () => {
     const result = (await putPage.handler(ctx, {
       slug: 'wiki/personal/reflections/note',
       content: '---\ntitle: R\n---\n\nreflection',
-    })) as { write_through?: { written: boolean; path?: string } };
-    expect(result.write_through?.written).toBe(true);
-    expect(fs.existsSync(result.write_through!.path!)).toBe(true);
+    })) as { write_through?: WriteThroughReceipt };
+    expectCanonicalWrite(
+      result.write_through,
+      'wiki/personal/reflections/note.md',
+    );
   });
 
   test('dry-run stays DB-only (early-return before importFromContent)', async () => {
@@ -206,10 +243,11 @@ describe('put_page write-through — multi-source filing', () => {
     const result = (await putPage.handler(ctx, {
       slug: 'shared/page',
       content: '---\ntitle: X\n---\n\nbody',
-    })) as { write_through?: { written: boolean; path?: string } };
-    expect(result.write_through?.written).toBe(true);
-    expect(result.write_through?.path).toBe(path.join(brainDir, '.sources/team-x/shared/page.md'));
-    expect(fs.existsSync(result.write_through!.path!)).toBe(true);
+    })) as { write_through?: WriteThroughReceipt };
+    expectCanonicalWrite(
+      result.write_through,
+      '.sources/team-x/shared/page.md',
+    );
   });
 });
 

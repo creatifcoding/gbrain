@@ -1,12 +1,10 @@
 import type { OperationContext } from './operations.ts';
+import { attachAdmittedTimestamp } from './admitted-timestamp.ts';
 
 export interface HostedWritePolicy {
   readonly sourceKind: string;
   readonly sourceUri: string | null;
   readonly ingestedVia: string;
-  readonly noEmbed: true;
-  readonly suppressPostHooks: true;
-  readonly requireWriteThrough: true;
 }
 
 const hostedWritePolicies = new WeakMap<OperationContext, HostedWritePolicy>();
@@ -14,8 +12,10 @@ const hostedWritePolicies = new WeakMap<OperationContext, HostedWritePolicy>();
 export function grantHostedWritePolicy(
   context: OperationContext,
   policy: HostedWritePolicy,
+  ingestedAt: Date,
 ): void {
-  hostedWritePolicies.set(context, Object.freeze({ ...policy }));
+  const admittedPolicy = attachAdmittedTimestamp({ ...policy }, ingestedAt);
+  hostedWritePolicies.set(context, Object.freeze(admittedPolicy));
 }
 
 export function readHostedWritePolicy(

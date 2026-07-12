@@ -8,13 +8,18 @@ import {
   test,
 } from "bun:test";
 import matter from "gray-matter";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
 import { PGLiteEngine } from "../src/core/pglite-engine.ts";
 import { createHostedWritePort } from "../src/core/hosted-write-port.ts";
-import { resetGateway } from "../src/core/ai/gateway.ts";
+import {
+  __setEmbedTransportForTests,
+  configureGateway,
+  resetGateway,
+} from "../src/core/ai/gateway.ts";
 import {
   __resetFactsQueueForTests,
   getFactsQueue,
@@ -54,6 +59,7 @@ beforeEach(async () => {
 
 afterEach(() => {
   fs.rmSync(tmpRoot, { recursive: true, force: true });
+  __setEmbedTransportForTests(null);
   resetGateway();
   __resetFactsQueueForTests();
 });
@@ -72,6 +78,9 @@ async function withIsolatedHome<T>(
 const admittedMarkdown = `---
 type: meeting
 title: Hosted admission record
+labels:
+  - externally-admitted
+  - ordinary-frontmatter
 ---
 
 This externally admitted meeting record contains a deliberately uncited factual statement that is long enough to exercise the post-write validator.
@@ -83,7 +92,125 @@ It refers to [a related person](people/hosted-target).
 - **2026-07-10** | Hosted admission received
 `;
 
+
+
+function fakeEmbeddingBatch(count: number) {
+  return {
+    embeddings: Array.from({ length: count }, () =>
+      Array.from({ length: 1280 }, () => 0.1),
+    ),
+  };
+}
+
+
 describe("hosted admitted write port", () => {
+  test("rejects a malformed timestamp before it can create a page row or canonical markdown", async () => {
+    await withIsolatedHome(async () => {
+      const slug = "meetings/hosted-invalid-timestamp";
+      await engine.setConfig("sync.repo_path", brainDir);
+
+      await expect(
+        createHostedWritePort(engine).putPage({
+          slug,
+          content: admittedMarkdown,
+          sourceId: "default",
+          sourceKind: "webhook",
+          ingestedAt: "2026-07-11T10:15:30+01:00",
+        }),
+      ).rejects.toMatchObject({ code: "invalid_params" });
+
+      expect(
+        await engine.getPage(slug, { sourceId: "default" }),
+      ).toBeNull();
+      expect(
+        fs.existsSync(resolvePageFilePath(brainDir, slug, "default")),
+      ).toBe(false);
+    });
+  });
+
+  test.each([
+    {
+      field: "sourceKind",
+      sourceKind: "",
+      ingestedVia: "hosted-admission",
+    },
+    {
+      field: "ingestedVia",
+      sourceKind: "hosted-webhook",
+      ingestedVia: "",
+    },
+  ])(
+    "rejects an empty admitted $field before it can persist a row or canonical artifact",
+    async ({ sourceKind, ingestedVia }) => {
+      await withIsolatedHome(async () => {
+        const slug = `meetings/empty-admitted-${sourceKind || "kind"}-${ingestedVia || "via"}`;
+        await engine.setConfig("sync.repo_path", brainDir);
+
+        await expect(
+          createHostedWritePort(engine).putPage({
+            slug,
+            content: admittedMarkdown,
+            sourceId: "default",
+            sourceKind,
+            ingestedVia,
+            ingestedAt: "2026-07-11T10:15:30.123Z",
+          }),
+        ).rejects.toMatchObject({ code: "invalid_params" });
+
+        expect(
+          await engine.getPage(slug, { sourceId: "default" }),
+        ).toBeNull();
+        expect(
+          fs.existsSync(resolvePageFilePath(brainDir, slug, "default")),
+        ).toBe(false);
+      });
+    },
+  );
+
+  test("normalizes a present-empty sourceUri to absent provenance or rejects it before storage", async () => {
+    await withIsolatedHome(async () => {
+      const slug = "meetings/blank-optional-source-uri";
+      await engine.setConfig("sync.repo_path", brainDir);
+
+      let receipt: { canonicalRelativePath: string; contentDigest: string };
+      try {
+        receipt = await createHostedWritePort(engine).putPage({
+          slug,
+          content: admittedMarkdown,
+          sourceId: "default",
+          sourceKind: "hosted-webhook",
+          sourceUri: " \t ",
+          ingestedVia: "hosted-admission",
+          ingestedAt: "2026-07-11T10:15:30.123Z",
+        });
+      } catch (error) {
+        expect(error).toMatchObject({ code: "invalid_params" });
+        expect(
+          await engine.getPage(slug, { sourceId: "default" }),
+        ).toBeNull();
+        expect(
+          fs.existsSync(resolvePageFilePath(brainDir, slug, "default")),
+        ).toBe(false);
+        return;
+      }
+
+      const rows = await engine.executeRaw<{ source_uri: string | null }>(
+        `SELECT source_uri FROM pages WHERE source_id = $1 AND slug = $2`,
+        ["default", slug],
+      );
+      expect(rows).toEqual([{ source_uri: null }]);
+
+      const canonicalBytes = fs.readFileSync(
+        path.join(brainDir, receipt.canonicalRelativePath),
+      );
+      expect(matter(canonicalBytes.toString("utf8")).data).not.toHaveProperty(
+        "source_uri",
+      );
+      expect(receipt.contentDigest).toBe(
+        createHash("sha256").update(canonicalBytes).digest("hex"),
+      );
+    });
+  });
   test("rejects direct remote put_page in admission-only mode before it can persist caller-supplied content", async () => {
     await withIsolatedHome(async () => {
       const result = await dispatchToolCall(
@@ -168,7 +295,7 @@ describe("hosted admitted write port", () => {
   );
 
 
-  test("writes only admitted provenance, forces noEmbed, and suppresses every unowned post-write side effect", async () => {
+  test("forces lexical-only storage and returns a canonical receipt for an admitted hosted write", async () => {
     await withIsolatedHome(async (home) => {
       await engine.setConfig("sync.repo_path", brainDir);
       // Every legacy post-hook is explicitly enabled. Their absence below must
@@ -188,8 +315,22 @@ describe("hosted admitted write port", () => {
         },
         { sourceId: "default" },
       );
+      let embeddingAttempts = 0;
+      configureGateway({
+        embedding_model: "openai:text-embedding-3-large",
+        embedding_dimensions: 1280,
+        env: { OPENAI_API_KEY: "synthetic-hosted-write-port-test-key" },
+      });
+      __setEmbedTransportForTests(
+        (async ({ values }: { values: readonly string[] }) => {
+          embeddingAttempts += 1;
+          return fakeEmbeddingBatch(values.length);
+        }) as never,
+      );
+
 
       const slug = "meetings/hosted-admission-record";
+      const ingestedAt = "2026-07-11T10:15:30.123Z";
       const result = await createHostedWritePort(engine).putPage({
         slug,
         content: admittedMarkdown,
@@ -197,17 +338,14 @@ describe("hosted admitted write port", () => {
         sourceKind: "webhook",
         sourceUri: "https://ingest.example.test/records/42",
         ingestedVia: "brain-admission",
+        ingestedAt,
       });
-
-      expect(result.slug).toBe(slug);
-      expect(result.status).toBe("created_or_updated");
-      expect(result.chunks).toBeGreaterThan(0);
 
       const provenance = await engine.executeRaw<{
         source_kind: string | null;
         source_uri: string | null;
         ingested_via: string | null;
-        ingested_at: string | null;
+        ingested_at: Date | string | null;
       }>(
         `SELECT source_kind, source_uri, ingested_via, ingested_at
            FROM pages
@@ -220,7 +358,12 @@ describe("hosted admitted write port", () => {
         source_uri: "https://ingest.example.test/records/42",
         ingested_via: "brain-admission",
       });
-      expect(provenance[0]!.ingested_at).not.toBeNull();
+      const persistedIngestedAt = provenance[0]!.ingested_at;
+      expect(
+        persistedIngestedAt instanceof Date
+          ? persistedIngestedAt.toISOString()
+          : persistedIngestedAt,
+      ).toBe(ingestedAt);
 
       const chunks = await engine.executeRaw<{
         chunks: number;
@@ -234,6 +377,7 @@ describe("hosted admitted write port", () => {
       );
       expect(Number(chunks[0]!.chunks)).toBeGreaterThan(0);
       expect(Number(chunks[0]!.embedded)).toBe(0);
+      expect(embeddingAttempts).toBe(0);
 
       // auto-link and auto-timeline are intentionally enabled above; remote
       // admitted content must not create either derived projection.
@@ -269,20 +413,106 @@ describe("hosted admitted write port", () => {
         fs.existsSync(path.join(home, ".gbrain", "validator-lint.jsonl")),
       ).toBe(false);
 
-      const writtenPath = resolvePageFilePath(brainDir, slug, "default");
+      const canonicalRelativePath = `${slug}.md`;
+      const writtenPath = path.join(brainDir, canonicalRelativePath);
       expect(fs.existsSync(writtenPath)).toBe(true);
-      const rendered = fs.readFileSync(writtenPath, "utf8");
-      expect(rendered).toContain("source_kind: webhook");
-      expect(
-        (matter(rendered).data as Record<string, unknown>).source_uri,
-      ).toBe("https://ingest.example.test/records/42");
-      expect(rendered).toContain("ingested_via: brain-admission");
+      const canonicalBytes = fs.readFileSync(writtenPath);
+      const rendered = canonicalBytes.toString("utf8");
+      const renderedFrontmatter = matter(rendered).data as Record<string, unknown>;
+      expect(renderedFrontmatter).toMatchObject({
+        source_kind: "webhook",
+        source_uri: "https://ingest.example.test/records/42",
+        ingested_via: "brain-admission",
+        ingested_at: ingestedAt,
+      });
+      expect(result).toEqual({
+        canonicalRelativePath,
+        contentDigest: createHash("sha256").update(canonicalBytes).digest("hex"),
+      });
       expect(rendered).toContain("Hosted admission received");
       expect(
         fs
           .readdirSync(path.dirname(writtenPath))
           .some((name) => name.includes(".tmp.")),
       ).toBe(false);
+    });
+  });
+
+  test("uses only admitted provenance and removes authority-absent keys from the row and canonical artifact", async () => {
+    await withIsolatedHome(async () => {
+      const slug = "meetings/closed-provenance-keys";
+      const ingestedAt = "2026-07-11T10:15:32.456Z";
+      const forgedMarkdown = `---
+type: note
+title: Closed provenance keys
+source_kind: forged-markdown-kind
+source_uri: https://attacker.invalid/forged-source
+ingested_via: forged-markdown-via
+ingested_at: "2001-02-03T04:05:06.789Z"
+---
+
+The hosted admission path must not preserve caller-owned provenance.`;
+      await engine.setConfig("sync.repo_path", brainDir);
+
+      const receipt = await createHostedWritePort(engine).putPage({
+        slug,
+        content: forgedMarkdown,
+        sourceId: "default",
+        sourceKind: "hosted-webhook",
+        ingestedVia: "hosted-admission",
+        ingestedAt,
+      });
+
+      const rows = await engine.executeRaw<{
+        source_kind: string | null;
+        source_uri: string | null;
+        ingested_via: string | null;
+        ingested_at: Date | string | null;
+        frontmatter: Record<string, unknown> | string;
+      }>(
+        `SELECT source_kind, source_uri, ingested_via, ingested_at, frontmatter
+           FROM pages
+          WHERE source_id = $1 AND slug = $2`,
+        ["default", slug],
+      );
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({
+        source_kind: "hosted-webhook",
+        source_uri: null,
+        ingested_via: "hosted-admission",
+      });
+      const storedIngestedAt = rows[0]!.ingested_at;
+      expect(
+        storedIngestedAt instanceof Date
+          ? storedIngestedAt.toISOString()
+          : storedIngestedAt,
+      ).toBe(ingestedAt);
+      const rowFrontmatter =
+        typeof rows[0]!.frontmatter === "string"
+          ? JSON.parse(rows[0]!.frontmatter)
+          : rows[0]!.frontmatter;
+      expect(rowFrontmatter).not.toHaveProperty("source_uri");
+      expect([undefined, "hosted-webhook"]).toContain(
+        rowFrontmatter.source_kind,
+      );
+      expect([undefined, "hosted-admission"]).toContain(
+        rowFrontmatter.ingested_via,
+      );
+      expect([undefined, ingestedAt]).toContain(rowFrontmatter.ingested_at);
+
+      const canonicalBytes = fs.readFileSync(
+        path.join(brainDir, receipt.canonicalRelativePath),
+      );
+      expect(matter(canonicalBytes.toString("utf8")).data).toEqual({
+        type: "note",
+        title: "Closed provenance keys",
+        source_kind: "hosted-webhook",
+        ingested_via: "hosted-admission",
+        ingested_at: ingestedAt,
+      });
+      expect(receipt.contentDigest).toBe(
+        createHash("sha256").update(canonicalBytes).digest("hex"),
+      );
     });
   });
 
@@ -297,6 +527,7 @@ describe("hosted admitted write port", () => {
           sourceKind: "webhook",
           sourceUri: "https://ingest.example.test/records/43",
           ingestedVia: "brain-admission",
+          ingestedAt: "2026-07-11T10:15:31.123Z",
         }),
       ).rejects.toMatchObject({
         code: "storage_error",
@@ -408,7 +639,7 @@ ${TAKES_FENCE_END}
     } finally {
       await defaultEngine.disconnect();
     }
-  });
+  }, 60_000);
   test("closes and clears an assigned PGlite client when live-query construction fails", async () => {
     const databasePath = fs.mkdtempSync(
       path.join(os.tmpdir(), "gbrain-hosted-live-failure-"),

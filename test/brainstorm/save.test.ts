@@ -9,6 +9,7 @@
  */
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
+import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
@@ -64,9 +65,15 @@ describe('persistSavedIdea', () => {
     const slug = buildIdeaSlug('why X', 'lsd', 'nonce01');
     const o = await persistSavedIdea(engine, { slug, content: sampleContent(), provenanceVia: 'lsd' });
 
-    expect(o.dbSaved).toBe(true);
-    expect(o.writeThrough.written).toBe(true);
-    expect(fs.existsSync(o.writeThrough.path!)).toBe(true);
+    const canonicalRelativePath = `${slug}.md`;
+    const writtenPath = path.join(brainDir, canonicalRelativePath);
+    expect(fs.existsSync(writtenPath)).toBe(true);
+    const canonicalBytes = fs.readFileSync(writtenPath);
+    expect(o.writeThrough).toEqual({
+      written: true,
+      canonicalRelativePath,
+      contentDigest: createHash('sha256').update(canonicalBytes).digest('hex'),
+    });
 
     // Canonical proof: importFromContent wrote chunks. Raw engine.putPage (the
     // pre-fix path) would write ZERO chunks, so the page would be unsearchable
@@ -128,7 +135,14 @@ describe('formatSaveOutcome (pure)', () => {
   const ctx = { profileLabel: 'lsd', slug: 'wiki/ideas/x' };
 
   test('both written → exit 0, names both sinks', () => {
-    const o: SaveOutcome = { dbSaved: true, writeThrough: { written: true, path: '/r/x.md' } };
+    const o: SaveOutcome = {
+      dbSaved: true,
+      writeThrough: {
+        written: true,
+        canonicalRelativePath: 'wiki/ideas/x.md',
+        contentDigest: '0'.repeat(64),
+      },
+    };
     const m = formatSaveOutcome(o, ctx);
     expect(m.exitCode).toBe(0);
     expect(m.stdout).toContain('and file');

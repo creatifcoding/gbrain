@@ -259,18 +259,25 @@ export function rowToInboxMessage(row: Record<string, unknown>): InboxMessage {
  */
 export type ChildOutcome = 'complete' | 'failed' | 'dead' | 'cancelled' | 'timeout';
 
+export function isChildOutcome(value: unknown): value is ChildOutcome {
+  return value === 'complete'
+    || value === 'failed'
+    || value === 'dead'
+    || value === 'cancelled'
+    || value === 'timeout';
+}
+
 export interface ChildDoneMessage {
   type: 'child_done';
   child_id: number;
   job_name: string;
   result: unknown;
   /**
-   * Terminal outcome. When absent (from a pre-v0.15 writer that didn't set
-   * it), consumers should treat the message as 'complete' — the legacy writer
-   * only emitted on success paths.
+   * Terminal outcome as received from the persisted JSON payload. Queue
+   * producers write `ChildOutcome`; consumers must validate this untrusted
+   * string before using it as a closed outcome.
    */
-  outcome?: ChildOutcome;
-  /** Set when outcome !== 'complete'. Mirrors minion_jobs.error_text. */
+  outcome?: string;
   error?: string | null;
 }
 

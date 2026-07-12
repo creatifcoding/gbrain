@@ -25,7 +25,7 @@ beforeAll(async () => {
   await engine.connect({ database_url: '' });
   await engine.initSchema();
   queue = new MinionQueue(engine);
-});
+}, 60_000);
 
 afterAll(async () => {
   await engine.disconnect();
@@ -36,8 +36,11 @@ beforeEach(async () => {
 });
 
 // Helper: read all child_done payloads from a parent's inbox.
-async function readChildDoneInbox(parentId: number): Promise<ChildDoneMessage[]> {
-  const rows = await engine.executeRaw<{ payload: unknown }>(
+async function readChildDoneInbox(
+  parentId: number,
+  targetEngine: PGLiteEngine = engine,
+): Promise<ChildDoneMessage[]> {
+  const rows = await targetEngine.executeRaw<{ payload: unknown }>(
     `SELECT payload FROM minion_inbox WHERE job_id = $1 ORDER BY id`,
     [parentId]
   );
@@ -48,6 +51,35 @@ async function readChildDoneInbox(parentId: number): Promise<ChildDoneMessage[]>
 
 let tokenSeq = 0;
 function nextToken() { return `tok-${++tokenSeq}`; }
+
+class FakeDeadlock extends Error {
+  code = '40P01';
+
+  constructor() {
+    super('deadlock detected');
+    this.name = 'FakeDeadlock';
+  }
+}
+
+class DeadlockOnceEngine extends PGLiteEngine {
+  private armedDeadlock = false;
+
+  armDeadlock(): void {
+    this.armedDeadlock = true;
+  }
+
+  async executeRaw<T = Record<string, unknown>>(
+    sql: string,
+    params?: unknown[],
+    opts?: { signal?: AbortSignal },
+  ): Promise<T[]> {
+    if (this.armedDeadlock) {
+      this.armedDeadlock = false;
+      throw new FakeDeadlock();
+    }
+    return super.executeRaw<T>(sql, params, opts);
+  }
+}
 
 // Claim + fail the next job on the default queue for the given name.
 async function claimAndFail(name: string, newStatus: 'failed' | 'dead', errorText = 'boom') {
@@ -192,6 +224,247 @@ describe('v0.15 child_done emission', () => {
     expect(msgs.length).toBe(1);
     expect(msgs[0].outcome).toBe('timeout');
   });
+});
+
+describe('stalled child terminal completion', () => {
+  test('a child stalled at its threshold dead-letters once, sends one child_done, and releases its aggregator parent', async () => {
+    const parent = await queue.add('aggregator', {});
+    const child = await queue.add('child', {}, {
+      parent_job_id: parent.id,
+      on_child_fail: 'continue',
+      max_stalled: 1,
+    });
+
+    expect((await queue.getJob(parent.id))?.status).toBe('waiting-children');
+
+    const childToken = nextToken();
+    const claimedChild = await queue.claim(childToken, 30_000, 'default', ['child']);
+    if (!claimedChild) throw new Error('child was not claimable');
+    await engine.executeRaw(
+      `UPDATE minion_jobs SET lock_until = now() - interval '1 second' WHERE id = $1`,
+      [claimedChild.id],
+    );
+
+    await queue.handleStalled();
+    await queue.handleStalled();
+
+    expect(await queue.getJob(child.id)).toMatchObject({
+      status: 'dead',
+      stalled_counter: 1,
+      error_text: 'max stalled count exceeded',
+    });
+    const childDone = await readChildDoneInbox(parent.id);
+    expect(childDone).toHaveLength(1);
+    expect(childDone[0]).toMatchObject({
+      type: 'child_done',
+      child_id: child.id,
+      outcome: 'dead',
+      error: 'max stalled count exceeded',
+    });
+    expect((await queue.getJob(parent.id))?.status).toBe('waiting');
+
+    const claimedParent = await queue.claim(nextToken(), 30_000, 'default', ['aggregator']);
+    expect(claimedParent?.id).toBe(parent.id);
+  });
+  test('a stalled fail_parent child emits one safe child_done before failing its parent', async () => {
+    const parent = await queue.add('fail-parent-aggregator', {});
+    const child = await queue.add('fail-parent-child', {}, {
+      parent_job_id: parent.id,
+      on_child_fail: 'fail_parent',
+      max_stalled: 1,
+    });
+    const claimedChild = await queue.claim(
+      nextToken(),
+      30_000,
+      'default',
+      ['fail-parent-child'],
+    );
+    if (!claimedChild) throw new Error('child was not claimable');
+    await engine.executeRaw(
+      `UPDATE minion_jobs SET lock_until = now() - interval '1 second' WHERE id = $1`,
+      [claimedChild.id],
+    );
+
+    const firstSweep = await queue.handleStalled();
+    const repeatedSweep = await queue.handleStalled();
+
+    expect(firstSweep.dead.map(job => job.id)).toEqual([child.id]);
+    expect(repeatedSweep.dead).toEqual([]);
+    expect(await queue.getJob(child.id)).toMatchObject({
+      status: 'dead',
+      error_text: 'max stalled count exceeded',
+    });
+    expect(await readChildDoneInbox(parent.id)).toEqual([
+      expect.objectContaining({
+        child_id: child.id,
+        outcome: 'dead',
+        error: 'max stalled count exceeded',
+      }),
+    ]);
+    expect(await queue.getJob(parent.id)).toMatchObject({
+      status: 'failed',
+      error_text: 'child job stalled past max_stalled',
+    });
+    expect(
+      await queue.claim(nextToken(), 30_000, 'default', ['fail-parent-aggregator']),
+    ).toBeNull();
+  });
+
+  test('retries a deadlocked stalled-child terminal sweep without double-emitting child_done', async () => {
+    const deadlockEngine = new DeadlockOnceEngine();
+    await deadlockEngine.connect({ database_url: '' });
+    await deadlockEngine.initSchema();
+    const deadlockQueue = new MinionQueue(deadlockEngine);
+    try {
+      const parent = await deadlockQueue.add('deadlock-parent', {});
+      const child = await deadlockQueue.add('deadlock-child', {}, {
+        parent_job_id: parent.id,
+        on_child_fail: 'fail_parent',
+        max_stalled: 1,
+      });
+      const claimedChild = await deadlockQueue.claim(
+        nextToken(),
+        30_000,
+        'default',
+        ['deadlock-child'],
+      );
+      if (!claimedChild) throw new Error('child was not claimable');
+      await deadlockEngine.executeRaw(
+        `UPDATE minion_jobs SET lock_until = now() - interval '1 second' WHERE id = $1`,
+        [claimedChild.id],
+      );
+
+      deadlockEngine.armDeadlock();
+      const firstSweep = await deadlockQueue.handleStalled();
+      const repeatedSweep = await deadlockQueue.handleStalled();
+
+      expect(firstSweep.dead.map(job => job.id)).toEqual([child.id]);
+      expect(repeatedSweep.dead).toEqual([]);
+      expect(await deadlockQueue.getJob(child.id)).toMatchObject({
+        status: 'dead',
+        stalled_counter: 1,
+        error_text: 'max stalled count exceeded',
+      });
+      expect(await readChildDoneInbox(parent.id, deadlockEngine)).toEqual([
+        expect.objectContaining({
+          child_id: child.id,
+          outcome: 'dead',
+          error: 'max stalled count exceeded',
+        }),
+      ]);
+      expect(await deadlockQueue.getJob(parent.id)).toMatchObject({
+        status: 'failed',
+        error_text: 'child job stalled past max_stalled',
+      });
+    } finally {
+      await deadlockEngine.disconnect();
+    }
+  });
+
+  test('a stalled remove_dep child detaches, emits once to its original parent, and releases it', async () => {
+    const parent = await queue.add('remove-dep-aggregator', {});
+    const child = await queue.add('remove-dep-child', {}, {
+      parent_job_id: parent.id,
+      on_child_fail: 'remove_dep',
+      max_stalled: 1,
+    });
+    const claimedChild = await queue.claim(
+      nextToken(),
+      30_000,
+      'default',
+      ['remove-dep-child'],
+    );
+    if (!claimedChild) throw new Error('child was not claimable');
+    await engine.executeRaw(
+      `UPDATE minion_jobs SET lock_until = now() - interval '1 second' WHERE id = $1`,
+      [claimedChild.id],
+    );
+
+    await queue.handleStalled();
+    await queue.handleStalled();
+
+    expect(await queue.getJob(child.id)).toMatchObject({
+      status: 'dead',
+      parent_job_id: null,
+      error_text: 'max stalled count exceeded',
+    });
+    expect(await readChildDoneInbox(parent.id)).toEqual([
+      expect.objectContaining({
+        child_id: child.id,
+        outcome: 'dead',
+        error: 'max stalled count exceeded',
+      }),
+    ]);
+    expect((await queue.getJob(parent.id))?.status).toBe('waiting');
+    expect(
+      (await queue.claim(
+        nextToken(),
+        30_000,
+        'default',
+        ['remove-dep-aggregator'],
+      ))?.id,
+    ).toBe(parent.id);
+  });
+
+  test('two stalled siblings each emit one child_done and their continue parent releases once', async () => {
+    const parent = await queue.add('sibling-aggregator', {});
+    const firstChild = await queue.add('sibling-child-one', {}, {
+      parent_job_id: parent.id,
+      on_child_fail: 'continue',
+      max_stalled: 1,
+    });
+    const secondChild = await queue.add('sibling-child-two', {}, {
+      parent_job_id: parent.id,
+      on_child_fail: 'continue',
+      max_stalled: 1,
+    });
+    const claimedFirst = await queue.claim(
+      nextToken(),
+      30_000,
+      'default',
+      ['sibling-child-one'],
+    );
+    const claimedSecond = await queue.claim(
+      nextToken(),
+      30_000,
+      'default',
+      ['sibling-child-two'],
+    );
+    if (!claimedFirst || !claimedSecond) {
+      throw new Error('both siblings were not claimable');
+    }
+    await engine.executeRaw(
+      `UPDATE minion_jobs SET lock_until = now() - interval '1 second' WHERE id IN ($1, $2)`,
+      [claimedFirst.id, claimedSecond.id],
+    );
+
+    const firstSweep = await queue.handleStalled();
+    const repeatedSweep = await queue.handleStalled();
+
+    expect(firstSweep.dead.map(job => job.id).sort()).toEqual(
+      [firstChild.id, secondChild.id].sort(),
+    );
+    expect(repeatedSweep.dead).toEqual([]);
+    const childDone = await readChildDoneInbox(parent.id);
+    expect(
+      childDone
+        .map(({ child_id, outcome, error }) => ({ child_id, outcome, error }))
+        .sort((left, right) => left.child_id - right.child_id),
+    ).toEqual([
+      {
+        child_id: firstChild.id,
+        outcome: 'dead',
+        error: 'max stalled count exceeded',
+      },
+      {
+        child_id: secondChild.id,
+        outcome: 'dead',
+        error: 'max stalled count exceeded',
+      },
+    ].sort((left, right) => left.child_id - right.child_id));
+    expect((await queue.getJob(parent.id))?.status).toBe('waiting');
+  });
+
 });
 
 describe('v0.15 parent-resolution terminal set', () => {

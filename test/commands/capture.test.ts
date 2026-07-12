@@ -1,14 +1,14 @@
 /**
  * gbrain capture CLI verb tests.
  *
- * Pure helper coverage (parseArgs, defaultSlug, buildContent) + an
- * integration smoke that the local-install path lands a page when the
- * engine is connected. Thin-client routing isn't exercised here (that's
- * an e2e concern; the local path uses the same put_page operation and
- * gets the same write-through plumbing).
+ * Pure helper coverage (parseArgs, defaultSlug, buildContent) plus local and
+ * thin-client receipt contracts. Both capture modes expose write-through as a
+ * portable relative path with the exact digest of the renamed bytes.
  */
 
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
+import { createHash } from 'node:crypto';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
@@ -16,6 +16,8 @@ import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { resetPgliteState } from '../helpers/reset-pglite.ts';
 import matter from 'gray-matter';
 import { runCapture, __testing } from '../../src/commands/capture.ts';
+import { withEnv } from '../helpers/with-env.ts';
+import { _clearMcpClientTokenCache } from '../../src/core/mcp-client.ts';
 
 let engine: PGLiteEngine;
 let tmpRoot: string;
@@ -38,6 +40,73 @@ beforeEach(async () => {
   fs.mkdirSync(brainDir, { recursive: true });
   await engine.setConfig('sync.repo_path', brainDir);
 });
+
+async function withThinCaptureServer(
+  toolResult: Record<string, unknown>,
+  run: (mcpUrl: string) => Promise<void>,
+): Promise<void> {
+  let port = 0;
+  const server = createServer(async (request: IncomingMessage, response: ServerResponse) => {
+    if (request.url === '/.well-known/oauth-authorization-server') {
+      response.setHeader('Content-Type', 'application/json');
+      response.end(JSON.stringify({
+        token_endpoint: `http://127.0.0.1:${port}/token`,
+        issuer: `http://127.0.0.1:${port}`,
+      }));
+      return;
+    }
+    if (request.url === '/token') {
+      response.setHeader('Content-Type', 'application/json');
+      response.end(JSON.stringify({
+        access_token: 'thin-receipt-token',
+        token_type: 'bearer',
+        expires_in: 3600,
+        scope: 'write',
+      }));
+      return;
+    }
+    if (request.url === '/mcp' && request.method === 'POST') {
+      const chunks: Buffer[] = [];
+      for await (const chunk of request) chunks.push(Buffer.from(chunk));
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+        id?: string | number;
+        method?: string;
+      };
+      if (body.id === undefined) {
+        response.statusCode = 202;
+        response.end();
+        return;
+      }
+      const result = body.method === 'initialize'
+        ? {
+            protocolVersion: '2024-11-05',
+            capabilities: { tools: {} },
+            serverInfo: { name: 'capture-receipt-fixture', version: '1' },
+          }
+        : {
+            content: [{ type: 'text', text: JSON.stringify(toolResult) }],
+          };
+      response.setHeader('Content-Type', 'application/json');
+      response.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result }));
+      return;
+    }
+    response.statusCode = 404;
+    response.end();
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  if (!address || typeof address === 'string') {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    throw new Error('capture receipt fixture did not bind a TCP port');
+  }
+  port = address.port;
+  try {
+    await run(`http://127.0.0.1:${port}/mcp`);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+}
 
 describe('capture — defaultSlug helper', () => {
   test('builds inbox/YYYY-MM-DD-<hash8> shape', () => {
@@ -206,6 +275,21 @@ describe('capture — local install integration', () => {
     expect(page?.compiled_truth).toContain('body content here');
   });
 
+  test('human receipt displays the canonical relative write path, not a machine-local path', async () => {
+    const logCaptured: string[] = [];
+    const origLog = console.log;
+    console.log = (...args: unknown[]) => logCaptured.push(args.map(String).join(' '));
+    try {
+      await runCapture(engine, ['--slug', 'inbox/human-receipt', 'visible receipt']);
+    } finally {
+      console.log = origLog;
+    }
+
+    const receipt = logCaptured.join('\n');
+    expect(receipt).toContain('file:          inbox/human-receipt.md');
+    expect(receipt).not.toContain(brainDir);
+  });
+
   test('--json emits structured output', async () => {
     const logCaptured: string[] = [];
     const origLog = console.log;
@@ -217,9 +301,84 @@ describe('capture — local install integration', () => {
     }
     expect(logCaptured.length).toBeGreaterThan(0);
     const json = JSON.parse(logCaptured.join('\n'));
-    expect(json.slug).toBe('inbox/json-out');
+    const canonicalRelativePath = 'inbox/json-out.md';
+    const canonicalBytes = fs.readFileSync(path.join(brainDir, canonicalRelativePath));
+    expect(json).toMatchObject({
+      slug: 'inbox/json-out',
+      written: true,
+      canonicalRelativePath,
+      contentDigest: createHash('sha256').update(canonicalBytes).digest('hex'),
+      source_kind: 'capture-cli',
+    });
     expect(json.content_hash).toMatch(/^[a-f0-9]{64}$/);
     expect(json.captured_at).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+    expect(json).not.toHaveProperty('path');
+  });
+
+  test('thin-client JSON receipt relays the host canonical write evidence without a path alias', async () => {
+    const thinHome = fs.mkdtempSync(path.join(os.tmpdir(), 'gbrain-capture-thin-'));
+    const canonicalRelativePath = 'inbox/thin-receipt.md';
+    const contentDigest = 'b'.repeat(64);
+    const logCaptured: string[] = [];
+    const origLog = console.log;
+    _clearMcpClientTokenCache();
+    try {
+      await withThinCaptureServer(
+        {
+          slug: 'inbox/thin-receipt',
+          write_through: {
+            written: true,
+            canonicalRelativePath,
+            contentDigest,
+          },
+        },
+        async (mcpUrl) => {
+          const configDirectory = path.join(thinHome, '.gbrain');
+          fs.mkdirSync(configDirectory, { recursive: true });
+          fs.writeFileSync(
+            path.join(configDirectory, 'config.json'),
+            JSON.stringify({
+              engine: 'postgres',
+              remote_mcp: {
+                issuer_url: mcpUrl.replace('/mcp', ''),
+                mcp_url: mcpUrl,
+                oauth_client_id: 'capture-receipt-client',
+                oauth_client_secret: 'capture-receipt-secret',
+              },
+            }),
+          );
+          await withEnv({ GBRAIN_HOME: thinHome }, async () => {
+            console.log = (...args: unknown[]) => logCaptured.push(args.map(String).join(' '));
+            try {
+              await runCapture(null, [
+                '--json',
+                '--slug',
+                'inbox/thin-receipt',
+                'thin receipt body',
+              ]);
+            } finally {
+              console.log = origLog;
+            }
+          });
+        },
+      );
+    } finally {
+      _clearMcpClientTokenCache();
+      fs.rmSync(thinHome, { recursive: true, force: true });
+      console.log = origLog;
+    }
+
+    const receipt = JSON.parse(logCaptured.join('\n'));
+    expect(receipt).toMatchObject({
+      slug: 'inbox/thin-receipt',
+      written: true,
+      canonicalRelativePath,
+      contentDigest,
+      source_kind: 'capture-cli',
+    });
+    expect(receipt.content_hash).toMatch(/^[a-f0-9]{64}$/);
+    expect(receipt.captured_at).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+    expect(receipt).not.toHaveProperty('path');
   });
 });
 

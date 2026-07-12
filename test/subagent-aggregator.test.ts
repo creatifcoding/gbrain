@@ -163,6 +163,26 @@ describe('subagent_aggregator payload parsing', () => {
     expect(res.summary.complete).toBe(1);
   });
 
+  test('fails closed when a child_done message carries an unsupported outcome', async () => {
+    const malformedOutcome = {
+      ...done(7, 'complete', { result: { forged: 'must not become a success' } }),
+      outcome: 'unknown_terminal_state',
+    } as unknown as ChildDoneMessage;
+    const ctx = ctxWithInbox(1, { children_ids: [7] }, [malformedOutcome]);
+
+    const res = await subagentAggregatorHandler(ctx);
+
+    expect(res.children).toEqual([{
+      child_id: 7,
+      job_name: '',
+      outcome: 'failed',
+      error: 'no child_done message observed in inbox',
+      result: null,
+    }]);
+    expect(res.summary).toEqual({ complete: 0, failed: 1, dead: 0, cancelled: 0, timeout: 0 });
+    expect(res.markdown).not.toContain('forged');
+  });
+
   test('falls back to complete when outcome field is absent (legacy writer)', async () => {
     const legacy: ChildDoneMessage = {
       type: 'child_done', child_id: 99, job_name: 'legacy', result: { ok: true },

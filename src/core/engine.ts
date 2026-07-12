@@ -646,6 +646,25 @@ export function clampSearchLimit(limit: number | undefined, defaultLimit = 20, c
   if (limit <= 0) return defaultLimit;
   return Math.min(Math.floor(limit), cap);
 }
+/**
+ * Transaction consistency and interruption controls shared by both engines.
+ *
+ * `repeatable_read` is the snapshot boundary used when a receipt certifies
+ * several related reads. `signal` is checked at the transaction boundary,
+ * rather than translated into a provider-specific error, so callers retain
+ * their original abort reason.
+ */
+export interface TransactionOptions {
+  isolation?: 'read_committed' | 'repeatable_read' | 'serializable';
+  readOnly?: boolean;
+  signal?: AbortSignal;
+}
+
+/** Throw the caller's abort reason without wrapping or logging it. */
+export function throwIfTransactionAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw signal.reason;
+}
+
 
 export interface BrainEngine {
   /** Discriminator: lets migrations and other consumers branch on engine kind without instanceof + dynamic imports. */
@@ -667,7 +686,7 @@ export interface BrainEngine {
   getLiveQueryEngine?(): LiveQueryEngine | undefined;
 
   initSchema(): Promise<void>;
-  transaction<T>(fn: (engine: BrainEngine) => Promise<T>): Promise<T>;
+  transaction<T>(fn: (engine: BrainEngine) => Promise<T>, options?: TransactionOptions): Promise<T>;
   /**
    * Run `fn` with a dedicated connection (Postgres: reserved backend;
    * PGLite: pass-through). See `ReservedConnection` for semantics and
