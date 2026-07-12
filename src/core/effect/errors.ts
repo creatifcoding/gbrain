@@ -38,6 +38,8 @@ export class BrainEngineError extends Schema.TaggedErrorClass<BrainEngineError>(
       'migration_statement_timeout',
       'migration_deadlock_persistent',
       'live_query_failed',
+      'domain_method_failed',
+      'live_query_unsupported',
     ]),
     operation: Schema.String,
     retryable: Schema.Boolean,

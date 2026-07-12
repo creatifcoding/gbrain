@@ -5,6 +5,7 @@ import {
   BrainEngineResource,
   BrainReservedSession,
   BrainReservedSql,
+  BrainStore,
   BrainSql,
   BrainTransactor,
   type BrainReservedSessionService,
@@ -14,6 +15,7 @@ import {
   type BrainSqlService,
   type BrainTransactorService,
 } from './services.ts';
+import { makeBrainStore } from './store.ts';
 
 class BoundaryExit<A, E> {
   constructor(readonly exit: Exit.Exit<A, E>) {}
@@ -245,7 +247,11 @@ function withTransaction<A, E, R>(
         pending = engine.transaction(async (transactionEngine) => {
           const scopedContext = Context.add(
             Context.add(
-              Context.add(context, BrainSql, makeBrainSql(transactionEngine, signal)),
+              Context.add(
+                Context.add(context, BrainSql, makeBrainSql(transactionEngine, signal)),
+                BrainStore,
+                makeBrainStore(transactionEngine),
+              ),
               BrainTransactor,
               nestedTransactor,
             ),

@@ -1,4 +1,4 @@
-import { Context, type Effect, type Redacted } from 'effect';
+import { Context, type Effect, type Redacted, type Scope } from 'effect';
 import type { BrainEngine, TransactionOptions } from '../engine.ts';
 
 import type {
@@ -33,6 +33,59 @@ export interface BrainSqlService {
 
 export class BrainSql extends Context.Service<BrainSql, BrainSqlService>()(
   '@gbrain/core/storage/BrainSql',
+) {}
+
+type PromiseMethodKeys<T> = {
+  [K in keyof T]-?: NonNullable<T[K]> extends (...args: never[]) => Promise<unknown>
+    ? K
+    : never;
+}[keyof T];
+
+type ExcludedEngineKeys =
+  | 'connect'
+  | 'disconnect'
+  | 'reconnect'
+  | 'initSchema'
+  | 'runMigration'
+  | 'transaction'
+  | 'withReservedConnection'
+  | 'executeRaw'
+  | 'executeRawDirect'
+  | 'getLiveQueryEngine'
+  | 'findDuplicatePage';
+
+export type BrainStoreMethodKey = Exclude<PromiseMethodKeys<BrainEngine>, ExcludedEngineKeys>;
+
+export type BrainStoreService = {
+  readonly [K in BrainStoreMethodKey]: NonNullable<BrainEngine[K]> extends (
+    ...args: infer Args
+  ) => Promise<infer Result>
+    ? (...args: Args) => Effect.Effect<Result, BrainEngineError>
+    : never;
+} & {
+  readonly kind: BrainEngine['kind'];
+};
+
+export class BrainStore extends Context.Service<BrainStore, BrainStoreService>()(
+  '@gbrain/core/storage/BrainStore',
+) {}
+
+export interface BrainLiveQuerySubscription<Row extends BrainSqlRow = BrainSqlRow> {
+  readonly initialRows: ReadonlyArray<Row>;
+  readonly refresh: Effect.Effect<ReadonlyArray<Row>, BrainEngineError>;
+}
+
+export interface BrainLiveQueryService {
+  readonly supported: Effect.Effect<boolean>;
+  readonly subscribe: <Row extends BrainSqlRow = BrainSqlRow>(
+    statement: string,
+    parameters?: ReadonlyArray<unknown>,
+    onUpdate?: (rows: ReadonlyArray<Row>) => void,
+  ) => Effect.Effect<BrainLiveQuerySubscription<Row>, BrainEngineError, Scope.Scope>;
+}
+
+export class BrainLiveQuery extends Context.Service<BrainLiveQuery, BrainLiveQueryService>()(
+  '@gbrain/core/storage/BrainLiveQuery',
 ) {}
 
 export interface BrainReservedSqlService {

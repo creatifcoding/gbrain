@@ -11,6 +11,8 @@ export {
 export type { GbrainError as GbrainErrorType } from './errors.ts';
 
 export {
+  BrainLiveQuery,
+  BrainStore,
   BrainSql,
   BrainTransactor,
   BrainReservedSql,
@@ -23,6 +25,10 @@ export {
   ProviderHttpClient,
 } from './services.ts';
 export type {
+  BrainLiveQueryService,
+  BrainLiveQuerySubscription,
+  BrainStoreMethodKey,
+  BrainStoreService,
   BrainSqlOptions,
   BrainSqlRow,
   BrainSqlRows,
@@ -46,6 +52,8 @@ export type {
 
 export { makeBrainEngineResourceLayer } from './engine-layers.ts';
 export type { BrainEngineFactory } from './engine-layers.ts';
+export { makeBrainLiveQuery, makeBrainLiveQueryLayer } from './live-query.ts';
+export { makeBrainStore, makeBrainStoreLayer } from './store.ts';
 export {
   makeBrainReservedSessionLayer,
   makeBrainSqlLayer,

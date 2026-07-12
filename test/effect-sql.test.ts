@@ -13,6 +13,7 @@ const SQL_MODULE_PATH = '../src/core/effect/sql.ts';
 const SERVICES_MODULE_PATH = '../src/core/effect/services.ts';
 const ERRORS_MODULE_PATH = '../src/core/effect/errors.ts';
 
+const STORE_MODULE_PATH = '../src/core/effect/store.ts';
 const CallerContext = Context.Service<{ readonly requestId: string }>(
   '@gbrain/test/effect-sql/CallerContext',
 );
@@ -1036,5 +1037,102 @@ describe('Effect SQL adapters — G3a storage boundary', () => {
       operation: 'query',
     });
     expect(Cause.hasInterruptsOnly(cause)).toBe(false);
+  });
+});
+
+describe('BrainStore transaction rebinding — G4.1', () => {
+  test('rebinds domain calls to the transaction engine and commits or rolls back the same boundary', async () => {
+    const modules = await loadSqlModules();
+    const storeModule = await import(STORE_MODULE_PATH);
+
+    for (const fixture of [
+      { name: 'successful body', failure: undefined },
+      {
+        name: 'typed body failure',
+        failure: new modules.errors.GbrainInterrupted({
+          reason: 'interrupted',
+          operation: 'brain-store-transaction',
+          retryable: false,
+        }),
+      },
+    ]) {
+      const outerCalls: string[] = [];
+      const transactionCalls: string[] = [];
+      let commits = 0;
+      let rollbacks = 0;
+      const transactionPage = { slug: 'meetings/transaction-store', source: 'transaction' };
+      const transactionEngine = {
+        kind: 'pglite' as const,
+        async getPage(slug: string) {
+          transactionCalls.push(slug);
+          return transactionPage;
+        },
+        async executeRaw() {
+          return [];
+        },
+        async executeRawDirect() {
+          return [];
+        },
+      };
+      const engine = {
+        kind: 'pglite' as const,
+        async getPage(slug: string) {
+          outerCalls.push(slug);
+          return { slug, source: 'outer' };
+        },
+        async executeRaw() {
+          return [];
+        },
+        async executeRawDirect() {
+          return [];
+        },
+        async transaction(callback: (scopedEngine: typeof transactionEngine) => Promise<unknown>) {
+          try {
+            const value = await callback(transactionEngine);
+            commits += 1;
+            return value;
+          } catch (error) {
+            rollbacks += 1;
+            throw error;
+          }
+        },
+      };
+      const layer = Layer.mergeAll(
+        modules.sql.makeBrainStorageSqlLayer(),
+        storeModule.makeBrainStoreLayer(),
+      ).pipe(
+        Layer.provide(Layer.succeed(modules.services.BrainEngineResource)({ engine })),
+      );
+
+      const program = Effect.gen(function*() {
+        const transactor = yield* modules.services.BrainTransactor;
+        return yield* transactor.withTransaction(
+          Effect.gen(function*() {
+            const store = yield* modules.services.BrainStore;
+            const page = yield* store.getPage('meetings/transaction-store');
+            if (fixture.failure !== undefined) {
+              return yield* Effect.fail(fixture.failure);
+            }
+            return page;
+          }),
+        );
+      }).pipe(
+        Effect.provide(layer),
+      ) as EffectType.Effect<unknown, unknown, never>;
+
+      if (fixture.failure === undefined) {
+        const result = await Effect.runPromise(program);
+        expect(result).toEqual(transactionPage);
+        expect(commits).toBe(1);
+        expect(rollbacks).toBe(0);
+      } else {
+        const exit = await Effect.runPromiseExit(program);
+        expectOriginalTypedFailure(exit, fixture.failure);
+        expect(commits).toBe(0);
+        expect(rollbacks).toBe(1);
+      }
+      expect(transactionCalls).toEqual(['meetings/transaction-store']);
+      expect(outerCalls).toEqual([]);
+    }
   });
 });
