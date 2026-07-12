@@ -13,6 +13,7 @@ export type { GbrainError as GbrainErrorType } from './errors.ts';
 export {
   BrainSql,
   BrainTransactor,
+  BrainEngineResource,
   GbrainFileSystem,
   GbrainProcess,
   ProviderCredentialStore,
@@ -23,6 +24,7 @@ export type {
   BrainSqlRow,
   BrainSqlRows,
   BrainSqlService,
+  BrainEngineResourceService,
   BrainTransactorService,
   GbrainFileSystemService,
   GbrainProcessRequest,
@@ -33,3 +35,6 @@ export type {
   ProviderHttpRequest,
   ProviderHttpResponse,
 } from './services.ts';
+
+export { makeBrainEngineResourceLayer } from './engine-layers.ts';
+export type { BrainEngineFactory } from './engine-layers.ts';

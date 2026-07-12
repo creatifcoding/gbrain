@@ -1,4 +1,5 @@
 import { Context, type Effect, type Redacted } from 'effect';
+import type { BrainEngine } from '../engine.ts';
 
 import type {
   AiError,
@@ -43,6 +44,16 @@ export interface BrainTransactorService {
 export class BrainTransactor extends Context.Service<BrainTransactor, BrainTransactorService>()(
   '@gbrain/core/storage/BrainTransactor',
 ) {}
+
+
+export interface BrainEngineResourceService {
+  readonly engine: BrainEngine;
+}
+
+export class BrainEngineResource extends Context.Service<
+  BrainEngineResource,
+  BrainEngineResourceService
+>()('@gbrain/core/storage/BrainEngineResource') {}
 
 export interface GbrainFileSystemService {
   readonly readFile: (path: string) => Effect.Effect<Uint8Array, GbrainConfigError>;
