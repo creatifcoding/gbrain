@@ -339,6 +339,10 @@ describe("hosted ingestion runtime host seam", () => {
           expect(routeContext.liveQuery).toBe(
             hostedEngine.getLiveQueryEngine(),
           );
+          await expect(routeContext.verifyBearer(hostedHost.accessToken)).resolves.toEqual({
+            clientId: expect.stringMatching(/^gbrain_cl_/),
+            scopes: ["read", "write"],
+          });
           expect(hostedHost.handle.hosted?.runtime).toBeDefined();
           expect(hostedHost.handle.hosted?.liveQuery).toBe(
             hostedEngine.getLiveQueryEngine(),
@@ -574,6 +578,74 @@ describe("hosted ingestion runtime host seam", () => {
             message: "Hosted ingestion is unavailable",
           });
         }
+
+        outcome = {
+          status: "rejected",
+          code: "pii_detected",
+          message: `untrusted-message:${untrustedRuntimeRejectionText}`,
+          statusCode: 503,
+          policyId: "network_ingest",
+          policyVersion: "v1",
+          disposition: "deny",
+          findings: [
+            {
+              category: "credential",
+              count: 2,
+              confidence: 0.95,
+              sourceKind: "body",
+            },
+          ],
+          nextAction: "redact_and_retry",
+        };
+        const safeDetails = await postIngest(host, "# safe rejection details");
+        expect(safeDetails.status).toBe(422);
+        expect(await safeDetails.json()).toEqual({
+          status: "rejected",
+          code: "pii_detected",
+          message: "Hosted ingestion contains restricted personal data",
+          policyId: "network_ingest",
+          policyVersion: "v1",
+          disposition: "deny",
+          findings: [
+            {
+              category: "credential",
+              count: 2,
+              confidence: 0.95,
+              sourceKind: "body",
+            },
+          ],
+          nextAction: "redact_and_retry",
+        });
+
+        outcome = {
+          status: "rejected",
+          code: "pii_detected",
+          message: `untrusted-message:${untrustedRuntimeRejectionText}`,
+          statusCode: 503,
+          policyId: `unsafe-${RUNTIME_REJECTION_CANARY_TOKENS[3]}/path`,
+          policyVersion: `unsafe-${RUNTIME_REJECTION_CANARY_TOKENS[4]}/version`,
+          disposition: "allow" as never,
+          findings: [
+            {
+              category: `unsafe-${RUNTIME_REJECTION_CANARY_TOKENS[0]}`,
+              count: -1,
+              confidence: Number.NaN,
+              sourceKind: `unsafe-${RUNTIME_REJECTION_CANARY_TOKENS[5]}`,
+            },
+          ],
+          nextAction: `unsafe-${RUNTIME_REJECTION_CANARY_TOKENS[6]}/action`,
+        };
+        const invalidDetails = await postIngest(host, "# invalid rejection details");
+        const invalidDetailsBody = await invalidDetails.text();
+        expect(invalidDetails.status).toBe(422);
+        for (const canary of RUNTIME_REJECTION_CANARY_TOKENS) {
+          expect(invalidDetailsBody).not.toContain(canary);
+        }
+        expect(JSON.parse(invalidDetailsBody)).toEqual({
+          status: "rejected",
+          code: "pii_detected",
+          message: "Hosted ingestion contains restricted personal data",
+        });
 
         for (const [code, message] of [
           ["runtime_failure", "Hosted ingestion is unavailable"],

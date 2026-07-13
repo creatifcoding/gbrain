@@ -33,7 +33,7 @@ import type {
 import { createHostedWritePort } from '../core/hosted-write-port.ts';
 import { operations, OperationError } from '../core/operations.ts';
 import type { OperationContext, AuthInfo } from '../core/operations.ts';
-import { GBrainOAuthProvider, validateTokenEndpointAuthMethod } from '../core/oauth-provider.ts';
+import { GBrainOAuthProvider, validateTokenEndpointAuthMethod, type BearerIdentity } from '../core/oauth-provider.ts';
 import type { SqlQuery } from '../core/oauth-provider.ts';
 import { hasScope, ALLOWED_SCOPES_LIST, normalizeScopesInput } from '../core/scope.ts';
 import { summarizeMcpParams, dispatchToolCall } from '../mcp/dispatch.ts';
@@ -125,6 +125,81 @@ function projectHostedIngestionRejection(code: unknown): {
     code: safeCode,
     ...HOSTED_INGESTION_REJECTION_PROJECTIONS[safeCode],
   };
+}
+
+const HOSTED_REJECTION_LABEL = /^[A-Za-z][A-Za-z0-9._:-]*$/;
+
+function safeHostedRejectionLabel(value: unknown, maxBytes: number): string | undefined {
+  return typeof value === 'string' &&
+    Buffer.byteLength(value, 'utf8') <= maxBytes &&
+    HOSTED_REJECTION_LABEL.test(value)
+    ? value
+    : undefined;
+}
+
+type HostedIngestionRejectionDetails = {
+  policyId?: string;
+  policyVersion?: string;
+  disposition?: 'deny';
+  findings?: Array<{
+    category: string;
+    count: number;
+    confidence: number;
+    sourceKind: string;
+  }>;
+  nextAction?: string;
+};
+
+/**
+ * Allow only the bounded, vocabulary-like rejection details that the hosted
+ * admission runtime contracts to return. This is a projection: unrecognized
+ * fields and invalid nested details never cross the HTTP boundary.
+ */
+function projectHostedIngestionRejectionDetails(outcome: {
+  policyId?: unknown;
+  policyVersion?: unknown;
+  disposition?: unknown;
+  findings?: unknown;
+  nextAction?: unknown;
+}): HostedIngestionRejectionDetails {
+  const details: HostedIngestionRejectionDetails = {};
+  const policyId = safeHostedRejectionLabel(outcome.policyId, 128);
+  const policyVersion = safeHostedRejectionLabel(outcome.policyVersion, 64);
+  const nextAction = safeHostedRejectionLabel(outcome.nextAction, 128);
+  if (policyId !== undefined) details.policyId = policyId;
+  if (policyVersion !== undefined) details.policyVersion = policyVersion;
+  if (outcome.disposition === 'deny') details.disposition = 'deny';
+  if (nextAction !== undefined) details.nextAction = nextAction;
+
+  if (Array.isArray(outcome.findings) && outcome.findings.length <= 32) {
+    const findings: NonNullable<HostedIngestionRejectionDetails['findings']> = [];
+    for (const finding of outcome.findings) {
+      if (finding === null || typeof finding !== 'object') continue;
+      const record = finding as Record<string, unknown>;
+      const category = safeHostedRejectionLabel(record.category, 64);
+      const sourceKind = safeHostedRejectionLabel(record.sourceKind, 64);
+      const count = record.count;
+      const confidence = record.confidence;
+      if (
+        category === undefined ||
+        sourceKind === undefined ||
+        typeof count !== 'number' ||
+        !Number.isSafeInteger(count) ||
+        count < 0 ||
+        count > 1_000_000 ||
+        typeof confidence !== 'number' ||
+        !Number.isFinite(confidence) ||
+        confidence < 0 ||
+        confidence > 1
+      ) continue;
+      findings.push({ category, count, confidence, sourceKind });
+    }
+    if (findings.length > 0 || outcome.findings.length === 0) {
+      details.findings = findings;
+    }
+  }
+
+  return details;
 }
 
 
@@ -398,6 +473,8 @@ export interface HostedRouteRegistrarContext {
   app: Application;
   engine: BrainEngine;
   liveQuery?: LiveQueryEngine;
+  /** Read-only bearer verification for hosted read routes. */
+  verifyBearer: (token: string) => Promise<BearerIdentity>;
 }
 
 export interface ServeHttpHandle {
@@ -2237,10 +2314,12 @@ export async function runServeHttp(
             }
           } else {
             const rejection = projectHostedIngestionRejection(outcome.code);
+            const details = projectHostedIngestionRejectionDetails(outcome);
             res.status(rejection.statusCode).json({
               status: 'rejected',
               code: rejection.code,
               message: rejection.message,
+              ...details,
             });
           }
         } catch {
@@ -2511,7 +2590,12 @@ export async function runServeHttp(
     },
   );
 
-  await options.registerHostedRoutes?.({ app, engine, liveQuery });
+  await options.registerHostedRoutes?.({
+    app,
+    engine,
+    liveQuery,
+    verifyBearer: token => oauthProvider.verifyBearer(token),
+  });
 
   // ---------------------------------------------------------------------------
   // Start server

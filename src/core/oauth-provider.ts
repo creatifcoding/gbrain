@@ -167,6 +167,15 @@ export function coerceTimestamp(value: unknown): number | undefined {
   return n;
 }
 
+/**
+ * Minimal bearer identity for hosted HTTP extensions. Deliberately excludes
+ * the raw token and every storage/provider-specific field.
+ */
+export interface BearerIdentity {
+  clientId: string;
+  scopes: readonly string[];
+}
+
 interface GBrainOAuthProviderOptions {
   sql: SqlQuery;
   /** Default token TTL in seconds (default: 3600 = 1 hour) */
@@ -577,7 +586,25 @@ export class GBrainOAuthProvider implements OAuthServerProvider {
   // Token Verification
   // -------------------------------------------------------------------------
 
+  /**
+   * SDK verifier for established MCP/OAuth routes. Legacy-token verification
+   * retains its historical last-used accounting side effect.
+   */
   async verifyAccessToken(token: string): Promise<SdkAuthInfo> {
+    return this.verifyToken(token, true);
+  }
+
+  /**
+   * Read-only bearer verification for hosted extensions. It follows the exact
+   * OAuth-first, legacy-fallback, expiry, and revocation rules of the SDK
+   * verifier, while intentionally never writing access_tokens.last_used_at.
+   */
+  async verifyBearer(token: string): Promise<BearerIdentity> {
+    const auth = await this.verifyToken(token, false);
+    return { clientId: auth.clientId, scopes: auth.scopes };
+  }
+
+  private async verifyToken(token: string, updateLegacyLastUsedAt: boolean): Promise<SdkAuthInfo> {
     const tokenHash = hashToken(token);
     const now = Math.floor(Date.now() / 1000);
 
@@ -692,12 +719,13 @@ export class GBrainOAuthProvider implements OAuthServerProvider {
     }
 
     if (legacyRows.length > 0) {
-      // Legacy tokens get full admin access (grandfather in).
-      // For legacy tokens, name = clientId = clientName (single identifier).
-      // Update last_used_at
-      await this.sql`
-        UPDATE access_tokens SET last_used_at = now() WHERE token_hash = ${tokenHash}
-      `;
+      // The established SDK/OAuth verifier records legacy token use. Hosted
+      // status reads call the same validation logic with this side effect off.
+      if (updateLegacyLastUsedAt) {
+        await this.sql`
+          UPDATE access_tokens SET last_used_at = now() WHERE token_hash = ${tokenHash}
+        `;
+      }
       const name = legacyRows[0].name as string;
       const permissionsRaw = legacyRows[0].permissions;
       let permissions: unknown = permissionsRaw;

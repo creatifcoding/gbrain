@@ -340,6 +340,66 @@ describe('verifyAccessToken', () => {
   });
 });
 
+describe('verifyBearer', () => {
+  test('returns the bounded identity for a valid OAuth token', async () => {
+    const { clientId, clientSecret } = await provider.registerClientManual(
+      'readonly-oauth-agent', ['client_credentials'], 'read write',
+    );
+    const tokens = await provider.exchangeClientCredentials(clientId, clientSecret!, 'read');
+
+    await expect(provider.verifyBearer(tokens.access_token)).resolves.toEqual({
+      clientId,
+      scopes: ['read'],
+    });
+  });
+
+  test('accepts a legacy token without updating last_used_at', async () => {
+    const legacyToken = generateToken('gbrain_');
+    const hash = hashToken(legacyToken);
+    await sql`
+      INSERT INTO access_tokens (id, name, token_hash)
+      VALUES (${crypto.randomUUID()}, ${'readonly-legacy-agent'}, ${hash})
+    `;
+
+    const statements: string[] = [];
+    const readonlyProvider = new GBrainOAuthProvider({
+      sql: async (strings, ...values) => {
+        statements.push(strings.join('?'));
+        return sql(strings, ...values);
+      },
+    });
+
+    await expect(readonlyProvider.verifyBearer(legacyToken)).resolves.toEqual({
+      clientId: 'readonly-legacy-agent',
+      scopes: ['read', 'write', 'admin'],
+    });
+    expect(statements.some((statement) => /UPDATE\s+access_tokens/i.test(statement))).toBe(false);
+
+    const rows = await sql`SELECT last_used_at FROM access_tokens WHERE token_hash = ${hash}`;
+    expect(rows[0].last_used_at).toBeNull();
+  });
+
+  test('rejects expired and unknown tokens with InvalidTokenError', async () => {
+    const { clientId } = await provider.registerClientManual(
+      'readonly-expired-agent', ['client_credentials'], 'read',
+    );
+    const expiredToken = generateToken('gbrain_at_');
+    await sql`
+      INSERT INTO oauth_tokens (token_hash, token_type, client_id, scopes, expires_at)
+      VALUES (
+        ${hashToken(expiredToken)},
+        ${'access'},
+        ${clientId},
+        ${'{read}'},
+        ${Math.floor(Date.now() / 1000) - 1}
+      )
+    `;
+
+    await expect(provider.verifyBearer(expiredToken)).rejects.toBeInstanceOf(InvalidTokenError);
+    await expect(provider.verifyBearer('unknown-readonly-token')).rejects.toBeInstanceOf(InvalidTokenError);
+  });
+});
+
 // ---------------------------------------------------------------------------
 // Token Revocation
 // ---------------------------------------------------------------------------
