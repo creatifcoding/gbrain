@@ -18,6 +18,7 @@
 
 import { describe, test, expect } from 'bun:test';
 import { operations, operationsByName } from '../src/core/operations.ts';
+import { runOp } from './helpers/operations.ts';
 
 describe('get_status_snapshot op definition', () => {
   test('exists and is registered in the operations array', () => {
@@ -60,7 +61,7 @@ describe('get_status_snapshot handler shape', () => {
       dryRun: false,
       remote: true,
     };
-    const result = (await op.handler(ctx, {})) as Record<string, unknown>;
+    const result = (await runOp(stubEngine, op, ctx, {})) as Record<string, unknown>;
     expect(result.schema_version).toBe(1);
     expect(result).toHaveProperty('sync');
     expect(result).toHaveProperty('cycle');

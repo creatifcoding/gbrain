@@ -132,7 +132,7 @@ describe('operation declarations', () => {
 describe('get_active_schema_pack', () => {
   it('returns identity packet for the bundled gbrain-base pack', async () => {
     await withEnv({ GBRAIN_HOME: tmpDir, GBRAIN_SCHEMA_PACK: undefined }, async () => {
-      const result = await operationsByName.get_active_schema_pack!.handler(ctxOf(), {}) as Record<string, unknown>;
+      const result = await runOp(engine, operationsByName.get_active_schema_pack!, ctxOf(), {}) as Record<string, unknown>;
       expect(result.pack_name).toBe('gbrain-base');
       expect(result.page_types_count).toBeGreaterThan(0);
       expect(typeof result.sha8).toBe('string');
@@ -148,7 +148,7 @@ describe('list_schema_packs', () => {
   it('returns bundled + installed', async () => {
     await withEnv({ GBRAIN_HOME: tmpDir }, async () => {
       seedPack('mine');
-      const result = await operationsByName.list_schema_packs!.handler(ctxOf(), {}) as { bundled: string[]; installed: string[] };
+      const result = await runOp(engine, operationsByName.list_schema_packs!, ctxOf(), {}) as { bundled: string[]; installed: string[] };
       expect(result.bundled).toContain('gbrain-base');
       expect(result.installed).toContain('mine');
     });
@@ -164,7 +164,7 @@ describe('schema_stats', () => {
         `INSERT INTO pages (slug, source_id, source_path, type, title, compiled_truth, timeline, content_hash)
          VALUES ('a', 'default', 'people/alice.md', 'person', 'a', '', '', '')`,
       );
-      const result = await operationsByName.schema_stats!.handler(ctxOf(), {}) as Record<string, unknown>;
+      const result = await runOp(engine, operationsByName.schema_stats!, ctxOf(), {}) as Record<string, unknown>;
       expect((result.aggregate as { total_pages: number }).total_pages).toBe(1);
       expect(result.schema_version).toBe(1);
     });
@@ -176,7 +176,7 @@ describe('schema_stats', () => {
 describe('schema_lint', () => {
   it('lints the active pack and returns ok=true for clean pack', async () => {
     await withEnv({ GBRAIN_HOME: tmpDir, GBRAIN_SCHEMA_PACK: undefined }, async () => {
-      const result = await operationsByName.schema_lint!.handler(ctxOf(), {}) as Record<string, unknown>;
+      const result = await runOp(engine, operationsByName.schema_lint!, ctxOf(), {}) as Record<string, unknown>;
       expect(result.ok).toBe(true);
       expect(Array.isArray(result.errors)).toBe(true);
       expect(Array.isArray(result.warnings)).toBe(true);
@@ -185,7 +185,7 @@ describe('schema_lint', () => {
 
   it('returns pack_not_found for unknown pack', async () => {
     await withEnv({ GBRAIN_HOME: tmpDir }, async () => {
-      const result = await operationsByName.schema_lint!.handler(ctxOf(), { pack: 'nonexistent' }) as Record<string, unknown>;
+      const result = await runOp(engine, operationsByName.schema_lint!, ctxOf(), { pack: 'nonexistent' }) as Record<string, unknown>;
       expect(result.error).toBe('pack_not_found');
     });
   });
@@ -196,7 +196,7 @@ describe('schema_lint', () => {
 describe('schema_graph', () => {
   it('returns nodes + edges from link_types', async () => {
     await withEnv({ GBRAIN_HOME: tmpDir, GBRAIN_SCHEMA_PACK: undefined }, async () => {
-      const result = await operationsByName.schema_graph!.handler(ctxOf(), {}) as Record<string, unknown>;
+      const result = await runOp(engine, operationsByName.schema_graph!, ctxOf(), {}) as Record<string, unknown>;
       expect(Array.isArray(result.nodes)).toBe(true);
       expect(Array.isArray(result.edges)).toBe(true);
     });
@@ -208,14 +208,14 @@ describe('schema_graph', () => {
 describe('schema_explain_type', () => {
   it('returns settings for a known type', async () => {
     await withEnv({ GBRAIN_HOME: tmpDir, GBRAIN_SCHEMA_PACK: undefined }, async () => {
-      const result = await operationsByName.schema_explain_type!.handler(ctxOf(), { type: 'person' }) as Record<string, unknown>;
+      const result = await runOp(engine, operationsByName.schema_explain_type!, ctxOf(), { type: 'person' }) as Record<string, unknown>;
       expect((result.type as { name?: string }).name).toBe('person');
     });
   });
 
   it('returns type_not_found for unknown type', async () => {
     await withEnv({ GBRAIN_HOME: tmpDir, GBRAIN_SCHEMA_PACK: undefined }, async () => {
-      const result = await operationsByName.schema_explain_type!.handler(ctxOf(), { type: 'ghost' }) as Record<string, unknown>;
+      const result = await runOp(engine, operationsByName.schema_explain_type!, ctxOf(), { type: 'ghost' }) as Record<string, unknown>;
       expect(result.error).toBe('type_not_found');
     });
   });
@@ -252,7 +252,7 @@ describe('schema_apply_mutations', () => {
   it('applies a single add_type mutation', async () => {
     await withEnv({ GBRAIN_HOME: tmpDir, GBRAIN_AUDIT_DIR: auditDir }, async () => {
       seedPack('mine');
-      const result = await operationsByName.schema_apply_mutations!.handler(ctxOf(), {
+      const result = await runOp(engine, operationsByName.schema_apply_mutations!, ctxOf(), {
         pack: 'mine',
         mutations: [
           { op: 'add_type', name: 'researcher', primitive: 'entity', prefix: 'people/researchers/', extractable: true },
@@ -266,7 +266,7 @@ describe('schema_apply_mutations', () => {
   it('applies multiple mutations atomically (one batch_id across all)', async () => {
     await withEnv({ GBRAIN_HOME: tmpDir, GBRAIN_AUDIT_DIR: auditDir }, async () => {
       seedPack('mine');
-      const result = await operationsByName.schema_apply_mutations!.handler(ctxOf(), {
+      const result = await runOp(engine, operationsByName.schema_apply_mutations!, ctxOf(), {
         pack: 'mine',
         mutations: [
           { op: 'add_type', name: 'researcher', primitive: 'entity', prefix: 'people/researchers/' },
@@ -284,7 +284,7 @@ describe('schema_apply_mutations', () => {
   it('returns partial_results on mid-batch failure with a single batch_id', async () => {
     await withEnv({ GBRAIN_HOME: tmpDir, GBRAIN_AUDIT_DIR: auditDir }, async () => {
       seedPack('mine');
-      const result = await operationsByName.schema_apply_mutations!.handler(ctxOf(), {
+      const result = await runOp(engine, operationsByName.schema_apply_mutations!, ctxOf(), {
         pack: 'mine',
         mutations: [
           { op: 'add_type', name: 'company', primitive: 'entity', prefix: 'companies/' },
@@ -300,7 +300,7 @@ describe('schema_apply_mutations', () => {
   it('rejects unknown op with INVALID_RESULT', async () => {
     await withEnv({ GBRAIN_HOME: tmpDir, GBRAIN_AUDIT_DIR: auditDir }, async () => {
       seedPack('mine');
-      const result = await operationsByName.schema_apply_mutations!.handler(ctxOf(), {
+      const result = await runOp(engine, operationsByName.schema_apply_mutations!, ctxOf(), {
         pack: 'mine',
         mutations: [{ op: 'nonexistent_op', name: 'x' }],
       }) as Record<string, unknown>;
@@ -311,7 +311,7 @@ describe('schema_apply_mutations', () => {
   it('rejects empty mutations array', async () => {
     await withEnv({ GBRAIN_HOME: tmpDir, GBRAIN_AUDIT_DIR: auditDir }, async () => {
       seedPack('mine');
-      const result = await operationsByName.schema_apply_mutations!.handler(ctxOf(), {
+      const result = await runOp(engine, operationsByName.schema_apply_mutations!, ctxOf(), {
         pack: 'mine',
         mutations: [],
       }) as Record<string, unknown>;
@@ -322,7 +322,9 @@ describe('schema_apply_mutations', () => {
   it('captures MCP client_id in audit log actor field (D2 + D20)', async () => {
     await withEnv({ GBRAIN_HOME: tmpDir, GBRAIN_AUDIT_DIR: auditDir }, async () => {
       seedPack('mine');
-      await operationsByName.schema_apply_mutations!.handler(
+      await runOp(
+        engine,
+        operationsByName.schema_apply_mutations!,
         ctxOf({ clientId: 'remoteAgentClient12345678' }),
         {
           pack: 'mine',
@@ -346,12 +348,12 @@ describe('schema_apply_mutations', () => {
 
 describe('reload_schema_pack', () => {
   it('returns invalidated list', async () => {
-    const result = await operationsByName.reload_schema_pack!.handler(ctxOf(), {}) as { invalidated: string[] };
+    const result = await runOp(engine, operationsByName.reload_schema_pack!, ctxOf(), {}) as { invalidated: string[] };
     expect(Array.isArray(result.invalidated)).toBe(true);
   });
 
   it('invalidates a specific pack by name', async () => {
-    const result = await operationsByName.reload_schema_pack!.handler(ctxOf(), { pack: 'foo' }) as { invalidated: string[] };
+    const result = await runOp(engine, operationsByName.reload_schema_pack!, ctxOf(), { pack: 'foo' }) as { invalidated: string[] };
     expect(result.invalidated).toContain('foo');
   });
 });

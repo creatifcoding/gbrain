@@ -110,7 +110,7 @@ describe('op-layer capture — query', () => {
 
   test('captures MCP query call with remote=true', async () => {
     const ctx = makeCtx({ remote: true });
-    await queryOp.handler(ctx, { query: 'alice' });
+    await runOp(engine, queryOp, ctx, { query: 'alice' });
     await waitForCapture();
 
     const rows = await engine.listEvalCandidates();
@@ -127,7 +127,7 @@ describe('op-layer capture — query', () => {
 
   test('captures CLI query call with remote=false', async () => {
     const ctx = makeCtx({ remote: false });
-    await queryOp.handler(ctx, { query: 'alice' });
+    await runOp(engine, queryOp, ctx, { query: 'alice' });
     await waitForCapture();
 
     const rows = await engine.listEvalCandidates();
@@ -136,7 +136,7 @@ describe('op-layer capture — query', () => {
 
   test('captures subagent query call with jobId + subagentId', async () => {
     const ctx = makeCtx({ remote: true, jobId: 9001, subagentId: 42 });
-    await queryOp.handler(ctx, { query: 'alice' });
+    await runOp(engine, queryOp, ctx, { query: 'alice' });
     await waitForCapture();
 
     const row = (await engine.listEvalCandidates())[0]!;
@@ -146,7 +146,7 @@ describe('op-layer capture — query', () => {
 
   test('scrubs PII by default before insert', async () => {
     const ctx = makeCtx();
-    await queryOp.handler(ctx, { query: 'email alice@example.com about it' });
+    await runOp(engine, queryOp, ctx, { query: 'email alice@example.com about it' });
     await waitForCapture();
 
     const row = (await engine.listEvalCandidates())[0]!;
@@ -158,7 +158,7 @@ describe('op-layer capture — query', () => {
     const ctx = makeCtx({
       config: makeConfig({ scrub_pii: false }),
     });
-    await queryOp.handler(ctx, { query: 'email alice@example.com' });
+    await runOp(engine, queryOp, ctx, { query: 'email alice@example.com' });
     await waitForCapture();
 
     const row = (await engine.listEvalCandidates())[0]!;
@@ -169,7 +169,7 @@ describe('op-layer capture — query', () => {
     const ctx = makeCtx({
       config: makeConfig({ capture: false }),
     });
-    await queryOp.handler(ctx, { query: 'alice' });
+    await runOp(engine, queryOp, ctx, { query: 'alice' });
     await waitForCapture();
 
     const rows = await engine.listEvalCandidates();
@@ -182,7 +182,7 @@ describe('op-layer capture — query', () => {
       config: makeConfig({ capture: false }),
     });
 
-    const results = await queryOp.handler(ctx, {
+    const results = await runOp(engine, queryOp, ctx, {
       query: 'sourceoverrideunique',
       source_id: 'testsrc',
       expand: false,
@@ -199,7 +199,7 @@ describe('op-layer capture — search', () => {
 
   test('captures search call with tool_name="search" (cheap-hybrid contract, T4/D4)', async () => {
     const ctx = makeCtx();
-    await searchOp.handler(ctx, { query: 'alice' });
+    await runOp(engine, searchOp, ctx, { query: 'alice' });
     await waitForCapture();
 
     const rows = await engine.listEvalCandidates();
@@ -218,7 +218,7 @@ describe('op-layer capture — search', () => {
     const ctx = makeCtx({
       config: makeConfig({ capture: false }),
     });
-    await searchOp.handler(ctx, { query: 'alice' });
+    await runOp(engine, searchOp, ctx, { query: 'alice' });
     await waitForCapture();
     expect(await engine.listEvalCandidates()).toHaveLength(0);
   });
@@ -258,7 +258,7 @@ describe('op-layer capture — failure isolation (F1/F2)', () => {
     const queryOp = operations.find(o => o.name === 'query')!;
     const ctx = makeCtx();
     // Op must still succeed and return results.
-    const results = await queryOp.handler(ctx, { query: 'alice' });
+    const results = await runOp(engine, queryOp, ctx, { query: 'alice' });
     expect(Array.isArray(results)).toBe(true);
 
     await waitForCapture();

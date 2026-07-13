@@ -20,6 +20,7 @@ import type { OperationContext, AuthInfo, Operation } from '../src/core/operatio
 import { hasScope } from '../src/core/scope.ts';
 import { resetPgliteState } from './helpers/reset-pglite.ts';
 import { withEnv } from './helpers/with-env.ts';
+import { runOp } from './helpers/operations.ts';
 
 let engine: PGLiteEngine;
 const FAKE_GIT_DIR = join(tmpdir(), `gbrain-sources-mcp-test-${process.pid}`);
@@ -134,7 +135,7 @@ describe('sources_* handlers — happy path', () => {
     await withEnv({ GBRAIN_HOME, PATH: fakePath() }, async () => {
       const op = findOp('sources_add');
       const ctx = ctxRemote(['sources_admin']);
-      const row = (await op.handler(ctx, {
+      const row = (await runOp(engine, op, ctx, {
         id: 'mcp-add-test',
         url: 'https://github.com/example/repo',
         federated: true,
@@ -149,12 +150,12 @@ describe('sources_* handlers — happy path', () => {
   test('sources_list returns array with remote_url', async () => {
     await withEnv({ GBRAIN_HOME, PATH: fakePath() }, async () => {
       const addOp = findOp('sources_add');
-      await addOp.handler(ctxRemote(['sources_admin']), {
+      await runOp(engine, addOp, ctxRemote(['sources_admin']), {
         id: 'mcp-list-test',
         url: 'https://github.com/example/repo',
       });
       const listOp = findOp('sources_list');
-      const result = (await listOp.handler(ctxRemote(['read']), {})) as any;
+      const result = (await runOp(engine, listOp, ctxRemote(['read']), {})) as any;
       expect(Array.isArray(result.sources)).toBe(true);
       const found = result.sources.find((s: any) => s.id === 'mcp-list-test');
       expect(found).toBeDefined();
@@ -165,12 +166,12 @@ describe('sources_* handlers — happy path', () => {
   test('sources_status returns clone_state', async () => {
     await withEnv({ GBRAIN_HOME, PATH: fakePath() }, async () => {
       const addOp = findOp('sources_add');
-      await addOp.handler(ctxRemote(['sources_admin']), {
+      await runOp(engine, addOp, ctxRemote(['sources_admin']), {
         id: 'mcp-status-test',
         url: 'https://github.com/example/repo',
       });
       const statusOp = findOp('sources_status');
-      const result = (await statusOp.handler(ctxRemote(['read']), {
+      const result = (await runOp(engine, statusOp, ctxRemote(['read']), {
         id: 'mcp-status-test',
       })) as any;
       expect(result.id).toBe('mcp-status-test');
@@ -182,12 +183,12 @@ describe('sources_* handlers — happy path', () => {
   test('sources_remove deletes row + clone (with confirm_destructive)', async () => {
     await withEnv({ GBRAIN_HOME, PATH: fakePath() }, async () => {
       const addOp = findOp('sources_add');
-      const row = (await addOp.handler(ctxRemote(['sources_admin']), {
+      const row = (await runOp(engine, addOp, ctxRemote(['sources_admin']), {
         id: 'mcp-remove-test',
         url: 'https://github.com/example/repo',
       })) as any;
       const removeOp = findOp('sources_remove');
-      const result = (await removeOp.handler(ctxRemote(['sources_admin']), {
+      const result = (await runOp(engine, removeOp, ctxRemote(['sources_admin']), {
         id: 'mcp-remove-test',
         confirm_destructive: true,
       })) as any;
@@ -267,7 +268,7 @@ describe('sources_add — remote callers ignore path/clone_dir overrides', () =>
     await withEnv({ GBRAIN_HOME, PATH: fakePath() }, async () => {
       const op = findOp('sources_add');
       const ctx = ctxRemote(['sources_admin']);
-      const row = (await op.handler(ctx, {
+      const row = (await runOp(engine, op, ctx, {
         id: 'attack-clone-dir',
         url: 'https://github.com/example/repo',
         clone_dir: '/etc/gbrain-pwned',  // attacker-supplied
@@ -287,7 +288,7 @@ describe('sources_add — remote callers ignore path/clone_dir overrides', () =>
       // Without a URL and with a remote-supplied path, the path is dropped.
       // The op then has neither path nor url, which is fine — it creates a
       // pure DB-only source row (local_path=null).
-      const row = (await op.handler(ctx, {
+      const row = (await runOp(engine, op, ctx, {
         id: 'attack-path',
         path: '/etc',
       })) as any;
@@ -309,7 +310,7 @@ describe('sources_add — remote callers ignore path/clone_dir overrides', () =>
         sourceId: 'default',
       };
       const customDir = join(GBRAIN_HOME, 'custom-clones', 'local-override');
-      const row = (await op.handler(ctxLocal, {
+      const row = (await runOp(engine, op, ctxLocal, {
         id: 'local-override',
         url: 'https://github.com/example/repo',
         clone_dir: customDir,
@@ -329,7 +330,7 @@ describe('sources_list — include_archived honored (was silently leaking)', () 
     await withEnv({ GBRAIN_HOME, PATH: fakePath() }, async () => {
       // Add source then archive it.
       const addOp = findOp('sources_add');
-      await addOp.handler(ctxRemote(['sources_admin']), {
+      await runOp(engine, addOp, ctxRemote(['sources_admin']), {
         id: 'archived-src',
         url: 'https://github.com/example/repo',
       });
@@ -339,7 +340,7 @@ describe('sources_list — include_archived honored (was silently leaking)', () 
       );
 
       const listOp = findOp('sources_list');
-      const result = (await listOp.handler(ctxRemote(['read']), {})) as any;
+      const result = (await runOp(engine, listOp, ctxRemote(['read']), {})) as any;
       const found = result.sources.find((s: any) => s.id === 'archived-src');
       expect(found).toBeUndefined();
     });
@@ -348,7 +349,7 @@ describe('sources_list — include_archived honored (was silently leaking)', () 
   test('include_archived: true returns archived sources', async () => {
     await withEnv({ GBRAIN_HOME, PATH: fakePath() }, async () => {
       const addOp = findOp('sources_add');
-      await addOp.handler(ctxRemote(['sources_admin']), {
+      await runOp(engine, addOp, ctxRemote(['sources_admin']), {
         id: 'archived-included',
         url: 'https://github.com/example/repo',
       });
@@ -358,7 +359,7 @@ describe('sources_list — include_archived honored (was silently leaking)', () 
       );
 
       const listOp = findOp('sources_list');
-      const result = (await listOp.handler(ctxRemote(['read']), {
+      const result = (await runOp(engine, listOp, ctxRemote(['read']), {
         include_archived: true,
       })) as any;
       const found = result.sources.find((s: any) => s.id === 'archived-included');
@@ -372,7 +373,7 @@ describe('sources_add SSRF gate (delegated to parseRemoteUrl)', () => {
     await withEnv({ GBRAIN_HOME, PATH: fakePath() }, async () => {
       const op = findOp('sources_add');
       try {
-        await op.handler(ctxRemote(['sources_admin']), {
+        await runOp(engine, op, ctxRemote(['sources_admin']), {
           id: 'ssrf-bad',
           url: 'https://192.168.1.1/x.git',
         });

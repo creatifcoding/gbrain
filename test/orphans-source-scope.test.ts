@@ -21,6 +21,7 @@ import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { resetPgliteState } from './helpers/reset-pglite.ts';
 import { findOrphans } from '../src/commands/orphans.ts';
+import { runOp } from './helpers/operations.ts';
 
 let engine: PGLiteEngine;
 
@@ -180,7 +181,7 @@ describe('find_orphans MCP op — F8 source-isolation scope', () => {
       remote: true,
       sourceId: 'src-b',
     };
-    const result = (await op!.handler(ctx as any, {})) as { orphans: { slug: string }[] };
+    const result = (await runOp(engine, op!, ctx as any, {})) as { orphans: { slug: string }[] };
     const slugs = result.orphans.map(o => o.slug).sort();
     expect(slugs).toEqual(['people/src-b-linker', 'people/zara-orphan']);
     // Leak guard: default's orphan must NOT appear.
@@ -205,7 +206,7 @@ describe('find_orphans MCP op — F8 source-isolation scope', () => {
         allowedSources: ['src-b'], // ...but the federated array wins.
       },
     };
-    const result = (await op!.handler(ctx as any, {})) as { orphans: { slug: string }[] };
+    const result = (await runOp(engine, op!, ctx as any, {})) as { orphans: { slug: string }[] };
     const slugs = result.orphans.map(o => o.slug).sort();
     expect(slugs).toEqual(['people/src-b-linker', 'people/zara-orphan']);
     expect(slugs).not.toContain('people/alice-orphan');

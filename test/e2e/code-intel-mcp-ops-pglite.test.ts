@@ -159,7 +159,7 @@ describe('v0.34 W3 — code_def finds definition sites', () => {
     await seedDefSite(engine);
     const ctx = makeCtx(engine, 'source-a');
     const op = operationsByName.code_def!;
-    const result = (await op.handler(ctx, { symbol: 'parseMarkdown' })) as {
+    const result = (await runOp(engine, op, ctx, { symbol: 'parseMarkdown' })) as {
       symbol: string;
       count: number;
       defs: Array<{ slug: string; symbol_type: string | null }>;
@@ -196,7 +196,7 @@ describe('#1780 Gap 1 — readiness envelope on code_* ops', () => {
 
   test('code_def → not_built on an empty brain', async () => {
     const ctx = makeCtx(engine, 'source-a');
-    const result = (await operationsByName.code_def!.handler(ctx, { symbol: 'anything' })) as {
+    const result = (await runOp(engine, operationsByName.code_def!, ctx, { symbol: 'anything' })) as {
       count: number; status: string; ready: boolean;
     };
     expect(result.count).toBe(0);
@@ -207,7 +207,7 @@ describe('#1780 Gap 1 — readiness envelope on code_* ops', () => {
   test('code_def → ready when a definition exists (brain-wide)', async () => {
     await seedDefSite(engine);
     const ctx = makeCtx(engine, 'source-a');
-    const result = (await operationsByName.code_def!.handler(ctx, { symbol: 'parseMarkdown' })) as {
+    const result = (await runOp(engine, operationsByName.code_def!, ctx, { symbol: 'parseMarkdown' })) as {
       count: number; status: string; ready: boolean;
     };
     expect(result.count).toBe(1);
@@ -217,7 +217,7 @@ describe('#1780 Gap 1 — readiness envelope on code_* ops', () => {
 
   test('code_refs → not_built on an empty brain', async () => {
     const ctx = makeCtx(engine, 'source-a');
-    const result = (await operationsByName.code_refs!.handler(ctx, { symbol: 'anything' })) as {
+    const result = (await runOp(engine, operationsByName.code_refs!, ctx, { symbol: 'anything' })) as {
       count: number; status: string; ready: boolean;
     };
     expect(result.status).toBe('not_built');

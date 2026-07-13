@@ -18,6 +18,8 @@
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { resetPgliteState } from '../helpers/reset-pglite.ts';
+import type { OperationContext } from '../../src/core/operations.ts';
+import { runOp } from '../helpers/operations.ts';
 
 let engine: PGLiteEngine;
 
@@ -200,7 +202,7 @@ describe('v0.34.1 source-isolation regression (#861)', () => {
       remote: true,
       sourceId: 'src-b',
     };
-    const result = await searchOp!.handler(ctx as any, { query: 'gadgets' });
+    const result = await runOp(engine, searchOp!, ctx as unknown as OperationContext, { query: 'gadgets' });
     const rows = result as Array<{ source_id?: string }>;
     expect(rows.length).toBeGreaterThan(0);
     for (const r of rows) {
@@ -229,7 +231,7 @@ describe('v0.34.1 source-isolation regression (#861)', () => {
         allowedSources: ['default', 'src-b'], // ... but the array wins
       },
     };
-    const result = await searchOp!.handler(ctx as any, { query: 'Important context' });
+    const result = await runOp(engine, searchOp!, ctx as unknown as OperationContext, { query: 'Important context' });
     const rows = result as Array<{ source_id?: string }>;
     const sources = new Set(rows.map(r => r.source_id));
     expect(sources.has('default')).toBe(true);
@@ -258,7 +260,7 @@ describe('v0.34.1 source-isolation regression (#861)', () => {
         allowedSources: [], // explicit empty — must NOT widen scope
       },
     };
-    const result = await searchOp!.handler(ctx as any, { query: 'Important context' });
+    const result = await runOp(engine, searchOp!, ctx as unknown as OperationContext, { query: 'Important context' });
     const rows = result as Array<{ source_id?: string }>;
     for (const r of rows) {
       expect(r.source_id).toBe('default');

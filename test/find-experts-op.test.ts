@@ -18,6 +18,7 @@ import { FIND_EXPERTS_DESCRIPTION } from '../src/core/operations-descriptions.ts
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import type { OperationContext } from '../src/core/operations.ts';
 import type { ChunkInput } from '../src/core/types.ts';
+import { runOp } from './helpers/operations.ts';
 
 let engine: PGLiteEngine;
 let schemaDim: number;
@@ -122,28 +123,28 @@ describe('find_experts — handler behavior', () => {
 
   test('rejects empty topic with invalid_params', async () => {
     const op = operationsByName['find_experts'];
-    await expect(op.handler(makeCtx(), { topic: '' })).rejects.toThrow(/topic/);
+    await expect(runOp(engine, op, makeCtx(), { topic: '' })).rejects.toThrow(/topic/);
   });
 
   test('rejects whitespace-only topic with invalid_params', async () => {
     const op = operationsByName['find_experts'];
-    await expect(op.handler(makeCtx(), { topic: '   ' })).rejects.toThrow(/topic/);
+    await expect(runOp(engine, op, makeCtx(), { topic: '   ' })).rejects.toThrow(/topic/);
   });
 
   test('rejects missing topic (undefined) with invalid_params', async () => {
     const op = operationsByName['find_experts'];
-    await expect(op.handler(makeCtx(), {})).rejects.toThrow(/topic/);
+    await expect(runOp(engine, op, makeCtx(), {})).rejects.toThrow(/topic/);
   });
 
   test('handler returns an array on valid topic', async () => {
     const op = operationsByName['find_experts'];
-    const result = (await op.handler(makeCtx(), { topic: 'widgets' })) as unknown[];
+    const result = (await runOp(engine, op, makeCtx(), { topic: 'widgets' })) as unknown[];
     expect(Array.isArray(result)).toBe(true);
   });
 
   test('handler honors limit parameter', async () => {
     const op = operationsByName['find_experts'];
-    const result = (await op.handler(makeCtx(), { topic: 'widgets', limit: 1 })) as unknown[];
+    const result = (await runOp(engine, op, makeCtx(), { topic: 'widgets', limit: 1 })) as unknown[];
     expect(Array.isArray(result)).toBe(true);
     expect(result.length).toBeLessThanOrEqual(1);
   });

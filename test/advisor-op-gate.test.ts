@@ -5,6 +5,7 @@
  */
 import { describe, test, expect } from 'bun:test';
 import { operationsByName, OperationError, type OperationContext } from '../src/core/operations.ts';
+import { runOp } from './helpers/operations.ts';
 
 const advisor = operationsByName['advisor']!;
 
@@ -32,18 +33,21 @@ describe('advisor op gate', () => {
   });
 
   test('remote without mcp.publish_advisor → permission_denied', async () => {
-    await expect(advisor.handler(ctx({ remote: true }), {})).rejects.toBeInstanceOf(OperationError);
+    const context = ctx({ remote: true });
+    await expect(runOp(context.engine, advisor, context, {})).rejects.toBeInstanceOf(OperationError);
   });
 
   test('remote WITH mcp.publish_advisor → returns a report', async () => {
-    const report = (await advisor.handler(ctx({ remote: true }, { 'mcp.publish_advisor': 'true' }), {})) as {
+    const context = ctx({ remote: true }, { 'mcp.publish_advisor': 'true' });
+    const report = (await runOp(context.engine, advisor, context, {})) as {
       findings: unknown[];
     };
     expect(Array.isArray(report.findings)).toBe(true);
   });
 
   test('local caller bypasses the gate', async () => {
-    const report = (await advisor.handler(ctx({ remote: false }), {})) as { findings: unknown[] };
+    const context = ctx({ remote: false });
+    const report = (await runOp(context.engine, advisor, context, {})) as { findings: unknown[] };
     expect(Array.isArray(report.findings)).toBe(true);
   });
 });

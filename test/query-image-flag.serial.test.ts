@@ -9,6 +9,8 @@ import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from 'b
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { resetPgliteState } from './helpers/reset-pglite.ts';
 import { operations as OPERATIONS } from '../src/core/operations.ts';
+import type { OperationContext } from '../src/core/operations.ts';
+import { runOp } from './helpers/operations.ts';
 
 let engine: PGLiteEngine;
 
@@ -68,8 +70,8 @@ describe('query op with --image (v0.27.1 follow-up)', () => {
     }));
 
     const queryOp = OPERATIONS.find(o => o.name === 'query')!;
-    const ctx = { engine, config: null, logger: console, dryRun: false, remote: false } as any;
-    const results = await queryOp.handler(ctx, {
+    const ctx = { engine, config: null, logger: console, dryRun: false, remote: false } as unknown as OperationContext;
+    const results = await runOp(engine, queryOp, ctx, {
       image: Buffer.from('fake image bytes').toString('base64'),
       image_mime: 'image/jpeg',
       limit: 5,
@@ -81,10 +83,10 @@ describe('query op with --image (v0.27.1 follow-up)', () => {
 
   test('refuses when neither query nor image supplied', async () => {
     const queryOp = OPERATIONS.find(o => o.name === 'query')!;
-    const ctx = { engine, config: null, logger: console, dryRun: false, remote: false } as any;
+    const ctx = { engine, config: null, logger: console, dryRun: false, remote: false } as unknown as OperationContext;
     let err: unknown;
     try {
-      await queryOp.handler(ctx, { limit: 5 });
+      await runOp(engine, queryOp, ctx, { limit: 5 });
     } catch (e) { err = e; }
     expect(err).toBeInstanceOf(Error);
     expect((err as Error).message).toMatch(/query.*or.*image/i);
@@ -117,8 +119,8 @@ describe('query op with --image (v0.27.1 follow-up)', () => {
     }));
 
     const queryOp = OPERATIONS.find(o => o.name === 'query')!;
-    const ctx = { engine, config: null, logger: console, dryRun: false, remote: false } as any;
-    const results = await queryOp.handler(ctx, {
+    const ctx = { engine, config: null, logger: console, dryRun: false, remote: false } as unknown as OperationContext;
+    const results = await runOp(engine, queryOp, ctx, {
       image: 'aGVsbG8=', // 'hello'
       image_mime: 'image/png',
       limit: 10,

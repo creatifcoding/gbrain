@@ -17,6 +17,7 @@ import { resetPgliteState } from '../helpers/reset-pglite.ts';
 import { operations } from '../../src/core/operations.ts';
 import type { OperationContext } from '../../src/core/operations.ts';
 import { resetGateway } from '../../src/core/ai/gateway.ts';
+import { runOp } from '../helpers/operations.ts';
 
 let engine: PGLiteEngine;
 let tmpRoot: string;
@@ -110,7 +111,7 @@ describe('put_page write-through — happy path', () => {
   test('writes the markdown file to disk at brainDir/<slug>.md', async () => {
     const ctx = makeCtx();
     const content = '---\ntitle: Test\n---\n\n# WT body';
-    const result = (await putPage.handler(ctx, { slug: 'inbox/test-wt-1', content })) as {
+    const result = (await runOp(engine, putPage, ctx, { slug: 'inbox/test-wt-1', content })) as {
       slug: string;
       write_through?: WriteThroughReceipt;
     };
@@ -123,7 +124,7 @@ describe('put_page write-through — happy path', () => {
 
   test('preserves explicit local provenance in the canonical artifact', async () => {
     const ctx = makeCtx({ remote: false });
-    const result = (await putPage.handler(ctx, {
+    const result = (await runOp(engine, putPage, ctx, {
       slug: 'inbox/provenance',
       content: '---\ntitle: P\n---\n\nbody',
       source_kind: 'capture-cli',
@@ -140,7 +141,7 @@ describe('put_page write-through — happy path', () => {
   });
   test('remote callers cannot forge provenance in their canonical artifact', async () => {
     const ctx = makeCtx({ remote: true });
-    const result = (await putPage.handler(ctx, {
+    const result = (await runOp(engine, putPage, ctx, {
       slug: 'inbox/mcp-prov',
       content: '---\ntitle: Q\n---\n\nbody',
       source_kind: 'forged-kind',
@@ -169,7 +170,7 @@ describe('put_page write-through — trust gating', () => {
       subagentId: 42,
       // No allowedSlugPrefixes — sandbox writes only.
     });
-    const result = (await putPage.handler(ctx, {
+    const result = (await runOp(engine, putPage, ctx, {
       slug: 'wiki/agents/42/scratch',
       content: '---\ntitle: S\n---\n\nbody',
     })) as { write_through?: { written: boolean; skipped?: string } };
@@ -185,7 +186,7 @@ describe('put_page write-through — trust gating', () => {
       subagentId: 7,
       allowedSlugPrefixes: ['wiki/personal/reflections/*'],
     });
-    const result = (await putPage.handler(ctx, {
+    const result = (await runOp(engine, putPage, ctx, {
       slug: 'wiki/personal/reflections/note',
       content: '---\ntitle: R\n---\n\nreflection',
     })) as { write_through?: WriteThroughReceipt };
@@ -197,7 +198,7 @@ describe('put_page write-through — trust gating', () => {
 
   test('dry-run stays DB-only (early-return before importFromContent)', async () => {
     const ctx = makeCtx({ dryRun: true });
-    const result = (await putPage.handler(ctx, {
+    const result = (await runOp(engine, putPage, ctx, {
       slug: 'inbox/dryrun',
       content: '---\ntitle: D\n---\n\nbody',
     })) as { dry_run?: boolean; write_through?: { skipped?: string } };
@@ -214,7 +215,7 @@ describe('put_page write-through — config edge cases', () => {
     // No deleteConfig helper; remove via raw SQL.
     await engine.executeRaw("DELETE FROM config WHERE key = 'sync.repo_path'");
     const ctx = makeCtx();
-    const result = (await putPage.handler(ctx, {
+    const result = (await runOp(engine, putPage, ctx, {
       slug: 'inbox/no-repo',
       content: '---\ntitle: N\n---\n\nbody',
     })) as { write_through?: { skipped?: string } };
@@ -224,7 +225,7 @@ describe('put_page write-through — config edge cases', () => {
   test('repo path points at a missing directory → skipped repo_not_found', async () => {
     await engine.setConfig('sync.repo_path', path.join(tmpRoot, 'does-not-exist'));
     const ctx = makeCtx();
-    const result = (await putPage.handler(ctx, {
+    const result = (await runOp(engine, putPage, ctx, {
       slug: 'inbox/missing-repo',
       content: '---\ntitle: M\n---\n\nbody',
     })) as { write_through?: { skipped?: string } };
@@ -240,7 +241,7 @@ describe('put_page write-through — multi-source filing', () => {
       "INSERT INTO sources (id, name) VALUES ('team-x', 'team-x')",
     );
     const ctx = makeCtx({ sourceId: 'team-x' });
-    const result = (await putPage.handler(ctx, {
+    const result = (await runOp(engine, putPage, ctx, {
       slug: 'shared/page',
       content: '---\ntitle: X\n---\n\nbody',
     })) as { write_through?: WriteThroughReceipt };
@@ -261,7 +262,7 @@ describe('put_page write-through — failure isolation', () => {
     await engine.setConfig('sync.repo_path', blockFile);
 
     const ctx = makeCtx();
-    const result = (await putPage.handler(ctx, {
+    const result = (await runOp(engine, putPage, ctx, {
       slug: 'inbox/fail-isolated',
       content: '---\ntitle: F\n---\n\nbody',
     })) as { write_through?: { skipped?: string; error?: string } };

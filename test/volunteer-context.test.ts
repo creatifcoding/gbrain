@@ -21,6 +21,7 @@ import {
 } from '../src/core/context/volunteer.ts';
 import { insertVolunteerEvents } from '../src/core/context/volunteer-events.ts';
 import { TAKES_FENCE_BEGIN, TAKES_FENCE_END } from '../src/core/takes-fence.ts';
+import { runOp } from './helpers/operations.ts';
 
 let engine: PGLiteEngine;
 
@@ -327,8 +328,8 @@ describe('volunteer_context op (contract surface)', () => {
 
   test('window required unless stats: true', async () => {
     const op = operationsByName.volunteer_context;
-    await expect(op.handler(mkCtx(), {})).rejects.toThrow(/window is required/);
-    const stats = (await op.handler(mkCtx(), { stats: true })) as any;
+    await expect(runOp(engine, op, mkCtx(), {})).rejects.toThrow(/window is required/);
+    const stats = (await runOp(engine, op, mkCtx(), { stats: true })) as any;
     expect(stats.approximate).toBe(true);
   });
 
@@ -336,7 +337,7 @@ describe('volunteer_context op (contract surface)', () => {
     _resetPendingVolunteerEventWritesForTests();
     await seed('people/alice-example', 'Alice Example', 'Founder.');
     const op = operationsByName.volunteer_context;
-    const result = (await op.handler(mkCtx(), {
+    const result = (await runOp(engine, op, mkCtx(), {
       window: 'user: ping Alice Example about the deal',
       session_id: 's-42',
       turn: 7,
@@ -375,7 +376,7 @@ describe('volunteer_context op (contract surface)', () => {
         return Reflect.get(target, prop, receiver);
       },
     });
-    const result = (await op.handler(mkCtx({ engine: failingEngine }), {
+    const result = (await runOp(failingEngine, op, mkCtx({ engine: failingEngine }), {
       window: 'user: ping Alice Example',
     })) as any;
     expect(result.count).toBe(1); // the volunteer result is unaffected
@@ -388,7 +389,9 @@ describe('volunteer_context op (contract surface)', () => {
     await seed('people/bob-sample', 'Bob Sample', 'Engineer.', 'grant-brain');
     await seed('people/eve-other', 'Eve Other', 'Out of grant.', 'secret-brain');
     const op = operationsByName.volunteer_context;
-    const result = (await op.handler(
+    const result = (await runOp(
+      engine,
+      op,
       mkCtx({ remote: true, auth: { allowedSources: ['grant-brain'] } }),
       { window: 'user: intro Alice Example to Bob Sample and Eve Other' },
     )) as any;
@@ -401,7 +404,7 @@ describe('volunteer_context op (contract surface)', () => {
       { source_id: 'default', slug: 'people/alice-example', confidence: 0.9, match_arm: 'alias', rationale: 'r', channel: 'watch' },
     ]);
     const op = operationsByName.volunteer_context;
-    const stats = (await op.handler(mkCtx(), { stats: true, days: 7 })) as any;
+    const stats = (await runOp(engine, op, mkCtx(), { stats: true, days: 7 })) as any;
     expect(stats.days).toBe(7);
     expect(stats.total_volunteered).toBe(1);
     expect(stats.by_arm[0].channel).toBe('watch');

@@ -15,6 +15,7 @@
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { hasDatabase, setupDB, teardownDB, getEngine } from './helpers.ts';
 import { operationsByName } from '../../src/core/operations.ts';
+import { runOp } from '../helpers/operations.ts';
 import {
   awaitPendingVolunteerEventWrites,
   _resetPendingVolunteerEventWritesForTests,
@@ -56,7 +57,7 @@ describePg('volunteer_context on real Postgres (#2095)', () => {
     const engine = getEngine();
     const op = operationsByName.volunteer_context;
 
-    const result = (await op.handler(mkCtx(engine), {
+    const result = (await runOp(engine, op, mkCtx(engine), {
       window: 'user: who knows the seed market?\nassistant: Alice Example does.\nuser: ask her',
       session_id: 'e2e-pg',
     })) as any;
@@ -78,7 +79,7 @@ describePg('volunteer_context on real Postgres (#2095)', () => {
       `UPDATE pages SET last_retrieved_at = now() + interval '1 minute' WHERE slug = 'people/alice-example'`,
       [],
     );
-    const stats = (await op.handler(mkCtx(engine), { stats: true })) as any;
+    const stats = (await runOp(engine, op, mkCtx(engine), { stats: true })) as any;
     expect(stats.approximate).toBe(true);
     expect(stats.total_volunteered).toBeGreaterThanOrEqual(1);
     expect(stats.total_used).toBeGreaterThanOrEqual(1);

@@ -21,6 +21,7 @@ import { AiGateway } from './ai/gateway.ts';
 import type { BrainEngine } from './engine.ts';
 import { clampSearchLimit } from './engine.ts';
 import type { GBrainConfig } from './config.ts';
+import type { RemediationStep } from './remediation-step.ts';
 import type { PageType } from './types.ts';
 import { importFromContent } from './import-file.ts';
 import { writePageThrough, type WriteThroughResult } from './write-through.ts';
@@ -1156,7 +1157,7 @@ const put_page: Operation = {
       ...(chronicleQueued ? { chronicle_backstop: chronicleQueued } : {}),
       ...(writeThrough ? { write_through: writeThrough } : {}),
     };
-  },
+  }),
   cliHints: { name: 'put', positional: ['slug'], stdin: 'content' },
 };
 
@@ -1491,7 +1492,9 @@ const search: Operation = {
     offset: { type: 'number', description: 'Skip first N results (for pagination)' },
     mode: { type: 'string', description: 'Search mode (conservative|balanced|tokenmax). Local callers only.' },
   },
-  handler: async (ctx, p) => {
+  handler: (ctx, p) => Effect.gen(function* () {
+    const { engine } = yield* BrainEngineResource;
+    const store = yield* BrainStore;
     const startedAt = Date.now();
     const queryText = p.query as string;
     const limit = (p.limit as number) || 20;
@@ -1506,17 +1509,17 @@ const search: Operation = {
     // T4/D17 — escape hatch: keyword-only when the operator opts out of the
     // hybrid `search` contract (privacy/cost: no query text to an embedding
     // provider). Defaults to cheap-hybrid (D4/D15).
-    const keywordOnly = (await ctx.engine.getConfig('search.mcp_keyword_only')) === 'true';
+    const keywordOnly = (yield* store.getConfig('search.mcp_keyword_only')) === 'true';
 
     if (keywordOnly) {
-      const raw = await ctx.engine.searchKeyword(queryText, { limit, offset, ...scope });
+      const raw = yield* store.searchKeyword(queryText, { limit, offset, ...scope });
       const results = dedupResults(raw);
       stampEvidenceSafe(results);
       // #1699: the keyword-only opt-out must STILL surface the content_flag
       // agent-warning channel (hybridSearch stamps it; this branch bypasses
       // hybridSearch, so stamp explicitly). Fail-open inside the helper.
-      await stampContentFlags(ctx.engine, results);
-      bumpLastRetrievedAt(ctx.engine, results.map((r) => r.page_id));
+      yield* legacyPromise(() => stampContentFlags(engine, results));
+      bumpLastRetrievedAt(engine, results.map((r) => r.page_id));
       maybeCaptureSearch(ctx, queryText, results, Date.now() - startedAt, false);
       return results;
     }
@@ -1524,19 +1527,19 @@ const search: Operation = {
     // Cheap-hybrid (D4/D15): full vector+keyword+RRF+pool+title+alias, but
     // expansion OFF (no per-call LLM cost). `query` op is the full-control variant.
     let capturedMeta: HybridSearchMeta | null = null;
-    const results = await hybridSearchCached(ctx.engine, queryText, {
+    const results = yield* legacyPromise(() => hybridSearchCached(engine, queryText, {
       limit,
       offset,
       expansion: false,
       ...scope,
       ...(perCallMode ? { mode: perCallMode } : {}),
       onMeta: (m) => { capturedMeta = m; },
-    });
+    }));
     const latency_ms = Date.now() - startedAt;
-    bumpLastRetrievedAt(ctx.engine, results.map((r) => r.page_id));
+    bumpLastRetrievedAt(engine, results.map((r) => r.page_id));
     maybeCaptureSearch(ctx, queryText, results, latency_ms, true, capturedMeta);
     return results;
-  },
+  }),
   scope: 'read',
   cliHints: { name: 'search', positional: ['query'] },
 };
@@ -1681,7 +1684,7 @@ const query: Operation = {
       // hybridSearch and calls searchVector directly, so it needs its
       // own thread of the source scope. Pre-fix, this branch leaked
       // image pages across sources independent of the text path's fix.
-      const results = await ctx.engine.searchVector(vec, {
+      const results = yield* store.searchVector(vec, {
         limit: (p.limit as number) || 20,
         offset: (p.offset as number) || 0,
         embeddingColumn: 'embedding_image',
@@ -1707,7 +1710,7 @@ const query: Operation = {
     // v0.32.x search-lite: route the query op through hybridSearchCached so
     // semantic cache + token budget + intent weighting fire automatically.
     // Plain hybridSearch remains the bare API for callers that opt out.
-    const results = await hybridSearchCached(ctx.engine, queryText, {
+    const results = yield* legacyPromise(() => hybridSearchCached(engine, queryText, {
       limit: (p.limit as number) || 20,
       offset: (p.offset as number) || 0,
       expansion: expand,
@@ -1746,12 +1749,12 @@ const query: Operation = {
       autocut: typeof p.autocut === 'boolean' ? (p.autocut as boolean) : undefined,
       // v0.43 — relational recall override. Omitted = smart default (mode bundle).
       relationalRetrieval: typeof p.relational === 'boolean' ? (p.relational as boolean) : undefined,
-    });
+    }));
     const latency_ms = Date.now() - startedAt;
 
     // v0.37.0 (D11): op-layer last_retrieved_at write-back. Same shape as the
     // search handler — fire-and-forget, internal callers bypass this path.
-    bumpLastRetrievedAt(ctx.engine, results.map((r) => r.page_id));
+    bumpLastRetrievedAt(engine, results.map((r) => r.page_id));
 
     // Op-layer capture (v0.25.0). Fire-and-forget. meta tells gbrain-evals
     // what hybridSearch *actually* did so replay can distinguish "with API
@@ -1762,7 +1765,7 @@ const query: Operation = {
         vector_enabled: false, detail_resolved: detail ?? null, expansion_applied: false,
       };
       void captureEvalCandidate(
-        ctx.engine,
+        engine,
         {
           tool_name: 'query',
           query: queryText,
@@ -1780,7 +1783,7 @@ const query: Operation = {
     }
 
     return results;
-  },
+  }),
   scope: 'read',
   cliHints: { name: 'query', positional: ['query'] },
 };
@@ -1911,7 +1914,8 @@ const think: Operation = {
     until: { type: 'string', description: 'End of temporal window' },
   },
   mutating: true,
-  handler: async (ctx, p) => {
+  handler: (ctx, p) => Effect.gen(function* () {
+    const { engine } = yield* BrainEngineResource;
     const remote = ctx.remote ?? true;
     // Codex P1 #7 + privacy: remote callers cannot persist via MCP.
     const safeSave = remote ? false : Boolean(p.save);
@@ -1941,13 +1945,13 @@ const think: Operation = {
       ...(scope.sourceId !== undefined ? { sourceId: scope.sourceId } : {}),
       ...(scope.sourceIds !== undefined ? { allowedSources: scope.sourceIds } : {}),
       remote: ctx.remote === true,
-    });
+    }));
 
     // Persist if --save was passed locally
     let savedSlug: string | undefined;
     let evidenceInserted = 0;
     if (safeSave) {
-      const persisted = await persistSynthesis(ctx.engine, result);
+      const persisted = yield* legacyPromise(() => persistSynthesis(engine, result));
       savedSlug = persisted.slug;
       evidenceInserted = persisted.evidenceInserted;
       for (const w of persisted.warnings) result.warnings.push(w);
@@ -1961,7 +1965,7 @@ const think: Operation = {
       evidence_inserted: evidenceInserted,
       remote_persisted_blocked: remote && (Boolean(p.save) || Boolean(p.take)),
     };
-  },
+  }),
   cliHints: { name: 'think', positional: ['question'] },
 };
 
@@ -2379,8 +2383,14 @@ const list_skills: Operation = {
       }
     });
     const section = typeof p.section === 'string' ? p.section : undefined;
-    return sc.buildSkillCatalog(ctx, dir, source, { section });
-  },
+    return yield* Effect.suspend(() => {
+      try {
+        return Effect.succeed(sc.buildSkillCatalog(requestCtx, dir, source, { section }));
+      } catch (error) {
+        return error instanceof OperationError ? Effect.fail(error) : Effect.die(error);
+      }
+    });
+  }),
   scope: 'read',
   cliHints: { name: 'skills', positional: [] },
 };
@@ -2419,13 +2429,25 @@ const get_skill: Operation = {
     if (typeof p.source_id === 'string' && p.source_id.length > 0) {
       const brl = yield* legacyPromise(() => import('./skillpack/brain-resident-locate.ts'));
       const slug = typeof p.name === 'string' ? p.name : '';
-      return brl.getResidentSkillDetail(ctx, p.source_id, slug);
+      return yield* legacyPromise(() => brl.getResidentSkillDetail(requestCtx, p.source_id as string, slug));
     }
-    const override = await sc.readMcpSkillsDir(ctx);
-    const { dir } = sc.resolveSkillsDir(ctx, override);
+    const override = yield* legacyPromise(() => sc.readMcpSkillsDir(requestCtx));
+    const { dir } = yield* Effect.suspend(() => {
+      try {
+        return Effect.succeed(sc.resolveSkillsDir(requestCtx, override));
+      } catch (error) {
+        return error instanceof OperationError ? Effect.fail(error) : Effect.die(error);
+      }
+    });
     const name = typeof p.name === 'string' ? p.name : '';
-    return sc.getSkillDetail(ctx, dir, name);
-  },
+    return yield* Effect.suspend(() => {
+      try {
+        return Effect.succeed(sc.getSkillDetail(requestCtx, dir, name));
+      } catch (error) {
+        return error instanceof OperationError ? Effect.fail(error) : Effect.die(error);
+      }
+    });
+  }),
   scope: 'read',
   cliHints: { name: 'skill', positional: ['name'] },
 };
@@ -2467,23 +2489,26 @@ const advisor: Operation = {
     'before running any fix. Gated by mcp.publish_advisor (separate from mcp.publish_skills ' +
     'because diagnostics are not prose skills).',
   params: {},
-  handler: async (ctx) => {
+  handler: (ctx) => Effect.gen(function* () {
+    const { engine } = yield* BrainEngineResource;
     // Publish gate: a remote caller needs mcp.publish_advisor=true. Local
     // (ctx.remote === false) callers bypass — the trust boundary is the OS.
     if (ctx.remote !== false) {
       let enabled = false;
-      try {
-        const dbVal = await ctx.engine.getConfig('mcp.publish_advisor');
-        enabled = dbVal != null ? dbVal === 'true' : ctx.config?.mcp?.publish_advisor === true;
-      } catch {
+      const configResult = yield* Effect.exit(legacyPromise(() => engine.getConfig('mcp.publish_advisor')));
+      if (Exit.isSuccess(configResult)) {
+        enabled = configResult.value != null
+          ? configResult.value === 'true'
+          : ctx.config?.mcp?.publish_advisor === true;
+      } else {
         enabled = ctx.config?.mcp?.publish_advisor === true;
       }
       if (!enabled) {
-        throw new OperationError(
+        return yield* Effect.fail(new OperationError(
           'permission_denied',
           'The advisor is not published over MCP by the brain owner.',
           'The owner can enable it with `gbrain config set mcp.publish_advisor true`.',
-        );
+        ));
       }
     }
     const { runAdvisor } = yield* legacyPromise(() => import('./advisor/run.ts'));
@@ -2491,17 +2516,16 @@ const advisor: Operation = {
     // Over MCP there is no agent workspace on the server side: remote=true makes
     // runAdvisor drop workspace-dependent collectors (A1). The op never writes
     // history or nag state — it is strictly read-only.
-    const report = await runAdvisor({
-      engine: ctx.engine,
+    return yield* legacyPromise(() => runAdvisor({
+      engine,
       config: ctx.config,
       version: VERSION,
       workspace: null,
       skillsDir: null,
       now: new Date(),
       remote: ctx.remote !== false,
-    });
-    return report;
-  },
+    }));
+  }),
   scope: 'read',
   // NOT localOnly — exposed over MCP (E1) behind mcp.publish_advisor.
   // No cliHints: the CLI surface is the richer `gbrain advisor` command
@@ -2540,44 +2564,25 @@ const get_status_snapshot: Operation = {
     const { buildSyncStatusReport } = yield* legacyPromise(() => import('../commands/sync.ts'));
     const { buildCycleSnapshot } = yield* legacyPromise(() => import('../commands/status.ts'));
     // Pull sources first (handles brains with zero declared sources too).
-    let sources: Array<{ id: string; name: string; local_path: string | null; config: Record<string, unknown> }> = [];
-    try {
-      const rows = await ctx.engine.executeRaw<{
-        id: string;
-        name: string;
-        local_path: string | null;
-        config: Record<string, unknown> | null;
-      }>(
-        `SELECT id, name, local_path, config FROM sources WHERE COALESCE(archived, FALSE) = FALSE ORDER BY id`,
-      );
-      sources = rows.map((r) => ({
-        id: r.id,
-        name: r.name,
-        local_path: r.local_path,
-        config: r.config ?? {},
-      }));
-    } catch {
-      // Pre-v0.26.5 brains may lack the `archived` column; degrade to all rows.
-      const rows = await ctx.engine.executeRaw<{
-        id: string;
-        name: string;
-        local_path: string | null;
-        config: Record<string, unknown> | null;
-      }>(`SELECT id, name, local_path, config FROM sources ORDER BY id`);
-      sources = rows.map((r) => ({
-        id: r.id,
-        name: r.name,
-        local_path: r.local_path,
-        config: r.config ?? {},
-      }));
-    }
-    const sync = await buildSyncStatusReport(ctx.engine, sources);
-    const cycle = await buildCycleSnapshot(ctx.engine);
+    const query = `SELECT id, name, local_path, config FROM sources WHERE COALESCE(archived, FALSE) = FALSE ORDER BY id`;
+    const fallbackQuery = `SELECT id, name, local_path, config FROM sources ORDER BY id`;
+    const initial = yield* Effect.exit(sql.query(query));
+    const rows = Exit.isSuccess(initial)
+      ? initial.value
+      : yield* sql.query(fallbackQuery);
+    const sources = rows.map((row) => ({
+      id: row.id as string,
+      name: row.name as string,
+      local_path: row.local_path as string | null,
+      config: (row.config as Record<string, unknown> | null) ?? {},
+    }));
+    const sync = yield* legacyPromise(() => buildSyncStatusReport(engine, sources));
+    const cycle = yield* legacyPromise(() => buildCycleSnapshot(engine));
     // #1984: report the brain server's version so a thin-client `gbrain status`
     // can surface remote_version alongside its own local CLI version.
     const { VERSION } = yield* legacyPromise(() => import('../version.ts'));
     return { schema_version: 1 as const, version: VERSION, sync, cycle };
-  },
+  }),
   scope: 'admin',
   localOnly: false,
 };
@@ -3403,11 +3408,11 @@ const find_orphans: Operation = {
     // source-bound OAuth client's scope — a read leak in the v0.34.1
     // source-isolation class. Local CLI callers route through `gbrain
     // orphans --source` instead (ctx.remote === false → empty scope here).
-    return findOrphans(ctx.engine, {
+    return yield* legacyPromise(() => findOrphans(engine, {
       includePseudo: (p.include_pseudo as boolean) || false,
       ...sourceScopeOpts(ctx),
-    });
-  },
+    }));
+  }),
   cliHints: { name: 'orphans', hidden: true },
 };
 
@@ -3529,23 +3534,23 @@ const volunteer_context: Operation = {
     const sourceIds = scope.sourceIds ?? (scope.sourceId ? [scope.sourceId] : ['default']);
 
     if (p.stats === true) {
-      return volunteerUsageStats(ctx.engine, sourceIds, typeof p.days === 'number' ? p.days : undefined);
+      return yield* legacyPromise(() => volunteerUsageStats(engine, sourceIds, typeof p.days === 'number' ? p.days : undefined));
     }
 
     if (typeof p.window !== 'string' || !p.window.trim()) {
-      throw new OperationError(
+      return yield* Effect.fail(new OperationError(
         'invalid_params',
         'window is required unless stats: true',
         'Pass the recent turns as a string (CLI: pipe them on stdin), or use --stats.',
-      );
+      ));
     }
     const turns = parseWindow(p.window);
-    const pages = await volunteerContext(ctx.engine, turns, {
+    const pages = yield* legacyPromise(() => volunteerContext(engine, turns, {
       sourceIds,
       priorContext: typeof p.prior_context === 'string' ? p.prior_context : undefined,
       maxPages: typeof p.max_pages === 'number' ? p.max_pages : undefined,
       minConfidence: typeof p.min_confidence === 'number' ? p.min_confidence : undefined,
-    });
+    }));
 
     // Feedback-loop logging: fire-and-forget batched INSERT through the
     // volunteer-events sink (drained at exit). Never fails the op.
@@ -3561,16 +3566,14 @@ const volunteer_context: Operation = {
           typeof p.turn === 'number' && Number.isInteger(p.turn) && Math.abs(p.turn) <= 2_147_483_647
             ? p.turn
             : null;
-        logVolunteerEventsFireAndForget(
-          ctx.engine,
-          volunteerEventRowsFrom(pages, { channel: 'op', session_id: sessionId, turn }),
-        );
-      } catch {
-        /* telemetry only */
+        yield* Effect.exit(Effect.sync(() => events.value.logVolunteerEventsFireAndForget(
+          engine,
+          events.value.volunteerEventRowsFrom(pages, { channel: 'op', session_id: sessionId, turn }),
+        )));
       }
     }
     return { pages, count: pages.length, window_turns: turns.length };
-  },
+  }),
   cliHints: { name: 'volunteer-context', stdin: 'window' },
 };
 
@@ -3627,7 +3630,7 @@ const find_experts: Operation = {
     const { findExperts } = yield* legacyPromise(() => import('../commands/whoknows.ts'));
     const topic = typeof p.topic === 'string' ? p.topic : '';
     if (!topic.trim()) {
-      throw new OperationError('invalid_params', '`topic` is required and must be a non-empty string.');
+      return yield* Effect.fail(new OperationError('invalid_params', '`topic` is required and must be a non-empty string.'));
     }
     // v0.34.1 (#861, D3 — 5th leak surface): find_experts (whoknows) was
     // authored against v0.33 after PR #861 was drafted, so the source-scope
@@ -3640,14 +3643,14 @@ const find_experts: Operation = {
     const { loadActivePackBestEffort, expertTypesFromPack } = yield* legacyPromise(() => import('./schema-pack/index.ts'));
     const pack = yield* legacyPromise(() => loadActivePackBestEffort({ ...ctx, engine }));
     const types = pack ? expertTypesFromPack(pack.manifest) : [];
-    return findExperts(ctx.engine, {
+    return yield* legacyPromise(() => findExperts(engine, {
       topic,
       limit: typeof p.limit === 'number' ? p.limit : undefined,
       explain: p.explain === true,
       types: types as never,
       ...sourceScopeOpts(ctx),
-    });
-  },
+    }));
+  }),
   cliHints: { name: 'whoknows', positional: ['topic'] },
 };
 
@@ -3828,17 +3831,17 @@ const get_recent_transcripts: Operation = {
     },
     limit: { type: 'number', description: 'Max transcripts (default 50).' },
   },
-  handler: async (ctx, p) => {
+  handler: (ctx, p) => Effect.gen(function* () {
     // Trust gate (eng review D2 + codex C3): MCP / HTTP callers (`remote=true`)
     // are blocked. Local CLI callers (`remote=false`) and the trusted-workspace
     // dream cycle pass through. This op is intentionally NOT in the subagent
     // allow-list (subagents always run with remote=true; they would always be
     // rejected, which is a footgun if the op is visible).
     if (ctx.remote === true) {
-      throw new OperationError(
+      return yield* Effect.fail(new OperationError(
         'permission_denied',
         'get_recent_transcripts is local-only — call via the gbrain CLI.',
-      );
+      ));
     }
     const { engine } = yield* BrainEngineResource;
     const { listRecentTranscripts } = yield* legacyPromise(() => import('./transcripts.ts'));
@@ -3846,8 +3849,8 @@ const get_recent_transcripts: Operation = {
       days: typeof p.days === 'number' ? p.days : undefined,
       summary: typeof p.summary === 'boolean' ? p.summary : undefined,
       limit: typeof p.limit === 'number' ? p.limit : undefined,
-    });
-  },
+    }));
+  }),
   cliHints: { name: 'transcripts', hidden: true },
 };
 
@@ -3970,7 +3973,7 @@ const sources_add: Operation = {
       );
     }
 
-    const row = await addSource(ctx.engine, {
+    return yield* legacyPromise(() => addSource(engine, {
       id: p.id as string,
       name: p.name as string | undefined,
       localPath: remotePath,
@@ -3978,9 +3981,8 @@ const sources_add: Operation = {
       federated:
         p.federated === undefined ? null : (p.federated as boolean),
       cloneDir: remoteCloneDir,
-    });
-    return row;
-  },
+    }));
+  }),
   cliHints: { name: 'sources_add', hidden: true },
 };
 
@@ -3998,11 +4000,11 @@ const sources_list: Operation = {
     const { engine } = yield* BrainEngineResource;
     const { listSources } = yield* legacyPromise(() => import('./sources-ops.ts'));
     return {
-      sources: await listSources(ctx.engine, {
+      sources: yield* legacyPromise(() => listSources(engine, {
         includeArchived: (p.include_archived as boolean) === true,
-      }),
+      })),
     };
-  },
+  }),
   cliHints: { name: 'sources_list', hidden: true },
 };
 
@@ -4036,8 +4038,8 @@ const sources_remove: Operation = {
       confirmDestructive: (p.confirm_destructive as boolean) === true,
       dryRun: (p.dry_run as boolean) === true || ctx.dryRun,
       keepStorage: (p.keep_storage as boolean) === true,
-    });
-  },
+    }));
+  }),
   cliHints: { name: 'sources_remove', hidden: true },
 };
 
@@ -4077,7 +4079,7 @@ const extract_facts: Operation = {
   },
   mutating: true,
   scope: 'write',
-  handler: async (ctx, p) => {
+  handler: (ctx, p) => Effect.gen(function* () {
     if (ctx.dryRun) return { dry_run: true, action: 'extract_facts' };
     const { engine } = yield* BrainEngineResource;
     const { isFactsExtractionEnabled } = yield* legacyPromise(() => import('./facts/extract.ts'));
@@ -4087,7 +4089,7 @@ const extract_facts: Operation = {
     // brain without binary downgrade by setting `facts.extraction_enabled`
     // to false. Returns zero-counts envelope so callers see a clean
     // success rather than a 'permission_denied' false alarm.
-    if (!(await isFactsExtractionEnabled(ctx.engine))) {
+    if (!(yield* legacyPromise(() => isFactsExtractionEnabled(engine)))) {
       return { inserted: 0, duplicate: 0, superseded: 0, fact_ids: [], skipped: 'extraction_disabled' };
     }
 
@@ -4102,23 +4104,23 @@ const extract_facts: Operation = {
     const sourceId = ctx.sourceId ?? 'default';
     const visibility: 'private' | 'world' = p.visibility === 'world' ? 'world' : 'private';
 
-    const r = await runFactsPipeline(p.turn_text as string, {
-      engine: ctx.engine,
+    const result = yield* legacyPromise(() => runFactsPipeline(p.turn_text as string, {
+      engine,
       sourceId,
       sessionId: typeof p.session_id === 'string' ? p.session_id : null,
       entityHints: Array.isArray(p.entity_hints) ? (p.entity_hints as string[]) : undefined,
       source: 'mcp:extract_facts',
       visibility,
       mode: 'inline',  // declarative; runFactsPipeline always inline
-    });
+    }));
 
     return {
-      inserted: r.inserted,
-      duplicate: r.duplicate,
-      superseded: r.superseded,
-      fact_ids: r.fact_ids,
+      inserted: result.inserted,
+      duplicate: result.duplicate,
+      superseded: result.superseded,
+      fact_ids: result.fact_ids,
     };
-  },
+  }),
 };
 
 const recall: Operation = {
@@ -4136,7 +4138,8 @@ const recall: Operation = {
     include_pending: { type: 'boolean', description: 'v0.32: when true, response includes pending_consolidation_count (facts not yet promoted to takes by the dream-cycle consolidate phase). One round trip; backward-compatible (field omitted when false).' },
   },
   scope: 'read',
-  handler: async (ctx, p) => {
+  handler: (ctx, p) => Effect.gen(function* () {
+    const store = yield* BrainStore;
     const sourceId = ctx.sourceId ?? 'default';
     const limit = typeof p.limit === 'number' ? p.limit : 50;
     const includeExpired = p.include_expired === true;
@@ -4185,53 +4188,56 @@ const recall: Operation = {
         limit,
         visibility,
       });
+
     });
 
-    if (grep) rows = rows.filter(r => r.fact.toLowerCase().includes(grep));
+    const filteredRows = grep
+      ? resolvedRows.filter((row) => row.fact.toLowerCase().includes(grep))
+      : resolvedRows;
 
     // v0.32: optional pending-consolidation count piggy-backed on the recall
     // response. Single round trip on thin-client; omitted when not requested
     // so existing callers see no shape change.
     let pending_consolidation_count: number | undefined;
     if (p.include_pending === true) {
-      try {
-        pending_consolidation_count = await ctx.engine.countUnconsolidatedFacts(sourceId);
-      } catch (e) {
+      const pending = yield* Effect.exit(store.countUnconsolidatedFacts(sourceId));
+      if (Exit.isSuccess(pending)) {
+        pending_consolidation_count = pending.value;
+      } else {
         // Best-effort: if the count query fails we still return facts. Field
         // stays undefined so callers can tell the difference between "0
         // pending" and "we couldn't ask."
-        process.stderr.write(
-          `[recall] countUnconsolidatedFacts failed: ${(e as Error).message}\n`,
-        );
+        const error = Cause.squash(pending.cause);
+        process.stderr.write(`[recall] countUnconsolidatedFacts failed: ${error instanceof Error ? error.message : String(error)}\n`);
       }
     }
 
     return {
-      facts: rows.map(r => ({
-        id: r.id,
-        fact: r.fact,
-        kind: r.kind,
-        entity_slug: r.entity_slug,
-        visibility: r.visibility,
+      facts: filteredRows.map((row) => ({
+        id: row.id,
+        fact: row.fact,
+        kind: row.kind,
+        entity_slug: row.entity_slug,
+        visibility: row.visibility,
         // v0.31.2: notability surfaced to recall consumers (CLI, MCP, admin).
         // Pre-v46 brains return 'medium' via the row mapper's fallback so the
         // contract stays total.
-        notability: r.notability,
-        valid_from: r.valid_from.toISOString(),
-        valid_until: r.valid_until?.toISOString() ?? null,
-        expired_at: r.expired_at?.toISOString() ?? null,
-        superseded_by: r.superseded_by,
-        consolidated_at: r.consolidated_at?.toISOString() ?? null,
-        consolidated_into: r.consolidated_into,
-        source: r.source,
-        source_session: r.source_session,
-        confidence: r.confidence,
-        created_at: r.created_at.toISOString(),
+        notability: row.notability,
+        valid_from: row.valid_from.toISOString(),
+        valid_until: row.valid_until?.toISOString() ?? null,
+        expired_at: row.expired_at?.toISOString() ?? null,
+        superseded_by: row.superseded_by,
+        consolidated_at: row.consolidated_at?.toISOString() ?? null,
+        consolidated_into: row.consolidated_into,
+        source: row.source,
+        source_session: row.source_session,
+        confidence: row.confidence,
+        created_at: row.created_at.toISOString(),
       })),
-      total: rows.length,
+      total: filteredRows.length,
       ...(pending_consolidation_count !== undefined ? { pending_consolidation_count } : {}),
     };
-  },
+  }),
 };
 
 const forget_fact: Operation = {
@@ -4243,20 +4249,21 @@ const forget_fact: Operation = {
   },
   mutating: true,
   scope: 'write',
-  handler: async (ctx, p) => {
+  handler: (ctx, p) => Effect.gen(function* () {
     if (ctx.dryRun) return { dry_run: true, action: 'forget_fact', id: p.id };
+    const { engine } = yield* BrainEngineResource;
     const id = p.id as number;
     const reason = typeof p.reason === 'string' ? p.reason : undefined;
     const { forgetFactInFence } = yield* legacyPromise(() => import('./facts/forget.ts'));
     const result = yield* legacyPromise(() => forgetFactInFence(engine, id, { reason }));
     if (!result.ok && result.path === 'not_found') {
-      throw new OperationError('fact_not_found', `Fact id ${id} not found.`);
+      return yield* Effect.fail(new OperationError('fact_not_found', `Fact id ${id} not found.`));
     }
     if (!result.ok && result.path === 'already_expired') {
-      throw new OperationError('fact_already_expired', `Fact id ${id} already expired.`);
+      return yield* Effect.fail(new OperationError('fact_already_expired', `Fact id ${id} already expired.`));
     }
     return { id, expired: true, path: result.path, reason: result.reason };
-  },
+  }),
 };
 
 /**
@@ -4382,12 +4389,12 @@ const code_def: Operation = {
     const defs = yield* legacyPromise(() => findCodeDef(engine, p.symbol as string, {
       limit: (p.limit as number) ?? 20,
       language: (p.lang as string) || undefined,
-    });
+    }));
     // code_def is brain-wide (not source-scoped); readiness is 'symbol' grain.
     const { resolveCodeReadiness } = yield* legacyPromise(() => import('./code-graph-readiness.ts'));
     const readiness = yield* legacyPromise(() => resolveCodeReadiness(engine, { kind: 'symbol', count: defs.length }));
     return { symbol: p.symbol as string, count: defs.length, status: readiness.status, ready: readiness.ready, defs };
-  },
+  }),
   cliHints: { name: 'code_def', hidden: true },
 };
 
@@ -4406,12 +4413,12 @@ const code_refs: Operation = {
     const refs = yield* legacyPromise(() => findCodeRefs(engine, p.symbol as string, {
       limit: (p.limit as number) ?? 50,
       language: (p.lang as string) || undefined,
-    });
+    }));
     // code_refs is brain-wide (not source-scoped); readiness is 'symbol' grain.
     const { resolveCodeReadiness } = yield* legacyPromise(() => import('./code-graph-readiness.ts'));
     const readiness = yield* legacyPromise(() => resolveCodeReadiness(engine, { kind: 'symbol', count: refs.length }));
     return { symbol: p.symbol as string, count: refs.length, status: readiness.status, ready: readiness.ready, refs };
-  },
+  }),
   cliHints: { name: 'code_refs', hidden: true },
 };
 
@@ -4440,20 +4447,26 @@ const code_blast: Operation = {
     // source outside its grant (pre-fix this scoped by bare ctx.sourceId only).
     // Falls back to ctx.sourceId (a required string) for the trusted-local case,
     // exactly preserving pre-fix local behavior.
-    const { sourceId: scopedSourceId } = resolveCodeIntelScope(ctx, typeof p.source_id === 'string' ? p.source_id : undefined);
-    const sourceId = scopedSourceId ?? ctx.sourceId;
-    return getCachedOrCompute(
-      ctx.engine,
+    const scope = yield* Effect.suspend(() => {
+      try {
+        return Effect.succeed(resolveCodeIntelScope(ctx, typeof p.source_id === 'string' ? p.source_id : undefined));
+      } catch (error) {
+        return error instanceof OperationError ? Effect.fail(error) : Effect.die(error);
+      }
+    });
+    const sourceId = scope.sourceId ?? ctx.sourceId;
+    return yield* legacyPromise(() => getCachedOrCompute(
+      engine,
       { symbol_qualified: symbol, depth, source_id: sourceId },
-      () => runRecursiveWalk(ctx.engine, symbol, {
+      () => runRecursiveWalk(engine, symbol, {
         direction: 'callers',
         depth,
         maxNodes: max_nodes,
         sourceId,
         exact,
       }),
-    );
-  },
+    ));
+  }),
   cliHints: { name: 'code_blast', hidden: true },
 };
 
@@ -4477,20 +4490,26 @@ const code_flow: Operation = {
     const max_nodes = Math.min((p.max_nodes as number) ?? 200, 200);
     const exact = (p.exact as boolean) ?? false;
     // Single trust+grant resolver (see code_blast).
-    const { sourceId: scopedSourceId } = resolveCodeIntelScope(ctx, typeof p.source_id === 'string' ? p.source_id : undefined);
-    const sourceId = scopedSourceId ?? ctx.sourceId;
-    return getCachedOrCompute(
-      ctx.engine,
+    const scope = yield* Effect.suspend(() => {
+      try {
+        return Effect.succeed(resolveCodeIntelScope(ctx, typeof p.source_id === 'string' ? p.source_id : undefined));
+      } catch (error) {
+        return error instanceof OperationError ? Effect.fail(error) : Effect.die(error);
+      }
+    });
+    const sourceId = scope.sourceId ?? ctx.sourceId;
+    return yield* legacyPromise(() => getCachedOrCompute(
+      engine,
       { symbol_qualified: symbol + ':flow', depth, source_id: sourceId },
-      () => runRecursiveWalk(ctx.engine, symbol, {
+      () => runRecursiveWalk(engine, symbol, {
         direction: 'callees',
         depth,
         maxNodes: max_nodes,
         sourceId,
         exact,
       }),
-    );
-  },
+    ));
+  }),
   cliHints: { name: 'code_flow', hidden: true },
 };
 
@@ -4506,7 +4525,7 @@ const code_traversal_cache_clear: Operation = {
   mutating: true,
   scope: 'admin',
   localOnly: true,
-  handler: async (ctx, p) => {
+  handler: (ctx, p) => Effect.gen(function* () {
     // INTENTIONAL exemption from resolveRequestedScope: this is a localOnly
     // admin/destructive op with its own D8 all_sources guard. The read-side
     // trust+grant resolver does not apply here (no remote caller reaches it).
@@ -4516,12 +4535,13 @@ const code_traversal_cache_clear: Operation = {
     if (ctx.dryRun) {
       return { dry_run: true, action: 'code_traversal_cache_clear', source_id: sourceId, all_sources: allSources };
     }
-    const deleted = await clearTraversalCache(ctx.engine, {
+    const { engine } = yield* BrainEngineResource;
+    const deleted = yield* legacyPromise(() => clearTraversalCache(engine, {
       sourceId: allSources ? undefined : sourceId,
       allSources,
-    });
+    }));
     return { deleted, source_id: allSources ? null : sourceId, all_sources: allSources };
-  },
+  }),
   cliHints: { name: 'code_traversal_cache_clear', hidden: true },
 };
 
@@ -4547,7 +4567,8 @@ const search_by_image: Operation = {
   scope: 'read',
   // NOT localOnly: remote MCP callers can pass image_url or image_data
   // (subject to D18 image_path ban + D12 size cap + D23-#6 spend cap).
-  handler: async (ctx, p) => {
+  handler: (ctx, p) => Effect.gen(function* () {
+    const { engine } = yield* BrainEngineResource;
     const imagePath = p.image_path as string | undefined;
     const imageUrl = p.image_url as string | undefined;
     const imageData = p.image_data as string | undefined;
@@ -4576,21 +4597,21 @@ const search_by_image: Operation = {
     // Local CLI callers (ctx.remote=false) bypass the cap (clientId="").
     const clientId = (ctx.remote === true ? (ctx.auth?.clientId ?? '') : '');
     if (clientId) {
-      const budgetUsd = await getDailyImageBudgetUsd(ctx.engine);
-      const { checkBudget } = await import('./spend-log.ts');
-      await checkBudget(ctx.engine, clientId, Math.round(budgetUsd * 100));
+      const budgetUsd = yield* legacyPromise(() => getDailyImageBudgetUsd(engine));
+      const { checkBudget } = yield* legacyPromise(() => import('./spend-log.ts'));
+      yield* legacyPromise(() => checkBudget(engine, clientId, Math.round(budgetUsd * 100)));
     }
 
     // Resolve image bytes via the SSRF-defended loader. For remote callers,
     // tighter byte cap.
-    const remoteCap = await getRemoteMaxBytes(ctx.engine);
-    const localCap = await getLocalMaxBytes(ctx.engine);
+    const remoteCap = yield* legacyPromise(() => getRemoteMaxBytes(engine));
+    const localCap = yield* legacyPromise(() => getLocalMaxBytes(engine));
     const cap = ctx.remote === true ? remoteCap : localCap;
-    const { loadImageInput } = await import('./search/image-loader.ts');
-    const loaded = await loadImageInput(
+    const { loadImageInput } = yield* legacyPromise(() => import('./search/image-loader.ts'));
+    const loaded = yield* legacyPromise(() => loadImageInput(
       (imagePath ?? imageUrl ?? `data:${imageMime ?? 'image/png'};base64,${imageData}`)!,
       { maxBytes: cap },
-    );
+    ));
 
     // Resolve source-scope through the single trust+grant resolver. Pre-fix
     // this branch computed resolvedSourceId then spread sourceScopeOpts(ctx)
@@ -4599,9 +4620,9 @@ const search_by_image: Operation = {
     // one spread — `__all__` spans the brain only for trusted local callers.
     const imageSourceScope = resolveRequestedScope(ctx, sourceIdParam);
 
-    const { searchByImage } = await import('./search/by-image.ts');
-    const results = await searchByImage(
-      ctx.engine,
+    const { searchByImage } = yield* legacyPromise(() => import('./search/by-image.ts'));
+    const results = yield* legacyPromise(() => searchByImage(
+      engine,
       { base64: loaded.base64, mime: loaded.contentType },
       {
         limit: (p.limit as number) || 20,
@@ -4609,16 +4630,16 @@ const search_by_image: Operation = {
         query: queryRefinement,
         ...imageSourceScope,
       },
-    );
+    ));
 
     // D23-#6 — record successful Voyage call. Best-effort; failures don't
     // block the response.
     if (clientId) {
-      const { recordSpend, VOYAGE_MULTIMODAL_3_PER_IMAGE_CENTS } = await import('./spend-log.ts');
+      const { recordSpend, VOYAGE_MULTIMODAL_3_PER_IMAGE_CENTS } = yield* legacyPromise(() => import('./spend-log.ts'));
       // Approximate: 1 image embed + (query ? 1 text embed : 0). Both are
       // billed at the same per-call rate by Voyage.
       const calls = 1 + (queryRefinement ? 1 : 0);
-      void recordSpend(ctx.engine, {
+      void recordSpend(engine, {
         clientId,
         tokenName: ctx.auth?.clientName ?? null,
         operation: 'search_by_image',
@@ -4629,7 +4650,7 @@ const search_by_image: Operation = {
     }
 
     return results;
-  },
+  }),
   cliHints: { name: 'search-by-image' },
 };
 
@@ -4694,10 +4715,10 @@ const get_active_schema_pack: Operation = {
     const sourceOpts: Record<string, unknown> = {};
     if (ctx.sourceId) sourceOpts.sourceId = ctx.sourceId;
     const resolution = resolveActivePackNameOnly({ cfg, remote: ctx.remote ?? true, ...sourceOpts });
-    const pack = await loadActivePack({ cfg, remote: ctx.remote ?? true, ...sourceOpts });
+    const pack = yield* legacyPromise(() => loadActivePack({ cfg, remote: ctx.remote ?? true, ...sourceOpts }));
     const primitiveSummary: Record<string, number> = {};
-    for (const t of pack.manifest.page_types) {
-      primitiveSummary[t.primitive] = (primitiveSummary[t.primitive] ?? 0) + 1;
+    for (const type of pack.manifest.page_types) {
+      primitiveSummary[type.primitive] = (primitiveSummary[type.primitive] ?? 0) + 1;
     }
     return {
       pack_name: pack.manifest.name,
@@ -4709,7 +4730,7 @@ const get_active_schema_pack: Operation = {
       primitive_summary: primitiveSummary,
       source_tier: resolution.source,
     };
-  },
+  }),
 };
 
 const list_schema_packs: Operation = {
@@ -4727,13 +4748,16 @@ const list_schema_packs: Operation = {
     if (existsSync(installedDir)) {
       for (const entry of readdirSync(installedDir)) {
         const candidates = ['pack.yaml', 'pack.yml', 'pack.json'];
-        for (const c of candidates) {
-          if (existsSync(join(installedDir, entry, c))) { installed.push(entry); break; }
+        for (const candidate of candidates) {
+          if (existsSync(join(installedDir, entry, candidate))) {
+            installed.push(entry);
+            break;
+          }
         }
       }
     }
     return { bundled, installed };
-  },
+  }),
 };
 
 const schema_stats: Operation = {
@@ -4748,8 +4772,8 @@ const schema_stats: Operation = {
     const opts: { sourceId?: string; sourceIds?: string[] } = {};
     if (scope.sourceIds && scope.sourceIds.length > 0) opts.sourceIds = scope.sourceIds;
     else if (scope.sourceId) opts.sourceId = scope.sourceId;
-    return runStatsCore(ctx, opts);
-  },
+    return yield* legacyPromise(() => runStatsCore({ ...ctx, engine }, opts));
+  }),
 };
 
 const schema_lint: Operation = {
@@ -4773,21 +4797,24 @@ const schema_lint: Operation = {
       const packName = p.pack as string;
       const candidates = ['pack.yaml', 'pack.yml', 'pack.json'];
       let path: string | null = null;
-      for (const c of candidates) {
-        const candidate = join(gbrainPath('schema-packs', packName), c);
-        if (existsSync(candidate)) { path = candidate; break; }
+      for (const candidate of candidates) {
+        const possiblePath = join(gbrainPath('schema-packs', packName), candidate);
+        if (existsSync(possiblePath)) {
+          path = possiblePath;
+          break;
+        }
       }
       if (!path) return { error: 'pack_not_found', pack: packName };
       const { loadPackFromFile } = yield* legacyPromise(() => import('./schema-pack/loader.ts'));
       manifest = loadPackFromFile(path);
     } else {
-      const resolved = await loadActivePack({ cfg, remote: ctx.remote ?? true, sourceId: ctx.sourceId });
+      const resolved = yield* legacyPromise(() => loadActivePack({ cfg, remote: ctx.remote ?? true, sourceId: ctx.sourceId }));
       manifest = resolved.manifest;
     }
     // File-plane only over MCP; the engine-aware --with-db opt-in is
     // CLI-only (Phase 5 wiring). MCP callers get the 9 file-plane rules.
-    return await runAllLintRules(manifest);
-  },
+    return yield* legacyPromise(() => runAllLintRules(manifest));
+  }),
 };
 
 const schema_graph: Operation = {
@@ -4799,23 +4826,23 @@ const schema_graph: Operation = {
     const { loadActivePack } = yield* legacyPromise(() => import('./schema-pack/load-active.ts'));
     const { loadConfig } = yield* legacyPromise(() => import('./config.ts'));
     const cfg = loadConfig();
-    const pack = await loadActivePack({ cfg, remote: ctx.remote ?? true, sourceId: ctx.sourceId });
-    const nodes = pack.manifest.page_types.map((t) => ({ name: t.name, primitive: t.primitive }));
+    const pack = yield* legacyPromise(() => loadActivePack({ cfg, remote: ctx.remote ?? true, sourceId: ctx.sourceId }));
+    const nodes = pack.manifest.page_types.map((type) => ({ name: type.name, primitive: type.primitive }));
     const edges: Array<{ from: string; verb: string; to: string }> = [];
-    for (const lt of pack.manifest.link_types) {
-      if (lt.inference?.page_type) {
+    for (const linkType of pack.manifest.link_types) {
+      if (linkType.inference?.page_type) {
         edges.push({
-          from: lt.inference.page_type,
-          verb: lt.name,
-          to: lt.inference.target_type ?? '*',
+          from: linkType.inference.page_type,
+          verb: linkType.name,
+          to: linkType.inference.target_type ?? '*',
         });
       }
     }
-    for (const fl of pack.manifest.frontmatter_links) {
-      edges.push({ from: fl.page_type, verb: fl.link_type, to: '*' });
+    for (const frontmatterLink of pack.manifest.frontmatter_links) {
+      edges.push({ from: frontmatterLink.page_type, verb: frontmatterLink.link_type, to: '*' });
     }
     return { schema_version: 1, pack: pack.manifest.name, nodes, edges };
-  },
+  }),
 };
 
 const schema_explain_type: Operation = {
@@ -4829,11 +4856,11 @@ const schema_explain_type: Operation = {
     const { loadActivePack } = yield* legacyPromise(() => import('./schema-pack/load-active.ts'));
     const { loadConfig } = yield* legacyPromise(() => import('./config.ts'));
     const cfg = loadConfig();
-    const pack = await loadActivePack({ cfg, remote: ctx.remote ?? true, sourceId: ctx.sourceId });
-    const found = pack.manifest.page_types.find((t) => t.name === p.type);
+    const pack = yield* legacyPromise(() => loadActivePack({ cfg, remote: ctx.remote ?? true, sourceId: ctx.sourceId }));
+    const found = pack.manifest.page_types.find((type) => type.name === p.type);
     if (!found) return { error: 'type_not_found', type: p.type as string, pack: pack.manifest.name };
     return { schema_version: 1, pack: pack.manifest.name, type: found };
-  },
+  }),
 };
 
 const schema_review_orphans: Operation = {
@@ -4885,126 +4912,129 @@ const schema_apply_mutations: Operation = {
   },
   scope: 'admin',
   mutating: true,
-  handler: async (ctx, p) => {
-    const pack = p.pack as string;
-    const mutations = p.mutations as Array<{ op: string; [k: string]: unknown }>;
-    const force = p.force === true;
-    if (!Array.isArray(mutations) || mutations.length === 0) {
-      return { error: 'invalid_request', message: 'mutations must be a non-empty array' };
-    }
-    const batchId = `batch-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    const actor = ctx.auth?.clientId ? `mcp:${ctx.auth.clientId.slice(0, 8)}` : 'cli';
-    const sourceId = ctx.sourceId;  // codex C5: write-side scoping
-    // Compose every mutation inside ONE withPackLock so the batch is
-    // truly atomic. The withMutation skeleton handles audit / cache
-    // invalidation per operation; we orchestrate the lock + iteration.
-    const { withPackLock } = await import('./schema-pack/pack-lock.ts');
-    const {
-      addTypeToPack, removeTypeFromPack, updateTypeOnPack,
-      addAliasToType, removeAliasFromType, addPrefixToType, removePrefixFromType,
-      addLinkTypeToPack, removeLinkTypeFromPack,
-      setExtractableOnType, setExpertRoutingOnType,
-      SchemaPackMutationError,
-    } = await import('./schema-pack/mutate.ts');
-    const baseMutateOpts = {
-      actor: actor as 'cli' | `mcp:${string}`,
-      batchId,
-      engine: ctx.engine,
-      ...(sourceId ? { sourceId } : {}),
-      ...(force ? { force: true } : {}),
-    };
-    const results: unknown[] = [];
-    try {
-      // Outer lock: hold the pack for the whole batch so other writers
-      // can't slip in between mutations.
-      await withPackLock(pack, { force, lockDir: undefined }, async () => {
-        for (let i = 0; i < mutations.length; i++) {
-          const m = mutations[i]!;
-          // Each primitive acquires the lock internally; the outer
-          // withPackLock makes that re-entrant via fast-stale-detect
-          // (--force option for the inner call). To keep semantics
-          // simple, we pass {force:true} to the inner calls because
-          // they're nested inside our outer lock — we already own it.
-          const innerOpts = { ...baseMutateOpts, force: true };
-          let r: unknown;
-          switch (m.op) {
-            case 'add_type':
-              r = await addTypeToPack(pack, {
-                name: m.name as string,
-                primitive: m.primitive as never,
-                prefix: m.prefix as string,
-                extractable: m.extractable as boolean | undefined,
-                expertRouting: m.expert_routing as boolean | undefined,
-                aliases: m.aliases as string[] | undefined,
-              }, innerOpts);
-              break;
-            case 'remove_type':
-              r = await removeTypeFromPack(pack, m.name as string, innerOpts);
-              break;
-            case 'update_type':
-              r = await updateTypeOnPack(pack, { name: m.name as string, patch: (m.patch as object) ?? {} }, innerOpts);
-              break;
-            case 'add_alias':
-              r = await addAliasToType(pack, m.type as string, m.alias as string, innerOpts);
-              break;
-            case 'remove_alias':
-              r = await removeAliasFromType(pack, m.type as string, m.alias as string, innerOpts);
-              break;
-            case 'add_prefix':
-              r = await addPrefixToType(pack, m.type as string, m.prefix as string, innerOpts);
-              break;
-            case 'remove_prefix':
-              r = await removePrefixFromType(pack, m.type as string, m.prefix as string, innerOpts);
-              break;
-            case 'add_link_type':
-              r = await addLinkTypeToPack(pack, {
-                name: m.name as string,
-                inverse: m.inverse as string | undefined,
-                inference: m.inference as { regex?: string; page_type?: string; target_type?: string } | undefined,
-              }, innerOpts);
-              break;
-            case 'remove_link_type':
-              r = await removeLinkTypeFromPack(pack, m.name as string, innerOpts);
-              break;
-            case 'set_extractable':
-              r = await setExtractableOnType(pack, m.type as string, m.value as boolean, innerOpts);
-              break;
-            case 'set_expert_routing':
-              r = await setExpertRoutingOnType(pack, m.type as string, m.value as boolean, innerOpts);
-              break;
-            default:
-              throw new SchemaPackMutationError(
-                'INVALID_RESULT',
-                `unknown mutation op: '${m.op}' at index ${i}`,
-                { index: i, op: m.op },
-              );
+  handler: (ctx, p) => Effect.gen(function* () {
+    const { engine } = yield* BrainEngineResource;
+    return yield* legacyPromise(async () => {
+      const pack = p.pack as string;
+      const mutations = p.mutations as Array<{ op: string; [key: string]: unknown }>;
+      const force = p.force === true;
+      if (!Array.isArray(mutations) || mutations.length === 0) {
+        return { error: 'invalid_request', message: 'mutations must be a non-empty array' };
+      }
+      const batchId = `batch-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const actor = ctx.auth?.clientId ? `mcp:${ctx.auth.clientId.slice(0, 8)}` : 'cli';
+      const sourceId = ctx.sourceId;  // codex C5: write-side scoping
+      // Compose every mutation inside ONE withPackLock so the batch is
+      // truly atomic. The withMutation skeleton handles audit / cache
+      // invalidation per operation; we orchestrate the lock + iteration.
+      const { withPackLock } = await import('./schema-pack/pack-lock.ts');
+      const {
+        addTypeToPack, removeTypeFromPack, updateTypeOnPack,
+        addAliasToType, removeAliasFromType, addPrefixToType, removePrefixFromType,
+        addLinkTypeToPack, removeLinkTypeFromPack,
+        setExtractableOnType, setExpertRoutingOnType,
+        SchemaPackMutationError,
+      } = await import('./schema-pack/mutate.ts');
+      const baseMutateOpts = {
+        actor: actor as 'cli' | `mcp:${string}`,
+        batchId,
+        engine,
+        ...(sourceId ? { sourceId } : {}),
+        ...(force ? { force: true } : {}),
+      };
+      const results: unknown[] = [];
+      try {
+        // Outer lock: hold the pack for the whole batch so other writers
+        // can't slip in between mutations.
+        await withPackLock(pack, { force, lockDir: undefined }, async () => {
+          for (let index = 0; index < mutations.length; index++) {
+            const mutation = mutations[index]!;
+            // Each primitive acquires the lock internally; the outer
+            // withPackLock makes that re-entrant via fast-stale-detect
+            // (--force option for the inner call). To keep semantics
+            // simple, we pass {force:true} to the inner calls because
+            // they're nested inside our outer lock — we already own it.
+            const innerOpts = { ...baseMutateOpts, force: true };
+            let result: unknown;
+            switch (mutation.op) {
+              case 'add_type':
+                result = await addTypeToPack(pack, {
+                  name: mutation.name as string,
+                  primitive: mutation.primitive as never,
+                  prefix: mutation.prefix as string,
+                  extractable: mutation.extractable as boolean | undefined,
+                  expertRouting: mutation.expert_routing as boolean | undefined,
+                  aliases: mutation.aliases as string[] | undefined,
+                }, innerOpts);
+                break;
+              case 'remove_type':
+                result = await removeTypeFromPack(pack, mutation.name as string, innerOpts);
+                break;
+              case 'update_type':
+                result = await updateTypeOnPack(pack, { name: mutation.name as string, patch: (mutation.patch as object) ?? {} }, innerOpts);
+                break;
+              case 'add_alias':
+                result = await addAliasToType(pack, mutation.type as string, mutation.alias as string, innerOpts);
+                break;
+              case 'remove_alias':
+                result = await removeAliasFromType(pack, mutation.type as string, mutation.alias as string, innerOpts);
+                break;
+              case 'add_prefix':
+                result = await addPrefixToType(pack, mutation.type as string, mutation.prefix as string, innerOpts);
+                break;
+              case 'remove_prefix':
+                result = await removePrefixFromType(pack, mutation.type as string, mutation.prefix as string, innerOpts);
+                break;
+              case 'add_link_type':
+                result = await addLinkTypeToPack(pack, {
+                  name: mutation.name as string,
+                  inverse: mutation.inverse as string | undefined,
+                  inference: mutation.inference as { regex?: string; page_type?: string; target_type?: string } | undefined,
+                }, innerOpts);
+                break;
+              case 'remove_link_type':
+                result = await removeLinkTypeFromPack(pack, mutation.name as string, innerOpts);
+                break;
+              case 'set_extractable':
+                result = await setExtractableOnType(pack, mutation.type as string, mutation.value as boolean, innerOpts);
+                break;
+              case 'set_expert_routing':
+                result = await setExpertRoutingOnType(pack, mutation.type as string, mutation.value as boolean, innerOpts);
+                break;
+              default:
+                throw new SchemaPackMutationError(
+                  'INVALID_RESULT',
+                  `unknown mutation op: '${mutation.op}' at index ${index}`,
+                  { index, op: mutation.op },
+                );
+            }
+            results.push({ index, op: mutation.op, ...(result as object) });
           }
-          results.push({ index: i, op: m.op, ...(r as object) });
-        }
-      });
-      return {
-        schema_version: 1,
-        pack,
-        batch_id: batchId,
-        mutations_applied: results.length,
-        results,
-      };
-    } catch (e) {
-      const code = (e as { code?: string }).code ?? 'UNKNOWN';
-      return {
-        error: 'mutation_failed',
-        code,
-        message: (e as Error).message,
-        batch_id: batchId,
-        // Partial results recorded so the agent can inspect which
-        // mutations landed before the failure (the atomic guarantee
-        // is at the LOCK level — individual mutations are sequential
-        // and each is atomic; pack state reflects everything up to the
-        // failed mutation).
-        partial_results: results,
-      };
-    }
-  },
+        });
+        return {
+          schema_version: 1,
+          pack,
+          batch_id: batchId,
+          mutations_applied: results.length,
+          results,
+        };
+      } catch (error) {
+        const code = (error as { code?: string }).code ?? 'UNKNOWN';
+        return {
+          error: 'mutation_failed',
+          code,
+          message: (error as Error).message,
+          batch_id: batchId,
+          // Partial results recorded so the agent can inspect which
+          // mutations landed before the failure (the atomic guarantee
+          // is at the LOCK level — individual mutations are sequential
+          // and each is atomic; pack state reflects everything up to the
+          // failed mutation).
+          partial_results: results,
+        };
+      }
+    });
+  }),
 };
 
 const reload_schema_pack: Operation = {
@@ -5018,7 +5048,7 @@ const reload_schema_pack: Operation = {
   handler: (_ctx, p) => Effect.gen(function* () {
     const { invalidatePackCache } = yield* legacyPromise(() => import('./schema-pack/registry.ts'));
     return invalidatePackCache(p.pack as string | undefined);
-  },
+  }),
 };
 
 // v0.41.18.0 (A7 + T16, codex finding #5): MCP op for federated / thin-client
@@ -5056,7 +5086,8 @@ const run_onboard: Operation = {
   },
   mutating: true,
   scope: 'admin',
-  handler: async (ctx, p) => {
+  handler: (ctx, p) => Effect.gen(function* () {
+    const { engine } = yield* BrainEngineResource;
     const mode = (typeof p.mode === 'string' ? p.mode : 'check') as 'check' | 'auto' | 'auto-with-prompt';
     const targetScore = typeof p.target_score === 'number' ? p.target_score : 90;
     const maxUsd = typeof p.max_usd === 'number' ? p.max_usd : undefined;
@@ -5068,26 +5099,22 @@ const run_onboard: Operation = {
     // Per A26: source-scope via sourceScopeOpts(ctx). The recommendation
     // planner is brain-wide today; future extension can scope by reading
     // ctx.sourceId / ctx.auth.allowedSources for per-source plans.
-
-    let extraRemediations: import('./remediation-step.ts').RemediationStep[] = [];
-    try {
-      const checkResults = await runAllOnboardChecks(ctx.engine);
-      extraRemediations = checkResults.flatMap((r) => r.remediations);
-    } catch {
-      // Fail-open per A19 — return plan without extras rather than error.
+    let extraRemediations: RemediationStep[] = [];
+    const checks = yield* Effect.exit(legacyPromise(() => runAllOnboardChecks(engine)));
+    if (Exit.isSuccess(checks)) {
+      extraRemediations = checks.value.flatMap((check) => check.remediations);
     }
 
     // 'check' mode: just return the plan + JSON envelope. No submission.
     if (mode === 'check') {
-      const plan = await computeRemediationPlan(ctx.engine, { targetScore, extraRemediations });
-      const report = buildOnboardReport(plan);
-      return report;
+      const plan = yield* legacyPromise(() => computeRemediationPlan(engine, { targetScore, extraRemediations }));
+      return buildOnboardReport(plan);
     }
 
     // 'auto' and 'auto-with-prompt' modes: require --max-usd per A12 + A20
     // safety posture (cron-safety; refuses surprise spend).
     if (maxUsd === undefined) {
-      throw new OperationError('invalid_params', `mode='${mode}' requires max_usd (cron-safety cap)`);
+      return yield* Effect.fail(new OperationError('invalid_params', `mode='${mode}' requires max_usd (cron-safety cap)`));
     }
 
     // Critical T16 + codex #5 security gate: filter out PROTECTED_JOB_NAMES
@@ -5098,10 +5125,10 @@ const run_onboard: Operation = {
     const { isProtectedJobName } = yield* legacyPromise(() => import('./minions/protected-names.ts'));
 
     const skippedMissingScope: Array<{ id: string; job: string; reason: string }> = [];
-    const allowedExtras = extraRemediations.filter((r) => {
+    const allowedExtras = extraRemediations.filter((remediation) => {
       if (canRunProtected) return true;
-      if (isProtectedJobName(r.job)) {
-        skippedMissingScope.push({ id: r.id, job: r.job, reason: 'requires run_protected_onboard scope' });
+      if (isProtectedJobName(remediation.job)) {
+        skippedMissingScope.push({ id: remediation.id, job: remediation.job, reason: 'requires run_protected_onboard scope' });
         return false;
       }
       return true;
@@ -5114,17 +5141,17 @@ const run_onboard: Operation = {
     // upstream submit-side gating in submit_job filters protected names
     // for ctx.remote !== false callers, so even if MCP run_onboard had a
     // typo, the underlying queue.add would reject. Defense-in-depth.
-    const result = await runRemediation(
-      ctx.engine,
+    const result = yield* legacyPromise(() => runRemediation(
+      engine,
       { targetScore, maxUsd },
       {},
-    );
+    ));
 
     return {
       ...result,
       skipped_missing_scope: skippedMissingScope,
     };
-  },
+  }),
 };
 
 // v0.41.20.0 SkillOpt — MCP exposure (admin scope + per-skill allowlist
@@ -5150,7 +5177,8 @@ const run_skillopt: Operation = {
   mutating: true,
   scope: 'admin',
   localOnly: false,
-  handler: async (ctx, p) => {
+  handler: (ctx, p) => Effect.gen(function* () {
+    const { engine } = yield* BrainEngineResource;
     // SECURITY: skill_name is joined into filesystem paths (SKILL.md, default
     // benchmark, checkpoint, history, best.md, proposed.md). A traversal-shaped
     // name (`../`, absolute) would escape the skills dir even WITH the
@@ -5158,21 +5186,21 @@ const run_skillopt: Operation = {
     // every derived path is contained by construction. Applies to all callers.
     const skillNameRaw = (p.skill_name as string) ?? '';
     if (!/^[a-z0-9][a-z0-9-]*$/.test(skillNameRaw)) {
-      throw new OperationError(`run_skillopt: skill_name must be kebab-case (matching ^[a-z0-9][a-z0-9-]*$); got '${skillNameRaw}'`, 'invalid_params');
+      return yield* Effect.fail(new OperationError(`run_skillopt: skill_name must be kebab-case (matching ^[a-z0-9][a-z0-9-]*$); got '${skillNameRaw}'`, 'invalid_params'));
     }
     if (ctx.remote !== false) {
       // Remote: enforce per-skill allowlist read from config.
       // `skillopt.allowed_skills` is a JSON-array config of skill names
       // an admin-scoped OAuth client may target. Default DENY-ALL: when
       // unset, MCP cannot drive skillopt on any skill.
-      const allowedRaw = await ctx.engine.getConfig('skillopt.allowed_skills');
+      const allowedRaw = yield* legacyPromise(() => engine.getConfig('skillopt.allowed_skills'));
       let allowed: string[] = [];
       try {
         if (allowedRaw) allowed = JSON.parse(allowedRaw) as string[];
       } catch { /* fall through to deny */ }
       const skillName = (p.skill_name as string) ?? '';
       if (!allowed.includes(skillName)) {
-        throw new OperationError(`run_skillopt: skill '${skillName}' is not in skillopt.allowed_skills allowlist (default deny-all for remote callers)`, 'permission_denied');
+        return yield* Effect.fail(new OperationError(`run_skillopt: skill '${skillName}' is not in skillopt.allowed_skills allowlist (default deny-all for remote callers)`, 'permission_denied'));
       }
     }
     const { runSkillOpt } = yield* legacyPromise(() => import('./skillopt/orchestrator.ts'));
@@ -5181,11 +5209,11 @@ const run_skillopt: Operation = {
     const detected = autoDetectSkillsDirReadOnly(process.cwd());
     const skillsDir = detected.dir;
     if (!skillsDir) {
-      throw new OperationError('run_skillopt: skills directory not found', 'config_error');
+      return yield* Effect.fail(new OperationError('run_skillopt: skills directory not found', 'config_error'));
     }
-    const optimizerModel = await resolveModel(ctx.engine, { tier: 'deep', fallback: 'anthropic:claude-opus-4-7' });
-    const targetModel = await resolveModel(ctx.engine, { tier: 'subagent', fallback: 'anthropic:claude-sonnet-4-6' });
-    const judgeModel = await resolveModel(ctx.engine, { tier: 'reasoning', fallback: 'anthropic:claude-sonnet-4-6' });
+    const optimizerModel = yield* legacyPromise(() => resolveModel(engine, { tier: 'deep', fallback: 'anthropic:claude-opus-4-7' }));
+    const targetModel = yield* legacyPromise(() => resolveModel(engine, { tier: 'subagent', fallback: 'anthropic:claude-sonnet-4-6' }));
+    const judgeModel = yield* legacyPromise(() => resolveModel(engine, { tier: 'reasoning', fallback: 'anthropic:claude-sonnet-4-6' }));
     const skillName = p.skill_name as string;
     const benchmarkPath = (p.benchmark_path as string) ??
       `${skillsDir}/${skillName}/skillopt-benchmark.jsonl`;
@@ -5217,11 +5245,18 @@ const run_skillopt: Operation = {
           throw new OperationError(`run_skillopt: ${label} must resolve within the skills directory for remote callers`, 'permission_denied');
         }
       };
-      confine('benchmark_path', p.benchmark_path as string | undefined);
-      confine('held_out_path', heldOutPath);
+      yield* Effect.suspend(() => {
+        try {
+          confine('benchmark_path', p.benchmark_path as string | undefined);
+          confine('held_out_path', heldOutPath);
+          return Effect.void;
+        } catch (error) {
+          return error instanceof OperationError ? Effect.fail(error) : Effect.die(error);
+        }
+      });
     }
-    const result = await runSkillOpt({
-      engine: ctx.engine,
+    const result = yield* legacyPromise(() => runSkillOpt({
+      engine,
       skillName,
       skillsDir,
       benchmarkPath,
@@ -5243,14 +5278,14 @@ const run_skillopt: Operation = {
       maxCostUsd: (p.max_cost_usd as number) ?? 5.0,
       maxRuntimeMin: 30,
       force: false,
-    });
+    }));
     return {
       outcome: result.outcome,
       receipt: result.receipt,
       mutated_skill_file: result.mutatedSkillFile,
       proposed_path: result.proposedPath,
     };
-  },
+  }),
 };
 
 // ── v0.42.x — Life Chronicle (#2390) timeline read ops ───────────────────
@@ -5465,16 +5500,16 @@ const volunteer_chronicle: Operation = {
     const { engine } = yield* BrainEngineResource;
     const { loadChronicleContext } = yield* legacyPromise(() => import('./context/chronicle-context.ts'));
     const entities = typeof p.entities === 'string'
-      ? p.entities.split(',').map((s) => s.trim()).filter(Boolean)
+      ? p.entities.split(',').map((entity) => entity.trim()).filter(Boolean)
       : undefined;
-    return loadChronicleContext(ctx.engine, {
+    return yield* legacyPromise(() => loadChronicleContext(engine, {
       days: typeof p.days === 'number' ? p.days : undefined,
       entities,
       limit: typeof p.limit === 'number' ? p.limit : undefined,
       remote: ctx.remote !== false,
       ...sourceScopeOpts(ctx),
-    });
-  },
+    }));
+  }),
   cliHints: { name: 'orient' },
 };
 
