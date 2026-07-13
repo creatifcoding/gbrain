@@ -143,6 +143,32 @@ describe('Effect AI gateway', () => {
     expect(cleaned).toBe(1);
   });
 
+  test('cancels a pending tool-loop adapter call through the Effect signal', async () => {
+    let cleaned = 0;
+    const pendingAdapter = adapter({
+      toolLoop: async (_config, _options, signal) => {
+        const deferred = Promise.withResolvers<never>();
+        signal.addEventListener('abort', () => {
+          cleaned += 1;
+          deferred.reject(new DOMException('cancelled', 'AbortError'));
+        }, { once: true });
+        return deferred.promise;
+      },
+    });
+
+    await Effect.runPromise(
+      Effect.gen(function*() {
+        const gateway = yield* AiGateway;
+        return yield* gateway.toolLoop({ initialMessages: [], tools: [], toolHandlers: new Map() });
+      }).pipe(
+        Effect.timeout(10),
+        Effect.match({ onFailure: () => undefined, onSuccess: () => undefined }),
+        Effect.provide(layer(gatewayConfig(), pendingAdapter)),
+      ),
+    );
+    expect(cleaned).toBe(1);
+  });
+
   test('runs tool loops as Effect operations and keeps provider headers at the adapter edge', async () => {
     const toolResult = await Effect.runPromise(
       Effect.gen(function*() {
