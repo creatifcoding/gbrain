@@ -45,10 +45,7 @@ export function makeAiProviderAdapterLive(config: AIGatewayConfig) {
         const request = { ...options, abortSignal: signal } as unknown as ChatOpts;
         return provider.chat(request);
       },
-      expand: async (_config, query, signal) => {
-        if (signal.aborted) throw signal.reason;
-        return provider.expand(query);
-      },
+      expand: async (_config, query, signal) => provider.expand(query, signal),
       toolLoop: async (_config, options, signal) => {
         const request = { ...options, abortSignal: signal } as unknown as ToolLoopOpts;
         return provider.toolLoop(request);

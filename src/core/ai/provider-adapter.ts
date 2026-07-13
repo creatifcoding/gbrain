@@ -61,16 +61,6 @@ import { hasAnthropicKey } from './anthropic-key.ts';
 import { AIConfigError, AITransientError, normalizeAIError } from './errors.ts';
 import { runGuardrails, hasGuardrails, type GuardrailHook } from '../guardrails.ts';
 
-// Provider-edge fallback deadlines. Product operations apply the authoritative
-// Effect timeout before crossing this boundary.
-const AI_CHAT_TIMEOUT_MS = 300_000;
-const AI_EMBED_TIMEOUT_MS = 60_000;
-const AI_MULTIMODAL_TIMEOUT_MS = 60_000;
-
-function withDefaultTimeout(caller: AbortSignal | undefined, timeoutMs: number): AbortSignal {
-  const timeout = AbortSignal.timeout(timeoutMs);
-  return caller ? AbortSignal.any([caller, timeout]) : timeout;
-}
 
 const MAX_CHARS = 8000;
 // v0.36.0.0 (D3 + D4): ZeroEntropy zembed-1 at 1280d via Matryoshka is the
@@ -100,7 +90,7 @@ export interface AiProviderAdapterOperations {
   readonly embed: (texts: string[], options?: EmbedOpts) => Promise<Float32Array[]>;
   readonly embedMultimodal: (inputs: MultimodalInput[], options?: EmbedMultimodalOpts) => Promise<Float32Array[]>;
   readonly chat: (options: ChatOpts) => Promise<ChatResult>;
-  readonly expand: (query: string) => Promise<string[]>;
+  readonly expand: (query: string, abortSignal?: AbortSignal) => Promise<string[]>;
   readonly toolLoop: (options: ToolLoopOpts) => Promise<ToolLoopResult>;
   readonly rerank: (input: RerankInput) => Promise<RerankResult[]>;
 }
@@ -1532,12 +1522,8 @@ async function embedSubBatch(
       model,
       values: texts,
       providerOptions: providerOpts,
-      // v0.42.20.0 — default a per-SUB-BATCH embed timeout (codex #3: bounding
-      // once at embed() top would cap a whole multi-batch import; this is the
-      // per-SDK-call scope). Composes with a caller signal (Fix 3's 6s query
-      // deadline) — shorter wins.
-      abortSignal: withDefaultTimeout(opts?.abortSignal, AI_EMBED_TIMEOUT_MS),
-      ...(opts?.maxRetries !== undefined && { maxRetries: opts.maxRetries }),
+      abortSignal: opts?.abortSignal,
+      maxRetries: 0,
     });
     // Carry the threaded input_type across the SDK boundary via
     // __embedInputTypeStore (the adapter strips it from providerOptions —
@@ -1609,9 +1595,6 @@ async function embedQuery(
     inputType: 'query',
     embeddingModel: opts?.embeddingModel,
     dimensions: opts?.dimensions,
-    // v0.42.20.0 (Fix 3) — forward a caller deadline so the query-time embed
-    // can be bounded BELOW the CLI force-exit; composes with the gateway embed
-    // default via withDefaultTimeout (shorter wins).
     abortSignal: opts?.abortSignal,
   });
   return v;
@@ -1746,9 +1729,7 @@ async function embedMultimodal(
           Authorization: `Bearer ${apiKey}`,
         },
         body: JSON.stringify(body),
-        // v0.42.20.0 (codex #4) — per-request multimodal timeout (direct fetch
-        // bypasses the SDK abortSignal).
-        signal: withDefaultTimeout(opts.abortSignal, AI_MULTIMODAL_TIMEOUT_MS),
+        signal: opts.abortSignal,
       });
     } catch (err) {
       throw normalizeAIError(err, `embedMultimodal(${recipe.id}:${parsed.modelId})`);
@@ -1891,8 +1872,7 @@ async function embedMultimodalOpenAICompat(
           [authResult.headerName]: authResult.token,
         },
         body: JSON.stringify(body),
-        // v0.42.20.0 (codex #4) — per-request multimodal timeout (direct fetch).
-        signal: withDefaultTimeout(opts.abortSignal, AI_MULTIMODAL_TIMEOUT_MS),
+        signal: opts.abortSignal,
       });
     } catch (err) {
       throw normalizeAIError(err, `embedMultimodal(${recipe.id}:${modelId})`);
@@ -2129,7 +2109,7 @@ const ExpansionSchema = z.object({
  * Returns the original query PLUS expansions. On failure, returns just the original.
  * Caller is responsible for sanitizing the query (prompt-injection boundary stays in expansion.ts).
  */
-async function expand(query: string): Promise<string[]> {
+async function expand(query: string, abortSignal?: AbortSignal): Promise<string[]> {
   if (!query || !query.trim()) return [query];
   if (!isAvailable('expansion')) return [query];
 
@@ -2145,9 +2125,7 @@ async function expand(query: string): Promise<string[]> {
     const result = await generateObject({
       model,
       schema: ExpansionSchema,
-      // v0.42.20.0 (codex P0) — expansion had NO abortSignal; same stalled-socket
-      // class as chat. Default the chat timeout.
-      abortSignal: withDefaultTimeout(undefined, AI_CHAT_TIMEOUT_MS),
+      abortSignal,
       prompt: [
         'Rewrite the search query below into 3-4 different, related queries that would help find relevant documents.',
         'Return ONLY the JSON object. Do NOT include the original query in the result.',
@@ -2198,8 +2176,7 @@ async function generateOcrText(imageBytes: Buffer, mime: string): Promise<string
   const base64 = imageBytes.toString('base64');
   const result = await generateText({
     model,
-    // v0.42.20.0 (codex) — OCR is a 5th unbounded generateText entry point.
-    abortSignal: withDefaultTimeout(undefined, AI_CHAT_TIMEOUT_MS),
+    abortSignal: undefined,
     messages: [
       {
         role: 'system',
@@ -2708,9 +2685,7 @@ async function chat(opts: ChatOpts): Promise<ChatResult> {
       messages: toModelMessages(opts.messages) as any,
       tools: opts.tools && opts.tools.length > 0 ? tools : undefined,
       maxOutputTokens: opts.maxTokens ?? 4096,
-      // v0.42.20.0 — default a chat timeout (composes with the caller's signal,
-      // shorter wins). Covers native-anthropic (the default provider + facts Haiku).
-      abortSignal: withDefaultTimeout(opts.abortSignal, AI_CHAT_TIMEOUT_MS),
+      abortSignal: opts.abortSignal,
       providerOptions: Object.keys(providerOptions).length > 0 ? providerOptions : undefined,
     });
 
@@ -2891,6 +2866,8 @@ interface ToolLoopResult {
  * via `__setChatTransportForTests` without any DB.
  */
 async function toolLoop(opts: ToolLoopOpts): Promise<ToolLoopResult> {
+  const signal = opts.abortSignal;
+  if (!signal) throw new AIConfigError('toolLoop requires the Effect interruption signal.');
   const maxTurns = opts.maxTurns ?? 20;
   const maxTokens = opts.maxTokens ?? 4096;
   const handlers = opts.toolHandlers;
@@ -3055,7 +3032,7 @@ async function toolLoop(opts: ToolLoopOpts): Promise<ToolLoopResult> {
       // Step 3: execute (side effect).
       opts.onHeartbeat?.('tool_called', { turn_idx: turnIdx, tool_name: call.toolName });
       try {
-        const output = await handler.execute(call.input, opts.abortSignal ?? new AbortController().signal);
+        const output = await handler.execute(call.input, signal);
         // Step 4: settle complete.
         await opts.onToolCallComplete?.(gbrainToolUseId, output);
         toolResultBlocks.push({
@@ -3246,14 +3223,8 @@ async function rerank(input: RerankInput): Promise<RerankResult[]> {
   const headers = new Headers(authHeaders);
   headers.set('Content-Type', 'application/json');
 
-  // Timeout via AbortController; merges with caller-supplied signal.
-  const ctrl = new AbortController();
-  const timeoutMs = input.timeoutMs ?? DEFAULT_RERANK_TIMEOUT_MS;
-  const t = setTimeout(() => ctrl.abort(new Error('rerank timed out')), timeoutMs);
-  if (input.signal) {
-    if (input.signal.aborted) ctrl.abort(input.signal.reason);
-    else input.signal.addEventListener('abort', () => ctrl.abort(input.signal!.reason), { once: true });
-  }
+  // Effect owns timeout and cancellation; the adapter simply forwards its
+  // interruption signal to the provider HTTP request.
 
   let _rerankRecorded = false;
   const _rerankRecord = (): void => {
@@ -3278,7 +3249,7 @@ async function rerank(input: RerankInput): Promise<RerankResult[]> {
       method: 'POST',
       headers,
       body,
-      signal: ctrl.signal,
+      signal: input.signal,
     });
     if (!resp.ok) {
       let msg = `rerank HTTP ${resp.status}`;
@@ -3319,8 +3290,6 @@ async function rerank(input: RerankInput): Promise<RerankResult[]> {
     // Network errors (DNS, connection refused, etc.) become network class.
     const msg = err instanceof Error ? err.message : String(err);
     throw new RerankError(`rerank: ${msg}`, 'network');
-  } finally {
-    clearTimeout(t);
   }
 }
 
