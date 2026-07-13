@@ -16,6 +16,8 @@ import {
   type BrainTransactor,
 } from './effect/services.ts';
 import { legacyPromise } from './effect/legacy-async.ts';
+import { makeMinionQueueService, type MinionQueueEffectService } from './minions/effect-services.ts';
+import { AiGateway } from './ai/gateway.ts';
 import type { BrainEngine } from './engine.ts';
 import { clampSearchLimit } from './engine.ts';
 import type { GBrainConfig } from './config.ts';
@@ -629,8 +631,10 @@ export interface Operation {
   handler: (
     ctx: OperationContext,
     params: Record<string, unknown>,
-  ) => Promise<unknown> | Effect.Effect<unknown, OperationFailure, OperationServices>;
+  ) => Effect.Effect<unknown, OperationFailure, OperationServices | AiGateway>;
   mutating?: boolean;
+  /** The operation runtime supplies the scoped AI gateway layer only when needed. */
+  requiresAiGateway?: boolean;
   /**
    * Capability scope required to invoke this op over an authenticated
    * transport. v0.28 added `sources_admin` (manage federated sources) and
@@ -778,6 +782,7 @@ const put_page: Operation = {
     ingested_via: { type: 'string', required: false, description: 'Richer label paired with source_kind. Remote callers: SERVER-STAMPED.' },
   },
   mutating: true,
+  requiresAiGateway: true,
   scope: 'write',
   handler: async (ctx, p) => {
     const slug = p.slug as string;
@@ -843,9 +848,10 @@ const put_page: Operation = {
 
     if (ctx.dryRun) return { dry_run: true, action: 'put_page', slug: p.slug };
     // Hosted admissions are lexical-only by contract, regardless of provider
-    // availability or caller intent. Other paths keep their existing behavior.
-    const { isAvailable } = await import('./ai/gateway.ts');
-    const noEmbed = hostedPolicy ? true : !isAvailable('embedding');
+    // availability or caller intent. Other paths retain their availability gate.
+    const ai = yield* AiGateway;
+    const embeddingAvailable = yield* ai.isAvailable('embedding');
+    const noEmbed = hostedPolicy ? true : !embeddingAvailable;
     // v0.31.8 (D7 / codex OV-1): thread ctx.sourceId so put_page on a
     // multi-source brain lands in the intended source instead of the
     // default-source clobber path. importFromContent already accepts
@@ -1626,7 +1632,10 @@ const query: Operation = {
         "v0.43 — relational recall arm. SMART DEFAULT (on in balanced/tokenmax). When the question is about a RELATIONSHIP ('who invested in widget-co', 'who introduced me to alice', 'what connects fund-a and fund-b'), the brain resolves the named entity and walks its typed-edge graph (invested_in, works_at, founded, …), surfacing the answer even when no passage mentions both sides. Pure no-op for non-relational questions. Pass FALSE to force lexical/vector-only retrieval (e.g. debugging why a graph answer appeared). You almost never set this.",
     },
   },
-  handler: async (ctx, p) => {
+  requiresAiGateway: true,
+  handler: (ctx, p) => Effect.gen(function* () {
+    const { engine } = yield* BrainEngineResource;
+    const store = yield* BrainStore;
     const startedAt = Date.now();
     const expand = p.expand !== false;
     const detail = (p.detail as 'low' | 'medium' | 'high') || undefined;
@@ -1650,10 +1659,16 @@ const query: Operation = {
     // text-only); embeds the image via embedMultimodal and runs a direct
     // vector search against the embedding_image column.
     if (imageData) {
-      const { embedMultimodal } = await import('./ai/gateway.ts');
-      const [vec] = await embedMultimodal([
+      const ai = yield* AiGateway;
+      const vectors = yield* ai.embedMultimodal([
         { kind: 'image_base64', data: imageData, mime: imageMime },
-      ]);
+      ]).pipe(
+        Effect.mapError((error) => new OperationError('storage_error', `Image embedding failed: ${error.reason}`)),
+      );
+      const vec = vectors[0];
+      if (vec === undefined) {
+        return yield* Effect.fail(new OperationError('storage_error', 'Image embedding returned no vector'));
+      }
       // v0.34.1 (#861 F2 — 6th leak surface): the image path bypasses
       // hybridSearch and calls searchVector directly, so it needs its
       // own thread of the source scope. Pre-fix, this branch leaked

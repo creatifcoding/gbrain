@@ -1,9 +1,12 @@
 import { Cause, Context, Effect, Exit } from 'effect';
 
+import { buildGatewayConfig } from '../ai/build-gateway-config.ts';
+import { makeAiGatewayLiveLayer } from '../ai/provider-adapter-live.ts';
 import type { BrainEngine } from '../engine.ts';
 import type {
   Operation,
   OperationContext,
+  OperationFailure,
   OperationServices,
 } from '../operations.ts';
 import { makeBrainStore } from './store.ts';
@@ -19,9 +22,9 @@ import {
 import { makeBrainSql, withReserved, withTransaction } from './sql.ts';
 
 /**
- * Creates the complete capability context required by operation handlers.
- * This is the sole transport boundary that adapts the legacy Promise handler
- * shape to the Effect runtime during G4's staged handler migration.
+ * Creates the stable storage capabilities shared by every operation handler.
+ * Per-invocation capabilities whose configuration comes from OperationContext
+ * (such as AiGateway) are supplied in runHandler below.
  */
 export function makeOperationServices(engine: BrainEngine): Context.Context<OperationServices> {
   const transactor: BrainTransactorService = {
@@ -63,8 +66,8 @@ export function operationServicesFor(engine: BrainEngine): Context.Context<Opera
 }
 
 /**
- * Invokes one operation handler exactly once. Promise handlers retain their
- * legacy behavior; Effect handlers run in the supplied service context.
+ * Invokes one Effect-native operation handler exactly once, supplying the
+ * context-configured AI layer only to operations that declare it.
  */
 export async function runHandler(
   services: Context.Context<OperationServices>,
@@ -73,9 +76,10 @@ export async function runHandler(
   params: Record<string, unknown>,
 ): Promise<unknown> {
   const result = operation.handler(originalContext, params);
-  if (!Effect.isEffect(result)) return result;
-
-  const exit = await Effect.runPromiseExitWith(services)(result);
+  const program = operation.requiresAiGateway
+    ? result.pipe(Effect.provide(makeAiGatewayLiveLayer(buildGatewayConfig(originalContext.config))))
+    : result as Effect.Effect<unknown, OperationFailure, OperationServices>;
+  const exit = await Effect.runPromiseExitWith(services)(program);
   if (Exit.isFailure(exit)) throw Cause.squash(exit.cause);
   return exit.value;
 }
