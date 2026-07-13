@@ -7,6 +7,8 @@
  * Bun-compile-safe: no dynamic imports. Adding a new native provider requires
  * both a recipe AND a code change to register the factory in gateway.ts.
  */
+import type { Redacted } from 'effect';
+import type { Effect } from 'effect';
 
 export type TouchpointKind =
   | 'embedding'
@@ -143,6 +145,8 @@ export type MultimodalInput =
  */
 export interface EmbedMultimodalOpts {
   inputType?: 'document' | 'query';
+  /** Effect runtime cancellation signal, unwrapped only at the fetch adapter edge. */
+  abortSignal?: AbortSignal;
 }
 
 /**
@@ -326,25 +330,8 @@ export interface Recipe {
     baseURL: string;
     fetch?: typeof fetch;
   };
-  /**
-   * v0.32 (D13=A): optional runtime readiness check for local-server
-   * recipes (ollama, llama-server, future lmstudio-recipe). Returns
-   * `ready: false` when the local endpoint isn't reachable, with a `hint`
-   * the wizard / doctor can surface.
-   *
-   * Defaults to env-only readiness (`auth_env.required` all set) when
-   * absent. Consumed by `runExplain()` in `src/commands/providers.ts` and
-   * by the doctor's embedding probe; both wrap the call in
-   * `Promise.allSettled` with a 200ms timeout so a hung local server does
-   * not block the provider matrix.
-   *
-   * `baseURL`: optional resolved URL the gateway will actually call (from
-   * `cfg.base_urls[recipe.id]` or recipe defaults). Pass it so the probe
-   * checks the same endpoint as live traffic. Without it, the probe falls
-   * back to recipe defaults / env, which can disagree with config-only
-   * URL overrides (codex finding #5).
-   */
-  probe?(baseURL?: string): Promise<{ ready: boolean; hint?: string }>;
+  /** Optional, configuration-explicit readiness probe for local providers. */
+  probe?(baseURL: string): Effect.Effect<{ readonly ready: boolean; readonly hint?: string }>;
 }
 
 export interface AIGatewayConfig {
@@ -377,8 +364,11 @@ export interface AIGatewayConfig {
   chat_fallback_chain?: string[];
   /** Optional per-provider base URL override (openai-compatible variants). */
   base_urls?: Record<string, string>;
-  /** Env snapshot read once at configuration time. Gateway never reads process.env at call time. */
-  env: Record<string, string | undefined>;
+  /**
+   * Immutable provider credential snapshot. It remains redacted until the
+   * provider adapter constructs an SDK client or HTTP header.
+   */
+  credentials: Redacted.Redacted<Readonly<Record<string, string>>>;
 }
 
 export interface ParsedModelId {

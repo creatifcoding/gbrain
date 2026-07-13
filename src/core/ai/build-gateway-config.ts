@@ -16,6 +16,7 @@
  * endpoint (custom OpenAI base URL, llama-server, etc.).
  */
 
+import { Redacted } from 'effect';
 import type { GBrainConfig } from '../config.ts';
 import type { AIGatewayConfig } from './types.ts';
 
@@ -68,11 +69,11 @@ export function buildGatewayConfig(c: GBrainConfig): AIGatewayConfig {
     // every gateway op then throws NO_ANTHROPIC_API_KEY. Drop empty-string /
     // undefined entries before the merge. Only '' and undefined are dropped —
     // '0' and 'false' are legitimate values and survive.
-    env: {
+    credentials: Redacted.make({
       ...envFromConfig,
       ...Object.fromEntries(
-        Object.entries(process.env).filter(([, v]) => v !== undefined && v !== ''),
+        Object.entries(process.env).filter(([, value]) => value !== undefined && value !== ''),
       ),
-    },
+    }, { label: 'ai-provider-credentials' }),
   };
 }

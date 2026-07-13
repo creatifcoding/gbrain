@@ -1,4 +1,5 @@
 import type { Recipe } from '../types.ts';
+import { Effect } from 'effect';
 import { probeLlamaServer } from '../probes.ts';
 
 /**
@@ -40,28 +41,23 @@ export const llamaServer: Recipe = {
       no_batch_cap: true,
     },
   },
-  /**
-   * Probe via the OpenAI-compatible /v1/models endpoint. Caller passes the
-   * resolved baseURL (from cfg.base_urls['llama-server'] or env), so the
-   * probe agrees with what the gateway will actually call. Falls back to
-   * env / localhost:8080 when called without an argument.
-   */
-  async probe(baseURL?: string) {
-    const url = baseURL ?? process.env.LLAMA_SERVER_BASE_URL ?? 'http://localhost:8080/v1';
-    const result = await probeLlamaServer(url);
-    if (!result.reachable) {
-      return {
-        ready: false,
-        hint: `llama-server not reachable at ${url}. Start it with \`./llama-server --model <path> --embeddings\` or set LLAMA_SERVER_BASE_URL.`,
-      };
-    }
-    if (!result.models_endpoint_valid) {
-      return {
-        ready: false,
-        hint: `llama-server reached but /v1/models returned an unexpected shape: ${result.error ?? 'unknown'}.`,
-      };
-    }
-    return { ready: true };
+  probe(baseURL: string) {
+    return Effect.gen(function*() {
+      const result = yield* probeLlamaServer(baseURL);
+      if (!result.reachable) {
+        return {
+          ready: false,
+          hint: `llama-server not reachable at ${baseURL}. Start it with \`./llama-server --model <path> --embeddings\` or configure its base URL.`,
+        };
+      }
+      if (!result.models_endpoint_valid) {
+        return {
+          ready: false,
+          hint: `llama-server reached but /v1/models returned an unexpected shape: ${result.error ?? 'unknown'}.`,
+        };
+      }
+      return { ready: true };
+    });
   },
   setup_hint:
     'Build llama.cpp, then `llama-server --model <gguf-path> --embeddings`. Set --embedding-model llama-server:<id> + --embedding-dimensions <N>.',
