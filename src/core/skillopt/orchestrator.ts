@@ -81,6 +81,7 @@ import { Effect } from 'effect';
 import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import { BudgetTracker } from '../budget/budget-tracker.ts';
+import { AiGateway } from '../ai/gateway.ts';
 import { errorFor } from '../errors.ts';
 import { applyEditBatch, getWorkingTreeStatusForFile, splitFrontmatter } from './apply-edits.ts';
 import { logEvent, sha8 } from './audit.ts';
@@ -122,7 +123,8 @@ interface SkillMutationDecision {
   readonly reason?: string;
 }
 
-export const runSkillOpt = Effect.fn('Skillopt.run')(function*(opts: SkillOptOpts) {
+export const runSkillOpt: (opts: SkillOptOpts) => Effect.Effect<RunSkillOptResult, unknown, AiGateway> = Effect.fn('Skillopt.run')(function*(opts: SkillOptOpts) {
+  yield* AiGateway;
   const { engine, skillName, skillsDir } = opts;
   const skillFile = skillPath(skillsDir, skillName);
   if (!fs.existsSync(skillFile)) {
@@ -213,9 +215,14 @@ export const runSkillOpt = Effect.fn('Skillopt.run')(function*(opts: SkillOptOpt
       started_at: new Date().toISOString(),
       outcome: 'aborted',
     };
-    return { outcome: 'aborted', receipt, finalText: fs.readFileSync(skillFile, 'utf8'), mutatedSkillFile: false };
+    return {
+      outcome: 'aborted',
+      receipt,
+      finalText: fs.readFileSync(skillFile, 'utf8'),
+      mutatedSkillFile: false,
+    };
   }
-  return yield* withSkilloptLock(engine, skillName, () =>
+  return yield* withSkilloptLock<RunSkillOptResult, unknown, AiGateway>(engine, skillName, () =>
     runOptimizationLoop(opts, bench, split, bundledCtx, mutateDecision, heldOutTasks),
   );
 });
@@ -742,7 +749,7 @@ const runOptimizationLoop = Effect.fn('Skillopt.runOptimizationLoop')(function*(
     receipt,
     finalText,
     mutatedSkillFile,
-    ...(proposedPath ? { proposedPath } : {}),
+    proposedPath,
   };
 });
 
