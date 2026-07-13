@@ -77,6 +77,7 @@ export interface MinionQueueEffectService {
   readonly promoteDelayed: () => Effect.Effect<Array<MinionJob>, MinionError>;
   readonly handleStalled: () => Effect.Effect<{ readonly requeued: Array<MinionJob>; readonly dead: Array<MinionJob> }, MinionError>;
   readonly handleTimeouts: () => Effect.Effect<Array<MinionJob>, MinionError>;
+  readonly handleWallClockTimeouts: (defaultTimeoutMs: number) => Effect.Effect<Array<MinionJob>, MinionError>;
   readonly updateProgress: (id: number, lockToken: string, progress: unknown) => Effect.Effect<boolean, MinionError>;
   readonly updateTokens: (id: number, lockToken: string, update: TokenUpdate) => Effect.Effect<boolean, MinionError>;
   readonly readInbox: (id: number, lockToken: string) => Effect.Effect<Array<InboxMessage>, MinionError>;
@@ -112,6 +113,7 @@ export const makeMinionQueueService = (engine: BrainEngine): MinionQueueEffectSe
     promoteDelayed: () => queueAdapter('promote_delayed', () => queue.promoteDelayed()),
     handleStalled: () => queueAdapter('handle_stalled', () => queue.handleStalled()),
     handleTimeouts: () => queueAdapter('handle_timeouts', () => queue.handleTimeouts()),
+    handleWallClockTimeouts: (defaultTimeoutMs) => queueAdapter('handle_wall_clock_timeouts', () => queue.handleWallClockTimeouts(defaultTimeoutMs)),
     updateProgress: (id, token, progress) => queueAdapter('update_progress', () => queue.updateProgress(id, token, progress)),
     updateTokens: (id, token, update) => queueAdapter('update_tokens', () => queue.updateTokens(id, token, update)),
     readInbox: (id, token) => queueAdapter('read_inbox', () => queue.readInbox(id, token)),

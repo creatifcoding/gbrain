@@ -5,7 +5,7 @@
 
 import { Effect } from 'effect';
 import type { BrainEngine } from '../core/engine.ts';
-import { MinionQueue } from '../core/minions/queue.ts';
+import { makeMinionQueueService } from '../core/minions/effect-services.ts';
 import { MinionWorker } from '../core/minions/worker.ts';
 import { WORKER_EXIT_RSS_WATCHDOG } from '../core/minions/worker-exit-codes.ts';
 import type { MinionJob, MinionJobStatus } from '../core/minions/types.ts';
@@ -218,7 +218,7 @@ HANDLER TYPES (built in)
     return;
   }
 
-  const queue = new MinionQueue(engine);
+  const queue = makeMinionQueueService(engine);
 
   switch (sub) {
     case 'submit': {
@@ -292,7 +292,7 @@ HANDLER TYPES (built in)
       }
 
       try {
-        await queue.ensureSchema();
+        await Effect.runPromise(queue.ensureSchema());
       } catch (e) {
         console.error(e instanceof Error ? e.message : String(e));
         process.exit(1);
@@ -320,7 +320,7 @@ HANDLER TYPES (built in)
         }
       }
 
-      const job = await queue.add(name, data, {
+      const job = await Effect.runPromise(queue.add(name, data, {
         priority,
         delay: delay > 0 ? delay : undefined,
         max_attempts: maxAttempts,
@@ -332,7 +332,7 @@ HANDLER TYPES (built in)
         timeout_ms: timeoutMs,
         idempotency_key: idempotencyKey,
         queue: queueName,
-      }, trusted);
+      }, trusted));
 
       // Submission audit log (operational trace, not forensic insurance).
       try {
@@ -398,7 +398,7 @@ HANDLER TYPES (built in)
         const workerPromise = worker.start();
         // Poll until this job completes
         const pollInterval = setInterval(async () => {
-          const updated = await queue.getJob(job.id);
+          const updated = await Effect.runPromise(queue.getJob(job.id));
           if (updated && ['completed', 'failed', 'dead', 'cancelled'].includes(updated.status)) {
             worker.stop();
             clearInterval(pollInterval);
@@ -407,7 +407,7 @@ HANDLER TYPES (built in)
         await workerPromise;
         clearInterval(pollInterval);
 
-        const final = await queue.getJob(job.id);
+        const final = await Effect.runPromise(queue.getJob(job.id));
         const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
         if (final?.status === 'completed') {
           console.log(`Job #${job.id} completed in ${elapsed}s`);
@@ -440,9 +440,9 @@ HANDLER TYPES (built in)
         }, { timeoutMs: 30_000 });
         jobs = unpackToolResult<MinionJob[]>(raw);
       } else {
-        try { await queue.ensureSchema(); }
+        try { await Effect.runPromise(queue.ensureSchema()); }
         catch (e) { console.error(e instanceof Error ? e.message : String(e)); process.exit(1); }
-        jobs = await queue.getJobs({ status, queue: queueName, limit });
+        jobs = await Effect.runPromise(queue.getJobs({ status, queue: queueName, limit }));
       }
 
       if (jobs.length === 0) {
@@ -479,9 +479,9 @@ HANDLER TYPES (built in)
           throw e;
         }
       } else {
-        try { await queue.ensureSchema(); }
+        try { await Effect.runPromise(queue.ensureSchema()); }
         catch (e) { console.error(e instanceof Error ? e.message : String(e)); process.exit(1); }
-        job = await queue.getJob(id);
+        job = await Effect.runPromise(queue.getJob(id));
       }
       if (!job) { console.error(`Job #${id} not found.`); process.exit(1); }
       console.log(formatJobDetail(job));
@@ -492,10 +492,10 @@ HANDLER TYPES (built in)
       const id = parseInt(args[1], 10);
       if (isNaN(id)) { console.error('Error: job ID required.'); process.exit(1); }
 
-      try { await queue.ensureSchema(); }
+      try { await Effect.runPromise(queue.ensureSchema()); }
       catch (e) { console.error(e instanceof Error ? e.message : String(e)); process.exit(1); }
 
-      const cancelled = await queue.cancelJob(id);
+      const cancelled = await Effect.runPromise(queue.cancelJob(id));
       if (cancelled) {
         console.log(`Job #${id} cancelled.`);
       } else {
@@ -509,10 +509,10 @@ HANDLER TYPES (built in)
       const id = parseInt(args[1], 10);
       if (isNaN(id)) { console.error('Error: job ID required.'); process.exit(1); }
 
-      try { await queue.ensureSchema(); }
+      try { await Effect.runPromise(queue.ensureSchema()); }
       catch (e) { console.error(e instanceof Error ? e.message : String(e)); process.exit(1); }
 
-      const retried = await queue.retryJob(id);
+      const retried = await Effect.runPromise(queue.retryJob(id));
       if (retried) {
         console.log(`Job #${id} re-queued for retry.`);
       } else {
@@ -526,10 +526,10 @@ HANDLER TYPES (built in)
       const id = parseInt(args[1], 10);
       if (isNaN(id)) { console.error('Error: job ID required.'); process.exit(1); }
 
-      try { await queue.ensureSchema(); }
+      try { await Effect.runPromise(queue.ensureSchema()); }
       catch (e) { console.error(e instanceof Error ? e.message : String(e)); process.exit(1); }
 
-      const removed = await queue.removeJob(id);
+      const removed = await Effect.runPromise(queue.removeJob(id));
       if (removed) {
         console.log(`Job #${id} deleted.`);
       } else {
@@ -547,20 +547,20 @@ HANDLER TYPES (built in)
         process.exit(1);
       }
 
-      try { await queue.ensureSchema(); }
+      try { await Effect.runPromise(queue.ensureSchema()); }
       catch (e) { console.error(e instanceof Error ? e.message : String(e)); process.exit(1); }
 
-      const count = await queue.prune({ olderThan: new Date(Date.now() - days * 86400000) });
+      const count = await Effect.runPromise(queue.prune({ olderThan: new Date(Date.now() - days * 86400000) }));
       console.log(`Pruned ${count} jobs older than ${days} days.`);
       break;
     }
 
     case 'stats': {
-      try { await queue.ensureSchema(); }
+      try { await Effect.runPromise(queue.ensureSchema()); }
       catch (e) { console.error(e instanceof Error ? e.message : String(e)); process.exit(1); }
 
       const statsQueue = parseFlag(args, '--queue') ?? 'default';
-      const stats = await queue.getStats({ queue: statsQueue });
+      const stats = await Effect.runPromise(queue.getStats({ queue: statsQueue }));
 
       console.log('Job Stats (last 24h):');
       if (stats.by_type.length > 0) {
@@ -692,7 +692,7 @@ HANDLER TYPES (built in)
 
     case 'smoke': {
       const startTime = Date.now();
-      try { await queue.ensureSchema(); }
+      try { await Effect.runPromise(queue.ensureSchema()); }
       catch (e) {
         console.error(`SMOKE FAIL — schema init: ${e instanceof Error ? e.message : String(e)}`);
         process.exit(1);
@@ -708,14 +708,14 @@ HANDLER TYPES (built in)
       });
       worker.register('noop', async () => ({ ok: true, at: new Date().toISOString() }));
 
-      const job = await queue.add('noop', {}, { queue: 'smoke', max_attempts: 1 });
+      const job = await Effect.runPromise(queue.add('noop', {}, { queue: 'smoke', max_attempts: 1 }));
       const workerPromise = worker.start();
 
       const timeoutMs = 15000;
       let final: MinionJob | null = null;
       for (let elapsed = 0; elapsed < timeoutMs; elapsed += 100) {
         await new Promise(r => setTimeout(r, 100));
-        final = await queue.getJob(job.id);
+        final = await Effect.runPromise(queue.getJob(job.id));
         if (final && ['completed', 'failed', 'dead', 'cancelled'].includes(final.status)) break;
       }
       worker.stop();
@@ -734,7 +734,7 @@ HANDLER TYPES (built in)
       // stalled job is REQUEUED rather than dead-lettered on first stall.
       // Full subprocess-level SIGKILL lives in test/e2e/minions.test.ts.
       if (sigkillRescue) {
-        const rescueJob = await queue.add('noop', {}, { queue: 'smoke' });
+        const rescueJob = await Effect.runPromise(queue.add('noop', {}, { queue: 'smoke' }));
 
         // Transition to active with a past lock_until, mimicking a worker
         // that claimed and then got SIGKILL'd mid-run.
@@ -749,8 +749,8 @@ HANDLER TYPES (built in)
           [rescueJob.id]
         );
 
-        const result = await queue.handleStalled();
-        const afterStall = await queue.getJob(rescueJob.id);
+        const result = await Effect.runPromise(queue.handleStalled());
+        const afterStall = await Effect.runPromise(queue.getJob(rescueJob.id));
 
         if (afterStall?.status === 'dead') {
           console.error(
@@ -767,7 +767,7 @@ HANDLER TYPES (built in)
           );
           process.exit(1);
         }
-        try { await queue.removeJob(rescueJob.id); } catch { /* non-fatal cleanup */ }
+        try { await Effect.runPromise(queue.removeJob(rescueJob.id)); } catch { /* non-fatal cleanup */ }
       }
 
       // --wedge-rescue: regression case for the v0.19.1 production incident.
@@ -785,10 +785,10 @@ HANDLER TYPES (built in)
       //   - started_at 10s ago with timeout_ms=1000 → wall-clock matches
       //     (2 × timeout_ms = 2000ms threshold exceeded)
       if (wedgeRescue) {
-        const wedgedJob = await queue.add('noop', {}, {
+        const wedgedJob = await Effect.runPromise(queue.add('noop', {}, {
           queue: 'smoke',
           timeout_ms: 1000,
-        });
+        }));
         await engine.executeRaw(
           `UPDATE minion_jobs
               SET status='active',
@@ -801,12 +801,12 @@ HANDLER TYPES (built in)
           [wedgedJob.id]
         );
 
-        const stallResult = await queue.handleStalled();
-        const stalledStatus = await queue.getJob(wedgedJob.id);
-        const timeoutResult = await queue.handleTimeouts();
-        const timedStatus = await queue.getJob(wedgedJob.id);
-        const wallResult = await queue.handleWallClockTimeouts(30000);
-        const finalStatus = await queue.getJob(wedgedJob.id);
+        const stallResult = await Effect.runPromise(queue.handleStalled());
+        const stalledStatus = await Effect.runPromise(queue.getJob(wedgedJob.id));
+        const timeoutResult = await Effect.runPromise(queue.handleTimeouts());
+        const timedStatus = await Effect.runPromise(queue.getJob(wedgedJob.id));
+        const wallResult = await Effect.runPromise(queue.handleWallClockTimeouts(30000));
+        const finalStatus = await Effect.runPromise(queue.getJob(wedgedJob.id));
 
         if (finalStatus?.status !== 'dead') {
           console.error(
@@ -825,7 +825,7 @@ HANDLER TYPES (built in)
           );
           process.exit(1);
         }
-        try { await queue.removeJob(wedgedJob.id); } catch { /* non-fatal cleanup */ }
+        try { await Effect.runPromise(queue.removeJob(wedgedJob.id)); } catch { /* non-fatal cleanup */ }
       }
 
       const cfg = (await import('../core/config.ts')).loadConfig();
@@ -839,7 +839,7 @@ HANDLER TYPES (built in)
         console.log('Note: the `gbrain jobs work` daemon requires Postgres. PGLite');
         console.log('supports inline execution only (`submit --follow`).');
       }
-      try { await queue.removeJob(job.id); } catch { /* non-fatal cleanup */ }
+      try { await Effect.runPromise(queue.removeJob(job.id)); } catch { /* non-fatal cleanup */ }
       process.exit(0);
     }
 
@@ -903,7 +903,7 @@ HANDLER TYPES (built in)
         }
       }
 
-      try { await queue.ensureSchema(); }
+      try { await Effect.runPromise(queue.ensureSchema()); }
       catch (e) { console.error(e instanceof Error ? e.message : String(e)); process.exit(1); }
 
       const worker = new MinionWorker(engine, {
@@ -1281,7 +1281,7 @@ HANDLER TYPES (built in)
       // v0.41 D2 — live dashboard; v0.42.11.0 (#1784) decoupled output from TTY.
       // Flags: --json (FORMAT, human default), --follow (LOOP, default=isTTY so
       // non-TTY one-shots), --refresh-ms=N. Non-TTY no-flag → one human snapshot.
-      try { await queue.ensureSchema(); }
+      try { await Effect.runPromise(queue.ensureSchema()); }
       catch (e) { console.error(e instanceof Error ? e.message : String(e)); process.exit(1); }
       const { runWatch } = await import('./jobs-watch.ts');
       const refreshArg = args.find(a => a.startsWith('--refresh-ms='));
