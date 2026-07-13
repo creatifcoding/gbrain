@@ -1,24 +1,9 @@
 /**
- * AI Gateway — unified seam for every AI call gbrain makes.
+ * Provider SDK implementation for the Effect AI gateway.
  *
- * v0.14 exports:
- *   - configureGateway(config) — called once by cli.ts connectEngine()
- *   - embed(texts)              — embedding for put_page + import
- *   - embedOne(text)            — convenience wrapper
- *   - expand(query)             — query expansion for hybrid search
- *   - isAvailable(touchpoint)   — replaces scattered OPENAI_API_KEY checks
- *   - getEmbeddingDimensions()  — for schema setup
- *   - getEmbeddingModel()       — for schema metadata
- *
- * Future stubs: chunk, transcribe, enrich, improve (throw NotMigratedYet until migrated).
- *
- * DESIGN RULES:
- *   - Gateway reads config from a single configureGateway() call.
- *   - NEVER reads process.env at call time (Codex C3).
- *   - AI SDK error instances are normalized to AIConfigError / AITransientError.
- *   - Explicit dimensions passthrough preserves existing 1536 brains (Codex C1).
- *   - Per-provider model cache keyed by (provider, modelId, baseUrl) so env
- *     rotation (via configureGateway()) invalidates stale entries.
+ * The only public entry point constructs a closure-bound adapter. Model caches,
+ * adaptive embedding state, and provider credentials are isolated to its owning
+ * Layer instance; this module has no process-wide configuration or transports.
  */
 
 import { embed as aiEmbed, embedMany, generateObject, generateText, jsonSchema } from 'ai';
@@ -156,31 +141,13 @@ function getExtendedModelsForProvider(providerId: string): ReadonlySet<string> |
   return _extendedModels.get(providerId);
 }
 
-/**
- * The function the gateway calls to actually run a batch through the AI SDK.
- * Defaults to the imported `embedMany`. Tests inject a stub via
- * `__setEmbedTransportForTests` to drive recursion + fast-path scenarios
- * without hitting a real provider. Production never reads the override.
- */
-type EmbedManyFn = typeof embedMany;
-const _embedTransport: EmbedManyFn = embedMany;
-// v0.41.6.0 D1: tests that install a transport stub also pass the
-// embedding-creds preflight, matching the chat-transport fast-path
-// pattern. Set when __setEmbedTransportForTests is called with a
-// non-null fn; cleared when called with null or on resetGateway().
-const _embedTransportInstalled = false;
-// Test-only seam for chat(). When set, chat() skips provider resolution and
-// returns this function's result directly. See __setChatTransportForTests.
-const _chatTransport: ((opts: ChatOpts) => Promise<ChatResult>) | null = null;
+/** The SDK embedding transport, confined to this adapter closure. */
+const _embedTransport = embedMany;
 
 /**
- * Per-recipe shrink-on-miss state. When a recipe's pre-split misses the
- * provider's batch cap and recursive halving fires, we tighten its
- * effective `safety_factor` so subsequent `embed()` calls pre-split smaller
- * out of the gate. After 10 consecutive batch successes, the factor heals
- * back toward the recipe default (×1.5 per heal, capped at the declared
- * `safety_factor`). Module-scoped because the gateway itself is module-scoped;
- * `resetGateway()` and `configureGateway()` clear it.
+ * Per-recipe shrink-on-miss state within this adapter instance. When a
+ * provider rejects a batch, future calls pre-split more conservatively; after
+ * sustained success, the factor heals toward the recipe default.
  */
 interface ShrinkEntry {
   factor: number;
@@ -445,11 +412,7 @@ function prefixWithProviderFrom(original: string, bare: string): string {
   return `${original.slice(0, colon)}:${bare}`;
 }
 
-/**
- * Recipes that have already triggered the missing-max_batch_tokens warning
- * in this process. Bounded by the number of registered recipes (~10 today).
- * Cleared on `resetGateway()` so tests can re-exercise the warning path.
- */
+/** Recipes that have warned about an undeclared batch cap in this adapter instance. */
 const _warnedRecipes = new Set<string>();
 
 /**
@@ -606,14 +569,6 @@ type EmbeddingDiagnosis =
   | { ok: false; reason: 'missing_env'; model: string; provider: string; recipeId: string; missingEnvVars: string[] };
 
 function diagnoseEmbedding(modelOverride?: string): EmbeddingDiagnosis {
-  // Test-transport fast path: matches the `if (touchpoint === 'chat' &&
-  // _chatTransport) return true` shortcut in isAvailable() so tests that
-  // install an embed transport stub also pass the preflight without
-  // having to configure real provider env vars.
-  if (_embedTransportInstalled) {
-    const modelStr = modelOverride ?? _config?.embedding_model ?? DEFAULT_EMBEDDING_MODEL;
-    return { ok: true, model: modelStr, provider: '<test-transport>', recipeId: '<test-transport>' };
-  }
 
   if (!_config) return { ok: false, reason: 'no_gateway_config' };
 
@@ -714,8 +669,6 @@ function isAvailable(touchpoint: TouchpointKind, modelOverride?: string): boolea
   // Test seam: when a transport stub is installed for this touchpoint, the
   // gateway is "available" for tests that exercise the whole pipeline without
   // configuring real providers. See __setChatTransportForTests /
-  // __setEmbedTransportForTests.
-  if (touchpoint === 'chat' && _chatTransport) return true;
 
   if (touchpoint === 'embedding') return diagnoseEmbedding(modelOverride).ok;
 
@@ -2335,10 +2288,8 @@ interface ChatOpts {
  *
  * Validates that a `provider:model` string resolves to a real recipe AND that the
  * recipe supports the chat touchpoint (catches typo'd native models like
- * `anthropic:claude-bogus-9`). Both checks read the recipe REGISTRY, not gateway
- * `_config`, so this works before `configureGateway()` has run — which is why
- * `makeJudgeClient` reuses this layer instead of the full `probeChatModel` (whose
- * `isAvailable` layer would reject non-Anthropic-no-key + unconfigured-gateway).
+ * `anthropic:claude-bogus-9`). Both checks use the static recipe registry and
+ * therefore need neither an Effect service nor provider credentials.
  *
  * Order matters: `resolveRecipe` first (unknown_provider), then `assertTouchpoint`
  * (unknown_model). `isAvailable` alone collapses both into a bare `false`.
@@ -2371,15 +2322,9 @@ function validateModelId(modelStr: string): ModelIdValidity {
  * can't run SHOULD hard-error, not silently degrade), AND by `tryBuildGatewayClient`
  * + `makeJudgeClient`. One shared predicate, no drift.
  *
- * The key layer uses `hasAnthropicKey` (env OR gbrain config file), which is
- * gateway-config-INDEPENDENT — it works before `configureGateway()` and in unit
- * tests, and preserves the historical key-detection source (codex #6; the prior
- * draft used `isAvailable`, which reads gateway `_config.env` and would have
- * regressed the builder + broken every test that skips `configureGateway`).
- * Non-Anthropic providers are checked LAZILY at `gateway.chat()` time (build the
- * client, let the call surface AIConfigError) — matches the deliberate
- * per-transcript-degrade contract (test A9: a deepseek judge with no key returns
- * a client, not null).
+ * The key layer uses `hasAnthropicKey` (env or gbrain config file), so model
+ * validation remains available before a provider Layer is composed. Non-Anthropic
+ * providers are checked lazily when the adapter invokes the SDK.
  */
 type ChatModelProbe =
   | { ok: true }
@@ -2591,49 +2536,6 @@ async function chat(opts: ChatOpts): Promise<ChatResult> {
     });
   }
 
-  // Test seam: when a test transport is installed, route through it without
-  // touching provider resolution, AI SDK, or any network. See
-  // __setChatTransportForTests. Production paths see _chatTransport === null.
-  if (_chatTransport) {
-    let res: ChatResult | null = null;
-    let threw: unknown = null;
-    try {
-      res = await _chatTransport(opts);
-      return res;
-    } catch (err) {
-      threw = err;
-      throw err;
-    } finally {
-      if (tracker) {
-        try {
-          if (res) {
-            tracker.record({
-              modelId: res.model ?? modelStrEarly,
-              inputTokens: res.usage.input_tokens,
-              outputTokens: res.usage.output_tokens,
-              label: 'gateway.chat',
-            });
-          } else {
-            const usage = _extractUsageFromError(threw, {
-              inputTokens: estimatedInputTokens,
-              outputTokens: maxOutputTokens,
-            });
-            tracker.record({
-              modelId: modelStrEarly,
-              inputTokens: usage.inputTokens,
-              outputTokens: usage.outputTokens,
-              label: 'gateway.chat',
-            });
-          }
-        } catch {
-          // record() can throw BudgetExhausted (TX1) — suppress here so the
-          // original error (if any) wins; the BudgetExhausted is surfaced
-          // on the NEXT call via reserve(). For test transport this branch
-          // is rare in practice.
-        }
-      }
-    }
-  }
 
   const modelStr = modelStrEarly;
   const { model, recipe, modelId } = await resolveChatProvider(modelStr);
@@ -3106,16 +3008,6 @@ interface RerankResult {
   relevanceScore: number;
 }
 
-/**
- * Test seam — same pattern as `_embedTransport` / `_chatTransport`. Tests
- * install a stub via `__setRerankTransportForTests` to exercise the call-site
- * pipeline without hitting the network. Production never reads the override.
- */
-type RerankTransport = (
-  url: string,
-  init: RequestInit,
-) => Promise<Response>;
-const _rerankTransport: RerankTransport | null = null;
 
 
 const DEFAULT_RERANK_TIMEOUT_MS = 5000;
@@ -3244,8 +3136,7 @@ async function rerank(input: RerankInput): Promise<RerankResult[]> {
     }
   };
   try {
-    const transport: RerankTransport = _rerankTransport ?? ((u, init) => fetch(u, init));
-    const resp = await transport(url, {
+    const resp = await fetch(url, {
       method: 'POST',
       headers,
       body,
