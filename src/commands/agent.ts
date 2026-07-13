@@ -13,10 +13,14 @@
  * exits, leaving the user to check back with `gbrain agent logs`.
  */
 
+import { Effect } from 'effect';
 import * as fs from 'node:fs';
 import type { BrainEngine } from '../core/engine.ts';
-import { MinionQueue } from '../core/minions/queue.ts';
-import { waitForCompletion, TimeoutError } from '../core/minions/wait-for-completion.ts';
+import {
+  makeMinionQueueService,
+  type MinionQueueEffectService,
+} from '../core/minions/effect-services.ts';
+import { waitForCompletion, MinionWaitError } from '../core/minions/wait-for-completion.ts';
 import type { MinionJobInput, SubagentHandlerData, AggregatorHandlerData } from '../core/minions/types.ts';
 import { runAgentLogs } from './agent-logs.ts';
 
@@ -190,7 +194,7 @@ function parseRunFlags(args: string[]): { flags: RunFlags; rest: string[] } {
 
 export async function runAgentRun(engine: BrainEngine, args: string[]): Promise<void> {
   const { flags, rest } = parseRunFlags(args);
-  const queue = new MinionQueue(engine);
+  const queue = makeMinionQueueService(engine);
 
   // Fan-out path: --fanout-manifest supplies explicit child inputs. The
   // aggregator submits first (so its id is available as parent for each
@@ -217,9 +221,12 @@ export async function runAgentRun(engine: BrainEngine, args: string[]): Promise<
   const submitOpts: Partial<MinionJobInput> = { max_stalled: 3 };
   if (flags.timeoutMs) submitOpts.timeout_ms = flags.timeoutMs;
 
-  const job = await queue.add('subagent', data as unknown as Record<string, unknown>, submitOpts, {
-    allowProtectedSubmit: true,
-  });
+  const job = await Effect.runPromise(queue.add(
+    'subagent',
+    data as unknown as Record<string, unknown>,
+    submitOpts,
+    { allowProtectedSubmit: true },
+  ));
 
   process.stderr.write(`submitted: job ${job.id} (subagent)\n`);
 
@@ -233,7 +240,7 @@ export async function runAgentRun(engine: BrainEngine, args: string[]): Promise<
 
 // ── fan-out ───────────────────────────────────────────────
 
-async function runFanout(engine: BrainEngine, queue: MinionQueue, flags: RunFlags, promptTemplate: string): Promise<void> {
+async function runFanout(engine: BrainEngine, queue: MinionQueueEffectService, flags: RunFlags, promptTemplate: string): Promise<void> {
   const manifestPath = flags.fanoutManifest!;
   let manifest: Array<{ prompt?: string; input_vars?: Record<string, unknown> }>;
   try {
@@ -265,9 +272,12 @@ async function runFanout(engine: BrainEngine, queue: MinionQueue, flags: RunFlag
     };
     const submitOpts: Partial<MinionJobInput> = { max_stalled: 3 };
     if (flags.timeoutMs) submitOpts.timeout_ms = flags.timeoutMs;
-    const job = await queue.add('subagent', data as unknown as Record<string, unknown>, submitOpts, {
-      allowProtectedSubmit: true,
-    });
+    const job = await Effect.runPromise(queue.add(
+      'subagent',
+      data as unknown as Record<string, unknown>,
+      submitOpts,
+      { allowProtectedSubmit: true },
+    ));
     process.stderr.write(`submitted: job ${job.id} (single-entry manifest short-circuit)\n`);
     if (flags.detach || !flags.follow) { process.stdout.write(`${job.id}\n`); return; }
     await followJob(engine, queue, job.id, flags.timeoutMs);
@@ -277,12 +287,12 @@ async function runFanout(engine: BrainEngine, queue: MinionQueue, flags: RunFlag
   // N-entry fan-out: aggregator first (so we have its id as parent), then
   // N children, then flip the aggregator's children_ids to include them.
   const aggregatorSeed: AggregatorHandlerData = { children_ids: [] };
-  const aggregator = await queue.add(
+  const aggregator = await Effect.runPromise(queue.add(
     'subagent_aggregator',
     aggregatorSeed as unknown as Record<string, unknown>,
     { max_stalled: 3 },
     { allowProtectedSubmit: true },
-  );
+  ));
 
   const childIds: number[] = [];
   for (const entry of manifest) {
@@ -300,9 +310,12 @@ async function runFanout(engine: BrainEngine, queue: MinionQueue, flags: RunFlag
       max_stalled: 3,
     };
     if (flags.timeoutMs) submitOpts.timeout_ms = flags.timeoutMs;
-    const child = await queue.add('subagent', data as unknown as Record<string, unknown>, submitOpts, {
-      allowProtectedSubmit: true,
-    });
+    const child = await Effect.runPromise(queue.add(
+      'subagent',
+      data as unknown as Record<string, unknown>,
+      submitOpts,
+      { allowProtectedSubmit: true },
+    ));
     childIds.push(child.id);
   }
 
@@ -328,7 +341,7 @@ async function runFanout(engine: BrainEngine, queue: MinionQueue, flags: RunFlag
 
 // ── follow ────────────────────────────────────────────────
 
-async function followJob(engine: BrainEngine, queue: MinionQueue, jobId: number, timeoutMs?: number): Promise<void> {
+async function followJob(engine: BrainEngine, queue: MinionQueueEffectService, jobId: number, timeoutMs?: number): Promise<void> {
   process.stderr.write(`[gbrain agent] following job ${jobId} (Ctrl-C to detach)...\n`);
   const ac = new AbortController();
   const onSigint = () => ac.abort();
@@ -338,18 +351,17 @@ async function followJob(engine: BrainEngine, queue: MinionQueue, jobId: number,
     // in parallel so the function returns as soon as the job completes.
     const logsP = runAgentLogs(engine, jobId, { follow: true, signal: ac.signal, pollMs: 1000 });
     try {
-      const job = await waitForCompletion(queue, jobId, {
+      const job = await Effect.runPromise(waitForCompletion(queue, jobId, {
         timeoutMs: timeoutMs ?? 24 * 60 * 60 * 1000,
         pollMs: 1000,
-        signal: ac.signal,
-      });
+      }));
       ac.abort();
       await logsP.catch(() => {});
       process.stderr.write(`[gbrain agent] job ${jobId} terminal: ${job.status}\n`);
       if (job.result != null) process.stdout.write(JSON.stringify(job.result, null, 2) + '\n');
       if (job.status !== 'completed') process.exit(1);
     } catch (e) {
-      if (e instanceof TimeoutError) {
+      if (e instanceof MinionWaitError && e.reason === 'timeout') {
         process.stderr.write(`[gbrain agent] timeout after ${e.elapsedMs}ms — job is still running. Check with: gbrain jobs get ${jobId}\n`);
         process.exit(3);
       }

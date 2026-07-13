@@ -41,9 +41,10 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { Effect } from 'effect';
 import type { BrainEngine } from '../core/engine.ts';
-import { MinionQueue } from '../core/minions/queue.ts';
-import { waitForCompletion, TimeoutError } from '../core/minions/wait-for-completion.ts';
+import { makeMinionQueueService } from '../core/minions/effect-services.ts';
+import { waitForCompletion, MinionWaitError } from '../core/minions/wait-for-completion.ts';
 import type { MinionJobInput, SubagentHandlerData } from '../core/minions/types.ts';
 import { operations } from '../core/operations.ts';
 import { loadConfig } from '../core/config.ts';
@@ -410,7 +411,7 @@ export async function runBookMirrorCmd(engine: BrainEngine, args: string[]): Pro
   // Submit fan-out: N children, no aggregator. Each child gets read-only
   // tools so the codex HIGH-1 prompt-injection vector is closed at the
   // tool-allowlist layer rather than at allowedSlugPrefixes scope.
-  const queue = new MinionQueue(engine);
+  const queue = makeMinionQueueService(engine);
   const childIds: number[] = [];
   for (const ch of chapters) {
     const data: SubagentHandlerData = {
@@ -428,12 +429,12 @@ export async function runBookMirrorCmd(engine: BrainEngine, args: string[]): Pro
       idempotency_key: `book-mirror:${flags.slug}:ch-${ch.index}`,
     };
     if (flags.timeoutMs) submitOpts.timeout_ms = flags.timeoutMs;
-    const job = await queue.add(
+    const job = await Effect.runPromise(queue.add(
       'subagent',
       data as unknown as Record<string, unknown>,
       submitOpts,
       { allowProtectedSubmit: true },
-    );
+    ));
     childIds.push(job.id);
   }
 
@@ -457,10 +458,10 @@ export async function runBookMirrorCmd(engine: BrainEngine, args: string[]): Pro
     const childId = childIds[i]!;
     const chapterIndex = chapters[i]!.index;
     try {
-      const job = await waitForCompletion(queue, childId, {
-        timeoutMs: flags.timeoutMs ?? 30 * 60 * 1000, // 30 min per child
+      const job = await Effect.runPromise(waitForCompletion(queue, childId, {
+        timeoutMs: flags.timeoutMs ?? 30 * 60 * 1000,
         pollMs: 1000,
-      });
+      }));
       if (job.status === 'completed' && job.result && typeof job.result === 'object') {
         const result = (job.result as { result?: string }).result ?? '';
         analyses.push({ index: chapterIndex, result, failed: false });
@@ -475,7 +476,7 @@ export async function runBookMirrorCmd(engine: BrainEngine, args: string[]): Pro
         process.stderr.write(`  chapter ${chapterIndex}: FAILED (job ${childId} status=${job.status})\n`);
       }
     } catch (e) {
-      const msg = e instanceof TimeoutError
+      const msg = e instanceof MinionWaitError && e.reason === 'timeout'
         ? `timeout after ${e.elapsedMs}ms`
         : (e instanceof Error ? e.message : String(e));
       analyses.push({ index: chapterIndex, result: '', failed: true, error: msg });

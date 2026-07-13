@@ -33,8 +33,9 @@
  * Returns a tagged-union status so callers can render the right user signal
  * (`gbrain sources status`, webhook response body, sync completion banner).
  */
+import { Effect } from 'effect';
 import type { BrainEngine } from './engine.ts';
-import { MinionQueue } from './minions/queue.ts';
+import { makeMinionQueueService } from './minions/effect-services.ts';
 import { parseUsdLimit, resolveSpendPosture, type SpendPosture } from './spend-posture.ts';
 
 export const COOLDOWN_CONFIG_KEY = 'embed.backfill_cooldown_min';
@@ -201,8 +202,8 @@ export async function submitEmbedBackfill(
   }
 
   // ── Submission ────────────────────────────────────────────────
-  const queue = new MinionQueue(engine);
-  const job = await queue.add(
+  const queue = makeMinionQueueService(engine);
+  const job = await Effect.runPromise(queue.add(
     'embed-backfill',
     { sourceId, batchSize: 500, reason: opts.reason },
     {
@@ -210,7 +211,7 @@ export async function submitEmbedBackfill(
       idempotency_key: `embed-backfill:${sourceId}:${bucketize(now, 5 * 60_000)}`,
       maxWaiting: 1,
     },
-  );
+  ));
 
   return spendCapBypassed
     ? { status: 'submitted', jobId: job.id, spendCapBypassed: true, spend24hUsd: spend24h }

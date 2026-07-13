@@ -10,12 +10,15 @@
 //   - D7 per-step recheck (re-compute plan from fresh health)
 //   - Hooks for caller observability (no console.* in the library)
 
+import { Effect } from 'effect';
 import crypto from 'crypto';
 import type { BrainEngine } from '../engine.ts';
 import {
   computeRecommendations,
 } from '../brain-score-recommendations.ts';
 import type { RemediationStep } from '../remediation-step.ts';
+import { makeMinionQueueService } from '../minions/effect-services.ts';
+import { waitForCompletion } from '../minions/wait-for-completion.ts';
 import { loadRecommendationContext } from './context.ts';
 import { computeRemediationPlan } from './plan.ts';
 import type {
@@ -184,10 +187,8 @@ export async function runRemediation(
   const abortedIds = new Set<string>();
   const doctorRunId = crypto.randomUUID();
 
-  const { MinionQueue } = await import('../minions/queue.ts');
-  const { waitForCompletion } = await import('../minions/wait-for-completion.ts');
   const isPGLite = engine.kind === 'pglite';
-  const queue = new MinionQueue(engine);
+  const queue = makeMinionQueueService(engine);
 
   // A4 amended: install a BudgetTracker scope around the plan-step loop so
   // any gateway.chat / embed / rerank inside a Minion handler (synthesize,
@@ -249,7 +250,7 @@ export async function runRemediation(
       hooks.onStepStart?.(stepCount, totalSteps, step);
       try {
         const isProtected = !!step.protected;
-        const job = await queue.add(
+        const job = await Effect.runPromise(queue.add(
           step.job,
           { ...step.params, doctor_run_id: doctorRunId },
           {
@@ -259,7 +260,7 @@ export async function runRemediation(
             maxWaiting: 1,
           },
           isProtected ? { allowProtectedSubmit: true } : undefined,
-        );
+        ));
         const submittedResult: StepResult = {
           step: stepCount,
           id: step.id,
@@ -268,10 +269,10 @@ export async function runRemediation(
         };
         submitted.push(submittedResult);
 
-        const terminal = await waitForCompletion(queue, job.id, {
+        const terminal = await Effect.runPromise(waitForCompletion(queue, job.id, {
           pollMs: isPGLite ? 250 : 1000,
           timeoutMs: (step.est_seconds + 60) * 1000,
-        });
+        }));
         submittedResult.status = terminal.status;
         if (terminal.status !== 'completed') {
           abortedIds.add(step.id);

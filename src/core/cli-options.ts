@@ -277,7 +277,7 @@ export async function maybeBackground(opts: MaybeBackgroundOpts): Promise<boolea
       queue: 'default',
       idempotency_key,
       max_attempts: 2,
-    });
+    }));
     process.stdout.write(`job_id=${job.id}\n`);
 
     if (follow) {
