@@ -126,11 +126,11 @@ function parseStorageYaml(content: string): RawStorage | null {
  */
 let _deprecationWarned = false;
 
-function normalizeStorageConfig(raw: RawStorage): StorageConfig {
+function normalizeStorageConfig(raw: RawStorage, emitWarnings = true): StorageConfig {
   const hasCanonical = Boolean(raw.db_tracked || raw.db_only);
   const hasDeprecated = Boolean(raw.git_tracked || raw.supabase_only);
 
-  if (hasDeprecated && !_deprecationWarned) {
+  if (hasDeprecated && emitWarnings && !_deprecationWarned) {
     _deprecationWarned = true;
     const which = [
       raw.git_tracked ? '`git_tracked`' : null,
@@ -182,7 +182,14 @@ function normalizeStorageConfig(raw: RawStorage): StorageConfig {
  */
 let _missingStorageWarned = false;
 
-export function loadStorageConfig(repoPath?: string | null): StorageConfig | null {
+export interface LoadStorageConfigOptions {
+  readonly emitWarnings?: boolean;
+}
+
+export function loadStorageConfig(
+  repoPath?: string | null,
+  options: LoadStorageConfigOptions = {},
+): StorageConfig | null {
   if (!repoPath) return null;
 
   const yamlPath = join(repoPath, 'gbrain.yml');
@@ -196,15 +203,17 @@ export function loadStorageConfig(repoPath?: string | null): StorageConfig | nul
   try {
     raw = parseStorageYaml(content);
   } catch (error) {
-    console.warn(
-      `Warning: Failed to parse gbrain.yml: ${error instanceof Error ? error.message : String(error)}`,
-    );
+    if (options.emitWarnings !== false) {
+      console.warn(
+        `Warning: Failed to parse gbrain.yml: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
     return null;
   }
 
   // No storage section at all → null (with sanity warning).
   if (raw === null) {
-    if (!_missingStorageWarned) {
+    if (options.emitWarnings !== false && !_missingStorageWarned) {
       _missingStorageWarned = true;
       console.warn(
         `Warning: ${yamlPath} exists but has no storage configuration. ` +
@@ -215,11 +224,11 @@ export function loadStorageConfig(repoPath?: string | null): StorageConfig | nul
     return null;
   }
 
-  const merged = normalizeStorageConfig(raw);
+  const merged = normalizeStorageConfig(raw, options.emitWarnings !== false);
 
   // Empty storage section → return as-is but warn.
   if (merged.db_tracked.length === 0 && merged.db_only.length === 0) {
-    if (!_missingStorageWarned) {
+    if (options.emitWarnings !== false && !_missingStorageWarned) {
       _missingStorageWarned = true;
       console.warn(
         `Warning: ${yamlPath} exists but has no storage configuration. ` +

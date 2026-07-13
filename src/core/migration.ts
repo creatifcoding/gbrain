@@ -125,7 +125,7 @@ export function loadMigrationStorageConfig(repoPath: string): GBrainMigrationSto
   const canonicalRepoPath = canonicalMigrationRepoPath(repoPath);
 
   try {
-    const loaded = loadStorageConfig(canonicalRepoPath);
+    const loaded = loadStorageConfig(canonicalRepoPath, { emitWarnings: false });
     if (!loaded || (loaded.db_tracked.length === 0 && loaded.db_only.length === 0)) {
       throw new GBrainMigrationStorageConfigError('Migration storage configuration is required.');
     }

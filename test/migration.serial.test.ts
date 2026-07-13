@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from 'bun:test';
 import { createHash } from 'crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
@@ -6,6 +6,7 @@ import { join } from 'path';
 import type { BrainEngine } from '../src/core/engine.ts';
 import type { Page } from '../src/core/types.ts';
 import type { SyncOpts, SyncResult } from '../src/commands/sync.ts';
+import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 
 const syncCalls: SyncOpts[] = [];
 let nextSyncResult: SyncResult = {
@@ -93,6 +94,23 @@ describe('gbrain/migration', () => {
     );
   });
 
+  test('rejects empty migration storage config without logging repository paths', () => {
+    const warn = spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      writeFileSync(join(repoPath, 'gbrain.yml'), 'name: migration-fixture\n');
+      expect(() => migration.loadMigrationStorageConfig(repoPath)).toThrow(
+        migration.GBrainMigrationStorageConfigError,
+      );
+      writeFileSync(join(repoPath, 'gbrain.yml'), 'storage:\n');
+      expect(() => migration.loadMigrationStorageConfig(repoPath)).toThrow(
+        migration.GBrainMigrationStorageConfigError,
+      );
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   test('returns ordered canonical inventory with serializer bytes, tags, and stable digests', async () => {
     writeFileSync(join(repoPath, 'gbrain.yml'), `storage:\n  db_tracked:\n    - notes/\n  db_only:\n    - media/\n`);
     const config = migration.loadMigrationStorageConfig(repoPath);
@@ -141,6 +159,41 @@ describe('gbrain/migration', () => {
       .update(inventory.entries.map((entry) => `${entry.sourceId}\0${entry.slug}\0${entry.tier}\0${entry.contentDigest}\n`).join(''))
       .digest('hex'));
   });
+
+  test('omits soft-deleted pages through the real PGLite enumeration boundary', async () => {
+    const engine = new PGLiteEngine();
+    await engine.connect({});
+    try {
+      await engine.initSchema();
+      await engine.putPage('notes/live', {
+        type: 'note',
+        title: 'Live',
+        compiled_truth: 'Retained.',
+        frontmatter: {},
+      });
+      await engine.putPage('notes/deleted', {
+        type: 'note',
+        title: 'Deleted',
+        compiled_truth: 'Removed.',
+        frontmatter: {},
+      });
+      await engine.executeRaw(
+        'UPDATE pages SET deleted_at = now() WHERE source_id = $1 AND slug = $2',
+        ['default', 'notes/deleted'],
+      );
+
+      const inventory = await migration.inventoryMigrationProjection(engine, {
+        db_tracked: ['notes/'],
+        db_only: [],
+      });
+
+      expect(inventory.entries.map(({ sourceId, slug }) => ({ sourceId, slug }))).toEqual([
+        { sourceId: 'default', slug: 'notes/live' },
+      ]);
+    } finally {
+      await engine.disconnect();
+    }
+  }, 60_000);
 
   test('confines rebuild to the explicit repo with full projection options and preserves non-success', async () => {
     writeFileSync(join(repoPath, 'gbrain.yml'), `storage:\n  db_tracked:\n    - notes/\n  db_only: []\n`);
