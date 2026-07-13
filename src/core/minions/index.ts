@@ -7,6 +7,11 @@ export {
   makeRateLeaseLayer,
 } from './effect-services.ts';
 export {
+  MinionWorkerService,
+  makeMinionWorkerLayer,
+  makeMinionWorkerService,
+} from './worker-effect.ts';
+export {
   acquireLeaseEffect,
   releaseLeaseEffect,
   renewLeaseEffect,
@@ -16,6 +21,7 @@ export type {
   MinionQueueEffectService,
   RateLeaseEffectService,
 } from './effect-services.ts';
+export type { MinionWorkerEffectService, MinionWorkerHealth } from './worker-effect.ts';
 export { UnrecoverableError, rowToMinionJob, rowToInboxMessage } from './types.ts';
 export type {
   MinionJob, MinionJobInput, MinionJobStatus, EffectMinionJobContext,
