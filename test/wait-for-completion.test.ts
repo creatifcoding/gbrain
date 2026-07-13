@@ -49,12 +49,11 @@ describe('waitForCompletion Effect contract', () => {
   });
 
   test('fails missing jobs with a schema-backed identity', async () => {
-    const exit = await Effect.runPromiseExit(waitForCompletion(queue, 99_999, { pollMs: 10, timeoutMs: 50 }));
-    expect(exit._tag).toBe('Failure');
-    if (exit._tag === 'Failure') {
-      const error = exit.cause.error;
-      expect(error).toBeInstanceOf(MinionWaitError);
-      expect((error as MinionWaitError).reason).toBe('job_not_found');
-    }
+    const error = await Effect.runPromise(waitForCompletion(queue, 99_999, {
+      pollMs: 10,
+      timeoutMs: 50,
+    }).pipe(Effect.catchTag('MinionWaitError', Effect.succeed)));
+    expect(error).toBeInstanceOf(MinionWaitError);
+    expect(error.reason).toBe('job_not_found');
   });
 });
