@@ -35,6 +35,7 @@ import { operations, OperationError } from '../core/operations.ts';
 import type { OperationContext, AuthInfo } from '../core/operations.ts';
 import { GBrainOAuthProvider, validateTokenEndpointAuthMethod, type BearerIdentity } from '../core/oauth-provider.ts';
 import type { SqlQuery } from '../core/oauth-provider.ts';
+import { Effect } from 'effect';
 import { hasScope, ALLOWED_SCOPES_LIST, normalizeScopesInput } from '../core/scope.ts';
 import { summarizeMcpParams, dispatchToolCall } from '../mcp/dispatch.ts';
 import { paramDefToSchema } from '../mcp/tool-defs.ts';
@@ -45,7 +46,7 @@ import { buildError, serializeError } from '../core/errors.ts';
 import { VERSION } from '../version.ts';
 import * as db from '../core/db.ts';
 import { sqlQueryForEngine, executeRawJsonb } from '../core/sql-query.ts';
-import { MinionQueue } from '../core/minions/queue.ts';
+import { makeMinionQueueService } from '../core/minions/effect-services.ts';
 import {
   computeContentHash,
   validateIngestionEvent,
@@ -2155,10 +2156,8 @@ export async function runServeHttp(
     'application/json',
   ]);
 
-  // Single MinionQueue instance shared across POST /ingest invocations
-  // (the queue is stateless beyond the engine handle; reusing avoids
-  // per-request construction).
-  const ingestQueue = new MinionQueue(engine);
+  // Single Effect-native queue service shared across POST /ingest invocations.
+  const ingestQueue = makeMinionQueueService(engine);
 
   app.post(
     '/ingest',
@@ -2368,7 +2367,7 @@ export async function runServeHttp(
       }
 
       try {
-        const job = await ingestQueue.add(
+        const job = await Effect.runPromise(ingestQueue.add(
           'ingest_capture',
           {
             event,
@@ -2384,7 +2383,7 @@ export async function runServeHttp(
             // can't fill the queue.
             maxWaiting: 50,
           },
-        );
+        ));
 
         const latency = Date.now() - startTime;
         try {
@@ -2567,8 +2566,8 @@ export async function runServeHttp(
 
       // Submit sync job with priority -10 (above autopilot's 0).
       try {
-        const queue = new MinionQueue(engine);
-        const job = await queue.add(
+        const queue = makeMinionQueueService(engine);
+        const job = await Effect.runPromise(queue.add(
           'sync',
           {
             sourceId: source.id,
@@ -2580,7 +2579,7 @@ export async function runServeHttp(
             idempotency_key: `webhook:sync:${source.id}:${Math.floor(Date.now() / 30_000)}`,
             maxWaiting: 1,
           },
-        );
+        ));
         res.status(202).json({ job_id: job.id, source_id: source.id });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);

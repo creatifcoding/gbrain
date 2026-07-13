@@ -3,6 +3,7 @@ import { execFileSync } from 'child_process';
 import { join, relative } from 'path';
 import { Effect, Fiber, Schedule, Schema, Stream } from 'effect';
 import type { BrainEngine } from '../core/engine.ts';
+import { makeMinionQueueService } from '../core/minions/effect-services.ts';
 import { DELETE_BATCH_SIZE } from '../core/engine-constants.ts';
 import { importFile } from '../core/import-file.ts';
 import { collectSyncableFiles } from './import.ts';
@@ -1103,9 +1104,8 @@ See also:
     process.exit(1);
   }
 
-  const { MinionQueue } = await import('../core/minions/queue.ts');
-  const queue = new MinionQueue(engine);
-  const job = await queue.add(
+  const queue = makeMinionQueueService(engine);
+  const job = await Effect.runPromise(queue.add(
     'sync',
     {
       sourceId: sourceIdArg,
@@ -1118,7 +1118,7 @@ See also:
       idempotency_key: `sync-trigger:${sourceIdArg}:${Math.floor(Date.now() / 30_000)}`,
       maxWaiting: 1,
     },
-  );
+  ));
 
   console.log(`job_id=${job.id}`);
 }

@@ -5,6 +5,7 @@
  * See: src/core/skillopt/ for the implementation modules.
  */
 
+import { Effect } from 'effect';
 import * as path from 'node:path';
 import { resolveModel } from '../core/model-config.ts';
 import { autoDetectSkillsDirReadOnly } from '../core/repo-root.ts';
@@ -13,6 +14,7 @@ import { SKILLOPT_HELP_TEXT } from '../core/skillopt/help.ts';
 import { runSkillOpt, parseSplit } from '../core/skillopt/orchestrator.ts';
 import { serializeError, StructuredAgentError } from '../core/errors.ts';
 import type { BrainEngine } from '../core/engine.ts';
+import { makeMinionQueueService } from '../core/minions/effect-services.ts';
 import type { SkillOptOpts } from '../core/skillopt/types.ts';
 
 interface ParsedFlags {
@@ -231,8 +233,7 @@ export async function runSkillOptCommand(engine: BrainEngine | null, args: strin
       process.stderr.write('[--background] PGLite has no worker daemon; running inline.\n');
     } else {
       try {
-        const { MinionQueue } = await import('../core/minions/queue.ts');
-        const queue = new MinionQueue(engine);
+        const queue = makeMinionQueueService(engine);
         const jobData = {
           skills_dir: skillsDir,
           skill_name: parsed.skillName,
@@ -255,11 +256,11 @@ export async function runSkillOptCommand(engine: BrainEngine | null, args: strin
           max_runtime_min: parsed.maxRuntimeMin,
           force: parsed.force,
         };
-        const job = await queue.add('skillopt', jobData, {
+        const job = await Effect.runPromise(queue.add('skillopt', jobData, {
           queue: 'default',
           idempotency_key: `cli:skillopt:${parsed.skillName}`,
           max_attempts: 1,
-        }, { allowProtectedSubmit: true });
+        }, { allowProtectedSubmit: true }));
         process.stdout.write(`job_id=${job.id}\n`);
         if (args.includes('--follow')) {
           const { spawn } = await import('child_process');
