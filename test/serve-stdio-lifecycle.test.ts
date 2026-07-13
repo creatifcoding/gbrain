@@ -1,5 +1,6 @@
 import { describe, test, expect } from 'bun:test';
 import { EventEmitter } from 'events';
+import { Effect } from 'effect';
 import { runServe, type ServeOptions } from '../src/commands/serve';
 import type { BrainEngine } from '../src/core/engine';
 
@@ -112,11 +113,13 @@ function makeHarness(opts: {
       resolveExit(code ?? 0);
     },
     log: (msg: string) => { logs.push(msg); },
-    // Replace the real MCP SDK boot with a no-op so we never touch the
-    // test runner's real process.stdin. The lifecycle hooks under test
-    // are installed *before* this is awaited, so all behaviors are still
-    // exercised end-to-end.
-    startMcpServer: async () => {},
+    // Replace the foreign MCP SDK adapter with a no-op Effect. The lifecycle
+    // hooks are installed before this starts, so all shutdown behavior remains
+    // exercised without attaching listeners to the test runner's stdin.
+    startMcpServer: () => Effect.succeed({
+      close: Effect.void,
+      onClose: () => {},
+    }),
     getParentPid: () => parentPid,
     setInterval: timers.setInterval,
     clearInterval: timers.clearInterval,

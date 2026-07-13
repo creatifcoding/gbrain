@@ -1,6 +1,8 @@
 import { spawnSync } from 'node:child_process';
+import { Effect } from 'effect';
 import type { BrainEngine } from '../core/engine.ts';
 import { startMcpServer } from '../mcp/server.ts';
+import type { McpServerHandle } from '../mcp/server.ts';
 
 // Maximum time the stdio path will wait for engine.disconnect() (PGLite
 // close + advisory lock release) before forcing exit. Keeps a wedged
@@ -29,11 +31,12 @@ export interface ServeOptions {
   signals?: Pick<NodeJS.Process, 'on'>;
   exit?: (code?: number) => void;
   log?: (msg: string) => void;
-  // Test seam: replace startMcpServer to avoid booting the real MCP SDK
-  // (which unconditionally attaches a 'data' listener to real
-  // process.stdin and would pollute the test runner's stdin handle).
-  // Defaults to the real implementation when omitted.
-  startMcpServer?: (engine: BrainEngine) => Promise<void>;
+  // Test seam: replace the Effect-native MCP adapter to avoid booting the
+  // real MCP SDK, which unconditionally attaches a data listener to stdin.
+  startMcpServer?: (engine: BrainEngine) => Effect.Effect<McpServerHandle>;
+  // The application runtime supplies this scoped finalizer for stdio serve.
+  // Omitted only for direct runner tests, where the engine is the owner.
+  closeEffect?: Effect.Effect<void>;
   // Test seam for the parent-process watchdog. The default
   // (`readLiveParentPid`) reads the live kernel PPID via `ps` because
   // `process.ppid` is captured at process creation and does not refresh
@@ -130,15 +133,14 @@ export async function runServe(
   // and is intentionally NOT wired into this stdio plumbing.
   console.error('Starting GBrain MCP server (stdio)...');
 
-  installStdioLifecycle(engine, args, opts);
-
+  const lifecycle = installStdioLifecycle(engine, args, opts);
   const start = opts.startMcpServer ?? startMcpServer;
-  await start(engine);
-  // startMcpServer's `await server.connect(transport)` resolves once the
-  // SDK has wired up its stdin 'data' listener; that listener keeps the
-  // event loop alive. We deliberately do NOT add `await new Promise(() =>
-  // {})` here — it would block this async frame and stop the lifecycle
-  // hooks from being able to call process.exit() cleanly.
+  const handle = await Effect.runPromise(start(engine));
+  lifecycle.setTransportClose(handle.close);
+  handle.onClose(() => lifecycle.beginShutdown('transport-close'));
+  // server.connect resolves once the foreign transport is ready. The runner
+  // returns while the transport keeps stdio open; shutdown stays owned by the
+  // lifecycle Scope/finalizer above.
 }
 
 interface StdioLifecycleDeps {
@@ -151,12 +153,17 @@ interface StdioLifecycleDeps {
   clearInterval: (handle: unknown) => void;
   probeWatchdog: () => boolean;
 }
+interface StdioLifecycle {
+  readonly beginShutdown: (reason: string) => void;
+  readonly setTransportClose: (close: Effect.Effect<void>) => void;
+}
+
 
 function installStdioLifecycle(
   engine: BrainEngine,
   args: string[],
   opts: ServeOptions,
-): void {
+): StdioLifecycle {
   const deps: StdioLifecycleDeps = {
     stdin: opts.stdin ?? process.stdin,
     signals: opts.signals ?? process,
@@ -168,46 +175,45 @@ function installStdioLifecycle(
     probeWatchdog: opts.probeWatchdog ?? probeWatchdogAvailable,
   };
 
-  let shuttingDown = false;
   let parentWatchdog: unknown = null;
-  const beginShutdown = (reason: string): void => {
-    if (shuttingDown) return;
-    shuttingDown = true;
+  let idleTimer: ReturnType<typeof setTimeout> | null = null;
+  let transportClose = Effect.void;
 
-    // Stop the parent-watchdog interval as soon as a shutdown begins so
-    // it cannot fire a redundant 'parent-died' shutdown while the first
-    // one is still draining the cleanup chain.
-    if (parentWatchdog !== null) {
-      deps.clearInterval(parentWatchdog);
-      parentWatchdog = null;
-    }
-
-    deps.log(`GBrain MCP server: graceful exit (${reason})`);
-
-    // Race the cleanup against a deadline. engine.disconnect() does a
-    // PGLite WASM close + a synchronous rmSync on the lock dir; both
-    // should be sub-second, but a wedged WASM runtime shouldn't be able
-    // to trap us forever. If we hit the deadline we still exit; the
-    // lock dir is advisory and the next process's stale-lock check
-    // (process.kill(pid, 0) → ESRCH) will reclaim it.
-    const deadline = setTimeout(() => {
-      deps.log(
-        `GBrain MCP server: cleanup deadline (${CLEANUP_DEADLINE_MS}ms) exceeded — forcing exit`,
-      );
-      deps.exit(0);
-    }, CLEANUP_DEADLINE_MS);
-    deadline.unref?.();
-
-    Promise.resolve()
-      .then(() => engine.disconnect())
-      .catch((err: unknown) => {
-        const msg = err instanceof Error ? err.message : String(err);
-        deps.log(`GBrain MCP server: cleanup error: ${msg}`);
-      })
-      .finally(() => {
-        clearTimeout(deadline);
+  const engineClose = opts.closeEffect ?? Effect.tryPromise({
+    try: () => engine.disconnect(),
+    catch: (error) => error,
+  });
+  const closeProgram: Effect.Effect<void> = Effect.suspend(() =>
+    Effect.flatMap(transportClose, () => engineClose).pipe(
+      Effect.timeoutOrElse({
+        duration: CLEANUP_DEADLINE_MS,
+        orElse: () => Effect.sync(() => {
+          deps.log(
+            `GBrain MCP server: cleanup deadline (${CLEANUP_DEADLINE_MS}ms) exceeded — forcing exit`,
+          );
+        }),
+      }),
+      Effect.catch((error) => Effect.sync(() => {
+        const message = error instanceof Error ? error.message : String(error);
+        deps.log(`GBrain MCP server: cleanup error: ${message}`);
+      })),
+      Effect.ensuring(Effect.sync(() => {
+        if (parentWatchdog !== null) {
+          deps.clearInterval(parentWatchdog);
+          parentWatchdog = null;
+        }
+        if (idleTimer !== null) {
+          clearTimeout(idleTimer);
+          idleTimer = null;
+        }
         deps.exit(0);
-      });
+      })),
+    ),
+  );
+  const closeOnce = Effect.runSync(Effect.cached(closeProgram));
+  const beginShutdown = (reason: string): void => {
+    deps.log(`GBrain MCP server: graceful exit (${reason})`);
+    Effect.runFork(closeOnce);
   };
 
   // Signal-based termination. SIGTERM: daemon ask. SIGINT: user Ctrl-C.
@@ -292,7 +298,7 @@ function installStdioLifecycle(
   // workloads.
   const idleTimeoutSec = parseStdioIdleTimeout(args);
   if (idleTimeoutSec > 0) {
-    let idleTimer: ReturnType<typeof setTimeout> | null = null;
+    idleTimer = null;
     const armIdle = (): void => {
       if (idleTimer) clearTimeout(idleTimer);
       idleTimer = setTimeout(
@@ -308,6 +314,12 @@ function installStdioLifecycle(
     deps.stdin.on('data', armIdle);
     deps.log(`GBrain MCP server: stdio idle timeout = ${idleTimeoutSec}s`);
   }
+  return {
+    beginShutdown,
+    setTransportClose: (close) => {
+      transportClose = close;
+    },
+  };
 }
 
 /**

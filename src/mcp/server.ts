@@ -1,6 +1,8 @@
+import type { Server as NodeServer } from 'node:net';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { Effect, Schema } from 'effect';
 import type { BrainEngine } from '../core/engine.ts';
 import { operations } from '../core/operations.ts';
 import { VERSION } from '../version.ts';
@@ -16,11 +18,32 @@ import {
 } from '../core/context/resolve-ipc.ts';
 import { resolveEntitiesToPointers, logDeliveredReflexPointers } from '../core/context/retrieval-reflex.ts';
 
-export async function startMcpServer(engine: BrainEngine) {
-  const server = new Server(
-    { name: 'gbrain', version: VERSION },
-    { capabilities: { tools: {} } },
-  );
+export class McpServerFailure extends Schema.TaggedErrorClass<McpServerFailure>(
+  'gbrain/mcp/McpServerFailure',
+)('McpServerFailure', {
+  operation: Schema.Literals(['connect', 'resolve_ipc']),
+}) {}
+
+export interface McpServerHandle {
+  readonly close: Effect.Effect<void>;
+  readonly onClose: (listener: () => void) => void;
+}
+
+interface McpTransportClosePort {
+  onclose?: () => void;
+}
+
+/**
+ * The MCP SDK is a foreign callback transport. This adapter owns only its
+ * transport-local IPC resource; process signals and the BrainEngine lifetime
+ * belong to commands/serve.ts' single runtime owner.
+ */
+export const startMcpServer = Effect.fn('McpServer.start')(
+  function*(engine: BrainEngine) {
+    const server = new Server(
+      { name: 'gbrain', version: VERSION },
+      { capabilities: { tools: {} } },
+    );
 
   // Generate tool definitions from operations. Extracted to buildToolDefs so
   // the subagent tool registry (v0.15+) can call the same mapper against a
@@ -55,73 +78,70 @@ export async function startMcpServer(engine: BrainEngine) {
     });
   });
 
-  const transport = new StdioServerTransport();
-  await server.connect(transport);
+    const transport = new StdioServerTransport();
+    yield* Effect.tryPromise({
+      try: () => server.connect(transport),
+      catch: () => new McpServerFailure({ operation: 'connect' }),
+    });
 
-  // Retrieval Reflex (#1981, D9=C): on a PGLite brain, serve owns the single
-  // connection, so the context engine resolves salient entities THROUGH us over
-  // a local unix socket rather than opening a second (impossible) connection.
-  // Best-effort; failure to bind never blocks the MCP server.
-  let resolveServer: import('node:net').Server | null = null;
-  let resolveSocket: string | null = null;
-  try {
-    const cfg = loadConfig();
-    if (cfg?.engine === 'pglite' && cfg.database_path) {
-      resolveSocket = resolveSocketPath(cfg.database_path);
-      const defaultSource = process.env.GBRAIN_SOURCE || 'default';
-      resolveServer = await startResolveIpcServer(
-        resolveSocket,
-        (req) =>
-          resolveEntitiesToPointers(
-            engine,
-            req.sourceId || defaultSource,
-            req.candidates ?? [],
-            {
-              priorContextText: req.priorContextText,
-              maxPointers: req.maxPointers,
-              suppression: req.suppression,
-            },
+    // Retrieval Reflex (#1981, D9=C): on a PGLite brain, serve owns the single
+    // connection, so the context engine resolves salient entities THROUGH us over
+    // a local unix socket rather than opening a second (impossible) connection.
+    // Best-effort; failure to bind never blocks the MCP server.
+    let resolveServer: NodeServer | null = null;
+    let resolveSocket: string | null = null;
+    yield* Effect.try({
+      try: loadConfig,
+      catch: () => new McpServerFailure({ operation: 'resolve_ipc' }),
+    }).pipe(
+      Effect.flatMap((cfg) => {
+        if (cfg?.engine !== 'pglite' || !cfg.database_path) return Effect.void;
+
+        const socket = resolveSocketPath(cfg.database_path);
+        resolveSocket = socket;
+        const defaultSource = process.env.GBRAIN_SOURCE || 'default';
+        return Effect.tryPromise({
+          try: () => startResolveIpcServer(
+            socket,
+            (req) =>
+              resolveEntitiesToPointers(
+                engine,
+                req.sourceId || defaultSource,
+                req.candidates ?? [],
+                {
+                  priorContextText: req.priorContextText,
+                  maxPointers: req.maxPointers,
+                  suppression: req.suppression,
+                },
+              ),
+            (block) => logDeliveredReflexPointers(engine, block.pointers),
           ),
-        // The IPC resolve path IS the ambient reflex channel. Logging happens
-        // at DELIVERY (post-write), not inside the resolver — a block the
-        // client's 250ms budget abandoned was never injected, and counting it
-        // would corrupt the volunteered-vs-used precision stats (red-team).
-        (block) => logDeliveredReflexPointers(engine, block.pointers),
-      );
-    }
-  } catch {
-    /* resolve IPC is best-effort; never block serve */
-  }
+          catch: () => new McpServerFailure({ operation: 'resolve_ipc' }),
+        }).pipe(Effect.tap((ipcServer) => Effect.sync(() => {
+          resolveServer = ipcServer;
+        })));
+      }),
+      Effect.catch(() => Effect.void),
+    );
 
-  // Exit cleanly when MCP client disconnects (stdin EOF) or on signals.
-  // Without this, orphaned serve processes accumulate and contend for the
-  // PGLite write lock, causing ingest jobs (email-sync) to time out.
-  let shuttingDown = false;
-  const shutdown = (reason: string, code = 0) => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    process.stderr.write(`[gbrain-serve] shutdown: ${reason}\n`);
-    try { resolveServer?.close(); } catch { /* noop */ }
-    if (resolveSocket) cleanupStaleSocket(resolveSocket);
-    Promise.resolve(engine.disconnect?.())
-      .catch(() => {})
-      .finally(() => process.exit(code));
-  };
-  // v0.34.1 (#870): when MCP_STDIO=1, the wrapping gateway (OpenClaw's
-  // bundle-mcp layer, others) often pipes the JSON-RPC handshake then
-  // closes its stdin half. Treating that as a permanent disconnect kills
-  // the server before the first tool call arrives. Signal handlers and
-  // transport.onclose still cover the legitimate shutdown paths.
-  if (process.env.MCP_STDIO !== '1') {
-    process.stdin.on('end', () => shutdown('stdin end'));
-    process.stdin.on('close', () => shutdown('stdin close'));
-  }
-  // @ts-ignore — SDK exposes onclose on transport
-  transport.onclose = () => shutdown('transport close');
-  process.on('SIGTERM', () => shutdown('SIGTERM'));
-  process.on('SIGINT', () => shutdown('SIGINT'));
-  process.on('SIGHUP', () => shutdown('SIGHUP'));
-}
+    return {
+      close: Effect.sync(() => {
+        try {
+          resolveServer?.close();
+        } catch {
+          // The foreign Node server can already be closed by its transport.
+        }
+        if (resolveSocket) cleanupStaleSocket(resolveSocket);
+      }),
+      onClose: (listener) => {
+        // The SDK owns the transport type but exposes this callback at runtime.
+        // Keep the unchecked adaptation named and contained at that boundary.
+        const closePort = transport as unknown as McpTransportClosePort;
+        closePort.onclose = listener;
+      },
+    } satisfies McpServerHandle;
+  },
+);
 
 // Backward compat: used by `gbrain call` command (trusted local path).
 // v0.31.8 (D22): accept opts.sourceId so `gbrain call --source X <op> <json>`

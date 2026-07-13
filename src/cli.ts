@@ -9,6 +9,7 @@ installSigchldHandler();
 import { installSignalHandlers as installCleanupSignalHandlers } from './core/process-cleanup.ts';
 installCleanupSignalHandlers();
 
+import { Effect } from 'effect';
 import { readFileSync, existsSync, unlinkSync } from 'fs';
 import { Effect } from 'effect';
 import { spawn } from 'child_process';
@@ -1610,8 +1611,21 @@ async function handleCliOnly(command: string, args: string[]) {
       }
       case 'serve': {
         const { runServe } = await import('./commands/serve.ts');
-        await runServe(engine, args);
-        return; // serve doesn't disconnect
+        if (args.includes('--http')) {
+          await runServe(engine, args);
+          return; // serve-http owns the foreign HTTP/OAuth runner lifecycle.
+        }
+
+        const { makeManagedServeRuntime } = await import('./core/effect/serve-runtime.ts');
+        const runtime = makeManagedServeRuntime(engine);
+        try {
+          const scopedEngine = await runtime.runPromise(runtime.engine);
+          await runServe(scopedEngine, args, { closeEffect: runtime.close });
+        } catch (error) {
+          await runtime.runPromise(runtime.close);
+          throw error;
+        }
+        return;
       }
       case 'call': {
         const { runCall } = await import('./commands/call.ts');
@@ -2091,8 +2105,8 @@ async function connectEngine(opts?: { probeOnly?: boolean }): Promise<BrainEngin
   const { configureGateway } = await import('./core/ai/gateway.ts');
   configureGateway(buildGatewayConfig(config));
 
-  const { createEngine } = await import('./core/engine-factory.ts');
-  const engine = await createEngine(toEngineConfig(config));
+  const { createEngineEffect } = await import('./core/engine-factory.ts');
+  const engine = await Effect.runPromise(createEngineEffect(toEngineConfig(config)));
   const noRetry = process.argv.includes('--no-retry-connect') ||
                   process.env.GBRAIN_NO_RETRY_CONNECT === '1';
   const { connectWithRetry } = await import('./core/db.ts');

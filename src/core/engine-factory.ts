@@ -1,4 +1,5 @@
 import { Effect, Schema } from 'effect';
+
 import type { EngineConfig } from './types.ts';
 
 export class EngineFactoryFailure extends Schema.TaggedErrorClass<EngineFactoryFailure>(
@@ -7,6 +8,7 @@ export class EngineFactoryFailure extends Schema.TaggedErrorClass<EngineFactoryF
   engine: Schema.String,
   reason: Schema.Literals(['dynamic_import_failed', 'unsupported_engine']),
 }) {}
+
 
 /**
  * Effect-native dynamic-import boundary. The constructors remain lazy so a
