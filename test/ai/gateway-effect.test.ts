@@ -3,6 +3,7 @@ import { describe, expect, test } from 'bun:test';
 
 import {
   AiGateway,
+  AiGatewayCallbackError,
   AiProviderAdapter,
   makeAiGatewayLayer,
   toAiError,
@@ -154,5 +155,28 @@ describe('Effect AI gateway', () => {
     expect(providerHeaders('openai', gatewayConfig('adapter-only-key').credentials)).toEqual({
       Authorization: 'Bearer adapter-only-key',
     });
+  });
+
+  test('preserves declared Effect callback failures instead of mapping them to provider errors', async () => {
+    const callbackFailure = { _tag: 'ToolPersistenceFailed' as const };
+    const callbackAdapter = adapter({
+      toolLoop: async () => {
+        throw new AiGatewayCallbackError(callbackFailure);
+      },
+    });
+
+    const failure = await Effect.runPromise(
+      Effect.flip(
+        Effect.gen(function*() {
+          const gateway = yield* AiGateway;
+          return yield* gateway.toolLoop<typeof callbackFailure>({
+            initialMessages: [],
+            tools: [],
+            toolHandlers: new Map(),
+          });
+        }).pipe(Effect.provide(layer(gatewayConfig(), callbackAdapter))),
+      ),
+    );
+    expect(failure).toBe(callbackFailure);
   });
 });

@@ -1,8 +1,10 @@
-import { Layer, Redacted } from 'effect';
+import { Effect, Fiber, Layer, Redacted } from 'effect';
 
-import { AiProviderAdapter, makeAiGatewayLayer } from './gateway.ts';
+import { AiGatewayCallbackError, AiProviderAdapter, makeAiGatewayLayer } from './gateway.ts';
 import type {
+  ChatBlock,
   ChatOpts,
+  ChatResult,
   EmbedOpts,
   RerankInput,
   ToolLoopOpts,
@@ -47,8 +49,51 @@ export function makeAiProviderAdapterLive(config: AIGatewayConfig) {
       },
       expand: async (_config, query, signal) => provider.expand(query, signal),
       toolLoop: async (_config, options, signal) => {
-        const request = { ...options, abortSignal: signal } as unknown as ToolLoopOpts;
-        return provider.toolLoop(request);
+        const runCallback = async <A>(effect: Effect.Effect<A, unknown, never>): Promise<A> => {
+          const fiber = Effect.runFork(effect);
+          const interrupt = () => {
+            Effect.runFork(Fiber.interrupt(fiber));
+          };
+          signal.addEventListener('abort', interrupt, { once: true });
+          try {
+            return await Effect.runPromise(Fiber.join(fiber));
+          } catch (error) {
+            throw new AiGatewayCallbackError(error);
+          } finally {
+            signal.removeEventListener('abort', interrupt);
+          }
+        };
+        const request = {
+          ...options,
+          abortSignal: signal,
+          toolHandlers: new Map(
+            [...options.toolHandlers].map(([name, handler]) => [
+              name,
+              {
+                idempotent: handler.idempotent,
+                execute: (input: unknown) => runCallback(handler.execute(input)),
+              },
+            ]),
+          ),
+          onAssistantTurn: options.onAssistantTurn
+            ? (turnIdx: number, messageIdx: number, blocks: ReadonlyArray<ChatBlock>, usage: ChatResult['usage'], model: string) =>
+              runCallback(options.onAssistantTurn(turnIdx, messageIdx, blocks, usage, model))
+            : undefined,
+          onToolCallStart: options.onToolCallStart
+            ? (turnIdx: number, messageIdx: number, ordinal: number, toolName: string, input: unknown, providerToolCallId: string) =>
+              runCallback(options.onToolCallStart(turnIdx, messageIdx, ordinal, toolName, input, providerToolCallId))
+            : undefined,
+          onToolCallComplete: options.onToolCallComplete
+            ? (gbrainToolUseId: string, output: unknown) => runCallback(options.onToolCallComplete(gbrainToolUseId, output))
+            : undefined,
+          onToolCallFailed: options.onToolCallFailed
+            ? (gbrainToolUseId: string, error: string) => runCallback(options.onToolCallFailed(gbrainToolUseId, error))
+            : undefined,
+          onHeartbeat: options.onHeartbeat
+            ? (event: string, data: Readonly<Record<string, unknown>>) => runCallback(options.onHeartbeat(event, data))
+            : undefined,
+        };
+        return provider.toolLoop(request as never);
       },
       rerank: async (_config, input, signal) => {
         const request = { ...input, signal } as unknown as RerankInput;

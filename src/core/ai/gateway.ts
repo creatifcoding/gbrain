@@ -30,7 +30,9 @@ export type {
   EmbedOpts,
   RerankInput,
   RerankResult,
+  ToolHandler,
   ToolLoopOpts,
+  ToolLoopReplayState,
   ToolLoopResult,
 } from './gateway-contract.ts';
 export type { EmbedMultimodalOpts, MultimodalInput } from './types.ts';
@@ -55,9 +57,9 @@ export interface AiProviderAdapterService {
     signal: AbortSignal,
   ) => Promise<ChatResult>;
   readonly expand: (config: AIGatewayConfig, query: string, signal: AbortSignal) => Promise<ReadonlyArray<string>>;
-  readonly toolLoop: (
+  readonly toolLoop: <E>(
     config: AIGatewayConfig,
-    options: Omit<ToolLoopOpts, 'abortSignal'>,
+    options: ToolLoopOpts<E>,
     signal: AbortSignal,
   ) => Promise<ToolLoopResult>;
   readonly rerank: (
@@ -88,7 +90,7 @@ export interface AiGatewayService {
   ) => Effect.Effect<Float32Array, AiError>;
   readonly chat: (options: Omit<ChatOpts, 'abortSignal'>) => Effect.Effect<ChatResult, AiError>;
   readonly expand: (query: string) => Effect.Effect<ReadonlyArray<string>, AiError>;
-  readonly toolLoop: (options: Omit<ToolLoopOpts, 'abortSignal'>) => Effect.Effect<ToolLoopResult, AiError>;
+  readonly toolLoop: <E>(options: ToolLoopOpts<E>) => Effect.Effect<ToolLoopResult, AiError | E>;
   readonly rerank: (input: Omit<RerankInput, 'signal'>) => Effect.Effect<ReadonlyArray<RerankResult>, AiError>;
   readonly isAvailable: (touchpoint: TouchpointKind, modelOverride?: string) => Effect.Effect<boolean>;
   readonly getEmbeddingModel: () => Effect.Effect<string>;
@@ -98,6 +100,17 @@ export interface AiGatewayService {
 export class AiGateway extends Context.Service<AiGateway, AiGatewayService>()(
   '@gbrain/core/ai/AiGateway',
 ) {}
+
+/** Carries a domain callback failure across the one provider Promise boundary. */
+export class AiGatewayCallbackError extends Error {
+  readonly callbackError: unknown;
+
+  constructor(callbackError: unknown) {
+    super('AI gateway tool-loop callback failed');
+    this.name = 'AiGatewayCallbackError';
+    this.callbackError = callbackError;
+  }
+}
 
 /**
  * Pure configuration diagnosis used before entering the provider Effect
@@ -344,10 +357,22 @@ export function makeAiGatewayLayer(config: AIGatewayConfig): Layer.Layer<AiGatew
         return yield* callProvider(provider, 'expand', CHAT_TIMEOUT_MS, (signal) => adapter.expand(config, query, signal));
       });
 
-      const toolLoop = Effect.fn('AiGateway.toolLoop')(function*(options: Omit<ToolLoopOpts, 'abortSignal'>) {
+      const toolLoop = <E>(options: ToolLoopOpts<E>): Effect.Effect<ToolLoopResult, AiError | E> => {
         const provider = providerId(config, options.model);
-        return yield* callProvider(provider, 'tool_loop', CHAT_TIMEOUT_MS, (signal) => adapter.toolLoop(config, options, signal));
-      });
+        return Effect.tryPromise({
+          try: (signal) => adapter.toolLoop(config, options, signal),
+          catch: (error) => error instanceof AiGatewayCallbackError ? error : toAiError(error, provider, 'tool_loop'),
+        }).pipe(
+          Effect.timeout(CHAT_TIMEOUT_MS),
+          Effect.catchTag('TimeoutError', () =>
+            Effect.fail(new AiError({ reason: 'timeout', provider, operation: 'tool_loop', retryable: true })),
+          ),
+          Effect.catchIf(
+            (error): error is AiGatewayCallbackError => error instanceof AiGatewayCallbackError,
+            (error) => Effect.fail(error.callbackError as E),
+          ),
+        );
+      };
 
       const rerank = Effect.fn('AiGateway.rerank')(function*(input: Omit<RerankInput, 'signal'>) {
         const provider = providerId(config, input.model ?? config.reranker_model);
