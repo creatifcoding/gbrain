@@ -2,6 +2,8 @@
 // Deterministic + fire-and-forget: it ONLY checks eligibility + the auto_chronicle
 // flag and enqueues a `chronicle_extract` minion job. The LLM judgment runs off
 // the write path in the job handler. Mirrors facts/backstop.ts (queue mode).
+import { Effect } from 'effect';
+import { makeMinionQueueService } from '../minions/effect-services.ts';
 import type { BrainEngine } from '../engine.ts';
 import { isChronicleEligible } from './eligibility.ts';
 import { isAutoChronicleEnabled } from './config.ts';
@@ -28,9 +30,8 @@ export async function runChronicleBackstop(
   if (!elig.ok) return { enqueued: false, skipped: elig.reason };
   if (!(await isAutoChronicleEnabled(ctx.engine))) return { enqueued: false, skipped: 'auto_chronicle_off' };
   try {
-    const { MinionQueue } = await import('../minions/queue.ts');
-    const queue = new MinionQueue(ctx.engine);
-    await queue.add('chronicle_extract', { slug: page.slug, sourceId: ctx.sourceId });
+    const queue = makeMinionQueueService(ctx.engine);
+    await Effect.runPromise(queue.add('chronicle_extract', { slug: page.slug, sourceId: ctx.sourceId }));
     return { enqueued: true };
   } catch {
     return { enqueued: false, skipped: 'enqueue_error' };

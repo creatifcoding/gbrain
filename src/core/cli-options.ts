@@ -9,6 +9,8 @@
  * Shared-operation handlers see the same values via OperationContext.cliOpts.
  */
 
+import { Effect } from 'effect';
+import { makeMinionQueueService } from './minions/effect-services.ts';
 import type { ProgressOptions } from './progress.ts';
 
 export interface CliOptions {
@@ -270,9 +272,8 @@ export async function maybeBackground(opts: MaybeBackgroundOpts): Promise<boolea
   const idempotency_key = `${source}:${opts.jobName}:${sha8(canonicalJson(params))}`;
 
   try {
-    const { MinionQueue } = await import('./minions/queue.ts');
-    const queue = new MinionQueue(opts.engine);
-    const job = await queue.add(opts.jobName, params, {
+    const queue = makeMinionQueueService(opts.engine);
+    const job = await Effect.runPromise(queue.add(opts.jobName, params, {
       queue: 'default',
       idempotency_key,
       max_attempts: 2,
