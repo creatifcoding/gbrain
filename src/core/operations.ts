@@ -5221,6 +5221,7 @@ const run_skillopt: Operation = {
     dry_run: { type: 'boolean', description: 'Cost preview, no LLM calls' },
   },
   mutating: true,
+  requiresAiGateway: true,
   scope: 'admin',
   localOnly: false,
   handler: (ctx, p) => Effect.gen(function* () {
@@ -5301,7 +5302,7 @@ const run_skillopt: Operation = {
         }
       });
     }
-    const result = yield* legacyPromise(() => runSkillOpt({
+    const result = yield* runSkillOpt({
       engine,
       skillName,
       skillsDir,
@@ -5324,12 +5325,17 @@ const run_skillopt: Operation = {
       maxCostUsd: (p.max_cost_usd as number) ?? 5.0,
       maxRuntimeMin: 30,
       force: false,
-    }));
+    }).pipe(
+      Effect.mapError((error) => new OperationError(
+        'storage_error',
+        `SkillOpt gateway call failed: ${error instanceof Error ? error.message : String(error)}`,
+      )),
+    );
     return {
       outcome: result.outcome,
       receipt: result.receipt,
       mutated_skill_file: result.mutatedSkillFile,
-      proposed_path: result.proposedPath,
+      proposed_path: 'proposedPath' in result ? result.proposedPath : undefined,
     };
   }),
 };
