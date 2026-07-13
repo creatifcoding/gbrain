@@ -119,26 +119,25 @@ export const runRollout = Effect.fn('Skillopt.runRollout')(function*(opts: Rollo
 
 
 function captureToolCalls(
-  handlers: ReadonlyMap<string, ToolHandler>,
+  handlers: ReadonlyMap<string, ToolHandler<unknown>>,
   toolCalls: Trajectory['tool_calls'],
-): Map<string, ToolHandler> {
+): Map<string, ToolHandler<unknown>> {
   return new Map([...handlers].map(([toolName, handler]) => [
     toolName,
     {
       idempotent: handler.idempotent,
-      execute: async (input: unknown, signal: AbortSignal) => {
+      execute: (input: unknown) => Effect.gen(function*() {
         const call = { name: stripBrainPrefix(toolName), input };
         toolCalls.push(call);
-        try {
-          const output = await handler.execute(input, signal);
-          call.output = output;
-          return output;
-        } catch (error) {
+        const result = yield* handler.execute(input).pipe(Effect.either);
+        if (result._tag === 'Left') {
           call.failed = true;
-          call.output = { error: error instanceof Error ? error.message : String(error) };
-          throw error;
+          call.output = { error: result.left instanceof Error ? result.left.message : String(result.left) };
+          return yield* Effect.fail(result.left);
         }
-      },
+        call.output = result.right;
+        return result.right;
+      }),
     },
   ]));
 }
@@ -163,7 +162,7 @@ function buildOpContext(engine: BrainEngine): OperationContext {
 
 interface ToolRegistry {
   defs: ChatToolDef[];
-  handlers: Map<string, ToolHandler>;
+  handlers: Map<string, ToolHandler<unknown>>;
 }
 
 /**
@@ -174,7 +173,7 @@ interface ToolRegistry {
  */
 function buildReadOnlyToolRegistry(ctx: OperationContext): ToolRegistry {
   const defs: ChatToolDef[] = [];
-  const handlers = new Map<string, ToolHandler>();
+  const handlers = new Map<string, ToolHandler<unknown>>();
   for (const op of operations) {
     if (!READ_ONLY_BRAIN_TOOLS.has(op.name)) continue;
     const toolName = `brain_${op.name}`;
@@ -185,9 +184,9 @@ function buildReadOnlyToolRegistry(ctx: OperationContext): ToolRegistry {
     });
     handlers.set(toolName, {
       idempotent: true, // All read-only ops are idempotent by construction.
-      execute: async (input: unknown) => {
-        return runHandler(operationServicesFor(ctx.engine), op, ctx, (input as Record<string, unknown>) ?? {});
-      },
+      execute: (input: unknown) => Effect.tryPromise(() =>
+        runHandler(operationServicesFor(ctx.engine), op, ctx, (input as Record<string, unknown>) ?? {}),
+      ),
     });
   }
   return { defs, handlers };

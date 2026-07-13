@@ -20,6 +20,7 @@
  * the proposed page text and grade it).
  */
 
+import { Effect } from 'effect';
 import type { ChatToolDef, ToolHandler } from '../ai/gateway-contract.ts';
 import { operations, type OperationContext, type ParamDef } from '../operations.ts';
 import { paramDefToSchema } from '../../mcp/tool-defs.ts';
@@ -45,12 +46,11 @@ export interface CapturedWrite {
 export interface WriteCaptureRegistry {
   /** Read-only base tool defs (search/query/get_page/etc). */
   baseDefs: ChatToolDef[];
-  /** Read-only base handlers. */
-  baseHandlers: Map<string, ToolHandler>;
+  baseHandlers: Map<string, ToolHandler<unknown>>;
   /** Capture-mode tool defs (adds put_page + submit_job + file_upload with virtual semantics). */
   defs: ChatToolDef[];
   /** Capture-mode handlers (adds the virtual write handlers). */
-  handlers: Map<string, ToolHandler>;
+  handlers: Map<string, ToolHandler<unknown>>;
   /** Read-only access to the captured writes for this rollout. */
   getWrites(): readonly CapturedWrite[];
   /** Read-only access to the in-memory virtual brain (slug -> CapturedWrite). */
@@ -71,8 +71,7 @@ export function buildWriteCaptureRegistry(engine: BrainEngine): WriteCaptureRegi
 
   const ctx = buildOpContext(engine);
   const services = operationServicesFor(engine);
-  const baseDefs: ChatToolDef[] = [];
-  const baseHandlers = new Map<string, ToolHandler>();
+  const baseHandlers = new Map<string, ToolHandler<unknown>>();
 
   // Build the read-only base (same shape as rollout.ts uses).
   for (const op of operations) {
@@ -86,7 +85,9 @@ export function buildWriteCaptureRegistry(engine: BrainEngine): WriteCaptureRegi
     });
     baseHandlers.set(toolName, {
       idempotent: true,
-      execute: async (input: unknown) => runHandler(services, op, ctx, (input as Record<string, unknown>) ?? {}),
+      execute: (input: unknown) => Effect.tryPromise(() =>
+        runHandler(services, op, ctx, (input as Record<string, unknown>) ?? {}),
+      ),
     });
   }
 
@@ -111,7 +112,7 @@ export function buildWriteCaptureRegistry(engine: BrainEngine): WriteCaptureRegi
   });
   handlers.set('brain_put_page', {
     idempotent: true,
-    execute: async (input: unknown) => {
+    execute: (input: unknown) => Effect.sync(() => {
       const i = (input as Record<string, unknown>) ?? {};
       const slug = String(i.slug ?? '');
       if (!slug) throw new Error('virtual put_page: slug required');
@@ -124,7 +125,7 @@ export function buildWriteCaptureRegistry(engine: BrainEngine): WriteCaptureRegi
       writes.push(captured);
       virtualPages.set(slug, captured);
       return { ok: true, virtual: true, slug, note: 'Captured by SkillOpt write-capture mode; not persisted.' };
-    },
+    }),
   });
   defs.push({
     name: 'brain_submit_job',
@@ -140,7 +141,7 @@ export function buildWriteCaptureRegistry(engine: BrainEngine): WriteCaptureRegi
   });
   handlers.set('brain_submit_job', {
     idempotent: true,
-    execute: async (input: unknown) => {
+    execute: (input: unknown) => Effect.sync(() => {
       const i = (input as Record<string, unknown>) ?? {};
       const name = String(i.name ?? '');
       if (!name) throw new Error('virtual submit_job: name required');
@@ -152,7 +153,7 @@ export function buildWriteCaptureRegistry(engine: BrainEngine): WriteCaptureRegi
       };
       writes.push(captured);
       return { ok: true, virtual: true, job_name: name, note: 'Captured by SkillOpt write-capture mode; not submitted.' };
-    },
+    }),
   });
   defs.push({
     name: 'brain_file_upload',
@@ -168,7 +169,7 @@ export function buildWriteCaptureRegistry(engine: BrainEngine): WriteCaptureRegi
   });
   handlers.set('brain_file_upload', {
     idempotent: true,
-    execute: async (input: unknown) => {
+    execute: (input: unknown) => Effect.sync(() => {
       const i = (input as Record<string, unknown>) ?? {};
       const filePath = String(i.path ?? '');
       if (!filePath) throw new Error('virtual file_upload: path required');
@@ -180,7 +181,7 @@ export function buildWriteCaptureRegistry(engine: BrainEngine): WriteCaptureRegi
       };
       writes.push(captured);
       return { ok: true, virtual: true, path: filePath, note: 'Captured by SkillOpt write-capture mode; nothing uploaded.' };
-    },
+    }),
   });
 
   return {
