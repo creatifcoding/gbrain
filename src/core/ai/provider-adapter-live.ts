@@ -1,6 +1,6 @@
 import { Layer, Redacted } from 'effect';
 
-import { AiProviderAdapter } from './gateway.ts';
+import { AiProviderAdapter, makeAiGatewayLayer } from './gateway.ts';
 import type {
   ChatOpts,
   EmbedOpts,
@@ -8,9 +8,9 @@ import type {
   ToolLoopOpts,
 } from './gateway-contract.ts';
 import type { AIGatewayConfig, EmbedMultimodalOpts, MultimodalInput } from './types.ts';
-import * as legacy from './provider-adapter.ts';
+import { makeAiProviderAdapter, type AiProviderAdapterConfig } from './provider-adapter.ts';
 
-function legacyConfig(config: AIGatewayConfig): legacy.LegacyGatewayConfig {
+function providerConfig(config: AIGatewayConfig): AiProviderAdapterConfig {
   return {
     embedding_model: config.embedding_model,
     embedding_dimensions: config.embedding_dimensions,
@@ -26,42 +26,46 @@ function legacyConfig(config: AIGatewayConfig): legacy.LegacyGatewayConfig {
 }
 
 /**
- * The one adapter allowed to call Promise-based SDK and fetch APIs. Its input
- * is scoped by `AiGateway`; it does not expose configuration or clients.
+ * Provider/SDK operations are constructed inside the Layer scope, making their
+ * model cache and adaptive embedding state private to one gateway instance.
  */
-export const AiProviderAdapterLive = Layer.succeed(AiProviderAdapter)({
-  embed: async (config, texts, options, signal) => {
-    legacy.configureGateway(legacyConfig(config));
-    const request = { ...options, abortSignal: signal } as unknown as legacy.EmbedOpts;
-    return legacy.embed([...texts], request);
-  },
-  embedMultimodal: async (config, inputs, options, signal) => {
-    legacy.configureGateway(legacyConfig(config));
-    const request = { ...options, abortSignal: signal } as EmbedMultimodalOpts;
-    return legacy.embedMultimodal([...inputs], request);
-  },
-  chat: async (config, options, signal) => {
-    legacy.configureGateway(legacyConfig(config));
-    // Legacy SDK declarations require mutable message arrays; the adapter owns
-    // this compatibility cast after copying the top-level options object.
-    const request = { ...options, abortSignal: signal } as unknown as legacy.ChatOpts;
-    return legacy.chat(request);
-  },
-  expand: async (config, query, signal) => {
-    legacy.configureGateway(legacyConfig(config));
-    if (signal.aborted) throw signal.reason;
-    return legacy.expand(query);
-  },
-  toolLoop: async (config, options, signal) => {
-    legacy.configureGateway(legacyConfig(config));
-    const request = { ...options, abortSignal: signal } as unknown as legacy.ToolLoopOpts;
-    return legacy.toolLoop(request);
-  },
-  rerank: async (config, input, signal) => {
-    legacy.configureGateway(legacyConfig(config));
-    const request = { ...input, signal } as unknown as legacy.RerankInput;
-    return legacy.rerank(request);
-  },
-});
+export function makeAiProviderAdapterLive(config: AIGatewayConfig) {
+  return Layer.sync(AiProviderAdapter, () => {
+    const provider = makeAiProviderAdapter(providerConfig(config));
+    return {
+      embed: async (_config, texts, options, signal) => {
+        const request = { ...options, abortSignal: signal } as unknown as EmbedOpts;
+        return provider.embed([...texts], request);
+      },
+      embedMultimodal: async (_config, inputs, options, signal) => {
+        const request = { ...options, abortSignal: signal } as EmbedMultimodalOpts;
+        return provider.embedMultimodal([...inputs], request);
+      },
+      chat: async (_config, options, signal) => {
+        const request = { ...options, abortSignal: signal } as unknown as ChatOpts;
+        return provider.chat(request);
+      },
+      expand: async (_config, query, signal) => {
+        if (signal.aborted) throw signal.reason;
+        return provider.expand(query);
+      },
+      toolLoop: async (_config, options, signal) => {
+        const request = { ...options, abortSignal: signal } as unknown as ToolLoopOpts;
+        return provider.toolLoop(request);
+      },
+      rerank: async (_config, input, signal) => {
+        const request = { ...input, signal } as unknown as RerankInput;
+        return provider.rerank(request);
+      },
+    };
+  });
+}
 
+
+/** Complete production gateway composition; command and runtime roots provide this layer. */
+export function makeAiGatewayLiveLayer(config: AIGatewayConfig) {
+  return makeAiGatewayLayer(config).pipe(
+    Layer.provide(makeAiProviderAdapterLive(config)),
+  );
+}
 export type { ChatOpts, EmbedOpts, RerankInput, ToolLoopOpts, MultimodalInput };

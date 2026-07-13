@@ -23,7 +23,6 @@
 
 import { embed as aiEmbed, embedMany, generateObject, generateText, jsonSchema } from 'ai';
 import { Redacted } from 'effect';
-import { AsyncLocalStorage } from 'node:async_hooks';
 import { listRecipes } from './recipes/index.ts';
 import { createOpenAI } from '@ai-sdk/openai';
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
@@ -45,7 +44,7 @@ import type {
   Recipe,
   TouchpointKind,
 } from './types.ts';
-export interface LegacyGatewayConfig {
+export interface AiProviderAdapterConfig {
   readonly embedding_model?: string;
   readonly embedding_dimensions?: number;
   readonly embedding_multimodal_model?: string;
@@ -57,8 +56,6 @@ export interface LegacyGatewayConfig {
   readonly env: Readonly<Record<string, string | undefined>>;
 }
 import { resolveRecipe, assertTouchpoint, parseModelId } from './model-resolver.ts';
-import { resolveModel, TIER_DEFAULTS } from '../model-config.ts';
-import type { BrainEngine } from '../engine.ts';
 import { dimsProviderOptions } from './dims.ts';
 import { hasAnthropicKey } from './anthropic-key.ts';
 import { AIConfigError, AITransientError, normalizeAIError } from './errors.ts';
@@ -99,7 +96,31 @@ const DEFAULT_CHAT_MODEL = 'anthropic:claude-sonnet-4-6';
 // `reranker_model` default to this same value but can be overridden.
 const DEFAULT_RERANKER_MODEL = 'zeroentropyai:zerank-2';
 
-let _config: LegacyGatewayConfig | null = null;
+export interface AiProviderAdapterOperations {
+  readonly embed: (texts: string[], options?: EmbedOpts) => Promise<Float32Array[]>;
+  readonly embedMultimodal: (inputs: MultimodalInput[], options?: EmbedMultimodalOpts) => Promise<Float32Array[]>;
+  readonly chat: (options: ChatOpts) => Promise<ChatResult>;
+  readonly expand: (query: string) => Promise<string[]>;
+  readonly toolLoop: (options: ToolLoopOpts) => Promise<ToolLoopResult>;
+  readonly rerank: (input: RerankInput) => Promise<RerankResult[]>;
+}
+
+/**
+ * Constructs one isolated provider/SDK adapter. The closure owns all provider
+ * clients and adaptive state for exactly one Effect Layer instance.
+ */
+export function makeAiProviderAdapter(config: AiProviderAdapterConfig): AiProviderAdapterOperations {
+  const _config: AiProviderAdapterConfig = {
+    embedding_model: config.embedding_model ?? DEFAULT_EMBEDDING_MODEL,
+    embedding_dimensions: config.embedding_dimensions,
+    embedding_multimodal_model: config.embedding_multimodal_model,
+    expansion_model: config.expansion_model ?? DEFAULT_EXPANSION_MODEL,
+    chat_model: config.chat_model ?? DEFAULT_CHAT_MODEL,
+    reranker_model: config.reranker_model,
+    chat_fallback_chain: config.chat_fallback_chain,
+    base_urls: config.base_urls,
+    env: config.env,
+  };
 const _modelCache = new Map<string, any>();
 
 /**
@@ -152,15 +173,15 @@ function getExtendedModelsForProvider(providerId: string): ReadonlySet<string> |
  * without hitting a real provider. Production never reads the override.
  */
 type EmbedManyFn = typeof embedMany;
-let _embedTransport: EmbedManyFn = embedMany;
+const _embedTransport: EmbedManyFn = embedMany;
 // v0.41.6.0 D1: tests that install a transport stub also pass the
 // embedding-creds preflight, matching the chat-transport fast-path
 // pattern. Set when __setEmbedTransportForTests is called with a
 // non-null fn; cleared when called with null or on resetGateway().
-let _embedTransportInstalled = false;
+const _embedTransportInstalled = false;
 // Test-only seam for chat(). When set, chat() skips provider resolution and
 // returns this function's result directly. See __setChatTransportForTests.
-let _chatTransport: ((opts: ChatOpts) => Promise<ChatResult>) | null = null;
+const _chatTransport: ((opts: ChatOpts) => Promise<ChatResult>) | null = null;
 
 /**
  * Per-recipe shrink-on-miss state. When a recipe's pre-split misses the
@@ -207,7 +228,7 @@ const MAX_VOYAGE_RESPONSE_BYTES = 256 * 1024 * 1024;
  *
  * Exported for tests; not part of the public surface.
  */
-export class VoyageResponseTooLargeError extends Error {
+class VoyageResponseTooLargeError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'VoyageResponseTooLargeError';
@@ -225,7 +246,7 @@ export class VoyageResponseTooLargeError extends Error {
  */
 const MAX_ZEROENTROPY_RESPONSE_BYTES = 256 * 1024 * 1024;
 
-export class ZeroEntropyResponseTooLargeError extends Error {
+class ZeroEntropyResponseTooLargeError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'ZeroEntropyResponseTooLargeError';
@@ -253,7 +274,7 @@ export class ZeroEntropyResponseTooLargeError extends Error {
  *
  * @internal exported for tests; not part of the public gateway API.
  */
-export function defaultResolveAuth(
+function defaultResolveAuth(
   recipe: Recipe,
   env: Record<string, string | undefined>,
   touchpoint: 'embedding' | 'expansion' | 'chat' | 'reranker',
@@ -292,9 +313,9 @@ export function defaultResolveAuth(
  *
  * @internal exported for tests; not part of the public gateway API.
  */
-export function applyResolveAuth(
+function applyResolveAuth(
   recipe: Recipe,
-  cfg: LegacyGatewayConfig,
+  cfg: AiProviderAdapterConfig,
   touchpoint: 'embedding' | 'expansion' | 'chat' | 'reranker',
 ): { apiKey?: string; headers?: Record<string, string> } {
   const resolved = recipe.resolveAuth
@@ -358,9 +379,9 @@ export function applyResolveAuth(
  *
  * @internal exported for tests.
  */
-export function applyOpenAICompatConfig(
+function applyOpenAICompatConfig(
   recipe: Recipe,
-  cfg: LegacyGatewayConfig,
+  cfg: AiProviderAdapterConfig,
 ): { baseURL: string; fetch?: typeof fetch } {
   if (recipe.resolveOpenAICompatConfig) {
     return recipe.resolveOpenAICompatConfig(cfg.env);
@@ -392,9 +413,9 @@ export function applyOpenAICompatConfig(
  *
  * @internal exported for tests.
  */
-export function resolveNativeBaseUrl(
+function resolveNativeBaseUrl(
   provider: 'anthropic' | 'openai',
-  cfg: LegacyGatewayConfig,
+  cfg: AiProviderAdapterConfig,
 ): string | undefined {
   const envKey = provider === 'anthropic' ? 'ANTHROPIC_BASE_URL' : 'OPENAI_BASE_URL';
   const raw = cfg.env[envKey];
@@ -404,47 +425,7 @@ export function resolveNativeBaseUrl(
 }
 
 /** Configure the gateway. Called by cli.ts#connectEngine. Clears cached models. */
-export function configureGateway(config: LegacyGatewayConfig): void {
-  _config = {
-    embedding_model: config.embedding_model ?? DEFAULT_EMBEDDING_MODEL,
-    // #1292/D6: do NOT fabricate a default here. Every gateway-internal reader
-    // already applies `?? DEFAULT_EMBEDDING_DIMENSIONS` (getEmbeddingDimensions,
-    // embedQuery, the dim self-check) or `?? 0` (the multimodal path, which is
-    // designed to SKIP validation when the dim is unknown rather than fabricate
-    // one). Backfilling 1280 here erased the "user never set a dimension" signal,
-    // which (a) defeated that intended skip and (b) let a user-provided recipe
-    // with no explicit dim look fully-configured to diagnoseEmbedding and then
-    // fail with a cryptic wrong-width error at embed time. Keep it honest.
-    embedding_dimensions: config.embedding_dimensions,
-    embedding_multimodal_model: config.embedding_multimodal_model,
-    expansion_model: config.expansion_model ?? DEFAULT_EXPANSION_MODEL,
-    chat_model: config.chat_model ?? DEFAULT_CHAT_MODEL,
-    chat_fallback_chain: config.chat_fallback_chain,
-    // v0.35.0.0+: reranker_model stays undefined when unset — reranker is
-    // opt-in and pulling DEFAULT_RERANKER_MODEL into every gateway start
-    // would silently register a third-party model id on brains that never
-    // wanted it. isAvailable('reranker') returns false when unset.
-    reranker_model: config.reranker_model,
-    base_urls: config.base_urls,
-    env: config.env,
-  };
-  _modelCache.clear();
-  _shrinkState.clear();
-  _extendedModels.clear();
-  // Register configured models so assertTouchpoint allows them even when
-  // they aren't in the recipe's declared models: array (v0.31.12).
-  for (const m of [
-    _config.embedding_model,
-    _config.embedding_multimodal_model,
-    _config.expansion_model,
-    _config.chat_model,
-    _config.reranker_model,
-    ...(_config.chat_fallback_chain ?? []),
-  ]) {
-    if (m) registerExtendedModel(m);
-  }
-  warnRecipesMissingBatchTokens();
-}
+
 
 /**
  * v0.31.12 — async re-stamp seam.
@@ -465,45 +446,7 @@ export function configureGateway(config: LegacyGatewayConfig): void {
  * Idempotent. Safe to call multiple times. Returns the resolved gateway
  * config for callers who want to inspect what landed.
  */
-export async function reconfigureGatewayWithEngine(engine: BrainEngine): Promise<LegacyGatewayConfig> {
-  const cfg = requireConfig();
-  // Resolve expansion (utility tier) and chat (reasoning tier). Embedding is
-  // intentionally NOT re-resolved here — switching embedding models invalidates
-  // the vector index. Out of scope per v0.31.12 plan ("Embedding tier knob").
-  const newExpansion = await resolveModel(engine, {
-    configKey: 'models.expansion',
-    tier: 'utility',
-    fallback: cfg.expansion_model ?? DEFAULT_EXPANSION_MODEL,
-  });
-  const newChat = await resolveModel(engine, {
-    configKey: 'models.chat',
-    tier: 'reasoning',
-    fallback: cfg.chat_model ?? DEFAULT_CHAT_MODEL,
-  });
 
-  // Resolved values are bare model ids (e.g. `claude-sonnet-4-6`) — prepend
-  // the existing provider prefix from cfg so the gateway keeps routing to
-  // the right recipe. If the resolved string already contains a `:`, it
-  // came from a `provider:model` override and we use it as-is.
-  const expansionFull = newExpansion.includes(':') ? newExpansion : prefixWithProviderFrom(cfg.expansion_model ?? DEFAULT_EXPANSION_MODEL, newExpansion);
-  const chatFull = newChat.includes(':') ? newChat : prefixWithProviderFrom(cfg.chat_model ?? DEFAULT_CHAT_MODEL, newChat);
-
-  _config = { ...cfg, expansion_model: expansionFull, chat_model: chatFull };
-  _modelCache.clear();
-  _shrinkState.clear();
-  _extendedModels.clear();
-  for (const m of [
-    _config.embedding_model,
-    _config.embedding_multimodal_model,
-    _config.expansion_model,
-    _config.chat_model,
-    _config.reranker_model,
-    ...(_config.chat_fallback_chain ?? []),
-  ]) {
-    if (m) registerExtendedModel(m);
-  }
-  return _config;
-}
 
 /** Carry over the provider prefix from `original` when `bare` lacks one. */
 function prefixWithProviderFrom(original: string, bare: string): string {
@@ -561,17 +504,21 @@ function warnRecipesMissingBatchTokens(): void {
   }
 }
 
+
+  for (const model of [
+    _config.embedding_model,
+    _config.embedding_multimodal_model,
+    _config.expansion_model,
+    _config.chat_model,
+    _config.reranker_model,
+    ...(_config.chat_fallback_chain ?? []),
+  ]) {
+    if (model) registerExtendedModel(model);
+  }
+  warnRecipesMissingBatchTokens();
+
 /** Reset (for tests). */
-export function resetGateway(): void {
-  _config = null;
-  _modelCache.clear();
-  _shrinkState.clear();
-  _embedTransport = embedMany;
-  _embedTransportInstalled = false;
-  _chatTransport = null;
-  _warnedRecipes.clear();
-  _extendedModels.clear();
-}
+
 
 /**
  * Test-only seam. Replaces the function the gateway calls to embed a
@@ -582,10 +529,7 @@ export function resetGateway(): void {
  *
  * @internal exported for tests; not part of the public gateway API.
  */
-export function __setEmbedTransportForTests(fn: EmbedManyFn | null): void {
-  _embedTransport = fn ?? embedMany;
-  _embedTransportInstalled = fn !== null;
-}
+
 
 /**
  * Test-only seam mirroring `__setEmbedTransportForTests`. When set,
@@ -598,28 +542,18 @@ export function __setEmbedTransportForTests(fn: EmbedManyFn | null): void {
  *
  * @internal exported for tests; not part of the public gateway API.
  */
-export function __setChatTransportForTests(
-  fn: ((opts: ChatOpts) => Promise<ChatResult>) | null,
-): void {
-  _chatTransport = fn;
-}
 
-function requireConfig(): LegacyGatewayConfig {
-  if (!_config) {
-    throw new AIConfigError(
-      'AI gateway is not configured. Call configureGateway() during engine connect.',
-      'This is a gbrain bug — file an issue at https://github.com/garrytan/gbrain/issues',
-    );
-  }
+
+function requireConfig(): AiProviderAdapterConfig {
   return _config;
 }
 
 /** Public config accessors (for schema setup, doctor, etc.). */
-export function getEmbeddingModel(): string {
+function getEmbeddingModel(): string {
   return requireConfig().embedding_model ?? DEFAULT_EMBEDDING_MODEL;
 }
 
-export function getEmbeddingDimensions(): number {
+function getEmbeddingDimensions(): number {
   return requireConfig().embedding_dimensions ?? DEFAULT_EMBEDDING_DIMENSIONS;
 }
 
@@ -629,19 +563,19 @@ export function getEmbeddingDimensions(): number {
  * routing. Mirrors the other gateway accessors so doctor/tests can read the
  * gateway state without poking at private `_config`.
  */
-export function getMultimodalModel(): string | undefined {
+function getMultimodalModel(): string | undefined {
   return requireConfig().embedding_multimodal_model;
 }
 
-export function getExpansionModel(): string {
+function getExpansionModel(): string {
   return requireConfig().expansion_model ?? DEFAULT_EXPANSION_MODEL;
 }
 
-export function getChatModel(): string {
+function getChatModel(): string {
   return requireConfig().chat_model ?? DEFAULT_CHAT_MODEL;
 }
 
-export function getChatFallbackChain(): string[] {
+function getChatFallbackChain(): string[] {
   return requireConfig().chat_fallback_chain ?? [];
 }
 
@@ -652,7 +586,7 @@ export function getChatFallbackChain(): string[] {
  * src/core/search/rerank.ts does the existence check via isAvailable
  * ('reranker') first.
  */
-export function getRerankerModel(): string | undefined {
+function getRerankerModel(): string | undefined {
   return requireConfig().reranker_model;
 }
 
@@ -672,7 +606,7 @@ export function getRerankerModel(): string | undefined {
  * `isAvailable('embedding', ...)` delegates here so existing callers
  * (search hybrid path, etc.) keep their boolean contract.
  */
-export type EmbeddingDiagnosis =
+type EmbeddingDiagnosis =
   | { ok: true; model: string; provider: string; recipeId: string }
   | { ok: false; reason: 'no_gateway_config' }
   | { ok: false; reason: 'no_model_configured' }
@@ -681,7 +615,7 @@ export type EmbeddingDiagnosis =
   | { ok: false; reason: 'user_provided_dims_unset'; model: string; provider: string; recipeId: string }
   | { ok: false; reason: 'missing_env'; model: string; provider: string; recipeId: string; missingEnvVars: string[] };
 
-export function diagnoseEmbedding(modelOverride?: string): EmbeddingDiagnosis {
+function diagnoseEmbedding(modelOverride?: string): EmbeddingDiagnosis {
   // Test-transport fast path: matches the `if (touchpoint === 'chat' &&
   // _chatTransport) return true` shortcut in isAvailable() so tests that
   // install an embed transport stub also pass the preflight without
@@ -786,7 +720,7 @@ export function diagnoseEmbedding(modelOverride?: string): EmbeddingDiagnosis {
  * the predicate and the diagnostic stay in sync. Other touchpoints keep
  * their inline logic for now.
  */
-export function isAvailable(touchpoint: TouchpointKind, modelOverride?: string): boolean {
+function isAvailable(touchpoint: TouchpointKind, modelOverride?: string): boolean {
   // Test seam: when a transport stub is installed for this touchpoint, the
   // gateway is "available" for tests that exercise the whole pipeline without
   // configuring real providers. See __setChatTransportForTests /
@@ -845,7 +779,6 @@ export function isAvailable(touchpoint: TouchpointKind, modelOverride?: string):
  * threads an input_type; shims that need a default (ZE) apply their own.
  * Same module-level ALS pattern as `__budgetStore` below.
  */
-const __embedInputTypeStore = new AsyncLocalStorage<'query' | 'document'>();
 
 /**
  * Voyage AI compatibility shim. Voyage's `/v1/embeddings` endpoint is OpenAI-shaped
@@ -866,7 +799,8 @@ const __embedInputTypeStore = new AsyncLocalStorage<'query' | 'document'>();
 //   error TS2741: Property 'preconnect' is missing in type
 //   '(input: RequestInfo | URL, init: RequestInit | ...) => Promise<Response>'
 //   but required in type 'typeof fetch'.
-const voyageCompatFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+function voyageCompatFetch(inputType: 'query' | 'document' | undefined): typeof fetch {
+  return (async (input: RequestInfo | URL, init?: RequestInit) => {
   // OUTBOUND: rewrite request body for Voyage's actual API contract.
   if (init?.body && typeof init.body === 'string') {
     try {
@@ -889,7 +823,7 @@ const voyageCompatFetch = (async (input: RequestInfo | URL, init?: RequestInit) 
         // the dims.ts Voyage branch: inject only when a caller actually
         // threaded one; when absent, the field stays off the wire
         // (pre-v0.35.0.0 behavior preserved).
-        const threadedInputType = __embedInputTypeStore.getStore();
+        const threadedInputType = inputType;
         if (threadedInputType !== undefined && parsed.input_type === undefined) {
           parsed.input_type = threadedInputType;
           mutated = true;
@@ -995,6 +929,7 @@ const voyageCompatFetch = (async (input: RequestInfo | URL, init?: RequestInit) 
     return resp;
   }
 }) as unknown as typeof fetch;
+}
 
 /**
  * ZeroEntropy compatibility shim. ZE's `/v1/models/embed` endpoint is NOT
@@ -1014,7 +949,8 @@ const voyageCompatFetch = (async (input: RequestInfo | URL, init?: RequestInit) 
  * float[] (not base64), so the Layer 2 cap compares against the JSON
  * payload size of each embedding rather than a base64 string length.
  */
-const zeroEntropyCompatFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+function zeroEntropyCompatFetch(inputType: 'query' | 'document' | undefined): typeof fetch {
+  return (async (input: RequestInfo | URL, init?: RequestInit) => {
   // OUTBOUND: normalize URL, rewrite path /embeddings → /models/embed, then
   // rewrite body. fetch accepts RequestInfo (string | Request) | URL; we
   // handle all three so a `new Request(...)`-shaped caller works.
@@ -1070,7 +1006,7 @@ const zeroEntropyCompatFetch = (async (input: RequestInfo | URL, init?: RequestI
         // Document-side default preserved for paths that didn't thread one
         // (ingest).
         if (parsed.input_type === undefined) {
-          parsed.input_type = __embedInputTypeStore.getStore() ?? 'document';
+          parsed.input_type = inputType ?? 'document';
           mutated = true;
         }
         if (mutated) {
@@ -1157,6 +1093,7 @@ const zeroEntropyCompatFetch = (async (input: RequestInfo | URL, init?: RequestI
     return resp;
   }
 }) as unknown as typeof fetch;
+}
 
 /**
  * Generic asymmetric-embedding shim for openai-compatible recipes that
@@ -1179,8 +1116,9 @@ const zeroEntropyCompatFetch = (async (input: RequestInfo | URL, init?: RequestI
  * fetch (voyage, zeroentropyai, azure) never reach this shim: the
  * `compat.fetch ??` precedence in instantiateEmbedding wins.
  */
-const openAICompatAsymmetricFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-  const threadedInputType = __embedInputTypeStore.getStore();
+function openAICompatAsymmetricFetch(inputType: 'query' | 'document' | undefined): typeof fetch {
+  return (async (input: RequestInfo | URL, init?: RequestInit) => {
+  const threadedInputType = inputType;
   if (threadedInputType === undefined) return fetch(input as any, init);
   // Inject only on the string-URL + string-body shape the AI SDK actually
   // sends. A Request-shaped input may carry its body on the Request object
@@ -1207,22 +1145,23 @@ const openAICompatAsymmetricFetch = (async (input: RequestInfo | URL, init?: Req
   }
   return fetch(typeof input === 'string' ? input : input.toString(), baseInit);
 }) as unknown as typeof fetch;
+}
 
-async function resolveEmbeddingProvider(modelStr: string): Promise<{ model: any; recipe: Recipe; modelId: string }> {
+async function resolveEmbeddingProvider(modelStr: string, inputType?: 'query' | 'document'): Promise<{ model: any; recipe: Recipe; modelId: string }> {
   const { parsed, recipe } = resolveRecipe(modelStr);
   assertTouchpoint(recipe, 'embedding', parsed.modelId, getExtendedModelsForProvider(parsed.providerId));
   const cfg = requireConfig();
 
-  const cacheKey = `emb:${recipe.id}:${parsed.modelId}:${cfg.base_urls?.[recipe.id] ?? ''}`;
+  const cacheKey = `emb:${recipe.id}:${parsed.modelId}:${cfg.base_urls?.[recipe.id] ?? ''}:${inputType ?? ''}`;
   const cached = _modelCache.get(cacheKey);
   if (cached) return { model: cached, recipe, modelId: parsed.modelId };
 
-  const model = instantiateEmbedding(recipe, parsed.modelId, cfg);
+  const model = instantiateEmbedding(recipe, parsed.modelId, cfg, inputType);
   _modelCache.set(cacheKey, model);
   return { model, recipe, modelId: parsed.modelId };
 }
 
-function instantiateEmbedding(recipe: Recipe, modelId: string, cfg: LegacyGatewayConfig): unknown {
+function instantiateEmbedding(recipe: Recipe, modelId: string, cfg: AiProviderAdapterConfig, inputType?: 'query' | 'document'): unknown {
   switch (recipe.implementation) {
     case 'native-openai': {
       const apiKey = cfg.env.OPENAI_API_KEY;
@@ -1271,10 +1210,10 @@ function instantiateEmbedding(recipe: Recipe, modelId: string, cfg: LegacyGatewa
       const fetchWrapper =
         compat.fetch ??
         (recipe.id === 'voyage'
-          ? voyageCompatFetch
+          ? voyageCompatFetch(inputType)
           : recipe.id === 'zeroentropyai'
-          ? zeroEntropyCompatFetch
-          : openAICompatAsymmetricFetch);
+          ? zeroEntropyCompatFetch(inputType)
+          : openAICompatAsymmetricFetch(inputType));
       const client = createOpenAICompatible({
         name: recipe.id,
         baseURL: compat.baseURL,
@@ -1339,7 +1278,7 @@ const MIN_SUB_BATCH = 1;
  * unchanged pre-v0.33.4 behavior with document-side encoding (ZE / Voyage
  * v3+ semantics) as the default.
  */
-export interface EmbedOpts {
+interface EmbedOpts {
   /**
    * v0.33.4: propagated to Vercel AI SDK's `embedMany({abortSignal})`.
    * When the caller's wall-clock budget fires, an in-flight HTTP request
@@ -1384,7 +1323,7 @@ export interface EmbedOpts {
   dimensions?: number;
 }
 
-export async function embed(texts: string[], opts?: EmbedOpts): Promise<Float32Array[]> {
+async function embed(texts: string[], opts?: EmbedOpts): Promise<Float32Array[]> {
   if (!texts || texts.length === 0) return [];
 
   const cfg = requireConfig();
@@ -1393,8 +1332,8 @@ export async function embed(texts: string[], opts?: EmbedOpts): Promise<Float32A
   // global default. resolveEmbeddingProvider validates the override at the
   // recipe layer — bad model strings throw AIConfigError with a clear hint.
   const resolveTarget = opts?.embeddingModel ?? getEmbeddingModel();
-  const tracker = __budgetStore.getStore() ?? null;
-  const { model, recipe, modelId } = await resolveEmbeddingProvider(resolveTarget);
+  const tracker: BudgetTracker | null = null;
+  const { model, recipe, modelId } = await resolveEmbeddingProvider(resolveTarget, opts?.inputType);
   const truncated = texts.map(t => (t ?? '').slice(0, MAX_CHARS));
 
   // Reserve up front for the worst-case batch token count. Embeddings have
@@ -1485,7 +1424,7 @@ export async function embed(texts: string[], opts?: EmbedOpts): Promise<Float32A
  *
  * @internal exported for tests; not part of the public gateway API.
  */
-export function splitByTokenBudget(
+function splitByTokenBudget(
   texts: string[],
   budgetTokens: number,
   charsPerToken: number = DEFAULT_CHARS_PER_TOKEN,
@@ -1515,7 +1454,7 @@ export function splitByTokenBudget(
  *
  * @internal exported for tests; not part of the public gateway API.
  */
-export function isTokenLimitError(err: unknown): boolean {
+function isTokenLimitError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
   return (
     /max.*allowed.*tokens.*batch/i.test(msg) ||
@@ -1570,7 +1509,7 @@ function recordSubBatchSuccess(recipe: Recipe): void {
  *
  * @internal exported for tests; not part of the public gateway API.
  */
-export function __getShrinkStateForTests(recipeId: string): ShrinkEntry | undefined {
+function __getShrinkStateForTests(recipeId: string): ShrinkEntry | undefined {
   const entry = _shrinkState.get(recipeId);
   return entry ? { ...entry } : undefined;
 }
@@ -1606,9 +1545,7 @@ async function embedSubBatch(
     // actually emitted one, so non-asymmetric paths run store-empty and the
     // fetch shims leave their wire bodies untouched.
     const threadedInputType = providerOpts?.openaiCompatible?.input_type;
-    const result = await (threadedInputType === 'query' || threadedInputType === 'document'
-      ? __embedInputTypeStore.run(threadedInputType, callTransport)
-      : callTransport());
+    const result = await callTransport();
 
     if (!Array.isArray(result.embeddings) || result.embeddings.length !== texts.length) {
       throw new AIConfigError(
@@ -1644,7 +1581,7 @@ async function embedSubBatch(
 }
 
 /** Embed one text (convenience wrapper). */
-export async function embedOne(text: string): Promise<Float32Array> {
+async function embedOne(text: string): Promise<Float32Array> {
   const [v] = await embed([text]);
   return v;
 }
@@ -1664,7 +1601,7 @@ export async function embedOne(text: string): Promise<Float32Array> {
  *
  * Returns a single Float32Array (not a batch).
  */
-export async function embedQuery(
+async function embedQuery(
   text: string,
   opts?: { embeddingModel?: string; dimensions?: number; abortSignal?: AbortSignal },
 ): Promise<Float32Array> {
@@ -1701,7 +1638,7 @@ const MULTIMODAL_MAX_IMAGE_BYTES = 20 * 1024 * 1024;
  *
  * Empty input → returns []. Preserves the `embed([])` contract.
  */
-export async function embedMultimodal(
+async function embedMultimodal(
   inputs: MultimodalInput[],
   opts: EmbedMultimodalOpts = {},
 ): Promise<Float32Array[]> {
@@ -1887,7 +1824,7 @@ async function embedMultimodalOpenAICompat(
   inputs: MultimodalInput[],
   recipe: Recipe,
   modelId: string,
-  cfg: LegacyGatewayConfig,
+  cfg: AiProviderAdapterConfig,
   opts: EmbedMultimodalOpts = {},
 ): Promise<Float32Array[]> {
   // Auth resolution via the gateway's canonical helper so LiteLLM-style
@@ -2037,7 +1974,7 @@ async function embedMultimodalOpenAICompat(
  * model (typically OpenAI text-embedding-3-large at 1536d or 2560d, NOT
  * compatible with the 1024d multimodal column).
  */
-export async function embedQueryMultimodal(text: string): Promise<Float32Array> {
+async function embedQueryMultimodal(text: string): Promise<Float32Array> {
   const [vec] = await embedMultimodal([{ kind: 'text', text }], { inputType: 'query' });
   if (!vec) {
     throw new AITransientError('embedQueryMultimodal: gateway returned no vector for non-empty text input');
@@ -2054,7 +1991,7 @@ export async function embedQueryMultimodal(text: string): Promise<Float32Array> 
  * loader). Threads `inputType: 'query'` so Voyage routes to the
  * retrieval half of its asymmetric space.
  */
-export async function embedQueryMultimodalImage(
+async function embedQueryMultimodalImage(
   input: { data: string; mime: string },
 ): Promise<Float32Array> {
   const [vec] = await embedMultimodal(
@@ -2088,7 +2025,7 @@ export async function embedQueryMultimodalImage(
  * Returns `MultimodalBatchResult` with parallel-indexed `embeddings`
  * (undefined for failed slots) and a `failedIndices` array.
  */
-export async function embedMultimodalSafe(
+async function embedMultimodalSafe(
   inputs: MultimodalInput[],
   opts: EmbedMultimodalOpts = {},
 ): Promise<MultimodalBatchResult> {
@@ -2149,7 +2086,7 @@ async function resolveExpansionProvider(modelStr: string): Promise<{ model: any;
   return { model, recipe, modelId: parsed.modelId };
 }
 
-function instantiateExpansion(recipe: Recipe, modelId: string, cfg: LegacyGatewayConfig): unknown {
+function instantiateExpansion(recipe: Recipe, modelId: string, cfg: AiProviderAdapterConfig): unknown {
   switch (recipe.implementation) {
     case 'native-openai': {
       const apiKey = cfg.env.OPENAI_API_KEY;
@@ -2192,7 +2129,7 @@ const ExpansionSchema = z.object({
  * Returns the original query PLUS expansions. On failure, returns just the original.
  * Caller is responsible for sanitizing the query (prompt-injection boundary stays in expansion.ts).
  */
-export async function expand(query: string): Promise<string[]> {
+async function expand(query: string): Promise<string[]> {
   if (!query || !query.trim()) return [query];
   if (!isAvailable('expansion')) return [query];
 
@@ -2255,7 +2192,7 @@ export async function expand(query: string): Promise<string[]> {
  * Eng-1B counter writes happen at the importImageFile site, not here —
  * keeping the gateway focused on the LLM call.
  */
-export async function generateOcrText(imageBytes: Buffer, mime: string): Promise<string> {
+async function generateOcrText(imageBytes: Buffer, mime: string): Promise<string> {
   if (!isAvailable('expansion')) return '';
   const { model } = await resolveExpansionProvider(getExpansionModel());
   const base64 = imageBytes.toString('base64');
@@ -2288,31 +2225,6 @@ export async function generateOcrText(imageBytes: Buffer, mime: string): Promise
   return (result.text ?? '').trim();
 }
 
-// ---- BudgetTracker scope (TX5) ----
-//
-// withBudgetTracker(tracker, fn) installs `tracker` on a module-internal
-// AsyncLocalStorage for the duration of `fn`. Every gateway.chat / embed /
-// rerank call inside the scope auto-composes — no per-call injection seam
-// needed, no flag plumbing through command bodies.
-//
-// Outside the scope, the gateway functions are budget no-ops (current
-// behavior preserved). Nested scopes replace the active tracker for the
-// inner closure and restore the outer tracker on exit.
-//
-// IMPORTANT (A1): for the subagent path, reserve() runs implicitly via the
-// gateway BEFORE acquireLease() in src/core/minions/handlers/subagent.ts —
-// budget throw → no lease attempted, no rate-lease window held.
-
-const __budgetStore = new AsyncLocalStorage<BudgetTracker>();
-
-export function withBudgetTracker<T>(tracker: BudgetTracker, fn: () => Promise<T>): Promise<T> {
-  return __budgetStore.run(tracker, fn);
-}
-
-export function getCurrentBudgetTracker(): BudgetTracker | null {
-  return __budgetStore.getStore() ?? null;
-}
-
 /** Internal helper: estimate input tokens from messages + system. Heuristic only
  * (~4 chars/token); cap math is best-effort because we pre-flight reservation
  * before the SDK has counted anything. */
@@ -2337,19 +2249,19 @@ function estimateChatInputTokens(opts: { system?: string; messages?: Array<{ con
  * Vercel AI SDK's `generateText` accepts this directly via its `messages`
  * parameter; tool-use blocks are normalized across providers.
  */
-export type ChatRole = 'system' | 'user' | 'assistant' | 'tool';
+type ChatRole = 'system' | 'user' | 'assistant' | 'tool';
 
-export type ChatBlock =
+type ChatBlock =
   | { type: 'text'; text: string }
   | { type: 'tool-call'; toolCallId: string; toolName: string; input: unknown }
   | { type: 'tool-result'; toolCallId: string; toolName: string; output: unknown; isError?: boolean };
 
-export interface ChatMessage {
+interface ChatMessage {
   role: ChatRole;
   content: string | ChatBlock[];
 }
 
-export interface ChatToolDef {
+interface ChatToolDef {
   name: string;
   description: string;
   /** JSON Schema for tool input. */
@@ -2369,7 +2281,7 @@ export interface ChatToolDef {
  * production subagent jobs) throws "messages do not match the ModelMessage[]
  * schema" the moment the model calls a tool. Surfaced by the SkillOpt eval.
  */
-export function toModelMessages(messages: ChatMessage[]): unknown[] {
+function toModelMessages(messages: ChatMessage[]): unknown[] {
   return messages.map((m) => {
     if (typeof m.content === 'string') return { role: m.role, content: m.content };
     const blocks = m.content;
@@ -2402,7 +2314,7 @@ export function toModelMessages(messages: ChatMessage[]): unknown[] {
   });
 }
 
-export interface ChatResult {
+interface ChatResult {
   /** Final text content concatenated from text blocks. */
   text: string;
   /** Raw assistant response blocks (text + tool-call entries) for persistence. */
@@ -2424,7 +2336,7 @@ export interface ChatResult {
   providerMetadata?: Record<string, any>;
 }
 
-export interface ChatOpts {
+interface ChatOpts {
   /** "provider:modelId" — defaults to config.chat_model. */
   model?: string;
   /** System prompt. */
@@ -2454,11 +2366,11 @@ export interface ChatOpts {
  * Order matters: `resolveRecipe` first (unknown_provider), then `assertTouchpoint`
  * (unknown_model). `isAvailable` alone collapses both into a bare `false`.
  */
-export type ModelIdValidity =
+type ModelIdValidity =
   | { ok: true; parsed: ParsedModelId; recipe: Recipe }
   | { ok: false; reason: 'unknown_provider' | 'unknown_model'; detail: string; fix?: string };
 
-export function validateModelId(modelStr: string): ModelIdValidity {
+function validateModelId(modelStr: string): ModelIdValidity {
   let parsed: ParsedModelId;
   let recipe: Recipe;
   try {
@@ -2492,11 +2404,11 @@ export function validateModelId(modelStr: string): ModelIdValidity {
  * per-transcript-degrade contract (test A9: a deepseek judge with no key returns
  * a client, not null).
  */
-export type ChatModelProbe =
+type ChatModelProbe =
   | { ok: true }
   | { ok: false; reason: 'unknown_provider' | 'unknown_model' | 'unavailable'; detail: string; fix?: string };
 
-export function probeChatModel(
+function probeChatModel(
   modelStr: string,
   credentials: Redacted.Redacted<Readonly<Record<string, string>>>,
 ): ChatModelProbe {
@@ -2526,7 +2438,7 @@ async function resolveChatProvider(modelStr: string): Promise<{ model: any; reci
   return { model, recipe, modelId: parsed.modelId };
 }
 
-function instantiateChat(recipe: Recipe, modelId: string, cfg: LegacyGatewayConfig): unknown {
+function instantiateChat(recipe: Recipe, modelId: string, cfg: AiProviderAdapterConfig): unknown {
   switch (recipe.implementation) {
     case 'native-openai': {
       const apiKey = cfg.env.OPENAI_API_KEY;
@@ -2665,8 +2577,8 @@ async function classifyGatewayGuardrail(input: {
   }
 }
 
-export async function chat(opts: ChatOpts): Promise<ChatResult> {
-  const tracker = __budgetStore.getStore() ?? null;
+async function chat(opts: ChatOpts): Promise<ChatResult> {
+  const tracker: BudgetTracker | null = null;
   const modelStrEarly = opts.model ?? getChatModel();
 
   // Guardrail seam: classify ONLY the latest user message before provider
@@ -2874,7 +2786,7 @@ export async function chat(opts: ChatOpts): Promise<ChatResult> {
  * safely re-execute a pending row on crash-replay; non-idempotent tools that
  * crashed mid-execute are surfaced as a hard error.
  */
-export interface ToolHandler {
+interface ToolHandler {
   idempotent?: boolean;
   execute(input: unknown, signal: AbortSignal): Promise<unknown>;
 }
@@ -2887,14 +2799,14 @@ export interface ToolHandler {
  * synthesizes gbrainToolUseIds for legacy v1 rows so this Map sees both
  * shapes uniformly.
  */
-export interface ToolLoopReplayState {
+interface ToolLoopReplayState {
   priorMessages: ChatMessage[];
   priorTools: Map<string, { status: 'pending' | 'complete' | 'failed'; output?: unknown; error?: string }>;
   nextTurnIdx: number;
   nextMessageIdx: number;
 }
 
-export interface ToolLoopOpts {
+interface ToolLoopOpts {
   /** "provider:modelId" — defaults to config.chat_model. */
   model?: string;
   /** System prompt (provider-neutral). Cached when caching supported + cacheSystem true. */
@@ -2951,9 +2863,9 @@ export interface ToolLoopOpts {
   onHeartbeat?: (event: string, data: Record<string, unknown>) => void;
 }
 
-export type ToolLoopStopReason = 'end' | 'max_turns' | 'refusal' | 'content_filter' | 'aborted' | 'unrecoverable';
+type ToolLoopStopReason = 'end' | 'max_turns' | 'refusal' | 'content_filter' | 'aborted' | 'unrecoverable';
 
-export interface ToolLoopResult {
+interface ToolLoopResult {
   finalText: string;
   totalTurns: number;
   totalUsage: ChatResult['usage'];
@@ -2978,7 +2890,7 @@ export interface ToolLoopResult {
  * the loop itself is stateless beyond `replayState`. That keeps it testable
  * via `__setChatTransportForTests` without any DB.
  */
-export async function toolLoop(opts: ToolLoopOpts): Promise<ToolLoopResult> {
+async function toolLoop(opts: ToolLoopOpts): Promise<ToolLoopResult> {
   const maxTurns = opts.maxTurns ?? 20;
   const maxTokens = opts.maxTokens ?? 4096;
   const handlers = opts.toolHandlers;
@@ -3190,7 +3102,7 @@ export async function toolLoop(opts: ToolLoopOpts): Promise<ToolLoopResult> {
  * shape applyReranker uses to decide between fail-open (network/timeout) and
  * loud-fail (auth — should have been caught by doctor). Mirror of the
  * RemoteMcpError pattern in src/core/mcp-client.ts. */
-export class RerankError extends Error {
+class RerankError extends Error {
   reason: 'auth' | 'rate_limit' | 'network' | 'timeout' | 'payload_too_large' | 'unknown';
   status?: number;
   constructor(message: string, reason: RerankError['reason'], status?: number) {
@@ -3201,7 +3113,7 @@ export class RerankError extends Error {
   }
 }
 
-export interface RerankInput {
+interface RerankInput {
   query: string;
   documents: string[];
   topN?: number;
@@ -3212,7 +3124,7 @@ export interface RerankInput {
   timeoutMs?: number;
 }
 
-export interface RerankResult {
+interface RerankResult {
   index: number;
   relevanceScore: number;
 }
@@ -3226,10 +3138,8 @@ type RerankTransport = (
   url: string,
   init: RequestInit,
 ) => Promise<Response>;
-let _rerankTransport: RerankTransport | null = null;
-export function __setRerankTransportForTests(fn: RerankTransport | null): void {
-  _rerankTransport = fn;
-}
+const _rerankTransport: RerankTransport | null = null;
+
 
 const DEFAULT_RERANK_TIMEOUT_MS = 5000;
 
@@ -3250,7 +3160,7 @@ const DEFAULT_RERANK_TIMEOUT_MS = 5000;
  * assertTouchpoint), because assertTouchpoint doesn't enforce allowlists for
  * openai-compatible recipes — CDX2-F11 in the plan.
  */
-export async function rerank(input: RerankInput): Promise<RerankResult[]> {
+async function rerank(input: RerankInput): Promise<RerankResult[]> {
   if (!input.query) {
     throw new RerankError('rerank: query is required', 'unknown');
   }
@@ -3263,7 +3173,7 @@ export async function rerank(input: RerankInput): Promise<RerankResult[]> {
     getRerankerModel() ??
     DEFAULT_RERANKER_MODEL;
 
-  const tracker = __budgetStore.getStore() ?? null;
+  const tracker: BudgetTracker | null = null;
   if (tracker) {
     // Reranker pricing isn't in the canonical pricing map today — when no
     // cap is set this fires the warn-once path; when a cap IS set TX2 hard-
@@ -3423,7 +3333,10 @@ class NotMigratedYet extends AIConfigError {
   }
 }
 
-export async function chunk(): Promise<never> { throw new NotMigratedYet('chunking'); }
-export async function transcribe(): Promise<never> { throw new NotMigratedYet('transcription'); }
-export async function enrich(): Promise<never> { throw new NotMigratedYet('enrichment'); }
-export async function improve(): Promise<never> { throw new NotMigratedYet('improve'); }
+async function chunk(): Promise<never> { throw new NotMigratedYet('chunking'); }
+async function transcribe(): Promise<never> { throw new NotMigratedYet('transcription'); }
+async function enrich(): Promise<never> { throw new NotMigratedYet('enrichment'); }
+async function improve(): Promise<never> { throw new NotMigratedYet('improve'); }
+
+  return { embed, embedMultimodal, chat, expand, toolLoop, rerank };
+}
