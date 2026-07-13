@@ -199,7 +199,11 @@ describe('gbrain/migration', () => {
     writeFileSync(join(repoPath, 'gbrain.yml'), `storage:\n  db_tracked:\n    - notes/\n  db_only: []\n`);
     nextSyncResult = { ...nextSyncResult, status: 'partial', reason: 'timeout' };
 
-    const rebuild = await migration.rebuildMigrationProjection({} as BrainEngine, repoPath);
+    const rebuild = await migration.rebuildMigrationProjection({
+      listAllPageRefs: async () => [],
+      getPage: async () => null,
+      getTags: async () => [],
+    } as unknown as BrainEngine, repoPath);
 
     expect(syncCalls).toEqual([{
       repoPath,
@@ -210,5 +214,9 @@ describe('gbrain/migration', () => {
     }]);
     expect(rebuild.succeeded).toBe(false);
     expect(rebuild.sync).toBe(nextSyncResult);
+    expect(rebuild.inventory).toEqual({
+      entries: [],
+      inventoryDigest: createHash('sha256').digest('hex'),
+    });
   });
 });

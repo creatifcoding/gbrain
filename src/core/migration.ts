@@ -49,6 +49,7 @@ export interface GBrainMigrationInventory {
 export interface GBrainMigrationRebuildResult {
   succeeded: boolean;
   sync: SyncResult;
+  inventory: GBrainMigrationInventory;
 }
 
 /** A safe error surface for invalid migration configuration. */
@@ -212,7 +213,7 @@ export async function rebuildMigrationProjection(
   repoPath: string,
 ): Promise<GBrainMigrationRebuildResult> {
   const canonicalRepoPath = canonicalMigrationRepoPath(repoPath);
-  loadMigrationStorageConfig(canonicalRepoPath);
+  const config = loadMigrationStorageConfig(canonicalRepoPath);
 
   let sync: SyncResult;
   try {
@@ -227,8 +228,10 @@ export async function rebuildMigrationProjection(
     throw new GBrainMigrationRebuildError();
   }
 
+  const inventory = await inventoryMigrationProjection(engine, config);
   return {
     succeeded: sync.status === 'synced' || sync.status === 'first_sync' || sync.status === 'up_to_date',
     sync,
+    inventory,
   };
 }
