@@ -38,6 +38,7 @@ import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { resetPgliteState } from './helpers/reset-pglite.ts';
 import { operations, type OperationContext } from '../src/core/operations.ts';
 import { hasScope } from '../src/core/scope.ts';
+import { runOp } from './helpers/operations.ts';
 
 let engine: PGLiteEngine;
 
@@ -223,7 +224,7 @@ describe('handler invocation — historically-broken trust-boundary classes', ()
     let threw = false;
     let message = '';
     try {
-      await submitJob!.handler(ctx, { name: 'shell', data: { cmd: 'echo hi' } });
+      await runOp(engine, submitJob!, ctx, { name: 'shell', data: { cmd: 'echo hi' } });
     } catch (e) {
       threw = true;
       message = e instanceof Error ? e.message : String(e);
@@ -243,7 +244,7 @@ describe('handler invocation — historically-broken trust-boundary classes', ()
     const submitJob = operations.find(op => op.name === 'submit_job');
     const ctx = makeContext({ remote: false, dryRun: true });
 
-    const result = await submitJob!.handler(ctx, { name: 'shell', data: { cmd: 'echo hi' } });
+    const result = await runOp(engine, submitJob!, ctx, { name: 'shell', data: { cmd: 'echo hi' } });
     expect(result).toMatchObject({ dry_run: true, action: 'submit_job', name: 'shell' });
   });
 

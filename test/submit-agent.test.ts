@@ -5,7 +5,8 @@ import * as os from 'node:os';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { resetPgliteState } from './helpers/reset-pglite.ts';
 import { withEnv } from './helpers/with-env.ts';
-import { operationsByName } from '../src/core/operations.ts';
+import { operationsByName, type OperationContext } from '../src/core/operations.ts';
+import { runOp } from './helpers/operations.ts';
 
 /**
  * v0.38 Slice 3 — `submit_agent` MCP op tests.
@@ -61,6 +62,10 @@ interface SeedOpts {
   budget_usd_per_day?: number | null;
   scope?: string;
 }
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
 
 async function seedClient(clientId: string, opts: SeedOpts = {}): Promise<void> {
   await engine.executeRaw(
@@ -92,20 +97,30 @@ async function seedClient(clientId: string, opts: SeedOpts = {}): Promise<void> 
   );
 }
 
-function makeCtx(opts: { clientId?: string; remote?: boolean; dryRun?: boolean } = {}): any {
+function makeCtx(opts: { clientId?: string; remote?: boolean; dryRun?: boolean } = {}): OperationContext {
   return {
     engine,
-    config: {},
+    config: { engine: 'pglite' } as OperationContext['config'],
     logger: console,
     dryRun: opts.dryRun ?? false,
     remote: opts.remote ?? true,
-    auth: opts.clientId ? { clientId: opts.clientId } : undefined,
+    sourceId: 'default',
+    auth: opts.clientId === undefined
+      ? undefined
+      : { token: 'test-token', clientId: opts.clientId, scopes: ['agent'] },
   };
 }
 
-async function callSubmitAgent(ctx: any, params: Record<string, unknown>): Promise<any> {
+async function callSubmitAgent(
+  ctx: OperationContext,
+  params: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
   return await withEnv({ GBRAIN_AUDIT_DIR: tmpAuditDir }, async () => {
-    return await submit_agent.handler(ctx, params);
+    const result = await runOp(engine, submit_agent, ctx, params);
+    if (!isRecord(result)) {
+      throw new Error('submit_agent did not return an object');
+    }
+    return result;
   });
 }
 
@@ -197,6 +212,8 @@ describe('submit_agent op (v0.38 Slice 3 — remote-callable agent dispatch with
       const result = await callSubmitAgent(ctx, { prompt: 'go' });
       expect(result.dry_run).toBe(true);
     });
+
+
   });
 
   describe('allowed_slug_prefixes enforcement', () => {

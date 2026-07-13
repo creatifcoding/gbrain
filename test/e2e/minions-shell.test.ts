@@ -16,6 +16,8 @@ import { MinionQueue } from '../../src/core/minions/queue.ts';
 import { MinionWorker } from '../../src/core/minions/worker.ts';
 import { shellHandler } from '../../src/core/minions/handlers/shell.ts';
 import { runMigrations } from '../../src/core/migrate.ts';
+import type { OperationContext } from '../../src/core/operations.ts';
+import { runOp } from '../helpers/operations.ts';
 
 const skip = !hasDatabase();
 const describeE2E = skip ? describe.skip : describe;
@@ -117,12 +119,19 @@ describeE2E('E2E: Minions shell handler', () => {
   test('submit_job with ctx.remote=true rejects shell (MCP guard)', async () => {
     const engine = await makeEngine();
     try {
-      // Invoke submit_job operation directly with remote=true
-      const { operations } = await import('../../src/core/operations.ts');
-      const submitJob = operations.find((op: { name: string }) => op.name === 'submit_job')!;
+      const context: OperationContext = {
+        engine,
+        config: { engine: 'postgres' } as OperationContext['config'],
+        logger: console,
+        remote: true,
+        dryRun: false,
+        sourceId: 'default',
+      };
       await expect(
-        submitJob.handler(
-          { engine, remote: true, dryRun: false } as any,
+        runOp(
+          engine,
+          'submit_job',
+          context,
           { name: 'shell', data: { cmd: 'echo hi', cwd: '/tmp' } },
         ),
       ).rejects.toThrow(/permission_denied|cannot be submitted over MCP/i);
@@ -134,14 +143,25 @@ describeE2E('E2E: Minions shell handler', () => {
   test('submit_job with ctx.remote=false allows shell (CLI path)', async () => {
     const engine = await makeEngine();
     try {
-      const { operations } = await import('../../src/core/operations.ts');
-      const submitJob = operations.find((op: { name: string }) => op.name === 'submit_job')!;
-      const result = await submitJob.handler(
-        { engine, remote: false, dryRun: false } as any,
+      const context: OperationContext = {
+        engine,
+        config: { engine: 'postgres' } as OperationContext['config'],
+        logger: console,
+        remote: false,
+        dryRun: false,
+        sourceId: 'default',
+      };
+      const result = await runOp(
+        engine,
+        'submit_job',
+        context,
         { name: 'shell', data: { cmd: 'echo hi', cwd: '/tmp' } },
       );
-      expect((result as any).name).toBe('shell');
-      expect((result as any).status).toBe('waiting');
+      if (result === null || typeof result !== 'object' || !('name' in result) || !('status' in result)) {
+        throw new Error('submit_job did not return a job record');
+      }
+      expect(result.name).toBe('shell');
+      expect(result.status).toBe('waiting');
     } finally {
       await engine.disconnect();
     }

@@ -3,8 +3,8 @@
  */
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
-import { operationsByName } from '../src/core/operations.ts';
 import type { OperationContext } from '../src/core/operations.ts';
+import { runOp } from './helpers/operations.ts';
 
 let engine: PGLiteEngine;
 const mkCtx = (): OperationContext => ({ engine, remote: false, sourceId: 'default' } as unknown as OperationContext);
@@ -26,7 +26,7 @@ describe('chronicle_backfill op', () => {
     await engine.putPage('meetings/m1', { type: 'meeting', title: 'm1', compiled_truth: LONG });
     await engine.putPage('meetings/m2', { type: 'meeting', title: 'm2', compiled_truth: LONG });
     await engine.putPage('life/diary/d1', { type: 'diary', title: 'd1', compiled_truth: LONG }); // excluded
-    const r = await operationsByName.chronicle_backfill.handler(mkCtx(), { dry_run: true }) as { eligible: number; enqueued: number };
+    const r = await runOp(engine, 'chronicle_backfill', mkCtx(), { dry_run: true }) as { eligible: number; enqueued: number };
     expect(r.eligible).toBe(2);
     expect(r.enqueued).toBe(0);
     const jobs = await engine.executeRaw<{ n: number }>(`SELECT count(*)::int AS n FROM minion_jobs WHERE name='chronicle_extract'`);
@@ -36,7 +36,7 @@ describe('chronicle_backfill op', () => {
   test('enqueues one chronicle_extract per eligible meeting', async () => {
     await engine.putPage('meetings/m1', { type: 'meeting', title: 'm1', compiled_truth: LONG });
     await engine.putPage('meetings/m2', { type: 'meeting', title: 'm2', compiled_truth: LONG });
-    const r = await operationsByName.chronicle_backfill.handler(mkCtx(), {}) as { eligible: number; enqueued: number; errors: unknown[] };
+    const r = await runOp(engine, 'chronicle_backfill', mkCtx(), {}) as { eligible: number; enqueued: number; errors: unknown[] };
     expect(r.eligible).toBe(2);
     expect(r.enqueued).toBe(2);
     expect(r.errors).toHaveLength(0);

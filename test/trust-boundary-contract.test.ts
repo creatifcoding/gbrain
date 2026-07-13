@@ -21,6 +21,7 @@ import {
   type OperationContext,
 } from '../src/core/operations.ts';
 import type { BrainEngine } from '../src/core/engine.ts';
+import { runOp } from './helpers/operations.ts';
 
 const submit_job = operations.find(o => o.name === 'submit_job') as Operation;
 if (!submit_job) throw new Error('submit_job operation missing');
@@ -49,14 +50,14 @@ describe('F7b — trust-boundary contract fail-closed semantics', () => {
   test('protected job submission rejected when remote is undefined (cast bypass)', async () => {
     const ctx = castUndefinedRemoteCtx();
     await expect(
-      submit_job.handler(ctx, { name: 'shell', data: { cmd: 'id' } })
+      runOp(stubEngine, submit_job, ctx, { name: 'shell', data: { cmd: 'id' } })
     ).rejects.toMatchObject({ code: 'permission_denied' });
   });
 
   test('protected job submission rejected when remote is true', async () => {
     const ctx = { ...castUndefinedRemoteCtx(), remote: true } as OperationContext;
     await expect(
-      submit_job.handler(ctx, { name: 'shell', data: { cmd: 'id' } })
+      runOp(stubEngine, submit_job, ctx, { name: 'shell', data: { cmd: 'id' } })
     ).rejects.toMatchObject({ code: 'permission_denied' });
   });
 
@@ -69,7 +70,7 @@ describe('F7b — trust-boundary contract fail-closed semantics', () => {
     // throw `permission_denied`, which is the failure mode we'd see if F7b
     // regressed back to a falsy check that treated remote=false as remote.
     await expect(
-      submit_job.handler(ctx, { name: 'shell', data: { cmd: 'id' } })
+      runOp(stubEngine, submit_job, ctx, { name: 'shell', data: { cmd: 'id' } })
     ).rejects.not.toMatchObject({ code: 'permission_denied' });
   });
 
@@ -83,7 +84,7 @@ describe('F7b — trust-boundary contract fail-closed semantics', () => {
     ];
     for (const ctx of cases) {
       await expect(
-        submit_job.handler(ctx, { name: 'noop-job', data: {} })
+        runOp(stubEngine, submit_job, ctx, { name: 'noop-job', data: {} })
       ).rejects.not.toMatchObject({ code: 'permission_denied' });
     }
   });

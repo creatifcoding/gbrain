@@ -6,7 +6,7 @@
 import { lstatSync, readFileSync, realpathSync, statSync } from 'fs';
 import { basename, extname, relative, resolve, sep } from 'path';
 import { createHash } from 'crypto';
-import { Effect } from 'effect';
+import { Cause, Effect, Exit } from 'effect';
 import type { GbrainError } from './effect/errors.ts';
 import {
   BrainEngineResource,
@@ -2917,7 +2917,7 @@ const submit_job: Operation = {
   },
   mutating: true,
   scope: 'admin',
-  handler: async (ctx, p) => {
+  handler: (ctx, p) => Effect.gen(function* () {
     const name = typeof p.name === 'string' ? p.name.trim() : '';
     if (ctx.dryRun) return { dry_run: true, action: 'submit_job', name };
 
@@ -2926,17 +2926,18 @@ const submit_job: Operation = {
     // (the second is MinionQueue.add's check). Independent of the worker-side
     // GBRAIN_ALLOW_SHELL_JOBS env flag — even if that flag is on, MCP callers
     // cannot submit protected-type jobs.
-    const { isProtectedJobName } = await import('./minions/protected-names.ts');
+    const { isProtectedJobName } = yield* Effect.promise(() => import('./minions/protected-names.ts'));
     // F7b fail-closed: anything that is not strictly false (i.e., remote=true OR
     // the field somehow leaks in undefined despite the required type) rejects
     // protected job submissions. Closes the HTTP MCP shell-job RCE that surfaced
     // when the HTTP transport's OperationContext literal forgot to set remote.
     if (ctx.remote !== false && isProtectedJobName(name)) {
-      throw new OperationError('permission_denied', `'${name}' jobs cannot be submitted over MCP (CLI-only for security)`);
+      return yield* Effect.fail(new OperationError('permission_denied', `'${name}' jobs cannot be submitted over MCP (CLI-only for security)`));
     }
 
-    const { MinionQueue } = await import('./minions/queue.ts');
-    const queue = new MinionQueue(ctx.engine);
+    const { engine } = yield* BrainEngineResource;
+    const { MinionQueue } = yield* Effect.promise(() => import('./minions/queue.ts'));
+    const queue = new MinionQueue(engine);
     // Trusted flag fires ONLY for an explicit local CLI submission of a protected
     // name. Strict `=== false` so an untyped/cast context can't escalate.
     const trusted = ctx.remote === false && isProtectedJobName(name) ? { allowProtectedSubmit: true } : undefined;
@@ -2951,17 +2952,17 @@ const submit_job: Operation = {
     // it stays here as defense-in-depth in case a future code path widens
     // the trust gate above.
     if (name === 'shell' && trusted) {
-      const { validateShellJobParams } = await import('./minions/handlers/shell-validate.ts');
+      const { validateShellJobParams } = yield* Effect.promise(() => import('./minions/handlers/shell-validate.ts'));
       validateShellJobParams(jobData);
     }
 
-    const job = await queue.add(name, jobData, {
+    const job = yield* legacyPromise(() => queue.add(name, jobData, {
       queue: (p.queue as string) || 'default',
       priority: (p.priority as number) || 0,
       max_attempts: (p.max_attempts as number) || 3,
       delay: (p.delay as number) || undefined,
       timeout_ms: (p.timeout_ms as number) || undefined,
-    }, trusted);
+    }, trusted));
 
     // v0.35.8.0: submit_job audit-log parity with the CLI path (codex F-CDX-4).
     // Pre-v0.35.8.0 the op handler bypassed the shell-audit JSONL writer
@@ -2969,8 +2970,8 @@ const submit_job: Operation = {
     // operational-trace line per shell submission. Best-effort; audit
     // failures never block submission.
     if (name === 'shell' && trusted) {
-      try {
-        const { logShellSubmission } = await import('./minions/handlers/shell-audit.ts');
+      yield* Effect.exit(Effect.gen(function* () {
+        const { logShellSubmission } = yield* Effect.promise(() => import('./minions/handlers/shell-audit.ts'));
         const inheritNames = Array.isArray(jobData.inherit)
           ? (jobData.inherit as unknown[]).filter((s): s is string => typeof s === 'string')
           : undefined;
@@ -2987,11 +2988,11 @@ const submit_job: Operation = {
             : undefined,
           inherit: inheritNames && inheritNames.length > 0 ? inheritNames : undefined,
         });
-      } catch { /* audit failures never block submission */ }
+      }));
     }
 
     return job;
-  },
+  }),
 };
 
 // v0.38 Slice 3 — D13 — remote-callable submit_agent with registration-time
@@ -3015,39 +3016,38 @@ const submit_agent: Operation = {
   },
   mutating: true,
   scope: 'agent' as any,
-  handler: async (ctx, p) => {
+  handler: (ctx, p) => Effect.gen(function* () {
     // Remote-callable but only when the OAuth client has scope=agent AND
     // a binding row. Local CLI callers (ctx.remote === false) skip the
     // binding check — `gbrain agent run` already runs through subagent.ts
     // directly without going through this op.
     if (ctx.remote === false) {
-      throw new OperationError('invalid_request', 'submit_agent over the local CLI: use `gbrain agent run` instead.');
+      return yield* Effect.fail(new OperationError('invalid_request', 'submit_agent over the local CLI: use `gbrain agent run` instead.'));
     }
 
     const clientId = (ctx as { auth?: { clientId?: string } }).auth?.clientId;
     if (!clientId || typeof clientId !== 'string') {
-      throw new OperationError('permission_denied', 'submit_agent requires an OAuth client with the `agent` scope.');
+      return yield* Effect.fail(new OperationError('permission_denied', 'submit_agent requires an OAuth client with the `agent` scope.'));
     }
 
+    const { engine } = yield* BrainEngineResource;
     // Load the binding row.
-    const { sqlQueryForEngine } = await import('./sql-query.ts');
-    const sql = sqlQueryForEngine(ctx.engine);
-    let bindingRows: Array<Record<string, unknown>>;
-    try {
-      bindingRows = await sql`
+    const { sqlQueryForEngine } = yield* Effect.promise(() => import('./sql-query.ts'));
+    const sql = sqlQueryForEngine(engine);
+    const bindingRows = yield* Effect.tryPromise({
+      try: () => sql`
         SELECT bound_tools, bound_source_id, bound_brain_id, bound_slug_prefixes,
                bound_max_concurrent, budget_usd_per_day::text AS budget_cap
           FROM oauth_clients
          WHERE client_id = ${clientId}
-      `;
-    } catch (err) {
-      throw new OperationError(
+      `,
+      catch: (err) => new OperationError(
         'internal',
         `submit_agent: could not load OAuth client binding: ${err instanceof Error ? err.message : String(err)}`,
-      );
-    }
+      ),
+    });
     if (bindingRows.length === 0) {
-      throw new OperationError('permission_denied', `submit_agent: client_id ${clientId} not found.`);
+      return yield* Effect.fail(new OperationError('permission_denied', `submit_agent: client_id ${clientId} not found.`));
     }
     const binding = bindingRows[0];
     const boundTools = (binding.bound_tools as string[] | null) ?? null;
@@ -3057,48 +3057,48 @@ const submit_agent: Operation = {
     const budgetCapText = (binding.budget_cap as string | null) ?? null;
 
     if (boundTools === null) {
-      throw new OperationError(
+      return yield* Effect.fail(new OperationError(
         'permission_denied',
         `submit_agent: client ${clientId} has the agent scope but no bindings. Re-register with --bound-tools, --bound-source, --bound-slug-prefixes, --bound-max-concurrent, --budget-usd-per-day.`,
-      );
+      ));
     }
 
     // Validate each param against the binding.
     const requestedTools = (p.allowed_tools as string[] | undefined) ?? boundTools;
     for (const t of requestedTools) {
       if (!boundTools.includes(t)) {
-        throw new OperationError(
+        return yield* Effect.fail(new OperationError(
           'permission_denied',
           `submit_agent: tool "${t}" is not in client ${clientId}'s bound_tools (${boundTools.join(', ')}).`,
-        );
+        ));
       }
     }
     const requestedSlugPrefixes = (p.allowed_slug_prefixes as string[] | undefined) ?? boundSlugPrefixes ?? [];
     if (boundSlugPrefixes !== null) {
       for (const sp of requestedSlugPrefixes) {
         if (!boundSlugPrefixes.some(bp => sp.startsWith(bp) || bp === sp)) {
-          throw new OperationError(
+          return yield* Effect.fail(new OperationError(
             'permission_denied',
             `submit_agent: slug_prefix "${sp}" is not under any of client ${clientId}'s bound_slug_prefixes.`,
-          );
+          ));
         }
       }
     }
 
     // Concurrency cap: count active+waiting agent jobs for this client.
-    const inflight = await sql`
+    const inflight = yield* legacyPromise(() => sql`
       SELECT COUNT(*)::int AS n
         FROM minion_jobs j
        WHERE j.name = 'subagent'
          AND j.status IN ('waiting', 'active', 'waiting-children')
          AND j.data->>'__owner_client_id' = ${clientId}
-    `;
+    `);
     const inflightCount = Number((inflight[0]?.n as number | string | undefined) ?? 0);
     if (inflightCount >= boundMaxConcurrent) {
-      throw new OperationError(
+      return yield* Effect.fail(new OperationError(
         'rate_limited',
         `submit_agent: client ${clientId} at concurrency cap (${inflightCount}/${boundMaxConcurrent}).`,
-      );
+      ));
     }
 
     // Dry-run echo.
@@ -3116,8 +3116,8 @@ const submit_agent: Operation = {
     // Submit via MinionQueue with allowProtectedSubmit (the agent op is
     // remote-callable but the underlying job name 'subagent' is protected;
     // the OAuth scope check above stands in for the protected-name guard).
-    const { MinionQueue } = await import('./minions/queue.ts');
-    const queue = new MinionQueue(ctx.engine);
+    const { MinionQueue } = yield* Effect.promise(() => import('./minions/queue.ts'));
+    const queue = new MinionQueue(engine);
 
     const jobData: Record<string, unknown> = {
       prompt: p.prompt as string,
@@ -3128,16 +3128,16 @@ const submit_agent: Operation = {
     };
     if (typeof p.model === 'string') jobData.model = p.model;
     if (boundSource) jobData.source_id = boundSource;
-    const job = await queue.add(
+    const job = yield* legacyPromise(() => queue.add(
       'subagent',
       jobData,
       { queue: (p.queue as string) || 'default' },
       { allowProtectedSubmit: true },
-    );
+    ));
 
     // Audit trail (D4) — best-effort JSONL.
-    try {
-      const { logAgentSubmission } = await import('./minions/agent-audit.ts');
+    yield* Effect.exit(Effect.gen(function* () {
+      const { logAgentSubmission } = yield* Effect.promise(() => import('./minions/agent-audit.ts'));
       const budgetCapCents = budgetCapText ? Math.round(parseFloat(budgetCapText) * 100) : null;
       const promptText = typeof p.prompt === 'string' ? p.prompt : '';
       logAgentSubmission({
@@ -3152,10 +3152,10 @@ const submit_agent: Operation = {
         prompt_byte_count: Buffer.byteLength(promptText, 'utf8'),
         outcome: 'submitted',
       });
-    } catch { /* never block submission */ }
+    }));
 
     return { id: job.id, name: 'subagent', client_id: clientId };
-  },
+  }),
 };
 
 const get_job: Operation = {
@@ -3165,13 +3165,14 @@ const get_job: Operation = {
     id: { type: 'number', required: true, description: 'Job ID' },
   },
   scope: 'admin',
-  handler: async (ctx, p) => {
-    const { MinionQueue } = await import('./minions/queue.ts');
-    const queue = new MinionQueue(ctx.engine);
-    const job = await queue.getJob(p.id as number);
-    if (!job) throw new OperationError('invalid_params', `Job not found: ${p.id}`);
+  handler: (_ctx, p) => Effect.gen(function* () {
+    const { engine } = yield* BrainEngineResource;
+    const { MinionQueue } = yield* Effect.promise(() => import('./minions/queue.ts'));
+    const queue = new MinionQueue(engine);
+    const job = yield* legacyPromise(() => queue.getJob(p.id as number));
+    if (!job) return yield* Effect.fail(new OperationError('invalid_params', `Job not found: ${p.id}`));
     return job;
-  },
+  }),
 };
 
 const list_jobs: Operation = {
@@ -3184,16 +3185,17 @@ const list_jobs: Operation = {
     limit: { type: 'number', description: 'Max results (default: 50)' },
   },
   scope: 'admin',
-  handler: async (ctx, p) => {
-    const { MinionQueue } = await import('./minions/queue.ts');
-    const queue = new MinionQueue(ctx.engine);
-    return queue.getJobs({
+  handler: (_ctx, p) => Effect.gen(function* () {
+    const { engine } = yield* BrainEngineResource;
+    const { MinionQueue } = yield* Effect.promise(() => import('./minions/queue.ts'));
+    const queue = new MinionQueue(engine);
+    return yield* legacyPromise(() => queue.getJobs({
       status: p.status as string | undefined,
       queue: p.queue as string | undefined,
       name: p.name as string | undefined,
       limit: (p.limit as number) || 50,
-    } as Parameters<typeof queue.getJobs>[0]);
-  },
+    } as Parameters<typeof queue.getJobs>[0]));
+  }),
 };
 
 const cancel_job: Operation = {
@@ -3204,14 +3206,15 @@ const cancel_job: Operation = {
   },
   mutating: true,
   scope: 'admin',
-  handler: async (ctx, p) => {
+  handler: (ctx, p) => Effect.gen(function* () {
     if (ctx.dryRun) return { dry_run: true, action: 'cancel_job', id: p.id };
-    const { MinionQueue } = await import('./minions/queue.ts');
-    const queue = new MinionQueue(ctx.engine);
-    const cancelled = await queue.cancelJob(p.id as number);
-    if (!cancelled) throw new OperationError('invalid_params', `Cannot cancel job ${p.id} (may already be in terminal status)`);
+    const { engine } = yield* BrainEngineResource;
+    const { MinionQueue } = yield* Effect.promise(() => import('./minions/queue.ts'));
+    const queue = new MinionQueue(engine);
+    const cancelled = yield* legacyPromise(() => queue.cancelJob(p.id as number));
+    if (!cancelled) return yield* Effect.fail(new OperationError('invalid_params', `Cannot cancel job ${p.id} (may already be in terminal status)`));
     return cancelled;
-  },
+  }),
 };
 
 const retry_job: Operation = {
@@ -3222,14 +3225,15 @@ const retry_job: Operation = {
   },
   mutating: true,
   scope: 'admin',
-  handler: async (ctx, p) => {
+  handler: (ctx, p) => Effect.gen(function* () {
     if (ctx.dryRun) return { dry_run: true, action: 'retry_job', id: p.id };
-    const { MinionQueue } = await import('./minions/queue.ts');
-    const queue = new MinionQueue(ctx.engine);
-    const retried = await queue.retryJob(p.id as number);
-    if (!retried) throw new OperationError('invalid_params', `Cannot retry job ${p.id} (must be failed or dead)`);
+    const { engine } = yield* BrainEngineResource;
+    const { MinionQueue } = yield* Effect.promise(() => import('./minions/queue.ts'));
+    const queue = new MinionQueue(engine);
+    const retried = yield* legacyPromise(() => queue.retryJob(p.id as number));
+    if (!retried) return yield* Effect.fail(new OperationError('invalid_params', `Cannot retry job ${p.id} (must be failed or dead)`));
     return retried;
-  },
+  }),
 };
 
 const get_job_progress: Operation = {
@@ -3239,13 +3243,14 @@ const get_job_progress: Operation = {
     id: { type: 'number', required: true, description: 'Job ID' },
   },
   scope: 'admin',
-  handler: async (ctx, p) => {
-    const { MinionQueue } = await import('./minions/queue.ts');
-    const queue = new MinionQueue(ctx.engine);
-    const job = await queue.getJob(p.id as number);
-    if (!job) throw new OperationError('invalid_params', `Job not found: ${p.id}`);
+  handler: (_ctx, p) => Effect.gen(function* () {
+    const { engine } = yield* BrainEngineResource;
+    const { MinionQueue } = yield* Effect.promise(() => import('./minions/queue.ts'));
+    const queue = new MinionQueue(engine);
+    const job = yield* legacyPromise(() => queue.getJob(p.id as number));
+    if (!job) return yield* Effect.fail(new OperationError('invalid_params', `Job not found: ${p.id}`));
     return { id: job.id, name: job.name, status: job.status, progress: job.progress };
-  },
+  }),
 };
 
 const pause_job: Operation = {
@@ -3256,13 +3261,14 @@ const pause_job: Operation = {
   },
   mutating: true,
   scope: 'admin',
-  handler: async (ctx, p) => {
-    const { MinionQueue } = await import('./minions/queue.ts');
-    const queue = new MinionQueue(ctx.engine);
-    const job = await queue.pauseJob(p.id as number);
-    if (!job) throw new OperationError('invalid_params', `Job not found or not pausable: ${p.id}`);
+  handler: (_ctx, p) => Effect.gen(function* () {
+    const { engine } = yield* BrainEngineResource;
+    const { MinionQueue } = yield* Effect.promise(() => import('./minions/queue.ts'));
+    const queue = new MinionQueue(engine);
+    const job = yield* legacyPromise(() => queue.pauseJob(p.id as number));
+    if (!job) return yield* Effect.fail(new OperationError('invalid_params', `Job not found or not pausable: ${p.id}`));
     return { id: job.id, status: job.status };
-  },
+  }),
 };
 
 const resume_job: Operation = {
@@ -3273,13 +3279,14 @@ const resume_job: Operation = {
   },
   mutating: true,
   scope: 'admin',
-  handler: async (ctx, p) => {
-    const { MinionQueue } = await import('./minions/queue.ts');
-    const queue = new MinionQueue(ctx.engine);
-    const job = await queue.resumeJob(p.id as number);
-    if (!job) throw new OperationError('invalid_params', `Job not found or not paused: ${p.id}`);
+  handler: (_ctx, p) => Effect.gen(function* () {
+    const { engine } = yield* BrainEngineResource;
+    const { MinionQueue } = yield* Effect.promise(() => import('./minions/queue.ts'));
+    const queue = new MinionQueue(engine);
+    const job = yield* legacyPromise(() => queue.resumeJob(p.id as number));
+    if (!job) return yield* Effect.fail(new OperationError('invalid_params', `Job not found or not paused: ${p.id}`));
     return { id: job.id, status: job.status };
-  },
+  }),
 };
 
 const replay_job: Operation = {
@@ -3291,14 +3298,17 @@ const replay_job: Operation = {
   },
   mutating: true,
   scope: 'admin',
-  handler: async (ctx, p) => {
+  handler: (ctx, p) => Effect.gen(function* () {
     if (ctx.dryRun) return { dry_run: true, action: 'replay_job', id: p.id };
-    const { MinionQueue } = await import('./minions/queue.ts');
-    const queue = new MinionQueue(ctx.engine);
-    const job = await queue.replayJob(p.id as number, p.data_overrides as Record<string, unknown> | undefined);
-    if (!job) throw new OperationError('invalid_params', `Job not found or not in terminal state: ${p.id}`);
+    const { engine } = yield* BrainEngineResource;
+    const { MinionQueue } = yield* Effect.promise(() => import('./minions/queue.ts'));
+    const queue = new MinionQueue(engine);
+    const job = yield* legacyPromise(() =>
+      queue.replayJob(p.id as number, p.data_overrides as Record<string, unknown> | undefined),
+    );
+    if (!job) return yield* Effect.fail(new OperationError('invalid_params', `Job not found or not in terminal state: ${p.id}`));
     return { id: job.id, name: job.name, status: job.status, source_id: p.id };
-  },
+  }),
 };
 
 const send_job_message: Operation = {
@@ -3311,14 +3321,15 @@ const send_job_message: Operation = {
   },
   mutating: true,
   scope: 'admin',
-  handler: async (ctx, p) => {
+  handler: (ctx, p) => Effect.gen(function* () {
     if (ctx.dryRun) return { dry_run: true, action: 'send_job_message', id: p.id };
-    const { MinionQueue } = await import('./minions/queue.ts');
-    const queue = new MinionQueue(ctx.engine);
-    const msg = await queue.sendMessage(p.id as number, p.payload, (p.sender as string) ?? 'admin');
-    if (!msg) throw new OperationError('invalid_params', `Job not found, not messageable, or sender unauthorized: ${p.id}`);
+    const { engine } = yield* BrainEngineResource;
+    const { MinionQueue } = yield* Effect.promise(() => import('./minions/queue.ts'));
+    const queue = new MinionQueue(engine);
+    const msg = yield* legacyPromise(() => queue.sendMessage(p.id as number, p.payload, (p.sender as string) ?? 'admin'));
+    if (!msg) return yield* Effect.fail(new OperationError('invalid_params', `Job not found, not messageable, or sender unauthorized: ${p.id}`));
     return { sent: true, message_id: msg.id, job_id: p.id };
-  },
+  }),
 };
 
 // --- Orphans ---
@@ -5414,8 +5425,9 @@ const chronicle_backfill: Operation = {
     limit: { type: 'number', description: 'Max pages per type to sweep (default 1000).' },
     dry_run: { type: 'boolean', description: 'Count eligible pages without enqueuing.' },
   },
-  handler: async (ctx, p) => {
-    const { isChronicleEligible } = await import('./chronicle/eligibility.ts');
+  handler: (ctx, p) => Effect.gen(function* () {
+    const { isChronicleEligible } = yield* Effect.promise(() => import('./chronicle/eligibility.ts'));
+    const store = yield* BrainStore;
     const TYPES = ['meeting', 'conversation', 'calendar-event'] as const;
     const limit = typeof p.limit === 'number' ? p.limit : 1000;
     const updated_after = typeof p.since === 'string' ? p.since : undefined;
@@ -5424,31 +5436,36 @@ const chronicle_backfill: Operation = {
     type QueueLike = { add: (n: string, d: Record<string, unknown>) => Promise<unknown> };
     let queue: QueueLike | null = null;
     if (!dryRun) {
-      const { MinionQueue } = await import('./minions/queue.ts');
-      queue = new MinionQueue(ctx.engine) as unknown as QueueLike;
+      const { engine } = yield* BrainEngineResource;
+      const { MinionQueue } = yield* Effect.promise(() => import('./minions/queue.ts'));
+      queue = new MinionQueue(engine);
     }
     let scanned = 0, eligible = 0, enqueued = 0;
     const errors: { slug: string; error: string }[] = [];
     for (const type of TYPES) {
-      const pages = await ctx.engine.listPages({ type, updated_after, limit, ...scope });
+      const pages = yield* store.listPages({ type, updated_after, limit, ...scope });
       for (const page of pages) {
         scanned++;
         const dreamGenerated = (page.frontmatter as Record<string, unknown> | undefined)?.dream_generated === true;
         const elig = isChronicleEligible({ type: page.type, slug: page.slug, body: page.compiled_truth, dreamGenerated });
         if (!elig.ok) continue;
         eligible++;
-        if (dryRun || !queue) continue;
-        try {
-          await queue.add('chronicle_extract', { slug: page.slug, sourceId: ctx.sourceId ?? 'default' });
+        const activeQueue = queue;
+        if (dryRun || activeQueue === null) continue;
+        const outcome = yield* Effect.exit(
+          legacyPromise(() => activeQueue.add('chronicle_extract', { slug: page.slug, sourceId: ctx.sourceId ?? 'default' })),
+        );
+        if (Exit.isSuccess(outcome)) {
           enqueued++;
-        } catch (e) {
+        } else {
           // Never swallow — surface per-page failures (the #2057 no-swallow pattern).
-          errors.push({ slug: page.slug, error: e instanceof Error ? e.message : String(e) });
+          const error = Cause.squash(outcome.cause);
+          errors.push({ slug: page.slug, error: error instanceof Error ? error.message : String(error) });
         }
       }
     }
     return { scanned, eligible, enqueued, dry_run: dryRun, errors };
-  },
+  }),
   cliHints: { name: 'chronicle-backfill' },
 };
 
