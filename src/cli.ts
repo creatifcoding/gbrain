@@ -10,6 +10,7 @@ import { installSignalHandlers as installCleanupSignalHandlers } from './core/pr
 installCleanupSignalHandlers();
 
 import { readFileSync, existsSync, unlinkSync } from 'fs';
+import { Effect } from 'effect';
 import { spawn } from 'child_process';
 import {
   readUpdateCache,
@@ -1468,7 +1469,8 @@ async function handleCliOnly(command: string, args: string[]) {
   // because runSync's --help path doesn't touch the engine argument.
   if (command === 'sync' && (args.includes('--help') || args.includes('-h'))) {
     const { runSync } = await import('./commands/sync.ts');
-    await runSync(null as any, args);
+    // The sync help branch returns before dereferencing the engine.
+    await Effect.runPromise(runSync(null as unknown as BrainEngine, args));
     return;
   }
 
@@ -1659,7 +1661,7 @@ async function handleCliOnly(command: string, args: string[]) {
       }
       case 'sync': {
         const { runSync } = await import('./commands/sync.ts');
-        await runSync(engine, args);
+        await Effect.runPromise(runSync(engine, args));
         break;
       }
       case 'extract': {

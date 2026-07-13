@@ -12,6 +12,7 @@
  * LSD_PROFILE config object.
  */
 
+import { Effect } from 'effect';
 import type { BrainEngine } from '../core/engine.ts';
 import { setCliExitVerdict } from '../core/cli-force-exit.ts';
 import {
@@ -363,13 +364,13 @@ export async function persistSavedIdea(
   let dbSaved = false;
   let dbError: string | undefined;
   try {
-    await importFromContent(engine, args.slug, args.content, {
+    await Effect.runPromise(importFromContent(engine, args.slug, args.content, {
       noEmbed: true,
       sourceId,
       sourcePath: `${args.slug}.md`,
       source_kind: args.provenanceVia,
       ingested_via: args.provenanceVia,
-    });
+    }));
     dbSaved = true;
   } catch (err) {
     dbError = err instanceof Error ? err.message : String(err);

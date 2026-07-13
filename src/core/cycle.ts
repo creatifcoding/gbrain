@@ -45,6 +45,7 @@
 
 import { existsSync, readFileSync, writeFileSync, unlinkSync, mkdirSync, statSync } from 'fs';
 import { join } from 'path';
+import { Effect } from 'effect';
 import { gbrainPath } from './config.ts';
 import type { BrainEngine } from './engine.ts';
 import { createProgress, type ProgressReporter } from './progress.ts';
@@ -893,7 +894,7 @@ async function runPhaseSync(
     // instead of the global config key. The global key can drift out of
     // git history (force push, GC) causing a full reimport of all files.
     const sourceId = await resolveSourceForDir(engine, brainDir);
-    const result = await performSync(engine, {
+    const result = await Effect.runPromise(performSync(engine, {
       repoPath: brainDir,
       sourceId,
       dryRun,
@@ -902,7 +903,7 @@ async function runPhaseSync(
       noExtract: willRunExtractPhase,      // dedupe ONLY when cycle's extract phase will also run.
                                            // If extract isn't scheduled (e.g. `gbrain dream --phase sync`),
                                            // sync's inline extract still runs to preserve prior behavior.
-    });
+    }));
     const syncedCount = result.added + result.modified;
     return {
       phase: 'sync',

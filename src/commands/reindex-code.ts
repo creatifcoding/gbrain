@@ -23,6 +23,7 @@
  * is a no-op unless --force is passed.
  */
 
+import { Effect } from 'effect';
 import type { BrainEngine } from '../core/engine.ts';
 import { importCodeFile } from '../core/import-file.ts';
 import { estimateTokens } from '../core/chunkers/code.ts';
@@ -296,11 +297,11 @@ export async function runReindexCode(
               return;
             }
             try {
-              const result = await importCodeFile(engine, relPath, row.compiled_truth, {
+              const result = await Effect.runPromise(importCodeFile(engine, relPath, row.compiled_truth, {
                 noEmbed: opts.noEmbed,
                 force: opts.force,
                 sourceId: opts.sourceId,
-              });
+              }));
               if (result.status === 'imported') reindexed++;
               else if (result.status === 'skipped') skipped++;
               else {

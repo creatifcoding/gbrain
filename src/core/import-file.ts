@@ -2,6 +2,7 @@ import { readFileSync, statSync, lstatSync } from 'fs';
 import { basename, extname } from 'path';
 import { createHash } from 'crypto';
 import { marked } from 'marked';
+import { Effect, Schema } from 'effect';
 import type { BrainEngine, FileSpec } from './engine.ts';
 import { parseMarkdown } from './markdown.ts';
 import { chunkText } from './chunkers/recursive.ts';
@@ -204,6 +205,19 @@ export interface ImportResult {
   flag_reason?: 'markup_heavy' | 'oversized';
 }
 
+/**
+ * Typed failure emitted by the import adapter. The raw engine and filesystem
+ * implementations remain behind this boundary; callers never receive an
+ * unclassified rejected Promise from an import operation.
+ */
+export class ImportFileError extends Schema.TaggedErrorClass<ImportFileError>(
+  '@gbrain/core/import-file/ImportFileError',
+)('ImportFileError', {
+  operation: Schema.String,
+  reason: Schema.Literals(['content_rejected', 'import_failed']),
+  message: Schema.String,
+}) {}
+
 const MAX_FILE_SIZE = 5_000_000; // 5MB
 
 /**
@@ -218,7 +232,11 @@ const MAX_FILE_SIZE = 5_000_000; // 5MB
  * so the guard has to live on this function — otherwise an authenticated caller
  * can spend the owner's OpenAI budget at will by shipping a megabyte-sized page.
  */
-export async function importFromContent(
+/**
+ * Foreign engine/filesystem adapter. This is intentionally private: public
+ * import operations below are Effect values and are the only domain contract.
+ */
+async function importFromContentUnsafe(
   engine: BrainEngine,
   slug: string,
   content: string,
@@ -906,7 +924,7 @@ export async function importFromContent(
  * `people/elon` page on the next `gbrain sync` or `gbrain import`. In shared
  * brains where PRs are mergeable, this is a silent page-hijack primitive.
  */
-export async function importFromFile(
+async function importFromFileUnsafe(
   engine: BrainEngine,
   filePath: string,
   relativePath: string,
@@ -938,7 +956,7 @@ export async function importFromFile(
 
   // Route code files through the code import path
   if (isCodeFilePath(relativePath)) {
-    return importCodeFile(engine, relativePath, content, {
+    return importCodeFileUnsafe(engine, relativePath, content, {
       noEmbed: opts.noEmbed,
       sourceId: opts.sourceId,
     });
@@ -1016,7 +1034,7 @@ export async function importFromFile(
   // precedence in computeEffectiveDate. e.g. `daily/2024-03-15.md` →
   // filename `2024-03-15`.
   const fileBasename = basename(relativePath, '.md');
-  return importFromContent(engine, resolvedSlug, content, {
+  return importFromContentUnsafe(engine, resolvedSlug, content, {
     ...opts,
     filename: fileBasename,
     sourcePath: relativePath,
@@ -1045,7 +1063,7 @@ export async function importFromFile(
  * user runs `gbrain dream` or the consolidate phase to backfill facts
  * from bulk-imported pages.
  */
-export async function importCodeFile(
+async function importCodeFileUnsafe(
   engine: BrainEngine,
   relativePath: string,
   content: string,
@@ -1270,8 +1288,6 @@ export async function importCodeFile(
   return { slug, status: 'imported', chunks: chunks.length };
 }
 
-// Backward compat
-export const importFile = importFromFile;
 export type ImportFileResult = ImportResult;
 
 // ============================================================
@@ -1316,7 +1332,7 @@ export interface ImportTransactionSpec {
   after?: (tx: BrainEngine) => Promise<void>;
 }
 
-export async function withImportTransaction(
+async function withImportTransactionUnsafe(
   engine: BrainEngine,
   spec: ImportTransactionSpec,
 ): Promise<void> {
@@ -1539,7 +1555,7 @@ const _ocrLimiter = pLimit(8);
  * (extended in import.ts to recognize image extensions when
  * embedding_multimodal is on).
  */
-export async function importImageFile(
+async function importImageFileUnsafe(
   engine: BrainEngine,
   filePath: string,
   relativePath: string,
@@ -1642,7 +1658,7 @@ export async function importImageFile(
     content_hash: hash,
   };
 
-  await withImportTransaction(engine, {
+  await withImportTransactionUnsafe(engine, {
     slug: imageSlug,
     hadExisting: !!existing,
     page: {
@@ -1679,6 +1695,65 @@ export async function importImageFile(
 
   return { slug: imageSlug, status: 'imported', chunks: 1 };
 }
+
+const importFailure = (operation: string, cause: unknown) =>
+  new ImportFileError({
+    operation,
+    reason: cause instanceof ContentSanityBlockError ? 'content_rejected' : 'import_failed',
+    message: cause instanceof Error ? cause.message : 'import operation failed',
+  });
+
+/**
+ * Effect-native import API. Each operation crosses the raw engine/filesystem
+ * boundary once, preserving the original per-page transaction as an atomic
+ * unit while making interruption and failure visible to upstream workflows.
+ */
+export const importFromContent = Effect.fn('GbrainImport.importFromContent')(
+  function*(...args: Parameters<typeof importFromContentUnsafe>) {
+    return yield* Effect.tryPromise({
+      try: () => importFromContentUnsafe(...args),
+      catch: (cause) => importFailure('importFromContent', cause),
+    });
+  },
+);
+
+export const importFromFile = Effect.fn('GbrainImport.importFromFile')(
+  function*(...args: Parameters<typeof importFromFileUnsafe>) {
+    return yield* Effect.tryPromise({
+      try: () => importFromFileUnsafe(...args),
+      catch: (cause) => importFailure('importFromFile', cause),
+    });
+  },
+);
+
+export const importFile = importFromFile;
+
+export const importCodeFile = Effect.fn('GbrainImport.importCodeFile')(
+  function*(...args: Parameters<typeof importCodeFileUnsafe>) {
+    return yield* Effect.tryPromise({
+      try: () => importCodeFileUnsafe(...args),
+      catch: (cause) => importFailure('importCodeFile', cause),
+    });
+  },
+);
+
+export const importImageFile = Effect.fn('GbrainImport.importImageFile')(
+  function*(...args: Parameters<typeof importImageFileUnsafe>) {
+    return yield* Effect.tryPromise({
+      try: () => importImageFileUnsafe(...args),
+      catch: (cause) => importFailure('importImageFile', cause),
+    });
+  },
+);
+
+export const withImportTransaction = Effect.fn('GbrainImport.withImportTransaction')(
+  function*(...args: Parameters<typeof withImportTransactionUnsafe>) {
+    return yield* Effect.tryPromise({
+      try: () => withImportTransactionUnsafe(...args),
+      catch: (cause) => importFailure('withImportTransaction', cause),
+    });
+  },
+);
 
 /** Used by sync.isSyncable + import.ts walker. */
 export function isImageFilePath(relativePath: string): boolean {

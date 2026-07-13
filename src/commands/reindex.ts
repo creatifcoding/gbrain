@@ -21,6 +21,7 @@
  * actually reaches existing markdown pages.
  */
 
+import { Effect } from 'effect';
 import type { BrainEngine } from '../core/engine.ts';
 import { setCliExitVerdict } from '../core/cli-force-exit.ts';
 import { MARKDOWN_CHUNKER_VERSION } from '../core/chunkers/recursive.ts';
@@ -212,12 +213,12 @@ export async function runReindex(engine: BrainEngine, args: string[]): Promise<R
           if (row.source_path && repoPath) {
             const absPath = resolve(repoPath, row.source_path);
             if (existsSync(absPath)) {
-              await importFromFile(engine, absPath, row.source_path, {
+              await Effect.runPromise(importFromFile(engine, absPath, row.source_path, {
                 noEmbed: !!opts.noEmbed,
                 sourceId: row.source_id,
                 inferFrontmatter: false,
                 forceRechunk: true,
-              });
+              }));
               reindexed++;
               return;
             }
@@ -239,11 +240,11 @@ export async function runReindex(engine: BrainEngine, args: string[]): Promise<R
             page.timeline ?? '',
             { type: page.type, title: page.title, tags },
           );
-          await importFromContent(engine, row.slug, fullMarkdown, {
+          await Effect.runPromise(importFromContent(engine, row.slug, fullMarkdown, {
             sourceId: row.source_id,
             noEmbed: !!opts.noEmbed,
             forceRechunk: true,
-          });
+          }));
           reindexed++;
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);

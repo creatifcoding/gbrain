@@ -10,6 +10,7 @@
  */
 
 import { readFileSync, existsSync, openSync, writeSync, closeSync, writeFileSync } from 'fs';
+import { Effect } from 'effect';
 import Anthropic from '@anthropic-ai/sdk';
 import { withBenchmarkBrain, resetTables } from '../eval/longmemeval/harness.ts';
 import { haystackToPages, type LongMemEvalQuestion } from '../eval/longmemeval/adapter.ts';
@@ -638,7 +639,7 @@ async function runOneQuestion(
     const p = adapterPages[i];
     const date = dates[i];
     pageMeta.push({ slug: p.slug, content: p.content, date });
-    await importFromContent(engine, p.slug, p.content, { noEmbed: opts.keywordOnly });
+    await Effect.runPromise(importFromContent(engine, p.slug, p.content, { noEmbed: opts.keywordOnly }));
     // v0.40.2.0 — inline Haiku extractor populates the facts table so
     // trajectory routing has data to retrieve. Full-haystack
     // preprocessing — methodology disclosed at the envelope + stderr

@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, writeFileSync, statSync } from 'fs';
 import { execFileSync } from 'child_process';
 import { join, relative } from 'path';
+import { Effect, Fiber, Schedule, Schema, Stream } from 'effect';
 import type { BrainEngine } from '../core/engine.ts';
 import { DELETE_BATCH_SIZE } from '../core/engine-constants.ts';
 import { importFile } from '../core/import-file.ts';
@@ -222,6 +223,13 @@ export interface SyncResult {
    */
   bankedFiles?: number;
 }
+
+export class SyncError extends Schema.TaggedErrorClass<SyncError>(
+  '@gbrain/commands/sync/SyncError',
+)('SyncError', {
+  operation: Schema.String,
+  message: Schema.String,
+}) {}
 
 /**
  * Walk ONE source's working tree and sum tokens for every syncable file.
@@ -1051,7 +1059,7 @@ async function writeChunkerVersion(
  *
  * Output: prints `job_id=N` to stdout for shell composition. Errors exit 1.
  */
-export async function runSyncTrigger(engine: BrainEngine, args: string[]): Promise<void> {
+async function runSyncTriggerUnsafe(engine: BrainEngine, args: string[]): Promise<void> {
   if (args.includes('--help') || args.includes('-h')) {
     console.log(`Usage: gbrain sync trigger --source <id> [--priority high|normal|low]
 
@@ -1132,7 +1140,7 @@ export class SyncLockBusyError extends Error {
   }
 }
 
-export async function performSync(engine: BrainEngine, opts: SyncOpts): Promise<SyncResult> {
+async function performSyncUnsafe(engine: BrainEngine, opts: SyncOpts): Promise<SyncResult> {
   // v0.22.13 CODEX-2: cross-process writer lock prevents two concurrent
   // syncs from racing on the same last_commit anchor (last writer wins,
   // bookmark regresses, silent corruption).
@@ -2309,7 +2317,7 @@ async function performSyncInner(engine: BrainEngine, opts: SyncOpts): Promise<Sy
       // Reimport at new path (picks up content changes)
       const filePath = join(repoPath, to);
       if (existsSync(filePath)) {
-        const result = await importFile(engine, filePath, to, { noEmbed, sourceId: opts.sourceId, activePack: syncActivePack });
+        const result = await Effect.runPromise(importFile(engine, filePath, to, { noEmbed, sourceId: opts.sourceId, activePack: syncActivePack }));
         if (result.status === 'imported') chunksCreated += result.chunks;
       }
       pagesAffected.push(newSlug);
@@ -2432,22 +2440,25 @@ async function performSyncInner(engine: BrainEngine, opts: SyncOpts): Promise<Sy
     const stallSeconds = resolveStallAbortSeconds();
     const progressAt = { last: Date.now() };
     let stallAborted = false;
-    let stallTimer: ReturnType<typeof setInterval> | undefined;
+    let stopStallWatchdog: (() => Promise<void>) | undefined;
     if (stallSeconds > 0) {
       const stallMs = stallSeconds * 1000;
       const stallController = new AbortController();
-      stallTimer = setInterval(() => {
-        if (Date.now() - progressAt.last >= stallMs) {
-          serr(
-            `[sync] no import progress for ${stallSeconds}s — aborting (stall watchdog). ` +
-            `The per-source lock will release; the next 'gbrain sync' resumes from the checkpoint.`,
-          );
-          stallAborted = true;
-          stallController.abort();
-        }
-      }, Math.min(5000, stallMs));
-      // Don't keep the process alive on the watchdog alone.
-      (stallTimer as unknown as { unref?: () => void }).unref?.();
+      const watcher = Effect.repeat(
+        Effect.sync(() => {
+          if (!stallAborted && Date.now() - progressAt.last >= stallMs) {
+            serr(
+              `[sync] no import progress for ${stallSeconds}s — aborting (stall watchdog). ` +
+              `The per-source lock will release; the next 'gbrain sync' resumes from the checkpoint.`,
+            );
+            stallAborted = true;
+            stallController.abort();
+          }
+        }),
+        Schedule.spaced(Math.min(5000, stallMs)),
+      );
+      const fiber = Effect.runFork(watcher);
+      stopStallWatchdog = () => Effect.runPromise(Fiber.interrupt(fiber));
       opts = { ...opts, signal: composeAbortSignals(opts.signal, stallController.signal) };
     }
 
@@ -2499,7 +2510,7 @@ async function performSyncInner(engine: BrainEngine, opts: SyncOpts): Promise<Sy
         // 'default' was applied even for non-default sources, fabricating
         // duplicate rows that crashed bare-slug subqueries with Postgres 21000.
         const result = await observed(pacer, () =>
-          importFile(eng, filePath, path, { noEmbed, sourceId: opts.sourceId, activePack: syncActivePack }));
+          Effect.runPromise(importFile(eng, filePath, path, { noEmbed, sourceId: opts.sourceId, activePack: syncActivePack })));
         if (result.status === 'imported') {
           chunksCreated += result.chunks;
           pagesAffected.push(result.slug);
@@ -2580,33 +2591,44 @@ async function performSyncInner(engine: BrainEngine, opts: SyncOpts): Promise<Sy
             workerEngines.push(eng);
           }
 
-          // Atomic queue index — JS is single-threaded; the read-then-increment
-          // happens between awaits, so no lock is needed.
-          let queueIndex = 0;
-          await Promise.all(
-            workerEngines.map(async (eng) => {
-              while (true) {
-                // v0.41.13.0 (T2 / D-V3-2): per-iteration abort check.
-                // Each worker exits its while loop cleanly when --timeout
-                // fires. In-flight importOnePath() calls complete
-                // naturally (no mid-transaction kill).
-                if (opts.signal?.aborted || checkpointDead) break;
-                const idx = queueIndex++;
-                if (idx >= importsToDo.length) break;
-                await importOnePath(eng, importsToDo[idx]);
-              }
-            }),
+          // Stream.mapEffect owns the bounded drain. The worker picker runs
+          // synchronously before each foreign Promise is created, so every
+          // path is assigned deterministically and no shared Promise worker
+          // farm or manual queue index is required.
+          let workerIndex = 0;
+          await Effect.runPromise(
+            Stream.fromIterable(importsToDo).pipe(
+              Stream.mapEffect(
+                (path) => {
+                  if (opts.signal?.aborted || checkpointDead) return Effect.void;
+                  const eng = workerEngines[workerIndex++ % workerEngines.length]!;
+                  return Effect.tryPromise({
+                    try: () => importOnePath(eng, path),
+                    catch: (cause) => syncFailure('importOnePath', cause),
+                  });
+                },
+                { concurrency: workerCount, unordered: true },
+              ),
+              Stream.runDrain,
+            ),
           );
         } finally {
           // A2 (v0.22.13): try/finally guarantees connection cleanup even when
           // the worker loop throws (partial connect failure, OOM, mid-import
           // signal). Each disconnect is best-effort — one worker failing to
           // disconnect must not strand the others.
-          await Promise.all(
-            workerEngines.map((e) =>
-              e.disconnect().catch((err: unknown) =>
-                serr(`  worker disconnect failed: ${err instanceof Error ? err.message : String(err)}`),
-              ),
+          await Effect.runPromise(
+            Effect.forEach(
+              workerEngines,
+              (worker) =>
+                Effect.tryPromise({
+                  try: () => worker.disconnect(),
+                  catch: (cause) => {
+                    serr(`  worker disconnect failed: ${cause instanceof Error ? cause.message : String(cause)}`);
+                    return syncFailure('workerDisconnect', cause);
+                  },
+                }).pipe(Effect.catch(() => Effect.void)),
+              { concurrency: 'unbounded', discard: true },
             ),
           );
         }
@@ -2630,7 +2652,7 @@ async function performSyncInner(engine: BrainEngine, opts: SyncOpts): Promise<Sy
       // #1950: tear down the stall watchdog on every import-phase exit (normal,
       // partial('timeout'), or throw). The try wrapping the import loop guarantees
       // this runs before any post-import bookmark/anchor work.
-      if (stallTimer) clearInterval(stallTimer);
+      await stopStallWatchdog?.();
     }
 
     progress.finish();
@@ -3278,13 +3300,13 @@ export function composeAbortSignals(
   return AbortSignal.any(live);
 }
 
-export async function runSync(engine: BrainEngine, args: string[]) {
+async function runSyncUnsafe(engine: BrainEngine, args: string[]) {
   // v0.40 Federated Sync v2: `gbrain sync trigger` subcommand
   // Routes to runSyncTrigger which queues a 'sync' minion job with
   // auto_embed_backfill=true. Falls through to the normal sync path
   // if 'trigger' isn't the first arg.
   if (args[0] === 'trigger') {
-    return runSyncTrigger(engine, args.slice(1));
+    return runSyncTriggerUnsafe(engine, args.slice(1));
   }
 
   // v0.37 fix wave (Lane D.4 + CDX2-12): print usage when `--help`/`-h` is
@@ -3714,7 +3736,7 @@ See also:
       // per-source timer is always cleared, even on throw.
       let result: SyncResult;
       try {
-        result = await withSourcePrefix(src.id, () => performSync(engine, repoOpts));
+        result = await withSourcePrefix(src.id, () => performSyncUnsafe(engine, repoOpts));
       } finally {
         if (timer !== undefined) clearTimeout(timer);
       }
@@ -3974,7 +3996,7 @@ See also:
     let result: SyncResult;
     process.on('SIGINT', onSingleSourceSigint);
     try {
-      result = await performSync(engine, opts);
+      result = await performSyncUnsafe(engine, opts);
     } finally {
       if (singleSourceTimer !== undefined) clearTimeout(singleSourceTimer);
       process.off('SIGINT', onSingleSourceSigint);
@@ -4032,7 +4054,7 @@ See also:
 
   while (true) {
     try {
-      const result = await performSync(engine, { ...opts, full: false });
+      const result = await performSyncUnsafe(engine, { ...opts, full: false });
       consecutiveErrors = 0;
       if (result.status === 'synced') {
         const ts = new Date().toISOString().slice(11, 19);
@@ -4126,7 +4148,7 @@ export function resolveParallelism(input: {
  * `withRefreshingLock` (D11) handles TTL renewal automatically for
  * sources that exceed 30 minutes.
  */
-export async function syncOneSource(
+async function syncOneSourceUnsafe(
   engine: BrainEngine,
   src: { id: string; name: string; local_path: string | null; config: Record<string, unknown> },
   shared: {
@@ -4161,9 +4183,57 @@ export async function syncOneSource(
     // lockId defaults to `gbrain-sync:${src.id}` via the invariant in
     // performSync (no explicit override needed — sourceId triggers it).
   };
-  const result = await withSourcePrefix(src.id, () => performSync(engine, repoOpts));
+  const result = await withSourcePrefix(src.id, () => performSyncUnsafe(engine, repoOpts));
   return { result, log };
 }
+
+const syncFailure = (operation: string, cause: unknown) =>
+  new SyncError({
+    operation,
+    message: cause instanceof Error ? cause.message : 'sync operation failed',
+  });
+
+/**
+ * Effect-native sync entrypoints. The existing git/filesystem implementation
+ * stays private as a runner adapter; observable sync semantics (source scope,
+ * ordered deletes/renames, checkpoints, and per-file transactions) remain
+ * unchanged while callers gain typed failures and interruption.
+ */
+export const performSync = Effect.fn('GbrainSync.perform')(
+  function*(...args: Parameters<typeof performSyncUnsafe>) {
+    return yield* Effect.tryPromise({
+      try: () => performSyncUnsafe(...args),
+      catch: (cause) => syncFailure('performSync', cause),
+    });
+  },
+);
+
+export const runSync = Effect.fn('GbrainSync.run')(
+  function*(...args: Parameters<typeof runSyncUnsafe>) {
+    return yield* Effect.tryPromise({
+      try: () => runSyncUnsafe(...args),
+      catch: (cause) => syncFailure('runSync', cause),
+    });
+  },
+);
+
+export const runSyncTrigger = Effect.fn('GbrainSync.trigger')(
+  function*(...args: Parameters<typeof runSyncTriggerUnsafe>) {
+    return yield* Effect.tryPromise({
+      try: () => runSyncTriggerUnsafe(...args),
+      catch: (cause) => syncFailure('runSyncTrigger', cause),
+    });
+  },
+);
+
+export const syncOneSource = Effect.fn('GbrainSync.oneSource')(
+  function*(...args: Parameters<typeof syncOneSourceUnsafe>) {
+    return yield* Effect.tryPromise({
+      try: () => syncOneSourceUnsafe(...args),
+      catch: (cause) => syncFailure('syncOneSource', cause),
+    });
+  },
+);
 
 /**
  * v0.40.3.0 — read-only per-source dashboard for `gbrain sources status`.

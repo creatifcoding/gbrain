@@ -21,6 +21,7 @@ import { Effect } from 'effect';
 
 import { existsSync, renameSync, statSync } from 'fs';
 import { dirname } from 'path';
+import { Effect } from 'effect';
 import { loadConfig, loadConfigFileOnly, gbrainPath } from '../core/config.ts';
 
 interface ReinitOpts {
@@ -167,7 +168,7 @@ export async function runReinitPglite(args: string[]): Promise<void> {
       await engine.connect({ database_path: newCfg.database_path || dbPath, engine: 'pglite' });
       try {
         const { runSync } = await import('./sync.ts');
-        await runSync(engine, []);
+        await Effect.runPromise(runSync(engine, []));
       } finally {
         try { await engine.disconnect(); } catch { /* best-effort */ }
       }

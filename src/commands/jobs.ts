@@ -3,6 +3,7 @@
  * Thin wrapper around MinionQueue and MinionWorker.
  */
 
+import { Effect } from 'effect';
 import type { BrainEngine } from '../core/engine.ts';
 import { MinionQueue } from '../core/minions/queue.ts';
 import { MinionWorker } from '../core/minions/worker.ts';
@@ -1363,10 +1364,10 @@ export async function registerBuiltinHandlers(
     const noExtract = job.data.noExtract !== false;
     let result;
     try {
-      result = await performSync(engine, {
+      result = await Effect.runPromise(performSync(engine, {
         repoPath, sourceId, noPull, noEmbed, noExtract,
         concurrency: concurrencyOverride,
-      });
+      }));
     } catch (err) {
       // v0.42.x (#1794, Part B): single-flight backpressure. A concurrent
       // sync (manual run, sibling autopilot tick) holds the per-source lock.
@@ -1575,7 +1576,7 @@ export async function registerBuiltinHandlers(
 
   worker.register('sync-retry-failed', async () => {
     const { runSync } = await import('./sync.ts');
-    await runSync(engine, ['--retry-failed']);
+    await Effect.runPromise(runSync(engine, ['--retry-failed']));
     return { ok: true };
   });
 
