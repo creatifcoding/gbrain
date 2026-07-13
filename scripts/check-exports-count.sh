@@ -4,7 +4,7 @@
 # Precedent: scripts/check-jsonb-pattern.sh + check-progress-to-stdout.sh
 # are grep-based structural guards wired into `bun run test`. This one
 # counts the entries in package.json "exports" and fails when the count
-# drops below the current baseline (21 entries).
+# drops below the current baseline (24 entries).
 #
 # Policy (from CLAUDE.md):
 #   "Removing any of these is a breaking change going forward."
@@ -19,7 +19,7 @@
 
 set -euo pipefail
 
-EXPECTED_COUNT=23
+EXPECTED_COUNT=24
 
 # Count top-level keys in the exports object. `node -e` parses JSON
 # reliably without needing jq (which isn't in every CI environment).

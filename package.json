@@ -29,7 +29,8 @@
     "./ingestion/test-harness": "./src/core/ingestion/test-harness.ts",
     "./privacy": "./src/core/privacy/index.ts",
     "./oauth-provider": "./src/core/oauth-provider.ts",
-    "./serve-http": "./src/commands/serve-http.ts"
+    "./serve-http": "./src/commands/serve-http.ts",
+    "./migration": "./src/core/migration.ts"
   },
   "scripts": {
     "dev": "bun run src/cli.ts",

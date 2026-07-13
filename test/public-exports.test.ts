@@ -56,6 +56,7 @@ const EXPECTED_EXPORTS: ExpectedExport[] = [
   { subpath: 'gbrain/privacy', canary: ['PII_SCANNER_VERSION', 'scanPii', 'redactPii', 'scrubPii'] },
   { subpath: 'gbrain/oauth-provider', canary: ['GBrainOAuthProvider'] },
   { subpath: 'gbrain/serve-http', canary: ['runServeHttp', 'createServeHttpOptions'] },
+  { subpath: 'gbrain/migration', canary: ['loadMigrationStorageConfig', 'inventoryMigrationProjection', 'rebuildMigrationProjection'] },
 ];
 
 function readPackageExports(): Record<string, string> {
@@ -71,7 +72,7 @@ describe('public exports — package.json exports map', () => {
     // Adding new exports: increment this + add to EXPECTED_EXPORTS below.
     // Removing exports: see CLAUDE.md "Removing any of these is a
     // breaking change going forward" — bump minor and update this count.
-    expect(count).toBe(23);
+    expect(count).toBe(24);
   });
 
   test('EXPECTED_EXPORTS list matches the exports map exactly (no drift)', () => {
