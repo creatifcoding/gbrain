@@ -56,33 +56,31 @@ export const makeMinionWorkerService = (
       };
       return handler(context).pipe(
         Effect.flatMap((result) => queue.completeJob(job.id, lockToken, result as Record<string, unknown>).pipe(Effect.asVoid)),
-        Effect.catchAll((error) => queue.failJob(job.id, lockToken, error instanceof Error ? error.message : String(error), 'failed').pipe(Effect.asVoid)),
+        Effect.catch((error) => queue.failJob(job.id, lockToken, error instanceof Error ? error.message : String(error), 'failed').pipe(Effect.asVoid)),
         Effect.ensuring(Ref.update(running, (count) => count - 1)),
-        Effect.ensuring(semaphore.release),
+        Effect.ensuring(semaphore.release(1)),
       );
     };
 
-    const run: MinionWorkerEffectService['run'] = Effect.forever(
-      Effect.gen(function*() {
-        const registered = yield* Ref.get(handlers);
-        if (registered.size === 0) return yield* Effect.sleep(pollInterval);
-        yield* semaphore.take;
-        const lockToken = yield* Effect.sync(randomUUID);
-        const job = yield* queue.claim(lockToken, lockDuration, queueName, [...registered.keys()]);
-        if (job === null) {
-          yield* semaphore.release;
-          return yield* Effect.sleep(pollInterval);
-        }
-        const handler = registered.get(job.name);
-        if (handler === undefined) {
-          yield* queue.failJob(job.id, lockToken, `No Effect handler registered for ${job.name}`, 'dead');
-          yield* semaphore.release;
-          return;
-        }
-        yield* Ref.update(running, (count) => count + 1);
-        yield* Effect.forkScoped(execute(job, lockToken, handler));
-      }),
-    );
+    const run: MinionWorkerEffectService['run'] = Effect.gen(function*() {
+      const registered = yield* Ref.get(handlers);
+      if (registered.size === 0) return yield* Effect.sleep(pollInterval);
+      yield* semaphore.take(1);
+      const lockToken = yield* Effect.sync(randomUUID);
+      const job = yield* queue.claim(lockToken, lockDuration, queueName, [...registered.keys()]);
+      if (job === null) {
+        yield* semaphore.release(1);
+        return yield* Effect.sleep(pollInterval);
+      }
+      const handler = registered.get(job.name);
+      if (handler === undefined) {
+        yield* queue.failJob(job.id, lockToken, `No Effect handler registered for ${job.name}`, 'dead');
+        yield* semaphore.release(1);
+        return;
+      }
+      yield* Ref.update(running, (count) => count + 1);
+      yield* Effect.forkScoped(execute(job, lockToken, handler));
+    }).pipe(Effect.forever);
 
     return MinionWorkerService.of({ register, health, run });
   });
