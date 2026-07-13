@@ -6,6 +6,8 @@ import { createProgress, type ProgressReporter } from '../core/progress.ts';
 import { getCliOptions, cliOptsToProgressOptions } from '../core/cli-options.ts';
 import { assertEmbeddingEnabled } from '../core/embedding-dim-check.ts';
 import { loadConfig } from '../core/config.ts';
+import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
+import { validateEmbeddingCreds } from '../core/embed-preflight.ts';
 import { slog, serr } from '../core/console-prefix.ts';
 import { filterOutEmbedSkipped } from '../core/embed-skip.ts';
 import { runSlidingPool } from '../core/worker-pool.ts';
@@ -231,8 +233,7 @@ export async function runEmbedCore(engine: BrainEngine, opts: EmbedOpts): Promis
   // gracefully fail-the-phase without killing the worker process. The CLI
   // wrapper at src/commands/embed.ts:runEmbed catches and exits.
   if (!opts.dryRun) {
-    const { validateEmbeddingCreds } = await import('../core/embed-preflight.ts');
-    validateEmbeddingCreds();
+    validateEmbeddingCreds(buildGatewayConfig(loadConfig()));
   }
 
   // v0.37.11.0 (Lane D.2): pre-flight dim-mismatch check. Catches the headline

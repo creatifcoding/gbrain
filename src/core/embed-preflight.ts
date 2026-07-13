@@ -18,6 +18,7 @@
  */
 
 import { diagnoseEmbedding, type EmbeddingDiagnosis } from './ai/gateway.ts';
+import type { AIGatewayConfig } from './ai/types.ts';
 
 /**
  * Tagged error thrown by validateEmbeddingCreds. CLI catch sites format
@@ -45,8 +46,8 @@ export class EmbeddingCredentialError extends Error {
  * Pure function: reads nothing except what `gateway.diagnoseEmbedding()`
  * already had at gateway configure-time.
  */
-export function validateEmbeddingCreds(): void {
-  const d = diagnoseEmbedding();
+export function validateEmbeddingCreds(config: AIGatewayConfig): void {
+  const d = diagnoseEmbedding(config);
   if (d.ok) return;
   throw new EmbeddingCredentialError(d, formatEmbeddingCredsError(d));
 }
@@ -59,12 +60,6 @@ export function formatEmbeddingCredsError(d: EmbeddingDiagnosis): string {
   if (d.ok) return '';
 
   switch (d.reason) {
-    case 'no_gateway_config':
-      return [
-        'Embedding gateway is not configured.',
-        'This is usually a startup-order bug. Re-run with --no-embed to import',
-        'without embedding, then file an issue at https://github.com/garrytan/gbrain/issues',
-      ].join('\n');
 
     case 'no_model_configured':
       return [

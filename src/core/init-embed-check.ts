@@ -30,7 +30,7 @@
 import type { GBrainConfig } from './config.ts';
 import { loadConfigFileOnly } from './config.ts';
 import { buildGatewayConfig } from './ai/build-gateway-config.ts';
-import type { EmbeddingDiagnosis } from './ai/gateway.ts';
+import { diagnoseEmbedding, type EmbeddingDiagnosis } from './ai/gateway.ts';
 
 export interface InitEmbedCheckResult {
   /** config-level ok: provider key present + recipe valid. */
@@ -174,10 +174,7 @@ export async function runInitEmbedCheck(opts: RunInitEmbedCheckOpts): Promise<In
     ...(opts.apiKey ? { openai_api_key: opts.apiKey } : {}),
   };
 
-  const { configureGateway, diagnoseEmbedding } = await import('./ai/gateway.ts');
-  configureGateway(buildGatewayConfig(effective));
-
-  const diag = diagnoseEmbedding();
+  const diag = diagnoseEmbedding(buildGatewayConfig(effective));
   if (!diag.ok) {
     warn(formatInitEmbedWarning(diag));
     return { ok: false, reason: diag.reason };

@@ -2,10 +2,13 @@ import { Context, Effect, Layer, Redacted, Schedule } from 'effect';
 
 import { AiError } from '../effect/errors.ts';
 import { getRecipe } from './recipes/index.ts';
+import { parseModelId, resolveRecipe } from './model-resolver.ts';
 import type {
   AIGatewayConfig,
   EmbedMultimodalOpts,
   MultimodalInput,
+  ParsedModelId,
+  Recipe,
   TouchpointKind,
 } from './types.ts';
 import type {
@@ -95,6 +98,84 @@ export interface AiGatewayService {
 export class AiGateway extends Context.Service<AiGateway, AiGatewayService>()(
   '@gbrain/core/ai/AiGateway',
 ) {}
+
+/**
+ * Pure configuration diagnosis used before entering the provider Effect
+ * boundary. Credentials remain redacted while this checks recipe metadata.
+ */
+export type EmbeddingDiagnosis =
+  | { readonly ok: true; readonly model: string; readonly provider: string; readonly recipeId: string }
+  | { readonly ok: false; readonly reason: 'no_model_configured' }
+  | { readonly ok: false; readonly reason: 'unknown_provider'; readonly model: string; readonly provider: string; readonly message: string }
+  | { readonly ok: false; readonly reason: 'no_touchpoint'; readonly model: string; readonly provider: string; readonly recipeId: string }
+  | { readonly ok: false; readonly reason: 'user_provided_dims_unset'; readonly model: string; readonly provider: string; readonly recipeId: string }
+  | { readonly ok: false; readonly reason: 'missing_env'; readonly model: string; readonly provider: string; readonly recipeId: string; readonly missingEnvVars: ReadonlyArray<string> };
+
+export function diagnoseEmbedding(
+  config: AIGatewayConfig,
+  modelOverride?: string,
+): EmbeddingDiagnosis {
+  const model = modelOverride ?? config.embedding_model ?? DEFAULT_EMBEDDING_MODEL;
+  if (!model) return { ok: false, reason: 'no_model_configured' };
+
+  let resolved: { readonly parsed: ParsedModelId; readonly recipe: Recipe };
+  try {
+    resolved = resolveRecipe(model);
+  } catch (error) {
+    let provider = 'unknown';
+    try {
+      provider = parseModelId(model).providerId;
+    } catch {
+      // The malformed model is already represented by the diagnostic below.
+    }
+    return {
+      ok: false,
+      reason: 'unknown_provider',
+      model,
+      provider,
+      message: error instanceof Error ? error.message : String(error),
+    };
+  }
+
+  const embedding = resolved.recipe.touchpoints.embedding;
+  if (!embedding) {
+    return {
+      ok: false,
+      reason: 'no_touchpoint',
+      model,
+      provider: resolved.parsed.providerId,
+      recipeId: resolved.recipe.id,
+    };
+  }
+  if ((embedding.user_provided_models === true || embedding.default_dims === 0) && !config.embedding_dimensions) {
+    return {
+      ok: false,
+      reason: 'user_provided_dims_unset',
+      model,
+      provider: resolved.parsed.providerId,
+      recipeId: resolved.recipe.id,
+    };
+  }
+
+  const credentials = Redacted.value(config.credentials);
+  const missingEnvVars = (resolved.recipe.auth_env?.required ?? []).filter((name) => !credentials[name]);
+  if (missingEnvVars.length > 0) {
+    return {
+      ok: false,
+      reason: 'missing_env',
+      model,
+      provider: resolved.parsed.providerId,
+      recipeId: resolved.recipe.id,
+      missingEnvVars,
+    };
+  }
+  return {
+    ok: true,
+    model,
+    provider: resolved.parsed.providerId,
+    recipeId: resolved.recipe.id,
+  };
+}
 
 const DEFAULT_EMBEDDING_MODEL = 'zeroentropyai:zembed-1';
 const DEFAULT_EMBEDDING_DIMENSIONS = 1280;
