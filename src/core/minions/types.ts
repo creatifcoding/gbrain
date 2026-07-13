@@ -12,6 +12,8 @@
  *   });
  *   await worker.start();
  */
+import type { Effect } from 'effect';
+import type { MinionError } from '../effect/errors.ts';
 
 // --- Status & Type Unions ---
 
@@ -191,33 +193,32 @@ export interface MinionWorkerOpts {
   dbProbeTimeoutMs?: number;
 }
 
-// --- Job Context (passed to handlers) ---
+// --- Effect-native job context and handler contract ---
 
-export interface MinionJobContext {
-  id: number;
-  name: string;
-  data: Record<string, unknown>;
-  attempts_made: number;
-  /** AbortSignal for cooperative cancellation (fires on timeout, cancel, pause, or lock loss). */
-  signal: AbortSignal;
-  /** AbortSignal that fires only on worker process SIGTERM/SIGINT. Handlers sensitive
-   *  to deploy restarts (e.g. the shell handler, which must run a SIGTERM → 5s → SIGKILL
-   *  sequence on its child) listen to this in addition to `signal`. Most handlers can
-   *  ignore it — workers give them the full 30s cleanup race to finish naturally. */
-  shutdownSignal: AbortSignal;
-  /** Update structured progress (not just 0-100). */
-  updateProgress(progress: unknown): Promise<void>;
-  /** Accumulate token usage for this job. */
-  updateTokens(tokens: TokenUpdate): Promise<void>;
-  /** Append a log message or transcript entry to the job's stacktrace array. */
-  log(message: string | TranscriptEntry): Promise<void>;
-  /** Check if the lock is still held (for long-running jobs). */
-  isActive(): Promise<boolean>;
-  /** Read unread inbox messages (marks as read). */
-  readInbox(): Promise<InboxMessage[]>;
+/**
+ * Cooperative cancellation is Effect interruption. A handler MUST NOT retain
+ * timers, AbortControllers, or detached promises outside its returned Effect.
+ */
+export interface EffectMinionJobContext {
+  readonly id: number;
+  readonly name: string;
+  readonly data: Record<string, unknown>;
+  readonly attempts_made: number;
+  /** Atomically writes structured progress while this job retains its lock. */
+  readonly updateProgress: (progress: unknown) => Effect.Effect<void, MinionError>;
+  /** Atomically accumulates usage while this job retains its lock. */
+  readonly updateTokens: (tokens: TokenUpdate) => Effect.Effect<void, MinionError>;
+  /** Appends an auditable entry while this job retains its lock. */
+  readonly log: (message: string | TranscriptEntry) => Effect.Effect<void, MinionError>;
+  /** Reads the lock fence; false means the worker must interrupt this fiber. */
+  readonly isActive: () => Effect.Effect<boolean, MinionError>;
+  /** Reads and marks inbox messages in the queue transaction. */
+  readonly readInbox: () => Effect.Effect<Array<InboxMessage>, MinionError>;
 }
 
-export type MinionHandler = (job: MinionJobContext) => Promise<unknown>;
+export type EffectMinionHandler<Result = unknown> = (
+  job: EffectMinionJobContext,
+) => Effect.Effect<Result, MinionError>;
 
 // --- Inbox Message ---
 
