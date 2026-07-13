@@ -784,7 +784,8 @@ const put_page: Operation = {
   mutating: true,
   requiresAiGateway: true,
   scope: 'write',
-  handler: async (ctx, p) => {
+  handler: (ctx, p) => Effect.gen(function* () {
+    const { engine } = yield* BrainEngineResource;
     const slug = p.slug as string;
 
     const hostedPolicy = readHostedWritePolicy(ctx);
@@ -861,20 +862,19 @@ const put_page: Operation = {
     // parseMarkdown via importFromContent so type inference honors user-defined
     // page_types. Best-effort: pack load failure falls back to legacy inferType
     // (parity gate preserved). Federated-read closure correction is T19's scope.
-    let activePack: { page_types: ReadonlyArray<{ name: string; path_prefixes: ReadonlyArray<string> }> } | undefined;
-    try {
-      const { loadActivePack } = await import('./schema-pack/load-active.ts');
-      const { loadConfig } = await import('./config.ts');
-      const resolved = await loadActivePack({
-        cfg: loadConfig(),
-        remote: ctx.remote === false ? false : true,
-        sourceId: ctx.sourceId,
-      });
-      activePack = { page_types: resolved.manifest.page_types };
-    } catch {
-      // Pack load failed; fall through to legacy inferType behavior.
-      activePack = undefined;
-    }
+    const activePackOutcome = yield* Effect.exit(
+      legacyPromise(async () => {
+        const { loadActivePack } = await import('./schema-pack/load-active.ts');
+        const { loadConfig } = await import('./config.ts');
+        const resolved = await loadActivePack({
+          cfg: loadConfig(),
+          remote: ctx.remote === false ? false : true,
+          sourceId: ctx.sourceId,
+        });
+        return { page_types: resolved.manifest.page_types };
+      }),
+    );
+    const activePack = Exit.isSuccess(activePackOutcome) ? activePackOutcome.value : undefined;
     const importOpts = {
       noEmbed,
       // v0.42 (#1699): untrusted callers can't smuggle gate-owned frontmatter
@@ -896,7 +896,14 @@ const put_page: Operation = {
       }
       attachAdmittedTimestamp(importOpts, admittedTimestamp);
     }
-    const result = await importFromContent(ctx.engine, slug, p.content as string, importOpts);
+    const result = yield* importFromContent(engine, slug, p.content as string, importOpts).pipe(
+      Effect.mapError((error) =>
+        new OperationError(
+          error.reason === 'content_rejected' ? 'invalid_params' : 'storage_error',
+          error.message,
+        )
+      ),
+    );
     if (hostedPolicy && result.status === 'error') {
       throw new OperationError('storage_error', 'Hosted admitted import failed');
     }
@@ -919,7 +926,7 @@ const put_page: Operation = {
         const pageType = (result as { page?: { type?: string } }).page?.type ?? null;
         const knownTypes = new Set(activePack.page_types.map((t) => t.name));
         if (pageType && !knownTypes.has(pageType)) {
-          const { logSchemaEvent } = await import('./schema-events.ts');
+          const { logSchemaEvent } = yield* legacyPromise(() => import('./schema-events.ts'));
           logSchemaEvent({
             verb: 'put_page:unknown_type',
             outcome: 'success',
@@ -954,10 +961,10 @@ const put_page: Operation = {
       // Shared canonical write-through (also used by `gbrain brainstorm/lsd
       // --save`). Renders the file from the saved DB row and writes it
       // atomically; never throws (failures land in skipped/error).
-      writeThrough = await writePageThrough(ctx.engine, result.slug, {
+      writeThrough = yield* legacyPromise(() => writePageThrough(engine, result.slug, {
         sourceId,
         logger: ctx.logger,
-      });
+      }));
     } else if (isSandboxSubagent) {
       writeThrough = { written: false, skipped: 'subagent_sandbox' };
     } else if (ctx.dryRun) {
@@ -997,10 +1004,11 @@ const put_page: Operation = {
       autoLinks = { skipped: 'remote' };
       autoTimeline = { skipped: 'remote' };
     } else if (result.parsedPage) {
+      const parsedPage = result.parsedPage;
       try {
-        const enabled = await isAutoLinkEnabled(ctx.engine);
+        const enabled = yield* legacyPromise(() => isAutoLinkEnabled(engine));
         if (enabled) {
-          autoLinks = await runAutoLink(ctx.engine, slug, result.parsedPage, ctx.sourceId ? { sourceId: ctx.sourceId } : undefined);
+          autoLinks = yield* legacyPromise(() => runAutoLink(engine, slug, parsedPage, ctx.sourceId ? { sourceId: ctx.sourceId } : undefined));
         }
       } catch (e) {
         autoLinks = { error: e instanceof Error ? e.message : String(e) };
@@ -1010,9 +1018,9 @@ const put_page: Operation = {
       // addTimelineEntriesBatch keeps it idempotent across re-writes, so a
       // page that's edited and re-written won't duplicate its own timeline.
       try {
-        const enabled = await isAutoTimelineEnabled(ctx.engine);
+        const enabled = yield* legacyPromise(() => isAutoTimelineEnabled(engine));
         if (enabled) {
-          const fullContent = result.parsedPage.compiled_truth + '\n' + result.parsedPage.timeline;
+          const fullContent = parsedPage.compiled_truth + '\n' + parsedPage.timeline;
           const entries = parseTimelineEntries(fullContent);
           if (entries.length > 0) {
             const batch = entries.map(e => ({
@@ -1024,7 +1032,7 @@ const put_page: Operation = {
             // v0.41.18.0: engine self-retries on Supavisor circuit-breaker
             // recovery. auditSite label routes the audit JSONL emission so
             // operators can attribute losses to the agent-write path.
-            const created = await ctx.engine.addTimelineEntriesBatch(batch, { auditSite: 'mcp.put_page.autolink' });
+            const created = yield* legacyPromise(() => engine.addTimelineEntriesBatch(batch, { auditSite: 'mcp.put_page.autolink' }));
             autoTimeline = { created };
           } else {
             autoTimeline = { created: 0 };
@@ -1051,8 +1059,8 @@ const put_page: Operation = {
       factsQueued = { skipped: 'hosted_admission' };
     } else {
     try {
-      const { runFactsBackstop } = await import('./facts/backstop.ts');
-      const r = await runFactsBackstop(
+      const { runFactsBackstop } = yield* legacyPromise(() => import('./facts/backstop.ts'));
+      const r = yield* legacyPromise(() => runFactsBackstop(
         {
           slug,
           type: result.parsedPage!.type,
@@ -1060,13 +1068,13 @@ const put_page: Operation = {
           frontmatter: result.parsedPage!.frontmatter,
         },
         {
-          engine: ctx.engine,
+          engine,
           sourceId: ctx.sourceId ?? 'default',
           sessionId: (ctx as { source_session?: string }).source_session ?? null,
           source: 'mcp:put_page',
           mode: 'queue',
         },
-      );
+      ));
       if (r.mode === 'queue' && r.enqueued) {
         factsQueued = { queued: true };
       } else if (r.mode === 'queue' && r.skipped) {
@@ -1096,16 +1104,16 @@ const put_page: Operation = {
       chronicleQueued = { skipped: 'remote' };
     } else if (result.parsedPage) {
       try {
-        const { runChronicleBackstop } = await import('./chronicle/backstop.ts');
-        const r = await runChronicleBackstop(
+        const { runChronicleBackstop } = yield* legacyPromise(() => import('./chronicle/backstop.ts'));
+        const r = yield* legacyPromise(() => runChronicleBackstop(
           {
             slug,
-            type: result.parsedPage.type,
-            compiled_truth: result.parsedPage.compiled_truth,
-            frontmatter: result.parsedPage.frontmatter,
+            type: result.parsedPage!.type,
+            compiled_truth: result.parsedPage!.compiled_truth,
+            frontmatter: result.parsedPage!.frontmatter,
           },
-          { engine: ctx.engine, sourceId: ctx.sourceId ?? 'default' },
-        );
+          { engine, sourceId: ctx.sourceId ?? 'default' },
+        ));
         chronicleQueued = r.enqueued ? { queued: true } : { skipped: r.skipped ?? 'skipped' };
       } catch {
         chronicleQueued = { skipped: 'backstop_error' };
@@ -1122,8 +1130,8 @@ const put_page: Operation = {
       writerLint = { skipped: 'hosted_admission' };
     } else {
     try {
-      const { runPostWriteLint } = await import('./output/post-write.ts');
-      const lint = await runPostWriteLint(ctx.engine, result.slug);
+      const { runPostWriteLint } = yield* legacyPromise(() => import('./output/post-write.ts'));
+      const lint = yield* legacyPromise(() => runPostWriteLint(engine, result.slug));
       if (lint.ran) {
         writerLint = {
           error_count: lint.findings.filter(f => f.severity === 'error').length,
@@ -2679,8 +2687,10 @@ const sync_brain: Operation = {
       noEmbed: (p.no_embed as boolean) || false,
       noPull: (p.no_pull as boolean) || false,
       full: (p.full as boolean) || false,
-    });
-  },
+    }).pipe(
+      Effect.mapError((error) => new OperationError('storage_error', error.message)),
+    );
+  }),
   cliHints: { name: 'sync', hidden: true },
 };
 
@@ -2988,8 +2998,7 @@ const submit_job: Operation = {
     }
 
     const { engine } = yield* BrainEngineResource;
-    const { MinionQueue } = yield* Effect.promise(() => import('./minions/queue.ts'));
-    const queue = new MinionQueue(engine);
+    const queue = makeMinionQueueService(engine)
     // Trusted flag fires ONLY for an explicit local CLI submission of a protected
     // name. Strict `=== false` so an untyped/cast context can't escalate.
     const trusted = ctx.remote === false && isProtectedJobName(name) ? { allowProtectedSubmit: true } : undefined;
@@ -3008,13 +3017,13 @@ const submit_job: Operation = {
       validateShellJobParams(jobData);
     }
 
-    const job = yield* legacyPromise(() => queue.add(name, jobData, {
+    const job = yield* queue.add(name, jobData, {
       queue: (p.queue as string) || 'default',
       priority: (p.priority as number) || 0,
       max_attempts: (p.max_attempts as number) || 3,
       delay: (p.delay as number) || undefined,
       timeout_ms: (p.timeout_ms as number) || undefined,
-    }, trusted));
+    }, trusted);
 
     // v0.35.8.0: submit_job audit-log parity with the CLI path (codex F-CDX-4).
     // Pre-v0.35.8.0 the op handler bypassed the shell-audit JSONL writer
@@ -3171,8 +3180,7 @@ const submit_agent: Operation = {
     // Submit via MinionQueue with allowProtectedSubmit (the agent op is
     // remote-callable but the underlying job name 'subagent' is protected;
     // the OAuth scope check above stands in for the protected-name guard).
-    const { MinionQueue } = yield* Effect.promise(() => import('./minions/queue.ts'));
-    const queue = new MinionQueue(engine);
+    const queue = makeMinionQueueService(engine)
 
     const jobData: Record<string, unknown> = {
       prompt: p.prompt as string,
@@ -3183,12 +3191,10 @@ const submit_agent: Operation = {
     };
     if (typeof p.model === 'string') jobData.model = p.model;
     if (boundSource) jobData.source_id = boundSource;
-    const job = yield* legacyPromise(() => queue.add(
-      'subagent',
-      jobData,
-      { queue: (p.queue as string) || 'default' },
-      { allowProtectedSubmit: true },
-    ));
+    const job = yield* queue.add('subagent',
+    jobData,
+    { queue: (p.queue as string) || 'default' },
+    { allowProtectedSubmit: true },);
 
     // Audit trail (D4) — best-effort JSONL.
     yield* Effect.exit(Effect.gen(function* () {
@@ -3222,9 +3228,8 @@ const get_job: Operation = {
   scope: 'admin',
   handler: (_ctx, p) => Effect.gen(function* () {
     const { engine } = yield* BrainEngineResource;
-    const { MinionQueue } = yield* Effect.promise(() => import('./minions/queue.ts'));
-    const queue = new MinionQueue(engine);
-    const job = yield* legacyPromise(() => queue.getJob(p.id as number));
+    const queue = makeMinionQueueService(engine)
+    const job = yield* queue.getJob(p.id as number);
     if (!job) return yield* Effect.fail(new OperationError('invalid_params', `Job not found: ${p.id}`));
     return job;
   }),
@@ -3242,14 +3247,13 @@ const list_jobs: Operation = {
   scope: 'admin',
   handler: (_ctx, p) => Effect.gen(function* () {
     const { engine } = yield* BrainEngineResource;
-    const { MinionQueue } = yield* Effect.promise(() => import('./minions/queue.ts'));
-    const queue = new MinionQueue(engine);
-    return yield* legacyPromise(() => queue.getJobs({
+    const queue = makeMinionQueueService(engine)
+    return yield* queue.getJobs({
       status: p.status as string | undefined,
       queue: p.queue as string | undefined,
       name: p.name as string | undefined,
       limit: (p.limit as number) || 50,
-    } as Parameters<typeof queue.getJobs>[0]));
+    } as Parameters<typeof queue.getJobs>[0]);
   }),
 };
 
@@ -3264,9 +3268,8 @@ const cancel_job: Operation = {
   handler: (ctx, p) => Effect.gen(function* () {
     if (ctx.dryRun) return { dry_run: true, action: 'cancel_job', id: p.id };
     const { engine } = yield* BrainEngineResource;
-    const { MinionQueue } = yield* Effect.promise(() => import('./minions/queue.ts'));
-    const queue = new MinionQueue(engine);
-    const cancelled = yield* legacyPromise(() => queue.cancelJob(p.id as number));
+    const queue = makeMinionQueueService(engine)
+    const cancelled = yield* queue.cancelJob(p.id as number);
     if (!cancelled) return yield* Effect.fail(new OperationError('invalid_params', `Cannot cancel job ${p.id} (may already be in terminal status)`));
     return cancelled;
   }),
@@ -3283,9 +3286,8 @@ const retry_job: Operation = {
   handler: (ctx, p) => Effect.gen(function* () {
     if (ctx.dryRun) return { dry_run: true, action: 'retry_job', id: p.id };
     const { engine } = yield* BrainEngineResource;
-    const { MinionQueue } = yield* Effect.promise(() => import('./minions/queue.ts'));
-    const queue = new MinionQueue(engine);
-    const retried = yield* legacyPromise(() => queue.retryJob(p.id as number));
+    const queue = makeMinionQueueService(engine)
+    const retried = yield* queue.retryJob(p.id as number);
     if (!retried) return yield* Effect.fail(new OperationError('invalid_params', `Cannot retry job ${p.id} (must be failed or dead)`));
     return retried;
   }),
@@ -3300,9 +3302,8 @@ const get_job_progress: Operation = {
   scope: 'admin',
   handler: (_ctx, p) => Effect.gen(function* () {
     const { engine } = yield* BrainEngineResource;
-    const { MinionQueue } = yield* Effect.promise(() => import('./minions/queue.ts'));
-    const queue = new MinionQueue(engine);
-    const job = yield* legacyPromise(() => queue.getJob(p.id as number));
+    const queue = makeMinionQueueService(engine)
+    const job = yield* queue.getJob(p.id as number);
     if (!job) return yield* Effect.fail(new OperationError('invalid_params', `Job not found: ${p.id}`));
     return { id: job.id, name: job.name, status: job.status, progress: job.progress };
   }),
@@ -3318,9 +3319,8 @@ const pause_job: Operation = {
   scope: 'admin',
   handler: (_ctx, p) => Effect.gen(function* () {
     const { engine } = yield* BrainEngineResource;
-    const { MinionQueue } = yield* Effect.promise(() => import('./minions/queue.ts'));
-    const queue = new MinionQueue(engine);
-    const job = yield* legacyPromise(() => queue.pauseJob(p.id as number));
+    const queue = makeMinionQueueService(engine)
+    const job = yield* queue.pauseJob(p.id as number);
     if (!job) return yield* Effect.fail(new OperationError('invalid_params', `Job not found or not pausable: ${p.id}`));
     return { id: job.id, status: job.status };
   }),
@@ -3336,9 +3336,8 @@ const resume_job: Operation = {
   scope: 'admin',
   handler: (_ctx, p) => Effect.gen(function* () {
     const { engine } = yield* BrainEngineResource;
-    const { MinionQueue } = yield* Effect.promise(() => import('./minions/queue.ts'));
-    const queue = new MinionQueue(engine);
-    const job = yield* legacyPromise(() => queue.resumeJob(p.id as number));
+    const queue = makeMinionQueueService(engine)
+    const job = yield* queue.resumeJob(p.id as number);
     if (!job) return yield* Effect.fail(new OperationError('invalid_params', `Job not found or not paused: ${p.id}`));
     return { id: job.id, status: job.status };
   }),
@@ -3356,11 +3355,8 @@ const replay_job: Operation = {
   handler: (ctx, p) => Effect.gen(function* () {
     if (ctx.dryRun) return { dry_run: true, action: 'replay_job', id: p.id };
     const { engine } = yield* BrainEngineResource;
-    const { MinionQueue } = yield* Effect.promise(() => import('./minions/queue.ts'));
-    const queue = new MinionQueue(engine);
-    const job = yield* legacyPromise(() =>
-      queue.replayJob(p.id as number, p.data_overrides as Record<string, unknown> | undefined),
-    );
+    const queue = makeMinionQueueService(engine)
+    const job = yield* queue.replayJob(p.id as number, p.data_overrides as Record<string, unknown> | undefined);
     if (!job) return yield* Effect.fail(new OperationError('invalid_params', `Job not found or not in terminal state: ${p.id}`));
     return { id: job.id, name: job.name, status: job.status, source_id: p.id };
   }),
@@ -3379,9 +3375,8 @@ const send_job_message: Operation = {
   handler: (ctx, p) => Effect.gen(function* () {
     if (ctx.dryRun) return { dry_run: true, action: 'send_job_message', id: p.id };
     const { engine } = yield* BrainEngineResource;
-    const { MinionQueue } = yield* Effect.promise(() => import('./minions/queue.ts'));
-    const queue = new MinionQueue(engine);
-    const msg = yield* legacyPromise(() => queue.sendMessage(p.id as number, p.payload, (p.sender as string) ?? 'admin'));
+    const queue = makeMinionQueueService(engine)
+    const msg = yield* queue.sendMessage(p.id as number, p.payload, (p.sender as string) ?? 'admin');
     if (!msg) return yield* Effect.fail(new OperationError('invalid_params', `Job not found, not messageable, or sender unauthorized: ${p.id}`));
     return { sent: true, message_id: msg.id, job_id: p.id };
   }),
@@ -5527,12 +5522,10 @@ const chronicle_backfill: Operation = {
     const updated_after = typeof p.since === 'string' ? p.since : undefined;
     const dryRun = p.dry_run === true;
     const scope = sourceScopeOpts(ctx);
-    type QueueLike = { add: (n: string, d: Record<string, unknown>) => Promise<unknown> };
-    let queue: QueueLike | null = null;
+    let queue: MinionQueueEffectService | null = null;
     if (!dryRun) {
       const { engine } = yield* BrainEngineResource;
-      const { MinionQueue } = yield* Effect.promise(() => import('./minions/queue.ts'));
-      queue = new MinionQueue(engine);
+      queue = makeMinionQueueService(engine);
     }
     let scanned = 0, eligible = 0, enqueued = 0;
     const errors: { slug: string; error: string }[] = [];
@@ -5547,7 +5540,7 @@ const chronicle_backfill: Operation = {
         const activeQueue = queue;
         if (dryRun || activeQueue === null) continue;
         const outcome = yield* Effect.exit(
-          legacyPromise(() => activeQueue.add('chronicle_extract', { slug: page.slug, sourceId: ctx.sourceId ?? 'default' })),
+          activeQueue.add('chronicle_extract', { slug: page.slug, sourceId: ctx.sourceId ?? 'default' }),
         );
         if (Exit.isSuccess(outcome)) {
           enqueued++;
