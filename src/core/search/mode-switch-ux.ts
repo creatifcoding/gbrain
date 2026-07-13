@@ -31,9 +31,10 @@
  * via the Minion idempotency_key contract (v0.13.1).
  */
 
+import { Effect } from 'effect';
 import type { BrainEngine } from '../engine.ts';
 import { readLineSafe } from '../../commands/init.ts';
-import { MinionQueue } from '../minions/queue.ts';
+import { makeMinionQueueService } from '../minions/effect-services.ts';
 import { isSearchMode, type SearchMode } from './mode.ts';
 
 export type TransitionKind =
@@ -319,13 +320,13 @@ export async function runModeSwitchUx(opts: ModeSwitchOpts): Promise<void> {
     params: Record<string, unknown>,
     idemKey: string,
   ): Promise<number> {
-    const queue = new MinionQueue(opts.engine);
-    const job = await queue.add(
+    const queue = makeMinionQueueService(opts.engine);
+    const job = await Effect.runPromise(queue.add(
       jobName,
       params,
       { idempotency_key: idemKey },
       { allowProtectedSubmit: true },
-    );
+    ));
     return job.id;
   }
 }
