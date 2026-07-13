@@ -12,6 +12,7 @@ import { resetPgliteState } from './helpers/reset-pglite.ts';
 import { operations, operationsByName, type OperationContext } from '../src/core/operations.ts';
 import { loadTrend, writeRunRow } from '../src/core/eval-contradictions/trends.ts';
 import type { ProbeReport } from '../src/core/eval-contradictions/types.ts';
+import { runOp } from './helpers/operations.ts';
 
 /** Minimal OperationContext for hermetic op-handler tests. */
 function mkCtx(): OperationContext {
@@ -116,7 +117,7 @@ describe('M3 find_contradictions MCP op', () => {
 
   test('returns empty contradictions + note when no probe runs exist', async () => {
     const op = operationsByName['find_contradictions'];
-    const result = await op.handler(mkCtx(), {}) as { contradictions: unknown[]; note?: string };
+    const result = await runOp(engine, op, mkCtx(), {}) as { contradictions: unknown[]; note?: string };
     expect(result.contradictions).toEqual([]);
     expect(result.note).toContain('No probe runs');
   });
@@ -134,7 +135,7 @@ describe('M3 find_contradictions MCP op', () => {
       45000,
     );
     const op = operationsByName['find_contradictions'];
-    const result = await op.handler(mkCtx(), {}) as { contradictions: unknown[]; total_in_run?: number; run_id?: string };
+    const result = await runOp(engine, op, mkCtx(), {}) as { contradictions: unknown[]; total_in_run?: number; run_id?: string };
     expect(result.contradictions.length).toBe(2);
     expect(result.total_in_run).toBe(2);
     expect(result.run_id).toBe('r1');
@@ -152,7 +153,7 @@ describe('M3 find_contradictions MCP op', () => {
       1,
     );
     const op = operationsByName['find_contradictions'];
-    const result = await op.handler(mkCtx(), { severity: 'high' }) as { contradictions: Array<{ severity: string }> };
+    const result = await runOp(engine, op, mkCtx(), { severity: 'high' }) as { contradictions: Array<{ severity: string }> };
     expect(result.contradictions.length).toBe(1);
     expect(result.contradictions[0].severity).toBe('high');
   });
@@ -169,7 +170,7 @@ describe('M3 find_contradictions MCP op', () => {
       1,
     );
     const op = operationsByName['find_contradictions'];
-    const result = await op.handler(mkCtx(), { slug: 'acme' }) as { contradictions: unknown[] };
+    const result = await runOp(engine, op, mkCtx(), { slug: 'acme' }) as { contradictions: unknown[] };
     expect(result.contradictions.length).toBe(1);
   });
 
@@ -182,7 +183,7 @@ describe('M3 find_contradictions MCP op', () => {
     }));
     await writeRunRow(engine, mkReport({ findings: many }), 1);
     const op = operationsByName['find_contradictions'];
-    const result = await op.handler(mkCtx(), { limit: 5 }) as { contradictions: unknown[]; total_in_run: number };
+    const result = await runOp(engine, op, mkCtx(), { limit: 5 }) as { contradictions: unknown[]; total_in_run: number };
     expect(result.contradictions.length).toBe(5);
     expect(result.total_in_run).toBe(30);
   });

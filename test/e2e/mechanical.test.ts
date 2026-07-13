@@ -602,7 +602,7 @@ describeE2E('E2E: Files', () => {
       const op = operationsByName['file_upload'];
       let threw = false;
       try {
-        await op.handler(makeCtx({ remote: true }), {
+        await runOp(getEngine(), op, makeCtx({ remote: true }), {
           path: tmpFile,
           page_slug: 'people/sarah-chen',
         });

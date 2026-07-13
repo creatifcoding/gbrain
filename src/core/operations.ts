@@ -3,17 +3,19 @@
  * Each operation defines its schema, handler, and optional CLI hints.
  */
 
-import { lstatSync, realpathSync } from 'fs';
-import { resolve, relative, sep } from 'path';
+import { lstatSync, readFileSync, realpathSync, statSync } from 'fs';
+import { basename, extname, relative, resolve, sep } from 'path';
+import { createHash } from 'crypto';
 import { Effect } from 'effect';
 import type { GbrainError } from './effect/errors.ts';
 import {
   BrainEngineResource,
+  BrainSql,
   BrainStore,
   type BrainReservedSession,
-  type BrainSql,
   type BrainTransactor,
 } from './effect/services.ts';
+import { legacyPromise } from './effect/legacy-async.ts';
 import type { BrainEngine } from './engine.ts';
 import { clampSearchLimit } from './engine.ts';
 import type { GBrainConfig } from './config.ts';
@@ -40,6 +42,11 @@ import { CJK_SLUG_CHARS } from './cjk.ts';
 import * as db from './db.ts';
 import { VERSION } from '../version.ts';
 import { isCacheFresh, readUpdateCache } from './self-upgrade.ts';
+import { createStorage } from './storage.ts';
+import type { StorageConfig } from './storage.ts';
+import { renderTimelineNarrative } from './chronicle/narrative.ts';
+import { resolveCodeReadiness } from './code-graph-readiness.ts';
+import { computeTrajectoryStats, TRAJECTORY_SCHEMA_VERSION } from './trajectory.ts';
 import {
   GET_RECENT_SALIENCE_DESCRIPTION,
   FIND_ANOMALIES_DESCRIPTION,
@@ -1771,8 +1778,9 @@ const takes_list: Operation = {
     limit: { type: 'number', description: 'Max rows (default 100, cap 500)' },
     offset: { type: 'number', description: 'Skip first N rows' },
   },
-  handler: async (ctx, p) => {
-    return ctx.engine.listTakes({
+  handler: (ctx, p) => Effect.gen(function* () {
+    const store = yield* BrainStore;
+    return yield* store.listTakes({
       page_slug: p.page_slug as string | undefined,
       holder: p.holder as string | undefined,
       kind: p.kind as never,
@@ -1785,7 +1793,7 @@ const takes_list: Operation = {
       // Local CLI callers leave takesHoldersAllowList unset and see all holders.
       takesHoldersAllowList: ctx.takesHoldersAllowList,
     });
-  },
+  }),
   cliHints: { name: 'takes-list' },
 };
 
@@ -1797,12 +1805,13 @@ const takes_search: Operation = {
     query: { type: 'string', required: true },
     limit: { type: 'number', description: 'Max results (default 30, cap 100)' },
   },
-  handler: async (ctx, p) => {
-    return ctx.engine.searchTakes(p.query as string, {
+  handler: (ctx, p) => Effect.gen(function* () {
+    const store = yield* BrainStore;
+    return yield* store.searchTakes(p.query as string, {
       limit: p.limit as number | undefined,
       takesHoldersAllowList: ctx.takesHoldersAllowList,
     });
-  },
+  }),
   cliHints: { name: 'takes-search', positional: ['query'] },
 };
 
@@ -1824,8 +1833,9 @@ const takes_scorecard: Operation = {
     since: { type: 'string', description: 'Window start (YYYY-MM-DD)' },
     until: { type: 'string', description: 'Window end (YYYY-MM-DD)' },
   },
-  handler: async (ctx, p) => {
-    return ctx.engine.getScorecard(
+  handler: (ctx, p) => Effect.gen(function* () {
+    const store = yield* BrainStore;
+    return yield* store.getScorecard(
       {
         holder: p.holder as string | undefined,
         domainPrefix: p.domain_prefix as string | undefined,
@@ -1834,7 +1844,7 @@ const takes_scorecard: Operation = {
       },
       ctx.takesHoldersAllowList,
     );
-  },
+  }),
   cliHints: { name: 'takes-scorecard' },
 };
 
@@ -1850,15 +1860,16 @@ const takes_calibration: Operation = {
     holder: { type: 'string', description: 'Filter to this holder' },
     bucket_size: { type: 'number', description: 'Bucket width in (0,1]; default 0.1' },
   },
-  handler: async (ctx, p) => {
-    return ctx.engine.getCalibrationCurve(
+  handler: (ctx, p) => Effect.gen(function* () {
+    const store = yield* BrainStore;
+    return yield* store.getCalibrationCurve(
       {
         holder: p.holder as string | undefined,
         bucketSize: p.bucket_size as number | undefined,
       },
       ctx.takesHoldersAllowList,
     );
-  },
+  }),
   cliHints: { name: 'takes-calibration' },
 };
 
@@ -2548,10 +2559,11 @@ const get_versions: Operation = {
   params: {
     slug: { type: 'string', required: true },
   },
-  handler: async (ctx, p) => {
+  handler: (ctx, p) => Effect.gen(function* () {
+    const store = yield* BrainStore;
     // v0.31.8 (D20): thread ctx.sourceId.
     const sourceOpts = ctx.sourceId ? { sourceId: ctx.sourceId } : {};
-    const versions = await ctx.engine.getVersions(p.slug as string, sourceOpts);
+    const versions = yield* store.getVersions(p.slug as string, sourceOpts);
     // Same takes-allow-list privacy boundary as get_page. Snapshots persist
     // historical compiled_truth verbatim, including the takes fence, so
     // a remote token bypassing get_page via /history would re-introduce
@@ -2564,7 +2576,7 @@ const get_versions: Operation = {
     }
     if (!ctx.takesHoldersAllowList) return versions;
     return versions.map(v => ({ ...v, compiled_truth: stripTakesFence(v.compiled_truth) }));
-  },
+  }),
   scope: 'read',
   cliHints: { name: 'history', positional: ['slug'] },
 };
@@ -2578,16 +2590,17 @@ const revert_version: Operation = {
   },
   mutating: true,
   scope: 'write',
-  handler: async (ctx, p) => {
+  handler: (ctx, p) => Effect.gen(function* () {
+    const store = yield* BrainStore;
     if (ctx.dryRun) return { dry_run: true, action: 'revert_version', slug: p.slug, version_id: p.version_id };
     // v0.31.8 (D7): thread ctx.sourceId so multi-source brains revert the
     // intended page row instead of whichever same-slug row Postgres returns
     // first.
     const sourceOpts = ctx.sourceId ? { sourceId: ctx.sourceId } : {};
-    await ctx.engine.createVersion(p.slug as string, sourceOpts);
-    await ctx.engine.revertToVersion(p.slug as string, p.version_id as number, sourceOpts);
+    yield* store.createVersion(p.slug as string, sourceOpts);
+    yield* store.revertToVersion(p.slug as string, p.version_id as number, sourceOpts);
     return { status: 'reverted' };
-  },
+  }),
   cliHints: { name: 'revert', positional: ['slug', 'version_id'] },
 };
 
@@ -2678,11 +2691,12 @@ const get_chunks: Operation = {
   params: {
     slug: { type: 'string', required: true },
   },
-  handler: async (ctx, p) => {
+  handler: (ctx, p) => Effect.gen(function* () {
+    const store = yield* BrainStore;
     // v0.31.8 (D20): thread ctx.sourceId.
     const sourceOpts = ctx.sourceId ? { sourceId: ctx.sourceId } : {};
-    return ctx.engine.getChunks(p.slug as string, sourceOpts);
-  },
+    return yield* store.getChunks(p.slug as string, sourceOpts);
+  }),
   scope: 'read',
 };
 
@@ -2699,16 +2713,17 @@ const log_ingest: Operation = {
   },
   mutating: true,
   scope: 'write',
-  handler: async (ctx, p) => {
+  handler: (ctx, p) => Effect.gen(function* () {
+    const store = yield* BrainStore;
     if (ctx.dryRun) return { dry_run: true, action: 'log_ingest' };
-    await ctx.engine.logIngest({
+    yield* store.logIngest({
       source_type: p.source_type as string,
       source_ref: p.source_ref as string,
       pages_updated: p.pages_updated as string[],
       summary: p.summary as string,
     });
     return { status: 'ok' };
-  },
+  }),
 };
 
 const get_ingest_log: Operation = {
@@ -2717,9 +2732,10 @@ const get_ingest_log: Operation = {
   params: {
     limit: { type: 'number', description: 'Max entries (default 20)' },
   },
-  handler: async (ctx, p) => {
-    return ctx.engine.getIngestLog({ limit: clampSearchLimit(p.limit as number | undefined, 20, 50) });
-  },
+  handler: (_ctx, p) => Effect.gen(function* () {
+    const store = yield* BrainStore;
+    return yield* store.getIngestLog({ limit: clampSearchLimit(p.limit as number | undefined, 20, 50) });
+  }),
   scope: 'read',
 };
 
@@ -2738,14 +2754,18 @@ const file_list: Operation = {
   },
   scope: 'admin',
   localOnly: true,
-  handler: async (_ctx, p) => {
-    const sql = db.getConnection();
+  handler: (_ctx, p) => Effect.gen(function* () {
+    const sql = yield* Effect.sync(() => db.getConnection());
     const slug = p.slug as string | undefined;
     if (slug) {
-      return sql`SELECT id, page_slug, filename, storage_path, mime_type, size_bytes, content_hash, created_at FROM files WHERE page_slug = ${slug} ORDER BY filename LIMIT ${FILE_LIST_LIMIT}`;
+      return yield* legacyPromise(() =>
+        sql`SELECT id, page_slug, filename, storage_path, mime_type, size_bytes, content_hash, created_at FROM files WHERE page_slug = ${slug} ORDER BY filename LIMIT ${FILE_LIST_LIMIT}`,
+      );
     }
-    return sql`SELECT id, page_slug, filename, storage_path, mime_type, size_bytes, content_hash, created_at FROM files ORDER BY page_slug, filename LIMIT ${FILE_LIST_LIMIT}`;
-  },
+    return yield* legacyPromise(() =>
+      sql`SELECT id, page_slug, filename, storage_path, mime_type, size_bytes, content_hash, created_at FROM files ORDER BY page_slug, filename LIMIT ${FILE_LIST_LIMIT}`,
+    );
+  }),
 };
 
 const file_upload: Operation = {
@@ -2758,78 +2778,106 @@ const file_upload: Operation = {
   mutating: true,
   scope: 'admin',
   localOnly: true,
-  handler: async (ctx, p) => {
+  handler: (ctx, p) => Effect.gen(function* () {
     if (ctx.dryRun) return { dry_run: true, action: 'file_upload', path: p.path };
-
-    const { readFileSync, statSync } = await import('fs');
-    const { basename, extname } = await import('path');
-    const { createHash } = await import('crypto');
 
     const filePath = p.path as string;
     const pageSlug = (p.page_slug as string) || null;
 
-    // Fix 1 / B5 / H5 / M4: validate path, slug, filename before any filesystem read.
-    // Remote callers (MCP, agent) are confined to cwd (strict). Local CLI callers
-    // can upload from anywhere on the filesystem (loose) — the user owns the machine.
-    // Default is strict when ctx.remote is undefined (defense-in-depth).
-    const strict = ctx.remote !== false;
-    validateUploadPath(filePath, process.cwd(), strict);
-    if (pageSlug) validatePageSlug(pageSlug);
-    const filename = basename(filePath);
-    validateFilename(filename);
-
-    const stat = statSync(filePath);
-    const content = readFileSync(filePath);
-    const hash = createHash('sha256').update(content).digest('hex');
-    const storagePath = pageSlug ? `${pageSlug}/${filename}` : `unsorted/${hash.slice(0, 8)}-${filename}`;
-
+    const file = yield* Effect.suspend(() => {
+      try {
+        // Fix 1 / B5 / H5 / M4: validate path, slug, filename before any filesystem read.
+        // Remote callers (MCP, agent) are confined to cwd (strict). Local CLI callers
+        // can upload from anywhere on the filesystem (loose) — the user owns the machine.
+        // Default is strict when ctx.remote is undefined (defense-in-depth).
+        validateUploadPath(filePath, process.cwd(), ctx.remote !== false);
+        if (pageSlug) validatePageSlug(pageSlug);
+        const filename = basename(filePath);
+        validateFilename(filename);
+        return Effect.sync(() => {
+          const stat = statSync(filePath);
+          const content = readFileSync(filePath);
+          const hash = createHash('sha256').update(content).digest('hex');
+          return { content, filename, hash, size: stat.size };
+        });
+      } catch (error) {
+        return error instanceof OperationError ? Effect.fail(error) : Effect.die(error);
+      }
+    });
+    const storagePath = pageSlug
+      ? `${pageSlug}/${file.filename}`
+      : `unsorted/${file.hash.slice(0, 8)}-${file.filename}`;
     const MIME_TYPES: Record<string, string> = {
       '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png',
       '.gif': 'image/gif', '.webp': 'image/webp', '.svg': 'image/svg+xml',
       '.pdf': 'application/pdf', '.mp4': 'video/mp4', '.mp3': 'audio/mpeg',
     };
     const mimeType = MIME_TYPES[extname(filePath).toLowerCase()] || null;
+    const storageConfig = yield* Effect.sync(() => {
+      const isStorageConfig = (value: unknown): value is StorageConfig => {
+        if (!value || typeof value !== 'object' || !('backend' in value) || !('bucket' in value)) {
+          return false;
+        }
+        return (
+          (value.backend === 's3' || value.backend === 'supabase' || value.backend === 'local')
+          && typeof value.bucket === 'string'
+        );
+      };
+      const candidate = ctx.config.storage;
+      if (candidate === undefined) return undefined;
+      if (!isStorageConfig(candidate)) {
+        throw new Error('Invalid storage configuration');
+      }
+      return candidate;
+    });
 
-    const sql = db.getConnection();
-    const existing = await sql`SELECT id FROM files WHERE content_hash = ${hash} AND storage_path = ${storagePath}`;
+    const sql = yield* Effect.sync(() => db.getConnection());
+    const existing = yield* legacyPromise(() =>
+      sql`SELECT id FROM files WHERE content_hash = ${file.hash} AND storage_path = ${storagePath}`,
+    );
     if (existing.length > 0) {
       return { status: 'already_exists', storage_path: storagePath };
     }
 
     // Upload to storage backend if configured
-    if (ctx.config.storage) {
-      const { createStorage } = await import('./storage.ts');
-      const storage = await createStorage(ctx.config.storage as any);
-      try {
-        await storage.upload(storagePath, content, mimeType || undefined);
-      } catch (uploadErr) {
-        throw new OperationError('storage_error', `Upload failed: ${uploadErr instanceof Error ? uploadErr.message : String(uploadErr)}`);
-      }
-    }
-
-    try {
-      await sql`
-        INSERT INTO files (page_slug, filename, storage_path, mime_type, size_bytes, content_hash, metadata)
-        VALUES (${pageSlug}, ${filename}, ${storagePath}, ${mimeType}, ${stat.size}, ${hash}, ${'{}'}::jsonb)
-        ON CONFLICT (storage_path) DO UPDATE SET
-          content_hash = EXCLUDED.content_hash,
-          size_bytes = EXCLUDED.size_bytes,
-          mime_type = EXCLUDED.mime_type
-      `;
-    } catch (dbErr) {
-      // Rollback: clean up storage if DB write failed
-      if (ctx.config.storage) {
+    if (storageConfig) {
+      yield* legacyPromise(async () => {
+        const storage = await createStorage(storageConfig);
         try {
-          const { createStorage } = await import('./storage.ts');
-          const storage = await createStorage(ctx.config.storage as any);
-          await storage.delete(storagePath);
-        } catch { /* best effort cleanup */ }
-      }
-      throw dbErr;
+          await storage.upload(storagePath, file.content, mimeType || undefined);
+        } catch (uploadErr) {
+          throw new OperationError(
+            'storage_error',
+            `Upload failed: ${uploadErr instanceof Error ? uploadErr.message : String(uploadErr)}`,
+          );
+        }
+      });
     }
 
-    return { status: 'uploaded', storage_path: storagePath, size_bytes: stat.size };
-  },
+    yield* legacyPromise(async () => {
+      try {
+        await sql`
+          INSERT INTO files (page_slug, filename, storage_path, mime_type, size_bytes, content_hash, metadata)
+          VALUES (${pageSlug}, ${file.filename}, ${storagePath}, ${mimeType}, ${file.size}, ${file.hash}, ${'{}'}::jsonb)
+          ON CONFLICT (storage_path) DO UPDATE SET
+            content_hash = EXCLUDED.content_hash,
+            size_bytes = EXCLUDED.size_bytes,
+            mime_type = EXCLUDED.mime_type
+        `;
+      } catch (dbErr) {
+        // Rollback: clean up storage if DB write failed
+        if (storageConfig) {
+          try {
+            const storage = await createStorage(storageConfig);
+            await storage.delete(storagePath);
+          } catch { /* best effort cleanup */ }
+        }
+        throw dbErr;
+      }
+    });
+
+    return { status: 'uploaded', storage_path: storagePath, size_bytes: file.size };
+  }),
 };
 
 const file_url: Operation = {
@@ -2840,15 +2888,17 @@ const file_url: Operation = {
   },
   scope: 'admin',
   localOnly: true,
-  handler: async (_ctx, p) => {
-    const sql = db.getConnection();
-    const rows = await sql`SELECT storage_path, mime_type, size_bytes FROM files WHERE storage_path = ${p.storage_path as string}`;
+  handler: (_ctx, p) => Effect.gen(function* () {
+    const sql = yield* Effect.sync(() => db.getConnection());
+    const rows = yield* legacyPromise(() =>
+      sql`SELECT storage_path, mime_type, size_bytes FROM files WHERE storage_path = ${p.storage_path as string}`,
+    );
     if (rows.length === 0) {
-      throw new OperationError('storage_error', `File not found: ${p.storage_path}`);
+      return yield* Effect.fail(new OperationError('storage_error', `File not found: ${p.storage_path}`));
     }
     // TODO: generate signed URL from Supabase Storage
     return { storage_path: rows[0].storage_path, url: `gbrain:files/${rows[0].storage_path}` };
-  },
+  }),
 };
 
 // --- Jobs (Minions) ---
@@ -3353,15 +3403,16 @@ const get_recent_salience: Operation = {
         "                     in this brain regardless of when').",
     },
   },
-  handler: async (ctx, p) => {
+  handler: (_ctx, p) => Effect.gen(function* () {
+    const store = yield* BrainStore;
     const recencyBias = p.recency_bias === 'on' ? 'on' : 'flat';
-    return ctx.engine.getRecentSalience({
+    return yield* store.getRecentSalience({
       days: typeof p.days === 'number' ? p.days : undefined,
       limit: typeof p.limit === 'number' ? p.limit : undefined,
       slugPrefix: typeof p.slugPrefix === 'string' ? p.slugPrefix : undefined,
       recency_bias: recencyBias,
     });
-  },
+  }),
   cliHints: { name: 'salience' },
 };
 
@@ -3476,13 +3527,14 @@ const find_anomalies: Operation = {
       description: 'Sigma threshold. Default 3.0.',
     },
   },
-  handler: async (ctx, p) => {
-    return ctx.engine.findAnomalies({
+  handler: (_ctx, p) => Effect.gen(function* () {
+    const store = yield* BrainStore;
+    return yield* store.findAnomalies({
       since: typeof p.since === 'string' ? p.since : undefined,
       lookback_days: typeof p.lookback_days === 'number' ? p.lookback_days : undefined,
       sigma: typeof p.sigma === 'number' ? p.sigma : undefined,
     });
-  },
+  }),
   cliHints: { name: 'anomalies' },
 };
 
@@ -3556,13 +3608,14 @@ const find_contradictions: Operation = {
       description: 'Max findings to return. Default 20.',
     },
   },
-  handler: async (ctx, p) => {
+  handler: (_ctx, p) => Effect.gen(function* () {
+    const store = yield* BrainStore;
     const limit = typeof p.limit === 'number' && p.limit > 0 ? Math.min(p.limit, 100) : 20;
     const slugFilter = typeof p.slug === 'string' ? p.slug.toLowerCase() : null;
     const sevFilter = (p.severity === 'low' || p.severity === 'medium' || p.severity === 'high')
       ? p.severity
       : null;
-    const rows = await ctx.engine.loadContradictionsTrend(30);
+    const rows = yield* store.loadContradictionsTrend(30);
     if (rows.length === 0) {
       return { contradictions: [], note: 'No probe runs in the last 30 days; run `gbrain eval suspected-contradictions` first.' };
     }
@@ -3596,7 +3649,7 @@ const find_contradictions: Operation = {
       contradictions: filtered.slice(0, limit),
       total_in_run: findings.length,
     };
-  },
+  }),
   cliHints: { name: 'find-contradictions' },
 };
 
@@ -3635,9 +3688,11 @@ const find_trajectory: Operation = {
       description: 'Max points returned. Default 100, max 500.',
     },
   },
-  handler: async (ctx, p) => {
-    if (typeof p.entity_slug !== 'string' || !p.entity_slug.trim()) {
-      throw new Error('find_trajectory requires entity_slug (string)');
+  handler: (ctx, p) => Effect.gen(function* () {
+    const store = yield* BrainStore;
+    const entitySlug = p.entity_slug;
+    if (typeof entitySlug !== 'string' || !entitySlug.trim()) {
+      return yield* Effect.die(new Error('find_trajectory requires entity_slug (string)'));
     }
     const metric = typeof p.metric === 'string' ? p.metric : undefined;
     const kind = (p.kind === 'metric' || p.kind === 'event' || p.kind === 'all')
@@ -3650,8 +3705,8 @@ const find_trajectory: Operation = {
 
     // D-CDX-1: thread ctx.remote into the engine so visibility filtering
     // happens at SQL level. Mirrors recall's posture for untrusted callers.
-    const points = await ctx.engine.findTrajectory({
-      entitySlug: p.entity_slug,
+    const points = yield* store.findTrajectory({
+      entitySlug,
       ...scope,
       remote: ctx.remote === true,
       metric,
@@ -3661,7 +3716,6 @@ const find_trajectory: Operation = {
       limit,
     });
 
-    const { computeTrajectoryStats, TRAJECTORY_SCHEMA_VERSION } = await import('./trajectory.ts');
     const { regressions, drift_score } = computeTrajectoryStats(points);
 
     // Engine result includes raw embeddings (Float32Array); strip those
@@ -3688,7 +3742,7 @@ const find_trajectory: Operation = {
       drift_score,
       schema_version: TRAJECTORY_SCHEMA_VERSION,
     };
-  },
+  }),
   cliHints: { name: 'find-trajectory' },
 };
 
@@ -3743,42 +3797,44 @@ const whoami: Operation = {
     'mirroring the v0.26.9 trust-boundary contract.',
   params: {},
   scope: 'read',
-  handler: async (ctx) => {
+  handler: (ctx) => {
     // Trust boundary: ctx.remote === false is the trusted local CLI surface.
     // Returning OAuth-shaped scopes here would resurrect the v0.26.9 footgun
     // where code conditionally trusted on `scopes.includes('admin')` instead
     // of `ctx.remote === false`. Empty scopes array forces clients to
     // special-case `transport: 'local'` explicitly.
     if (ctx.remote === false) {
-      return { transport: 'local', scopes: [] };
+      return Effect.sync((): { transport: string; scopes: string[] } => ({
+        transport: 'local',
+        scopes: [],
+      }));
     }
-    if (!ctx.auth) {
-      throw new OperationError(
+    const auth = ctx.auth;
+    if (!auth) {
+      return Effect.fail(new OperationError(
         'unknown_transport',
         'whoami called over a remote transport that did not thread ctx.auth. ' +
           'This is a transport bug — every remote call site must populate ctx.auth ' +
           'or set ctx.remote === false.',
-      );
+      ));
     }
     // OAuth tokens have client_id starting with 'gbrain_cl_'; legacy
     // access_tokens reuse `name` as both clientId and clientName (verifyAccessToken
     // at oauth-provider.ts:417-430). Detect by inspecting the prefix.
-    const isOauth = ctx.auth.clientId.startsWith('gbrain_cl_');
-    if (isOauth) {
-      return {
-        transport: 'oauth',
-        client_id: ctx.auth.clientId,
-        client_name: ctx.auth.clientName ?? ctx.auth.clientId,
-        scopes: ctx.auth.scopes,
-        expires_at: ctx.auth.expiresAt ?? null,
-      };
-    }
-    return {
-      transport: 'legacy',
-      token_name: ctx.auth.clientName ?? ctx.auth.clientId,
-      scopes: ctx.auth.scopes,
-      expires_at: null,
-    };
+    return Effect.sync(() => auth.clientId.startsWith('gbrain_cl_')
+      ? {
+          transport: 'oauth',
+          client_id: auth.clientId,
+          client_name: auth.clientName ?? auth.clientId,
+          scopes: auth.scopes,
+          expires_at: auth.expiresAt ?? null,
+        }
+      : {
+          transport: 'legacy',
+          token_name: auth.clientName ?? auth.clientId,
+          scopes: auth.scopes,
+          expires_at: null,
+        });
   },
   cliHints: { name: 'whoami' },
 };
@@ -4186,24 +4242,25 @@ const code_callers: Operation = {
     all_sources: { type: 'boolean', description: 'Span sources (equivalent to source_id=__all__): every source locally, your grant remotely.' },
   },
   scope: 'read',
-  handler: async (ctx, p) => {
+  handler: (ctx, p) => Effect.gen(function* () {
+    const store = yield* BrainStore;
+    const { engine } = yield* BrainEngineResource;
     const symbol = p.symbol as string;
     const limit = (p.limit as number) ?? 100;
     const sourceIdParam = typeof p.source_id === 'string' ? p.source_id : undefined;
     // Single trust+grant resolver: remote callers can't span sources outside
     // their grant, and `__all__` collapses to their grant (not the whole brain).
     const { allSources, sourceId } = resolveCodeIntelScope(ctx, sourceIdParam, p.all_sources === true);
-    const edges = await ctx.engine.getCallersOf(symbol, {
+    const edges = yield* store.getCallersOf(symbol, {
       limit,
       allSources,
       sourceId,
     });
-    const { resolveCodeReadiness } = await import('./code-graph-readiness.ts');
-    const readiness = await resolveCodeReadiness(ctx.engine, {
+    const readiness = yield* legacyPromise(() => resolveCodeReadiness(engine, {
       kind: 'edge', count: edges.length, sourceId, allSources,
-    });
+    }));
     return { symbol, count: edges.length, status: readiness.status, ready: readiness.ready, callers: edges };
-  },
+  }),
   cliHints: { name: 'code_callers', hidden: true },
 };
 
@@ -4217,23 +4274,24 @@ const code_callees: Operation = {
     all_sources: { type: 'boolean', description: 'Span sources: every source locally, your grant remotely.' },
   },
   scope: 'read',
-  handler: async (ctx, p) => {
+  handler: (ctx, p) => Effect.gen(function* () {
+    const store = yield* BrainStore;
+    const { engine } = yield* BrainEngineResource;
     const symbol = p.symbol as string;
     const limit = (p.limit as number) ?? 100;
     const sourceIdParam = typeof p.source_id === 'string' ? p.source_id : undefined;
     // Single trust+grant resolver (see code_callers).
     const { allSources, sourceId } = resolveCodeIntelScope(ctx, sourceIdParam, p.all_sources === true);
-    const edges = await ctx.engine.getCalleesOf(symbol, {
+    const edges = yield* store.getCalleesOf(symbol, {
       limit,
       allSources,
       sourceId,
     });
-    const { resolveCodeReadiness } = await import('./code-graph-readiness.ts');
-    const readiness = await resolveCodeReadiness(ctx.engine, {
+    const readiness = yield* legacyPromise(() => resolveCodeReadiness(engine, {
       kind: 'edge', count: edges.length, sourceId, allSources,
-    });
+    }));
     return { symbol, count: edges.length, status: readiness.status, ready: readiness.ready, callees: edges };
-  },
+  }),
   cliHints: { name: 'code_callees', hidden: true },
 };
 
@@ -4708,7 +4766,8 @@ const schema_review_orphans: Operation = {
     limit: { type: 'number', description: 'Max orphans to return (default 100)' },
   },
   scope: 'read',
-  handler: async (ctx, p) => {
+  handler: (ctx, p) => Effect.gen(function* () {
+    const sql = yield* BrainSql;
     const limit = Math.max(1, Math.min(10000, (p.limit as number) ?? 100));
     const scope = sourceScopeOpts(ctx);
     let where = `WHERE deleted_at IS NULL AND (type IS NULL OR type = '')`;
@@ -4720,20 +4779,18 @@ const schema_review_orphans: Operation = {
       where += ` AND source_id = $1`;
       params.push(scope.sourceId);
     }
-    try {
-      const rows = await ctx.engine.executeRaw<{ slug: string; source_id: string }>(
-        `SELECT slug, COALESCE(source_id, 'default') AS source_id FROM pages ${where} ORDER BY source_id, slug LIMIT ${limit}`,
-        params,
-      );
-      return {
+    return yield* sql.query(
+      `SELECT slug, COALESCE(source_id, 'default') AS source_id FROM pages ${where} ORDER BY source_id, slug LIMIT ${limit}`,
+      params,
+    ).pipe(
+      Effect.map((rows) => ({
         schema_version: 1,
         orphan_count: rows.length,
-        orphans: rows.map((r) => ({ slug: r.slug, source_id: r.source_id })),
-      };
-    } catch {
-      return { schema_version: 1, orphan_count: 0, orphans: [] };
-    }
-  },
+        orphans: rows.map((row) => ({ slug: row.slug, source_id: row.source_id })),
+      })),
+      Effect.catch(() => Effect.succeed({ schema_version: 1, orphan_count: 0, orphans: [] })),
+    );
+  }),
 };
 
 const schema_apply_mutations: Operation = {
@@ -5136,18 +5193,18 @@ const chronicle_day: Operation = {
     limit: { type: 'number', description: 'Max rows (default 200).' },
     narrative: { type: 'boolean', description: 'Also return a prose day-by-day narrative.' },
   },
-  handler: async (ctx, p) => {
-    const rows = await ctx.engine.getTimelineForDate(String(p.date), {
+  handler: (ctx, p) => Effect.gen(function* () {
+    const store = yield* BrainStore;
+    const rows = yield* store.getTimelineForDate(String(p.date), {
       week: p.week === true,
       limit: typeof p.limit === 'number' ? p.limit : undefined,
       ...sourceScopeOpts(ctx),
     });
     if (p.narrative === true) {
-      const { renderTimelineNarrative } = await import('./chronicle/narrative.ts');
       return { date: String(p.date), narrative: renderTimelineNarrative(rows), events: rows };
     }
     return rows;
-  },
+  }),
   cliHints: { name: 'day', positional: ['date'] },
 };
 
@@ -5161,10 +5218,13 @@ const chronicle_on_this_day: Operation = {
     date: { type: 'string', description: 'Anchor day YYYY-MM-DD (default today); matches its month-day in prior years.' },
     limit: { type: 'number', description: 'Max rows (default 50).' },
   },
-  handler: async (ctx, p) => ctx.engine.getOnThisDay({
-    date: typeof p.date === 'string' ? p.date : undefined,
-    limit: typeof p.limit === 'number' ? p.limit : undefined,
-    ...sourceScopeOpts(ctx),
+  handler: (ctx, p) => Effect.gen(function* () {
+    const store = yield* BrainStore;
+    return yield* store.getOnThisDay({
+      date: typeof p.date === 'string' ? p.date : undefined,
+      limit: typeof p.limit === 'number' ? p.limit : undefined,
+      ...sourceScopeOpts(ctx),
+    });
   }),
   cliHints: { name: 'on-this-day' },
 };
@@ -5180,13 +5240,14 @@ const chronicle_since: Operation = {
     kind: { type: 'string', description: "Filter event projections by event.kind (e.g. 'commitment')." },
     limit: { type: 'number', description: 'Max rows (default 200).' },
   },
-  handler: async (ctx, p) => {
-    return ctx.engine.getSince(String(p.date), {
+  handler: (ctx, p) => Effect.gen(function* () {
+    const store = yield* BrainStore;
+    return yield* store.getSince(String(p.date), {
       kind: typeof p.kind === 'string' ? p.kind : undefined,
       limit: typeof p.limit === 'number' ? p.limit : undefined,
       ...sourceScopeOpts(ctx),
     });
-  },
+  }),
   cliHints: { name: 'since', positional: ['date'] },
 };
 
@@ -5200,12 +5261,13 @@ const chronicle_last_seen: Operation = {
     entity: { type: 'string', required: true, description: 'Entity page slug (e.g. people/sarah-chen).' },
     asof: { type: 'string', description: 'Reference day YYYY-MM-DD for days_ago (default today).' },
   },
-  handler: async (ctx, p) => {
-    return ctx.engine.getLastSeen(String(p.entity), {
+  handler: (ctx, p) => Effect.gen(function* () {
+    const store = yield* BrainStore;
+    return yield* store.getLastSeen(String(p.entity), {
       asof: typeof p.asof === 'string' ? p.asof : undefined,
       ...sourceScopeOpts(ctx),
     });
-  },
+  }),
   cliHints: { name: 'last-seen', positional: ['entity'] },
 };
 
@@ -5221,8 +5283,9 @@ const ontology_get: Operation = {
     min_confidence: { type: 'number', description: 'Only return observations at/above this confidence (0..1).' },
     include_quarantined: { type: 'boolean', description: 'Include quarantined novel dimensions (default false).' },
   },
-  handler: async (ctx, p) => {
-    const rows = await ctx.engine.getOntology(String(p.entity), {
+  handler: (ctx, p) => Effect.gen(function* () {
+    const store = yield* BrainStore;
+    const rows = yield* store.getOntology(String(p.entity), {
       asof: typeof p.asof === 'string' ? p.asof : undefined,
       minConfidence: typeof p.min_confidence === 'number' ? p.min_confidence : undefined,
       includeQuarantined: p.include_quarantined === true,
@@ -5230,7 +5293,7 @@ const ontology_get: Operation = {
     });
     // Remote redaction: never surface diary-sourced ontology to untrusted callers.
     return ctx.remote !== false ? rows.filter((r) => !(r.source ?? '').startsWith('life/diary/')) : rows;
-  },
+  }),
   cliHints: { name: 'ontology', positional: ['entity'] },
 };
 
@@ -5252,8 +5315,9 @@ const ontology_propose: Operation = {
     valid_to: { type: 'string', description: 'ISO date the value stopped being true (default: open).' },
     visibility: { type: 'string', enum: ['private', 'world'], description: 'Default private.' },
   },
-  handler: async (ctx, p) => {
-    return ctx.engine.mergeOntologyFact({
+  handler: (ctx, p) => Effect.gen(function* () {
+    const store = yield* BrainStore;
+    return yield* store.mergeOntologyFact({
       entitySlug: String(p.entity),
       dimension: String(p.dimension),
       value: String(p.value),
@@ -5264,7 +5328,7 @@ const ontology_propose: Operation = {
       visibility: p.visibility === 'world' ? 'world' : 'private',
       sourceId: ctx.sourceId,
     });
-  },
+  }),
   cliHints: { name: 'ontology-add', positional: ['entity', 'dimension', 'value'] },
 };
 
@@ -5275,7 +5339,10 @@ const ontology_dimensions: Operation = {
     'entity + observation counts. CLI: `gbrain ontology-dimensions`.',
   scope: 'read',
   params: {},
-  handler: async (ctx) => ctx.engine.discoverOntologyDimensions(sourceScopeOpts(ctx)),
+  handler: (ctx) => Effect.gen(function* () {
+    const store = yield* BrainStore;
+    return yield* store.discoverOntologyDimensions(sourceScopeOpts(ctx));
+  }),
   cliHints: { name: 'ontology-dimensions' },
 };
 
@@ -5288,8 +5355,9 @@ const ontology_conflicts: Operation = {
   params: {
     min_confidence: { type: 'number', description: 'Only consider observations at/above this confidence (0..1).' },
   },
-  handler: async (ctx, p) => {
-    const conflicts = await ctx.engine.findOntologyConflicts({
+  handler: (ctx, p) => Effect.gen(function* () {
+    const store = yield* BrainStore;
+    const conflicts = yield* store.findOntologyConflicts({
       minConfidence: typeof p.min_confidence === 'number' ? p.min_confidence : undefined,
       ...sourceScopeOpts(ctx),
     });
@@ -5299,7 +5367,7 @@ const ontology_conflicts: Operation = {
     return conflicts
       .map((c) => ({ ...c, values: c.values.filter((v) => !(v.source ?? '').startsWith('life/diary/')) }))
       .filter((c) => new Set(c.values.map((v) => v.value)).size >= 2);
-  },
+  }),
   cliHints: { name: 'ontology-contradictions' },
 };
 

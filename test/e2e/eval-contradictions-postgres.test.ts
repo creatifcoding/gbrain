@@ -24,6 +24,7 @@ import { writeRunRow, loadTrend } from '../../src/core/eval-contradictions/trend
 import { JudgeCache, buildCacheKey } from '../../src/core/eval-contradictions/cache.ts';
 import type { ProbeReport } from '../../src/core/eval-contradictions/types.ts';
 import { operationsByName, type OperationContext } from '../../src/core/operations.ts';
+import { runOp } from '../helpers/operations.ts';
 
 const DATABASE_URL = process.env.DATABASE_URL;
 
@@ -253,7 +254,7 @@ describe('E2E: find_contradictions MCP op on Postgres', () => {
       remote: true,
       sourceId: 'default',
     };
-    const result = await op.handler(ctx, {}) as { contradictions: unknown[]; note?: string };
+    const result = await runOp(engine, op, ctx, {}) as { contradictions: unknown[]; note?: string };
     expect(result.contradictions).toEqual([]);
     expect(result.note).toContain('No probe runs');
   });
@@ -307,15 +308,15 @@ describe('E2E: find_contradictions MCP op on Postgres', () => {
       sourceId: 'default',
     };
 
-    const all = await op.handler(ctx, {}) as { contradictions: unknown[]; total_in_run: number };
+    const all = await runOp(engine, op, ctx, {}) as { contradictions: unknown[]; total_in_run: number };
     expect(all.contradictions.length).toBe(2);
     expect(all.total_in_run).toBe(2);
 
-    const highOnly = await op.handler(ctx, { severity: 'high' }) as { contradictions: Array<{ severity: string }> };
+    const highOnly = await runOp(engine, op, ctx, { severity: 'high' }) as { contradictions: Array<{ severity: string }> };
     expect(highOnly.contradictions.length).toBe(1);
     expect(highOnly.contradictions[0].severity).toBe('high');
 
-    const slugFiltered = await op.handler(ctx, { slug: 'acme' }) as { contradictions: unknown[] };
+    const slugFiltered = await runOp(engine, op, ctx, { slug: 'acme' }) as { contradictions: unknown[] };
     expect(slugFiltered.contradictions.length).toBe(1);
   });
 });

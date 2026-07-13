@@ -29,6 +29,7 @@ import {
 import { resetPgliteState } from '../helpers/reset-pglite.ts';
 import type { GBrainConfig } from '../../src/core/config.ts';
 import type { Logger } from '../../src/core/operations.ts';
+import { runOp } from '../helpers/operations.ts';
 
 let engine: PGLiteEngine;
 
@@ -86,7 +87,7 @@ describe('v0.34 W3 — code_callers / code_callees route to the engine', () => {
     await seedTwoFileGraph(engine);
     const ctx = makeCtx(engine, 'source-a');
     const op = operationsByName.code_callers!;
-    const result = (await op.handler(ctx, { symbol: 'parseMarkdown' })) as {
+    const result = (await runOp(engine, op, ctx, { symbol: 'parseMarkdown' })) as {
       symbol: string;
       count: number;
       callers: Array<{ from_symbol_qualified: string; to_symbol_qualified: string }>;
@@ -101,7 +102,7 @@ describe('v0.34 W3 — code_callers / code_callees route to the engine', () => {
     await seedTwoFileGraph(engine);
     const ctx = makeCtx(engine, 'source-a');
     const op = operationsByName.code_callees!;
-    const result = (await op.handler(ctx, { symbol: 'callerInA' })) as {
+    const result = (await runOp(engine, op, ctx, { symbol: 'callerInA' })) as {
       symbol: string;
       count: number;
       callees: Array<{ from_symbol_qualified: string; to_symbol_qualified: string }>;
@@ -118,7 +119,7 @@ describe('v0.34 W3 — code_callers source scoping', () => {
     await seedCrossSourceGraph(engine);
     const ctx = makeCtx(engine, 'source-a');
     const op = operationsByName.code_callers!;
-    const result = (await op.handler(ctx, { symbol: 'parseMarkdown' })) as {
+    const result = (await runOp(engine, op, ctx, { symbol: 'parseMarkdown' })) as {
       callers: Array<{ source_id: string | null }>;
     };
     // Should only see callers from source-a; source-b's caller MUST NOT leak
@@ -131,7 +132,7 @@ describe('v0.34 W3 — code_callers source scoping', () => {
     await seedCrossSourceGraph(engine);
     const ctx = makeCtx(engine, 'source-a');
     const op = operationsByName.code_callers!;
-    const result = (await op.handler(ctx, { symbol: 'parseMarkdown', all_sources: true })) as {
+    const result = (await runOp(engine, op, ctx, { symbol: 'parseMarkdown', all_sources: true })) as {
       callers: Array<{ source_id: string | null }>;
     };
     const sources = new Set(result.callers.map((c) => c.source_id));
@@ -144,7 +145,7 @@ describe('v0.34 W3 — code_callers source scoping', () => {
     await seedCrossSourceGraph(engine);
     const ctx = makeCtx(engine, 'source-a');
     const op = operationsByName.code_callers!;
-    const result = (await op.handler(ctx, { symbol: 'parseMarkdown', source_id: '__all__' })) as {
+    const result = (await runOp(engine, op, ctx, { symbol: 'parseMarkdown', source_id: '__all__' })) as {
       callers: Array<{ source_id: string | null }>;
     };
     const sources = new Set(result.callers.map((c) => c.source_id));
@@ -173,7 +174,7 @@ describe('#1780 Gap 1 — readiness envelope on code_* ops', () => {
   test('code_callers carries status:ready when callers are found', async () => {
     await seedTwoFileGraph(engine);
     const ctx = makeCtx(engine, 'source-a');
-    const result = (await operationsByName.code_callers!.handler(ctx, { symbol: 'parseMarkdown' })) as {
+    const result = (await runOp(engine, 'code_callers', ctx, { symbol: 'parseMarkdown' })) as {
       count: number; status: string; ready: boolean;
     };
     expect(result.count).toBeGreaterThanOrEqual(1);
@@ -185,7 +186,7 @@ describe('#1780 Gap 1 — readiness envelope on code_* ops', () => {
     // callerInA has no callers; seeded chunks have edges_backfilled_at = NULL.
     await seedTwoFileGraph(engine);
     const ctx = makeCtx(engine, 'source-a');
-    const result = (await operationsByName.code_callers!.handler(ctx, { symbol: 'callerInA' })) as {
+    const result = (await runOp(engine, 'code_callers', ctx, { symbol: 'callerInA' })) as {
       count: number; status: string; ready: boolean;
     };
     expect(result.count).toBe(0);

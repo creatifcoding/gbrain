@@ -4,8 +4,8 @@
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { renderTimelineNarrative } from '../src/core/chronicle/narrative.ts';
-import { operationsByName } from '../src/core/operations.ts';
 import type { OperationContext } from '../src/core/operations.ts';
+import { runOp } from './helpers/operations.ts';
 import type { ChronicleTimelineRow } from '../src/core/types.ts';
 
 let engine: PGLiteEngine;
@@ -53,12 +53,12 @@ describe('getOnThisDay', () => {
   });
 
   test('op surfaces on-this-day', async () => {
-    const rows = await operationsByName.chronicle_on_this_day.handler(mkCtx(), { date: '2026-06-15' }) as ChronicleTimelineRow[];
+    const rows = await runOp(engine, 'chronicle_on_this_day', mkCtx(), { date: '2026-06-15' }) as ChronicleTimelineRow[];
     expect(rows).toHaveLength(2);
   });
 
   test('chronicle_day --narrative returns prose + events', async () => {
-    const r = await operationsByName.chronicle_day.handler(mkCtx(), { date: '2024-06-15', narrative: true }) as { narrative: string; events: ChronicleTimelineRow[] };
+    const r = await runOp(engine, 'chronicle_day', mkCtx(), { date: '2024-06-15', narrative: true }) as { narrative: string; events: ChronicleTimelineRow[] };
     expect(r.events).toHaveLength(1);
     expect(r.narrative).toContain('2024-06-15');
   });

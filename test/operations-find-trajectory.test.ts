@@ -12,11 +12,27 @@
  */
 
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
+import { z } from 'zod';
+
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { operationsByName } from '../src/core/operations.ts';
-import type { OperationContext } from '../src/core/operations.ts';
+import type { AuthInfo, OperationContext } from '../src/core/operations.ts';
 import { configureGateway, resetGateway } from '../src/core/ai/gateway.ts';
+import { runOp } from './helpers/operations.ts';
 
+
+const TrajectoryResult = z.object({
+  points: z.array(z.object({
+    valid_from: z.string(),
+    value: z.number(),
+  }).passthrough()),
+  regressions: z.array(z.object({
+    metric: z.string(),
+    delta_pct: z.number(),
+  }).passthrough()),
+  drift_score: z.number().nullable(),
+  schema_version: z.number(),
+});
 let engine: PGLiteEngine;
 
 beforeAll(async () => {
@@ -105,15 +121,15 @@ describe('find_trajectory MCP op — registration + shape', () => {
 
   test('throws on missing entity_slug', async () => {
     const op = operationsByName['find_trajectory'];
-    await expect(op.handler(mkCtx(), {})).rejects.toThrow(/entity_slug/);
-    await expect(op.handler(mkCtx(), { entity_slug: '' })).rejects.toThrow(/entity_slug/);
-    await expect(op.handler(mkCtx(), { entity_slug: '   ' })).rejects.toThrow(/entity_slug/);
+    await expect(runOp(engine, op, mkCtx(), {})).rejects.toThrow(/entity_slug/);
+    await expect(runOp(engine, op, mkCtx(), { entity_slug: '' })).rejects.toThrow(/entity_slug/);
+    await expect(runOp(engine, op, mkCtx(), { entity_slug: '   ' })).rejects.toThrow(/entity_slug/);
   });
 
   test('returns stable JSON shape with schema_version: 1', async () => {
     await insertTyped({ entity_slug: 'optraj-shape', metric: 'mrr', value: 50000, valid_from: new Date('2026-01-15') });
     const op = operationsByName['find_trajectory'];
-    const result = await op.handler(mkCtx(), { entity_slug: 'optraj-shape' }) as any;
+    const result = TrajectoryResult.parse(await runOp(engine, op, mkCtx(), { entity_slug: 'optraj-shape' }));
     expect(result).toHaveProperty('points');
     expect(result).toHaveProperty('regressions');
     expect(result).toHaveProperty('drift_score');
@@ -126,7 +142,7 @@ describe('find_trajectory MCP op — registration + shape', () => {
 
   test('unknown entity returns graceful empty shape (G1)', async () => {
     const op = operationsByName['find_trajectory'];
-    const result = await op.handler(mkCtx(), { entity_slug: 'optraj-does-not-exist' }) as any;
+    const result = TrajectoryResult.parse(await runOp(engine, op, mkCtx(), { entity_slug: 'optraj-does-not-exist' }));
     expect(result.points).toEqual([]);
     expect(result.regressions).toEqual([]);
     expect(result.drift_score).toBeNull();
@@ -140,10 +156,10 @@ describe('find_trajectory MCP op — visibility filter (R6 / D-CDX-1)', () => {
     await insertTyped({ entity_slug: 'optraj-vis', metric: 'mrr', value: 99999, visibility: 'world',   valid_from: new Date('2026-04-12') });
 
     const op = operationsByName['find_trajectory'];
-    const local  = await op.handler(mkCtx({ remote: false }), { entity_slug: 'optraj-vis' }) as any;
+    const local  = TrajectoryResult.parse(await runOp(engine, op, mkCtx({ remote: false }), { entity_slug: 'optraj-vis' }));
     expect(local.points.length).toBe(2);
 
-    const remote = await op.handler(mkCtx({ remote: true  }), { entity_slug: 'optraj-vis' }) as any;
+    const remote = TrajectoryResult.parse(await runOp(engine, op, mkCtx({ remote: true }), { entity_slug: 'optraj-vis' }));
     expect(remote.points.length).toBe(1);
     expect(remote.points[0].value).toBe(99999);
   });
@@ -157,11 +173,17 @@ describe('find_trajectory MCP op — source scoping (D-CDX-6)', () => {
 
     const op = operationsByName['find_trajectory'];
     const ctx = mkCtx({
-      auth: { allowedSources: ['optraj-A', 'optraj-B'] } as any,
+      auth: {
+        token: 'federated-test',
+        clientId: 'gbrain_cl_federated',
+        clientName: 'federated-test',
+        scopes: ['read'],
+        allowedSources: ['optraj-A', 'optraj-B'],
+      } satisfies AuthInfo,
     });
-    const result = await op.handler(ctx, { entity_slug: 'optraj-fed' }) as any;
+    const result = TrajectoryResult.parse(await runOp(engine, op, ctx, { entity_slug: 'optraj-fed' }));
     expect(result.points.length).toBe(2);
-    expect(result.points.map((p: any) => p.value)).toEqual([1, 2]);
+    expect(result.points.map((point) => point.value)).toEqual([1, 2]);
   });
 
   test('scalar ctx.sourceId narrows to that single source', async () => {
@@ -170,7 +192,7 @@ describe('find_trajectory MCP op — source scoping (D-CDX-6)', () => {
 
     const op = operationsByName['find_trajectory'];
     const ctx = mkCtx({ sourceId: 'optraj-X' });
-    const result = await op.handler(ctx, { entity_slug: 'optraj-scalar' }) as any;
+    const result = TrajectoryResult.parse(await runOp(engine, op, ctx, { entity_slug: 'optraj-scalar' }));
     expect(result.points.length).toBe(1);
     expect(result.points[0].value).toBe(100);
   });
@@ -182,7 +204,7 @@ describe('find_trajectory MCP op — regression + drift surface', () => {
     await insertTyped({ entity_slug: 'optraj-reg', metric: 'mrr', value: 150000, valid_from: new Date('2026-07-08'), vecIdx: 0 });
 
     const op = operationsByName['find_trajectory'];
-    const result = await op.handler(mkCtx(), { entity_slug: 'optraj-reg' }) as any;
+    const result = TrajectoryResult.parse(await runOp(engine, op, mkCtx(), { entity_slug: 'optraj-reg' }));
     expect(result.regressions.length).toBe(1);
     expect(result.regressions[0].metric).toBe('mrr');
     expect(result.regressions[0].delta_pct).toBeCloseTo(-0.25, 3);
@@ -193,7 +215,7 @@ describe('find_trajectory MCP op — regression + drift surface', () => {
     await insertTyped({ entity_slug: 'optraj-drift', metric: 'mrr', value: 2, valid_from: new Date('2026-04-12') });
 
     const op = operationsByName['find_trajectory'];
-    const result = await op.handler(mkCtx(), { entity_slug: 'optraj-drift' }) as any;
+    const result = TrajectoryResult.parse(await runOp(engine, op, mkCtx(), { entity_slug: 'optraj-drift' }));
     expect(result.drift_score).toBeNull();
   });
 });

@@ -18,6 +18,7 @@ import {
 import { _resetPackCacheForTests } from '../src/core/schema-pack/registry.ts';
 import type { OperationContext } from '../src/core/operations.ts';
 import { withEnv } from './helpers/with-env.ts';
+import { runOp } from './helpers/operations.ts';
 
 let engine: PGLiteEngine;
 let tmpDir: string;
@@ -228,7 +229,7 @@ describe('schema_review_orphans', () => {
       `INSERT INTO pages (slug, source_id, source_path, type, title, compiled_truth, timeline, content_hash)
        VALUES ('orphan-1', 'default', 'unknown/page.md', '', 'o', '', '', '')`,
     );
-    const result = await operationsByName.schema_review_orphans!.handler(ctxOf(), {}) as Record<string, unknown>;
+    const result = await runOp(engine, 'schema_review_orphans', ctxOf(), {}) as Record<string, unknown>;
     expect(result.orphan_count).toBeGreaterThanOrEqual(1);
   });
 
@@ -240,7 +241,7 @@ describe('schema_review_orphans', () => {
         [`o${i}`, `unknown/o${i}.md`],
       );
     }
-    const result = await operationsByName.schema_review_orphans!.handler(ctxOf(), { limit: 2 }) as Record<string, unknown>;
+    const result = await runOp(engine, 'schema_review_orphans', ctxOf(), { limit: 2 }) as Record<string, unknown>;
     expect(result.orphan_count).toBe(2);
   });
 });
