@@ -25,6 +25,7 @@ import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:tes
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { resetPgliteState } from './helpers/reset-pglite.ts';
 import { operations, OperationError, type OperationContext } from '../src/core/operations.ts';
+import { runOp } from './helpers/operations.ts';
 
 let engine: PGLiteEngine;
 const get_page = operations.find(o => o.name === 'get_page')!;
@@ -138,18 +139,18 @@ describe('get_page handler closes the cross-source exact-read leak', () => {
   test('remote client granted only [alpha] CANNOT read a beta-only slug', async () => {
     const ctx = ctxOf({ remote: true, auth: { token: 't', clientId: 'c', scopes: [], allowedSources: ['alpha'] } as any });
     // Pre-fix this returned the beta page (leak). Now it is scoped out → 404.
-    await expect(get_page.handler(ctx, { slug: 'secret/beta-doc' })).rejects.toBeInstanceOf(OperationError);
+    await expect(runOp(ctx.engine, get_page, ctx, { slug: 'secret/beta-doc' })).rejects.toBeInstanceOf(OperationError);
   });
 
   test('remote client granted [alpha, beta] CAN read the beta slug', async () => {
     const ctx = ctxOf({ remote: true, auth: { token: 't', clientId: 'c', scopes: [], allowedSources: ['alpha', 'beta'] } as any });
-    const page: any = await get_page.handler(ctx, { slug: 'secret/beta-doc' });
+    const page: any = await runOp(ctx.engine, get_page, ctx, { slug: 'secret/beta-doc' });
     expect(page.title).toBe('Beta secret');
   });
 
   test('remote client granted only [alpha] CAN read its own alpha slug', async () => {
     const ctx = ctxOf({ remote: true, auth: { token: 't', clientId: 'c', scopes: [], allowedSources: ['alpha'] } as any });
-    const page: any = await get_page.handler(ctx, { slug: 'shared/alpha-doc' });
+    const page: any = await runOp(ctx.engine, get_page, ctx, { slug: 'shared/alpha-doc' });
     expect(page.title).toBe('Alpha doc');
   });
 });
@@ -160,7 +161,7 @@ describe('get_page handler closes the cross-source exact-read leak', () => {
 
 describe('#2200 get_page resolves tags against the concrete page source', () => {
   test('federated [alpha,beta] read of the beta page returns BETA tags, not default decoy', async () => {
-    const page: any = await get_page.handler(remoteCtx(['alpha', 'beta']), { slug: 'secret/beta-doc' });
+    const page: any = await runOp(engine, get_page, remoteCtx(['alpha', 'beta']), { slug: 'secret/beta-doc' });
     expect(page.title).toBe('Beta secret');
     expect(page.tags.sort()).toEqual(['beta-confidential', 'beta-tag']);
     expect(page.tags).not.toContain('default-secret-tag');
@@ -169,40 +170,40 @@ describe('#2200 get_page resolves tags against the concrete page source', () => 
 
 describe('#2200 get_tags honors the federated grant', () => {
   test('[alpha,beta] returns the beta page tags', async () => {
-    const tags = await get_tags.handler(remoteCtx(['alpha', 'beta']), { slug: 'secret/beta-doc' });
+    const tags = await runOp(engine, get_tags, remoteCtx(['alpha', 'beta']), { slug: 'secret/beta-doc' });
     expect((tags as string[]).sort()).toEqual(['beta-confidential', 'beta-tag']);
   });
 
   test('[alpha] only → empty, never the default decoy tags (isolation)', async () => {
-    const tags = await get_tags.handler(remoteCtx(['alpha']), { slug: 'secret/beta-doc' });
+    const tags = await runOp(engine, get_tags, remoteCtx(['alpha']), { slug: 'secret/beta-doc' });
     expect(tags).toEqual([]);
   });
 
   test('D3A same-slug-across-sources → union of tags', async () => {
-    const tags = await get_tags.handler(remoteCtx(['alpha', 'beta']), { slug: 'shared/dup' });
+    const tags = await runOp(engine, get_tags, remoteCtx(['alpha', 'beta']), { slug: 'shared/dup' });
     expect((tags as string[]).sort()).toEqual(['alpha-only', 'beta-only']);
   });
 });
 
 describe('#2200 get_links honors the grant and scopes BOTH endpoints (D4A)', () => {
   test('[alpha,beta] returns the in-grant beta→beta link', async () => {
-    const links = (await get_links.handler(remoteCtx(['alpha', 'beta']), { slug: 'secret/beta-doc' })) as any[];
+    const links = (await runOp(engine, get_links, remoteCtx(['alpha', 'beta']), { slug: 'secret/beta-doc' })) as any[];
     expect(links.map(l => l.to_slug)).toContain('secret/beta-target');
   });
 
   test('[alpha,beta] does NOT leak the beta→default far-endpoint link', async () => {
-    const links = (await get_links.handler(remoteCtx(['alpha', 'beta']), { slug: 'secret/beta-doc' })) as any[];
+    const links = (await runOp(engine, get_links, remoteCtx(['alpha', 'beta']), { slug: 'secret/beta-doc' })) as any[];
     expect(links.map(l => l.to_slug)).not.toContain('default/only-doc');
     expect(links.map(l => l.context)).not.toContain('LEAK ctx');
   });
 
   test('[alpha] only → no beta links (isolation)', async () => {
-    const links = (await get_links.handler(remoteCtx(['alpha']), { slug: 'secret/beta-doc' })) as any[];
+    const links = (await runOp(engine, get_links, remoteCtx(['alpha']), { slug: 'secret/beta-doc' })) as any[];
     expect(links).toEqual([]);
   });
 
   test('F1: in-grant link authored by an out-of-grant origin does NOT leak origin_slug', async () => {
-    const links = (await get_links.handler(remoteCtx(['alpha', 'beta']), { slug: 'secret/beta-doc' })) as any[];
+    const links = (await runOp(engine, get_links, remoteCtx(['alpha', 'beta']), { slug: 'secret/beta-doc' })) as any[];
     const originLeakLink = links.find(l => l.link_type === 'mentions' && l.to_slug === 'secret/beta-target');
     expect(originLeakLink).toBeDefined();
     // origin page 'default/only-doc' is out of the [alpha,beta] grant → origin_slug nulled.
@@ -213,7 +214,7 @@ describe('#2200 get_links honors the grant and scopes BOTH endpoints (D4A)', () 
   test('D1: UNTRUSTED remote with a scalar source scope is promoted to all-endpoint scoping (no far-endpoint leak)', async () => {
     // legacy/pre-federated token: remote, scalar ctx.sourceId='beta', NO allowedSources.
     const ctx = ctxOf({ remote: true, sourceId: 'beta', auth: undefined });
-    const links = (await get_links.handler(ctx, { slug: 'secret/beta-doc' })) as any[];
+    const links = (await runOp(engine, get_links, ctx, { slug: 'secret/beta-doc' })) as any[];
     expect(links.map(l => l.to_slug)).toContain('secret/beta-target');
     expect(links.map(l => l.to_slug)).not.toContain('default/only-doc'); // far endpoint out of scope
     expect(links.map(l => l.origin_slug)).not.toContain('default/only-doc'); // origin too
@@ -222,37 +223,37 @@ describe('#2200 get_links honors the grant and scopes BOTH endpoints (D4A)', () 
   test('D1: TRUSTED local CLI (remote=false) with a scalar scope keeps the cross-source view', async () => {
     // reconcileLinks / validators depend on this — local CLI sees cross-source links.
     const ctx = ctxOf({ remote: false, sourceId: 'beta', auth: undefined });
-    const links = (await get_links.handler(ctx, { slug: 'secret/beta-doc' })) as any[];
+    const links = (await runOp(engine, get_links, ctx, { slug: 'secret/beta-doc' })) as any[];
     expect(links.map(l => l.to_slug)).toContain('default/only-doc'); // cross-source visible for trusted local
   });
 });
 
 describe('#2200 get_backlinks honors the grant and scopes BOTH endpoints (D4A)', () => {
   test('[alpha,beta] returns the in-grant beta→beta backlink', async () => {
-    const back = (await get_backlinks.handler(remoteCtx(['alpha', 'beta']), { slug: 'secret/beta-doc' })) as any[];
+    const back = (await runOp(engine, get_backlinks, remoteCtx(['alpha', 'beta']), { slug: 'secret/beta-doc' })) as any[];
     expect(back.map(l => l.from_slug)).toContain('secret/beta-target');
   });
 
   test('[alpha,beta] does NOT leak the default→beta far-referrer backlink', async () => {
-    const back = (await get_backlinks.handler(remoteCtx(['alpha', 'beta']), { slug: 'secret/beta-doc' })) as any[];
+    const back = (await runOp(engine, get_backlinks, remoteCtx(['alpha', 'beta']), { slug: 'secret/beta-doc' })) as any[];
     expect(back.map(l => l.from_slug)).not.toContain('default/only-doc');
     expect(back.map(l => l.context)).not.toContain('LEAK back');
   });
 
   test('[alpha] only → no beta backlinks (isolation)', async () => {
-    const back = (await get_backlinks.handler(remoteCtx(['alpha']), { slug: 'secret/beta-doc' })) as any[];
+    const back = (await runOp(engine, get_backlinks, remoteCtx(['alpha']), { slug: 'secret/beta-doc' })) as any[];
     expect(back).toEqual([]);
   });
 });
 
 describe('#2200 get_timeline honors the federated grant', () => {
   test('[alpha,beta] returns the beta timeline entry', async () => {
-    const tl = (await get_timeline.handler(remoteCtx(['alpha', 'beta']), { slug: 'secret/beta-doc' })) as any[];
+    const tl = (await runOp(engine, get_timeline, remoteCtx(['alpha', 'beta']), { slug: 'secret/beta-doc' })) as any[];
     expect(tl.map(e => e.summary)).toContain('beta event');
   });
 
   test('[alpha] only → empty (isolation)', async () => {
-    const tl = (await get_timeline.handler(remoteCtx(['alpha']), { slug: 'secret/beta-doc' })) as any[];
+    const tl = (await runOp(engine, get_timeline, remoteCtx(['alpha']), { slug: 'secret/beta-doc' })) as any[];
     expect(tl).toEqual([]);
   });
 });

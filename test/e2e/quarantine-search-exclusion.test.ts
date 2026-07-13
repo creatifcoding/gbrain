@@ -22,6 +22,7 @@ import { hybridSearch } from '../../src/core/search/hybrid.ts';
 import { isQuarantined } from '../../src/core/quarantine.ts';
 import { operations } from '../../src/core/operations.ts';
 import type { OperationContext } from '../../src/core/operations.ts';
+import { runOp } from '../helpers/operations.ts';
 
 let engine: PGLiteEngine;
 
@@ -115,10 +116,10 @@ describe('quarantine search exclusion (Q1=A)', () => {
       const getPageOp = operations.find((o) => o.name === 'get_page')!;
       const ctx = { engine, config: {}, logger: console, dryRun: false, remote: false } as unknown as OperationContext;
 
-      const flagged = (await getPageOp.handler(ctx, { slug: 'notes/navflag' })) as { content_flag?: { reason: string } };
+      const flagged = (await runOp(engine, getPageOp, ctx, { slug: 'notes/navflag' })) as { content_flag?: { reason: string } };
       expect(flagged.content_flag?.reason).toBe('markup_heavy');
 
-      const clean = (await getPageOp.handler(ctx, { slug: 'notes/cleanflag' })) as { content_flag?: unknown };
+      const clean = (await runOp(engine, getPageOp, ctx, { slug: 'notes/cleanflag' })) as { content_flag?: unknown };
       expect(clean.content_flag).toBeUndefined();
     });
   });

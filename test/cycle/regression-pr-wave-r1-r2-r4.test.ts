@@ -25,6 +25,7 @@ import { join } from 'node:path';
 import { operations, OperationError } from '../../src/core/operations.ts';
 import type { OperationContext, Operation } from '../../src/core/operations.ts';
 import type { BrainEngine } from '../../src/core/engine.ts';
+import { runOp } from '../helpers/operations.ts';
 
 const get_page = operations.find(o => o.name === 'get_page') as Operation;
 const put_page = operations.find(o => o.name === 'put_page') as Operation;
@@ -69,7 +70,7 @@ describe('R1 — get_page handler accepts calls without content param', () => {
     // If PR #1365's broken handler-block lived in get_page, this call would
     // throw OperationError('invalid_request', 'put_page requires either content
     // or file parameter'). The pin: get_page MUST NOT require content.
-    const result = await get_page.handler(ctx, { slug: 'people/alice' });
+    const result = await runOp(ctx.engine, get_page, ctx, { slug: 'people/alice' });
     expect(result).toBeDefined();
   });
 

@@ -26,6 +26,7 @@ import {
 } from '../src/core/operations.ts';
 import type { OperationContext } from '../src/core/operations.ts';
 import { cliAliases, printOpHelp } from '../src/cli.ts';
+import { runOp } from './helpers/operations.ts';
 
 const V = 114;
 
@@ -157,14 +158,14 @@ describe('add_link op — provenance + managed-built-in guard (OV4A)', () => {
 
   test('threads custom provenance through to the row', async () => {
     const op = operationsByName['add_link'];
-    await op.handler(makeCtx(), { from: 'lsrc-a', to: 'lsrc-b', link_type: 'cites', link_source: 'citation-graph' });
+    await runOp(engine, op, makeCtx(), { from: 'lsrc-a', to: 'lsrc-b', link_type: 'cites', link_source: 'citation-graph' });
     const links = await engine.getLinks('lsrc-a');
     expect(links.some(l => (l as any).to_slug === 'lsrc-b' && (l as any).link_source === 'citation-graph' && (l as any).link_type === 'cites')).toBe(true);
   });
 
   test("omitted link_source defaults to 'manual' (not 'markdown')", async () => {
     const op = operationsByName['add_link'];
-    await op.handler(makeCtx(), { from: 'lsrc-a', to: 'lsrc-b', link_type: 'default-prov' });
+    await runOp(engine, op, makeCtx(), { from: 'lsrc-a', to: 'lsrc-b', link_type: 'default-prov' });
     const links = await engine.getLinks('lsrc-a');
     const row = links.find(l => (l as any).link_type === 'default-prov');
     expect((row as any)?.link_source).toBe('manual');
@@ -174,7 +175,7 @@ describe('add_link op — provenance + managed-built-in guard (OV4A)', () => {
     test(`rejects managed built-in '${managed}'`, async () => {
       const op = operationsByName['add_link'];
       await expect(
-        op.handler(makeCtx(), { from: 'lsrc-a', to: 'lsrc-b', link_type: 'g', link_source: managed }),
+        runOp(engine, op, makeCtx(), { from: 'lsrc-a', to: 'lsrc-b', link_type: 'g', link_source: managed }),
       ).rejects.toThrow(/reconciliation-managed/);
     });
   }
@@ -182,7 +183,7 @@ describe('add_link op — provenance + managed-built-in guard (OV4A)', () => {
   test("'manual' is allowed (not in the managed set)", async () => {
     const op = operationsByName['add_link'];
     await expect(
-      op.handler(makeCtx(), { from: 'lsrc-a', to: 'lsrc-b', link_type: 'man', link_source: 'manual' }),
+      runOp(engine, op, makeCtx(), { from: 'lsrc-a', to: 'lsrc-b', link_type: 'man', link_source: 'manual' }),
     ).resolves.toMatchObject({ status: 'ok' });
   });
 });
@@ -198,7 +199,7 @@ describe('remove_link op — type/source filters', () => {
   test('--link-source filter deletes only that provenance', async () => {
     await seedTwoProvenances();
     const op = operationsByName['remove_link'];
-    await op.handler(makeCtx(), { from: 'rm-a', to: 'rm-b', link_source: 'citation-graph' });
+    await runOp(engine, op, makeCtx(), { from: 'rm-a', to: 'rm-b', link_source: 'citation-graph' });
     const links = await engine.getLinks('rm-a');
     const sources = links.filter(l => (l as any).to_slug === 'rm-b').map(l => (l as any).link_source);
     expect(sources).toContain('manual');
@@ -208,7 +209,7 @@ describe('remove_link op — type/source filters', () => {
   test('--link-type-only filter deletes every provenance of that type', async () => {
     await seedTwoProvenances();
     const op = operationsByName['remove_link'];
-    await op.handler(makeCtx(), { from: 'rm-a', to: 'rm-b', link_type: 'cites' });
+    await runOp(engine, op, makeCtx(), { from: 'rm-a', to: 'rm-b', link_type: 'cites' });
     const links = await engine.getLinks('rm-a');
     expect(links.filter(l => (l as any).to_slug === 'rm-b' && (l as any).link_type === 'cites').length).toBe(0);
   });
@@ -216,7 +217,7 @@ describe('remove_link op — type/source filters', () => {
   test('both filters delete only the type+source match', async () => {
     await seedTwoProvenances();
     const op = operationsByName['remove_link'];
-    await op.handler(makeCtx(), { from: 'rm-a', to: 'rm-b', link_type: 'cites', link_source: 'manual' });
+    await runOp(engine, op, makeCtx(), { from: 'rm-a', to: 'rm-b', link_type: 'cites', link_source: 'manual' });
     const links = await engine.getLinks('rm-a');
     const sources = links.filter(l => (l as any).to_slug === 'rm-b').map(l => (l as any).link_source);
     expect(sources).toContain('citation-graph');
@@ -243,7 +244,7 @@ describe('list_link_sources op (B4 + OV8 + OV9)', () => {
     await engine.addLink('ls-b', 'ls-c', '', 'r3', 'zeta-src');
 
     const op = operationsByName['list_link_sources'];
-    const rows = (await op.handler(makeCtx(), {})) as Array<{ link_source: string | null; count: number }>;
+    const rows = (await runOp(engine, op, makeCtx(), {})) as Array<{ link_source: string | null; count: number }>;
     const map = new Map(rows.map(r => [r.link_source, r.count]));
     expect(map.get('alpha-src')).toBe(2);
     expect(map.get('zeta-src')).toBe(1);
@@ -256,17 +257,17 @@ describe('list_link_sources op (B4 + OV8 + OV9)', () => {
   test('scalar ctx.sourceId scopes; a non-matching source returns nothing', async () => {
     const op = operationsByName['list_link_sources'];
     // Pages above were written to the 'default' source.
-    const inDefault = (await op.handler(makeCtx({ sourceId: 'default' } as any), {})) as unknown[];
+    const inDefault = (await runOp(engine, op, makeCtx({ sourceId: 'default' } as any), {})) as unknown[];
     expect(inDefault.length).toBeGreaterThan(0);
-    const inOther = (await op.handler(makeCtx({ sourceId: 'no-such-source' } as any), {})) as unknown[];
+    const inOther = (await runOp(engine, op, makeCtx({ sourceId: 'no-such-source' } as any), {})) as unknown[];
     expect(inOther.length).toBe(0);
   });
 
   test('federated allowedSources ({sourceIds}) scopes (OV8)', async () => {
     const op = operationsByName['list_link_sources'];
-    const inDefault = (await op.handler(makeCtx({ auth: { allowedSources: ['default'] } } as any), {})) as unknown[];
+    const inDefault = (await runOp(engine, op, makeCtx({ auth: { allowedSources: ['default'] } } as any), {})) as unknown[];
     expect(inDefault.length).toBeGreaterThan(0);
-    const inOther = (await op.handler(makeCtx({ auth: { allowedSources: ['no-such-source'] } } as any), {})) as unknown[];
+    const inOther = (await runOp(engine, op, makeCtx({ auth: { allowedSources: ['no-such-source'] } } as any), {})) as unknown[];
     expect(inOther.length).toBe(0);
   });
 });

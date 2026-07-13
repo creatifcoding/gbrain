@@ -12,6 +12,7 @@ import { resetPgliteState } from './helpers/reset-pglite.ts';
 import { operationsByName } from '../src/core/operations.ts';
 import { VERSION } from '../src/version.ts';
 import type { OperationContext } from '../src/core/operations.ts';
+import { runOp } from './helpers/operations.ts';
 
 let engine: PGLiteEngine;
 
@@ -63,7 +64,7 @@ describe('get_brain_identity op', () => {
 
   test('returns identity packet with VERSION + engine kind on empty brain', async () => {
     const op = operationsByName.get_brain_identity;
-    const result = (await op.handler(buildCtx(), {})) as {
+    const result = (await runOp(engine, op, buildCtx(), {})) as {
       version: string;
       engine: 'postgres' | 'pglite';
       page_count: number;
@@ -91,7 +92,7 @@ describe('get_brain_identity op', () => {
     });
 
     const op = operationsByName.get_brain_identity;
-    const result = (await op.handler(buildCtx(), {})) as {
+    const result = (await runOp(engine, op, buildCtx(), {})) as {
       page_count: number;
       chunk_count: number;
     };
@@ -103,7 +104,7 @@ describe('get_brain_identity op', () => {
 
   test('returns stable shape (load-bearing for thin-client banner)', async () => {
     const op = operationsByName.get_brain_identity;
-    const result = (await op.handler(buildCtx(), {})) as Record<string, unknown>;
+    const result = (await runOp(engine, op, buildCtx(), {})) as Record<string, unknown>;
     const keys = Object.keys(result).sort();
     expect(keys).toEqual([
       'chunk_count',
@@ -120,7 +121,7 @@ describe('get_brain_identity op', () => {
     // Documents the known gap so an implementer who later wires the cycle
     // to write a sync timestamp can flip this expectation.
     const op = operationsByName.get_brain_identity;
-    const result = (await op.handler(buildCtx(), {})) as { last_sync_iso: string | null };
+    const result = (await runOp(engine, op, buildCtx(), {})) as { last_sync_iso: string | null };
     expect(result.last_sync_iso).toBe(null);
   });
 });

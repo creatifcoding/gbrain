@@ -5,14 +5,14 @@
 
 import { lstatSync, realpathSync } from 'fs';
 import { resolve, relative, sep } from 'path';
-import type { Effect } from 'effect';
+import { Effect } from 'effect';
 import type { GbrainError } from './effect/errors.ts';
-import type {
+import {
   BrainEngineResource,
-  BrainReservedSession,
-  BrainSql,
   BrainStore,
-  BrainTransactor,
+  type BrainReservedSession,
+  type BrainSql,
+  type BrainTransactor,
 } from './effect/services.ts';
 import type { BrainEngine } from './engine.ts';
 import { clampSearchLimit } from './engine.ts';
@@ -39,6 +39,7 @@ import type { SearchResult } from './types.ts';
 import { CJK_SLUG_CHARS } from './cjk.ts';
 import * as db from './db.ts';
 import { VERSION } from '../version.ts';
+import { isCacheFresh, readUpdateCache } from './self-upgrade.ts';
 import {
   GET_RECENT_SALIENCE_DESCRIPTION,
   FIND_ANOMALIES_DESCRIPTION,
@@ -659,7 +660,8 @@ const get_page: Operation = {
     fuzzy: { type: 'boolean', description: 'Enable fuzzy slug resolution (default: false)' },
     include_deleted: { type: 'boolean', description: 'v0.26.5: surface soft-deleted pages with deleted_at populated (default: false). Used by restore workflows.' },
   },
-  handler: async (ctx, p) => {
+  handler: (ctx, p) => Effect.gen(function* () {
+    const store = yield* BrainStore;
     const slug = p.slug as string;
     const fuzzy = (p.fuzzy as boolean) || false;
     const includeDeleted = (p.include_deleted as boolean) === true;
@@ -672,13 +674,13 @@ const get_page: Operation = {
     const sourceOpts = sourceScopeOpts(ctx);
     const fuzzyScope = sourceOpts;
 
-    let page = await ctx.engine.getPage(slug, { includeDeleted, ...sourceOpts });
+    let page = yield* store.getPage(slug, { includeDeleted, ...sourceOpts });
     let resolved_slug: string | undefined;
 
     if (!page && fuzzy) {
-      const candidates = await ctx.engine.resolveSlugs(slug, fuzzyScope);
+      const candidates = yield* store.resolveSlugs(slug, fuzzyScope);
       if (candidates.length === 1) {
-        page = await ctx.engine.getPage(candidates[0], { includeDeleted, ...sourceOpts });
+        page = yield* store.getPage(candidates[0], { includeDeleted, ...sourceOpts });
         resolved_slug = candidates[0];
       } else if (candidates.length > 1) {
         return { error: 'ambiguous_slug', candidates };
@@ -686,7 +688,7 @@ const get_page: Operation = {
     }
 
     if (!page) {
-      throw new OperationError('page_not_found', `Page not found: ${slug}`, includeDeleted ? 'Check the slug or use fuzzy: true' : 'Page may be soft-deleted; pass include_deleted: true to verify');
+      return yield* Effect.fail(new OperationError('page_not_found', `Page not found: ${slug}`, includeDeleted ? 'Check the slug or use fuzzy: true' : 'Page may be soft-deleted; pass include_deleted: true to verify'));
     }
 
     // v0.37.0 (D11): op-layer write-back for the `last_retrieved_at` stale
@@ -694,14 +696,14 @@ const get_page: Operation = {
     // (sync, migrations, dream cycle) bypass this op handler so the signal
     // stays clean. Throttled to ~1 write / 5 min per page via the SQL clause
     // inside bumpLastRetrievedAt (D2).
-    bumpLastRetrievedAt(ctx.engine, [page.id]);
+    bumpLastRetrievedAt((yield* BrainEngineResource).engine, [page.id]);
 
     // #2200: resolve tags against the concrete page's source. `sourceOpts` may
     // be { sourceIds:[...] } (federated) with no scalar sourceId, which getTags
     // would otherwise fall back to 'default' for — the wrong source for a
     // non-default page. We already hold the resolved page, so its source is
     // unambiguous.
-    const tags = await ctx.engine.getTags(page.slug, { sourceId: page.source_id });
+    const tags = yield* store.getTags(page.slug, { sourceId: page.source_id });
     // Privacy boundary for the per-token allow-list (v0.28.6 for takes,
     // v0.32.2 for facts).
     //
@@ -747,7 +749,7 @@ const get_page: Operation = {
       ...(resolved_slug ? { resolved_slug } : {}),
       ...(content_flag ? { content_flag } : {}),
     };
-  },
+  }),
   scope: 'read',
   cliHints: { name: 'get', positional: ['slug'] },
 };
@@ -1326,7 +1328,8 @@ const delete_page: Operation = {
   },
   mutating: true,
   scope: 'write',
-  handler: async (ctx, p) => {
+  handler: (ctx, p) => Effect.gen(function* () {
+    const store = yield* BrainStore;
     const slug = p.slug as string;
     if (ctx.dryRun) return { dry_run: true, action: 'soft_delete_page', slug };
     // v0.31.8 (D7): thread ctx.sourceId so multi-source brains soft-delete the
@@ -1336,18 +1339,18 @@ const delete_page: Operation = {
     // (engine.deletePage) is now reserved for purgeDeletedPages and explicit
     // tests. softDeletePage returns null when the slug is unknown OR already
     // soft-deleted (idempotent-as-null) — preserve that as a clean no-op shape.
-    const result = await ctx.engine.softDeletePage(slug, sourceOpts);
+    const result = yield* store.softDeletePage(slug, sourceOpts);
     if (result === null) {
       // Distinguish "not found" from "already soft-deleted" so the agent gets a
       // clear signal. Probe once with include_deleted to disambiguate.
-      const existing = await ctx.engine.getPage(slug, { includeDeleted: true, ...sourceOpts });
+      const existing = yield* store.getPage(slug, { includeDeleted: true, ...sourceOpts });
       if (!existing) {
-        throw new OperationError('page_not_found', `Page not found: ${slug}`, 'Check the slug.');
+        return yield* Effect.fail(new OperationError('page_not_found', `Page not found: ${slug}`, 'Check the slug.'));
       }
       return { status: 'already_soft_deleted', slug, deleted_at: existing.deleted_at };
     }
     return { status: 'soft_deleted', slug, recoverable_until: 'now + 72h via restore_page' };
-  },
+  }),
   cliHints: { name: 'delete', positional: ['slug'] },
 };
 
@@ -1359,22 +1362,23 @@ const restore_page: Operation = {
   },
   mutating: true,
   scope: 'write',
-  handler: async (ctx, p) => {
+  handler: (ctx, p) => Effect.gen(function* () {
+    const store = yield* BrainStore;
     const slug = p.slug as string;
     if (ctx.dryRun) return { dry_run: true, action: 'restore_page', slug };
     // v0.31.8 (D7): thread ctx.sourceId.
     const sourceOpts = ctx.sourceId ? { sourceId: ctx.sourceId } : {};
-    const ok = await ctx.engine.restorePage(slug, sourceOpts);
+    const ok = yield* store.restorePage(slug, sourceOpts);
     if (!ok) {
       // Distinguish "not found" from "already active" (idempotent-as-false).
-      const existing = await ctx.engine.getPage(slug, { includeDeleted: true, ...sourceOpts });
+      const existing = yield* store.getPage(slug, { includeDeleted: true, ...sourceOpts });
       if (!existing) {
-        throw new OperationError('page_not_found', `Page not found: ${slug}`, 'Check the slug.');
+        return yield* Effect.fail(new OperationError('page_not_found', `Page not found: ${slug}`, 'Check the slug.'));
       }
       return { status: 'already_active', slug };
     }
     return { status: 'restored', slug };
-  },
+  }),
   cliHints: { name: 'restore', positional: ['slug'] },
 };
 
@@ -1387,12 +1391,13 @@ const purge_deleted_pages: Operation = {
   mutating: true,
   scope: 'admin',
   localOnly: true,
-  handler: async (ctx, p) => {
+  handler: (ctx, p) => Effect.gen(function* () {
+    const store = yield* BrainStore;
     const olderThanHours = (p.older_than_hours as number | undefined) ?? 72;
     if (ctx.dryRun) return { dry_run: true, action: 'purge_deleted_pages', older_than_hours: olderThanHours };
-    const result = await ctx.engine.purgeDeletedPages(olderThanHours);
+    const result = yield* store.purgeDeletedPages(olderThanHours);
     return { status: 'purged', count: result.count, slugs: result.slugs };
-  },
+  }),
   cliHints: { name: 'purge-deleted' },
 };
 
@@ -1418,7 +1423,8 @@ const list_pages: Operation = {
     },
     include_deleted: { type: 'boolean', description: 'v0.26.5: include soft-deleted pages (default: false). Used by restore workflows and operator diagnostics.' },
   },
-  handler: async (ctx, p) => {
+  handler: (ctx, p) => Effect.gen(function* () {
+    const store = yield* BrainStore;
     // Whitelist the sort enum at the handler before passing to the engine.
     // Engines also whitelist via PAGE_SORT_SQL but defending here keeps
     // unsupported strings from reaching the SQL layer.
@@ -1432,7 +1438,7 @@ const list_pages: Operation = {
     // were ignored at this op handler and the engine returned every source's
     // pages indiscriminately.
     const scope = sourceScopeOpts(ctx);
-    const pages = await ctx.engine.listPages({
+    const pages = yield* store.listPages({
       type: p.type as any,
       tag: p.tag as string,
       limit: clampSearchLimit(p.limit as number | undefined, 50, 100),
@@ -1448,7 +1454,7 @@ const list_pages: Operation = {
       updated_at: pg.updated_at,
       ...(pg.deleted_at ? { deleted_at: pg.deleted_at } : {}),
     }));
-  },
+  }),
   scope: 'read',
   cliHints: { name: 'list' },
 };
@@ -1936,13 +1942,14 @@ const add_tag: Operation = {
   },
   mutating: true,
   scope: 'write',
-  handler: async (ctx, p) => {
+  handler: (ctx, p) => Effect.gen(function* () {
+    const store = yield* BrainStore;
     if (ctx.dryRun) return { dry_run: true, action: 'add_tag', slug: p.slug, tag: p.tag };
     // v0.31.8 (D7): thread ctx.sourceId.
     const sourceOpts = ctx.sourceId ? { sourceId: ctx.sourceId } : {};
-    await ctx.engine.addTag(p.slug as string, p.tag as string, sourceOpts);
+    yield* store.addTag(p.slug as string, p.tag as string, sourceOpts);
     return { status: 'ok' };
-  },
+  }),
   cliHints: { name: 'tag', positional: ['slug', 'tag'] },
 };
 
@@ -1955,12 +1962,13 @@ const remove_tag: Operation = {
   },
   mutating: true,
   scope: 'write',
-  handler: async (ctx, p) => {
+  handler: (ctx, p) => Effect.gen(function* () {
+    const store = yield* BrainStore;
     if (ctx.dryRun) return { dry_run: true, action: 'remove_tag', slug: p.slug, tag: p.tag };
     const sourceOpts = ctx.sourceId ? { sourceId: ctx.sourceId } : {};
-    await ctx.engine.removeTag(p.slug as string, p.tag as string, sourceOpts);
+    yield* store.removeTag(p.slug as string, p.tag as string, sourceOpts);
     return { status: 'ok' };
-  },
+  }),
   cliHints: { name: 'untag', positional: ['slug', 'tag'] },
 };
 
@@ -1970,14 +1978,15 @@ const get_tags: Operation = {
   params: {
     slug: { type: 'string', required: true },
   },
-  handler: async (ctx, p) => {
+  handler: (ctx, p) => Effect.gen(function* () {
+    const store = yield* BrainStore;
     // #2200: route through sourceScopeOpts so a federated read grant
     // (ctx.auth.allowedSources) reaches the engine, not just scalar ctx.sourceId.
     // Was `ctx.sourceId ? {sourceId} : {}` — a federated client got '{}' →
     // engine fell back to 'default' (functionality gap + cross-source leak).
     const sourceOpts = sourceScopeOpts(ctx);
-    return ctx.engine.getTags(p.slug as string, sourceOpts);
-  },
+    return yield* store.getTags(p.slug as string, sourceOpts);
+  }),
   scope: 'read',
   cliHints: { name: 'tags', positional: ['slug'] },
 };
@@ -2008,17 +2017,18 @@ const add_link: Operation = {
   },
   mutating: true,
   scope: 'write',
-  handler: async (ctx, p) => {
+  handler: (ctx, p) => Effect.gen(function* () {
+    const store = yield* BrainStore;
     if (ctx.dryRun) return { dry_run: true, action: 'add_link', from: p.from, to: p.to };
     // v114 (#1941): default omitted provenance to 'manual' (NOT the engine's
     // 'markdown' default) so hand/tool-created CLI edges are honestly manual,
     // and forbid forging the reconciliation-managed built-ins.
     const linkSource = ((p.link_source as string) || 'manual').trim();
     if (MANAGED_LINK_SOURCES.includes(linkSource)) {
-      throw new Error(
+      return yield* Effect.die(new Error(
         `link_source '${linkSource}' is reconciliation-managed and cannot be set manually; ` +
         `use 'manual' (the default) or a custom kebab tag like 'citation-graph'`,
-      );
+      ));
     }
     // v0.31.8 (D7): single ctx.sourceId scopes both endpoints + origin. Cross-
     // source link creation is out of scope for this wave; use the engine API
@@ -2026,14 +2036,14 @@ const add_link: Operation = {
     const linkOpts = ctx.sourceId
       ? { fromSourceId: ctx.sourceId, toSourceId: ctx.sourceId, originSourceId: ctx.sourceId }
       : undefined;
-    await ctx.engine.addLink( // gbrain-allow-direct-insert: add_link MCP op is the explicit canonical surface for manual link creation; auto-link reconciliation runs separately via auto_link post-hook
+    yield* store.addLink( // gbrain-allow-direct-insert: add_link MCP op is the explicit canonical surface for manual link creation; auto-link reconciliation runs separately via auto_link post-hook
       p.from as string, p.to as string,
       (p.context as string) || '', (p.link_type as string) || '',
       linkSource, undefined, undefined,
       linkOpts,
     );
     return { status: 'ok' };
-  },
+  }),
   cliHints: { name: 'link', aliases: ['link-add'], positional: ['from', 'to'] },
 };
 
@@ -2048,19 +2058,20 @@ const remove_link: Operation = {
   },
   mutating: true,
   scope: 'write',
-  handler: async (ctx, p) => {
+  handler: (ctx, p) => Effect.gen(function* () {
+    const store = yield* BrainStore;
     if (ctx.dryRun) return { dry_run: true, action: 'remove_link', from: p.from, to: p.to };
     const linkOpts = ctx.sourceId
       ? { fromSourceId: ctx.sourceId, toSourceId: ctx.sourceId }
       : undefined;
-    await ctx.engine.removeLink(
+    yield* store.removeLink(
       p.from as string, p.to as string,
       (p.link_type as string) || undefined,
       (p.link_source as string) || undefined,
       linkOpts,
     );
     return { status: 'ok' };
-  },
+  }),
   cliHints: { name: 'unlink', aliases: ['link-rm'], positional: ['from', 'to'] },
 };
 
@@ -2070,13 +2081,14 @@ const get_links: Operation = {
   params: {
     slug: { type: 'string', required: true },
   },
-  handler: async (ctx, p) => {
+  handler: (ctx, p) => Effect.gen(function* () {
+    const store = yield* BrainStore;
     // #2200: linkReadScopeOpts so a federated grant — and an untrusted remote
     // scalar scope (promoted to sourceIds[]) — reaches the engine's all-endpoint
     // branch. Trusted local/internal callers keep the scalar cross-source view.
     const sourceOpts = linkReadScopeOpts(ctx);
-    return ctx.engine.getLinks(p.slug as string, sourceOpts);
-  },
+    return yield* store.getLinks(p.slug as string, sourceOpts);
+  }),
   scope: 'read',
 };
 
@@ -2086,12 +2098,13 @@ const get_backlinks: Operation = {
   params: {
     slug: { type: 'string', required: true },
   },
-  handler: async (ctx, p) => {
+  handler: (ctx, p) => Effect.gen(function* () {
+    const store = yield* BrainStore;
     // #2200: linkReadScopeOpts — federated grant + untrusted remote scalar
     // (promoted to sourceIds[]) reach the engine's all-endpoint branch.
     const sourceOpts = linkReadScopeOpts(ctx);
-    return ctx.engine.getBacklinks(p.slug as string, sourceOpts);
-  },
+    return yield* store.getBacklinks(p.slug as string, sourceOpts);
+  }),
   scope: 'read',
   cliHints: { name: 'backlinks', positional: ['slug'] },
 };
@@ -2103,11 +2116,12 @@ const list_link_sources: Operation = {
   // agent discovers which provenances a brain actually carries.
   description: 'List distinct link_source provenances in the brain with edge counts (e.g. citation-graph, manual, markdown)',
   params: {},
-  handler: async (ctx) => {
+  handler: (ctx) => Effect.gen(function* () {
+    const store = yield* BrainStore;
     // Route through sourceScopeOpts so the read honors both scalar ctx.sourceId
     // and federated ctx.auth.allowedSources (no cross-source provenance leak).
-    return ctx.engine.listLinkSources(sourceScopeOpts(ctx));
-  },
+    return yield* store.listLinkSources(sourceScopeOpts(ctx));
+  }),
   scope: 'read',
   cliHints: { name: 'link-sources' },
 };
@@ -2131,7 +2145,8 @@ const traverse_graph: Operation = {
     link_type: { type: 'string', description: 'Filter to one link type (per-edge filter, traversal only follows matching edges)' },
     direction: { type: 'string', enum: ['in', 'out', 'both'], description: 'Traversal direction (default out)' },
   },
-  handler: async (ctx, p) => {
+  handler: (ctx, p) => Effect.gen(function* () {
+    const store = yield* BrainStore;
     const slug = p.slug as string;
     const requestedDepth = (p.depth as number) || 5;
     if (requestedDepth > TRAVERSE_DEPTH_CAP) {
@@ -2148,10 +2163,10 @@ const traverse_graph: Operation = {
     // Backward compat: when neither link_type nor direction is provided, return
     // the legacy GraphNode[] shape. Once either is set, switch to GraphPath[].
     if (linkType === undefined && direction === undefined) {
-      return ctx.engine.traverseGraph(slug, depth, scope);
+      return yield* store.traverseGraph(slug, depth, scope);
     }
-    return ctx.engine.traversePaths(slug, { depth, linkType, direction, ...scope });
-  },
+    return yield* store.traversePaths(slug, { depth, linkType, direction, ...scope });
+  }),
   scope: 'read',
   cliHints: { name: 'graph', positional: ['slug'] },
 };
@@ -2170,34 +2185,35 @@ const add_timeline_entry: Operation = {
   },
   mutating: true,
   scope: 'write',
-  handler: async (ctx, p) => {
+  handler: (ctx, p) => Effect.gen(function* () {
+    const store = yield* BrainStore;
     if (ctx.dryRun) return { dry_run: true, action: 'add_timeline_entry', slug: p.slug };
     const date = p.date as string;
     // Reject anything that isn't a strict YYYY-MM-DD with year 1900-2199 and
     // a real calendar day. PG DATE accepts year 5874897 silently — that's a
     // semantic bug nobody actually wants.
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
-      throw new Error(`Invalid date format "${date}" (expected YYYY-MM-DD)`);
+      return yield* Effect.die(new Error(`Invalid date format "${date}" (expected YYYY-MM-DD)`));
     }
     const [y, m, d] = date.split('-').map(Number);
     if (y < 1900 || y > 2199 || m < 1 || m > 12 || d < 1 || d > 31) {
-      throw new Error(`Invalid date "${date}" (year 1900-2199, month 1-12, day 1-31)`);
+      return yield* Effect.die(new Error(`Invalid date "${date}" (year 1900-2199, month 1-12, day 1-31)`));
     }
     // Round-trip through Date to catch e.g. Feb 30.
     const parsed = new Date(date);
     if (Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== date) {
-      throw new Error(`Invalid calendar date "${date}"`);
+      return yield* Effect.die(new Error(`Invalid calendar date "${date}"`));
     }
     // v0.31.8 (D7): thread ctx.sourceId.
     const sourceOpts = ctx.sourceId ? { sourceId: ctx.sourceId } : {};
-    await ctx.engine.addTimelineEntry(p.slug as string, { // gbrain-allow-direct-insert: add_timeline_entry MCP op is the explicit canonical surface for manual timeline entries
+    yield* store.addTimelineEntry(p.slug as string, { // gbrain-allow-direct-insert: add_timeline_entry MCP op is the explicit canonical surface for manual timeline entries
       date,
       source: (p.source as string) || '',
       summary: p.summary as string,
       detail: (p.detail as string) || '',
     }, sourceOpts);
     return { status: 'ok' };
-  },
+  }),
   cliHints: { name: 'timeline-add', positional: ['slug', 'date', 'summary'] },
 };
 
@@ -2207,11 +2223,12 @@ const get_timeline: Operation = {
   params: {
     slug: { type: 'string', required: true },
   },
-  handler: async (ctx, p) => {
+  handler: (ctx, p) => Effect.gen(function* () {
+    const store = yield* BrainStore;
     // #2200: route through sourceScopeOpts so a federated grant reaches the
     // engine via TimelineOpts.sourceIds; scalar/unset unchanged.
-    return ctx.engine.getTimeline(p.slug as string, sourceScopeOpts(ctx));
-  },
+    return yield* store.getTimeline(p.slug as string, sourceScopeOpts(ctx));
+  }),
   scope: 'read',
   cliHints: { name: 'timeline', positional: ['slug'] },
 };
@@ -2222,9 +2239,10 @@ const get_stats: Operation = {
   name: 'get_stats',
   description: 'Brain statistics (page count, chunk count, etc.)',
   params: {},
-  handler: async (ctx) => {
-    return ctx.engine.getStats();
-  },
+  handler: () => Effect.gen(function* () {
+    const store = yield* BrainStore;
+    return yield* store.getStats();
+  }),
   scope: 'admin',
   cliHints: { name: 'stats' },
 };
@@ -2233,9 +2251,10 @@ const get_health: Operation = {
   name: 'get_health',
   description: 'Brain health dashboard (embed coverage, stale pages, orphans)',
   params: {},
-  handler: async (ctx) => {
-    return ctx.engine.getHealth();
-  },
+  handler: () => Effect.gen(function* () {
+    const store = yield* BrainStore;
+    return yield* store.getHealth();
+  }),
   scope: 'admin',
   cliHints: { name: 'health' },
 };
@@ -2257,17 +2276,17 @@ const get_brain_identity: Operation = {
   name: 'get_brain_identity',
   description: 'Brain identity + counters for thin-client banner. Returns version, engine kind, and page/chunk counts. Read-scope.',
   params: {},
-  handler: async (ctx) => {
-    const stats = await ctx.engine.getStats();
+  handler: () => Effect.gen(function* () {
+    const store = yield* BrainStore;
+    const stats = yield* store.getStats();
     // v0.42 self-upgrade: surface a pending update on the thin-client banner
     // (bonus channel; the CLI stderr marker + `gbrain self-upgrade` are the
     // load-bearing surface). Cache-read-only, no network, fail-open.
     let update_available = false;
     let latest_version: string | null = null;
     try {
-      const su = await import('./self-upgrade.ts');
-      const entry = su.readUpdateCache();
-      if (entry && su.isCacheFresh(entry, Date.now()) && entry.marker.kind === 'upgrade_available') {
+      const entry = readUpdateCache();
+      if (entry && isCacheFresh(entry, Date.now()) && entry.marker.kind === 'upgrade_available') {
         update_available = true;
         latest_version = entry.marker.latest ?? null;
       }
@@ -2276,14 +2295,14 @@ const get_brain_identity: Operation = {
     }
     return {
       version: VERSION,
-      engine: ctx.engine.kind,
+      engine: store.kind,
       page_count: stats.page_count,
       chunk_count: stats.chunk_count,
       last_sync_iso: null as string | null,
       update_available,
       latest_version,
     };
-  },
+  }),
   scope: 'read',
   // intentionally no cliHints — banner-only op
 };
@@ -2612,13 +2631,14 @@ const put_raw_data: Operation = {
   },
   mutating: true,
   scope: 'write',
-  handler: async (ctx, p) => {
+  handler: (ctx, p) => Effect.gen(function* () {
+    const store = yield* BrainStore;
     if (ctx.dryRun) return { dry_run: true, action: 'put_raw_data', slug: p.slug, source: p.source };
     // v0.31.8 (D7 + D21): thread ctx.sourceId.
     const sourceOpts = ctx.sourceId ? { sourceId: ctx.sourceId } : {};
-    await ctx.engine.putRawData(p.slug as string, p.source as string, p.data as object, sourceOpts);
+    yield* store.putRawData(p.slug as string, p.source as string, p.data as object, sourceOpts);
     return { status: 'ok' };
-  },
+  }),
 };
 
 const get_raw_data: Operation = {
@@ -2628,11 +2648,12 @@ const get_raw_data: Operation = {
     slug: { type: 'string', required: true },
     source: { type: 'string', description: 'Filter by source' },
   },
-  handler: async (ctx, p) => {
+  handler: (ctx, p) => Effect.gen(function* () {
+    const store = yield* BrainStore;
     // v0.31.8 (D20 + D21): thread ctx.sourceId.
     const sourceOpts = ctx.sourceId ? { sourceId: ctx.sourceId } : {};
-    return ctx.engine.getRawData(p.slug as string, p.source as string | undefined, sourceOpts);
-  },
+    return yield* store.getRawData(p.slug as string, p.source as string | undefined, sourceOpts);
+  }),
   scope: 'read',
 };
 
@@ -2644,9 +2665,10 @@ const resolve_slugs: Operation = {
   params: {
     partial: { type: 'string', required: true },
   },
-  handler: async (ctx, p) => {
-    return ctx.engine.resolveSlugs(p.partial as string);
-  },
+  handler: (_ctx, p) => Effect.gen(function* () {
+    const store = yield* BrainStore;
+    return yield* store.resolveSlugs(p.partial as string);
+  }),
   scope: 'read',
 };
 

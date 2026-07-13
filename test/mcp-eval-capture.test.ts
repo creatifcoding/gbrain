@@ -21,6 +21,7 @@ import { operations } from '../src/core/operations.ts';
 import type { OperationContext } from '../src/core/operations.ts';
 import type { GBrainConfig } from '../src/core/config.ts';
 import type { PageInput } from '../src/core/types.ts';
+import { runOp } from './helpers/operations.ts';
 
 let engine: PGLiteEngine;
 const savedKey = process.env.OPENAI_API_KEY;
@@ -227,7 +228,7 @@ describe('op-layer capture — non-query/search ops are NOT captured', () => {
   test('list_pages does not insert into eval_candidates', async () => {
     const listPagesOp = operations.find(o => o.name === 'list_pages')!;
     const ctx = makeCtx();
-    await listPagesOp.handler(ctx, { limit: 10 });
+    await runOp(engine, listPagesOp, ctx, { limit: 10 });
     await waitForCapture();
 
     const rows = await engine.listEvalCandidates();
@@ -237,7 +238,7 @@ describe('op-layer capture — non-query/search ops are NOT captured', () => {
   test('get_page does not insert into eval_candidates', async () => {
     const getPageOp = operations.find(o => o.name === 'get_page')!;
     const ctx = makeCtx();
-    await getPageOp.handler(ctx, { slug: 'people/alice-example' });
+    await runOp(engine, getPageOp, ctx, { slug: 'people/alice-example' });
     await waitForCapture();
 
     const rows = await engine.listEvalCandidates();

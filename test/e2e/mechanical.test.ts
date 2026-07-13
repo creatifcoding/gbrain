@@ -19,6 +19,7 @@ import {
 import { operationsByName, operations } from '../../src/core/operations.ts';
 import type { OperationContext } from '../../src/core/operations.ts';
 import { importFromContent } from '../../src/core/import-file.ts';
+import { runOp } from '../helpers/operations.ts';
 
 // Skip all E2E tests if no database is configured
 const skip = !hasDatabase();
@@ -39,7 +40,7 @@ function makeCtx(opts: { remote?: boolean } = {}): OperationContext {
 async function callOp(name: string, params: Record<string, unknown> = {}) {
   const op = operationsByName[name];
   if (!op) throw new Error(`Unknown operation: ${name}`);
-  return op.handler(makeCtx(), params);
+  return runOp(getEngine(), op, makeCtx(), params);
 }
 
 // ─────────────────────────────────────────────────────────────────

@@ -479,6 +479,7 @@ describe('deletePage + updateSlug source-scoping (Data R2 CRITICAL + HIGH fix)',
 
 import { operations } from '../src/core/operations.ts';
 import type { OperationContext } from '../src/core/operations.ts';
+import { runOp } from './helpers/operations.ts';
 
 function makeCtx(eng: PGLiteEngine, overrides: Partial<OperationContext> = {}): OperationContext {
   return {
@@ -515,7 +516,7 @@ describe('v0.31.8 op-handler ctx.sourceId threading', () => {
 
   test('add_tag handler with ctx.sourceId=testsrc tags only the testsrc row', async () => {
     const op = getOp('add_tag');
-    await op.handler(makeCtx(engine, { sourceId: 'testsrc' }), { slug: TAG_SLUG, tag: 'op-handler-test-1' });
+    await runOp(engine, op, makeCtx(engine, { sourceId: 'testsrc' }), { slug: TAG_SLUG, tag: 'op-handler-test-1' });
 
     const rows = await engine.executeRaw<{ source_id: string }>(
       `SELECT p.source_id FROM tags t JOIN pages p ON p.id = t.page_id
@@ -528,7 +529,7 @@ describe('v0.31.8 op-handler ctx.sourceId threading', () => {
 
   test('add_tag handler without ctx.sourceId tags the default row (back-compat)', async () => {
     const op = getOp('add_tag');
-    await op.handler(makeCtx(engine), { slug: TAG_SLUG, tag: 'op-handler-test-2' });
+    await runOp(engine, op, makeCtx(engine), { slug: TAG_SLUG, tag: 'op-handler-test-2' });
 
     const rows = await engine.executeRaw<{ source_id: string }>(
       `SELECT p.source_id FROM tags t JOIN pages p ON p.id = t.page_id
@@ -542,14 +543,14 @@ describe('v0.31.8 op-handler ctx.sourceId threading', () => {
   test('get_tags handler with ctx.sourceId=testsrc returns only testsrc tags', async () => {
     // Both rows should now have one tag each from the two tests above.
     const op = getOp('get_tags');
-    const tags = await op.handler(makeCtx(engine, { sourceId: 'testsrc' }), { slug: TAG_SLUG }) as string[];
+    const tags = await runOp(engine, op, makeCtx(engine, { sourceId: 'testsrc' }), { slug: TAG_SLUG }) as string[];
     expect(tags).toContain('op-handler-test-1');
     expect(tags).not.toContain('op-handler-test-2');
   });
 
   test('get_tags handler without ctx.sourceId returns default-source tags (back-compat)', async () => {
     const op = getOp('get_tags');
-    const tags = await op.handler(makeCtx(engine), { slug: TAG_SLUG }) as string[];
+    const tags = await runOp(engine, op, makeCtx(engine), { slug: TAG_SLUG }) as string[];
     // getTags is a v0.18.0-era source-aware method: it already defaults to
     // source='default' when opts is omitted (see engine.ts addTag/removeTag/
     // getTags comment). It does NOT use the D16 two-branch pattern — the
@@ -569,7 +570,7 @@ describe('v0.31.8 op-handler ctx.sourceId threading', () => {
     await engine.putPage(TARGET, { type: 'concept', title: 'Testsrc target', compiled_truth: '.' }, { sourceId: 'testsrc' });
 
     const op = getOp('add_link');
-    await op.handler(makeCtx(engine, { sourceId: 'testsrc' }), {
+    await runOp(engine, op, makeCtx(engine, { sourceId: 'testsrc' }), {
       from: TAG_SLUG, to: TARGET, link_type: 'mentions', context: 'op-test',
     });
 
@@ -587,8 +588,8 @@ describe('v0.31.8 op-handler ctx.sourceId threading', () => {
 
   test('get_links handler scopes to ctx.sourceId; default source view (v0.34 STEP 0)', async () => {
     const op = getOp('get_links');
-    const scoped = await op.handler(makeCtx(engine, { sourceId: 'testsrc' }), { slug: TAG_SLUG }) as Array<{ to_slug: string }>;
-    const defaultCtx = await op.handler(makeCtx(engine), { slug: TAG_SLUG }) as Array<{ to_slug: string }>;
+    const scoped = await runOp(engine, op, makeCtx(engine, { sourceId: 'testsrc' }), { slug: TAG_SLUG }) as Array<{ to_slug: string }>;
+    const defaultCtx = await runOp(engine, op, makeCtx(engine), { slug: TAG_SLUG }) as Array<{ to_slug: string }>;
     // testsrc has the link from add_link test above; the default-source view
     // has none.
     expect(scoped.length).toBeGreaterThanOrEqual(1);
@@ -608,7 +609,7 @@ describe('v0.31.8 op-handler ctx.sourceId threading', () => {
     await engine.putPage(DEL_SLUG, { type: 'concept', title: 'Testsrc', compiled_truth: '.' }, { sourceId: 'testsrc' });
 
     const op = getOp('delete_page');
-    await op.handler(makeCtx(engine, { sourceId: 'testsrc' }), { slug: DEL_SLUG });
+    await runOp(engine, op, makeCtx(engine, { sourceId: 'testsrc' }), { slug: DEL_SLUG });
 
     const rows = await engine.executeRaw<{ source_id: string; deleted_at: string | null }>(
       `SELECT source_id, deleted_at FROM pages WHERE slug = $1 ORDER BY source_id`,
@@ -623,7 +624,7 @@ describe('v0.31.8 op-handler ctx.sourceId threading', () => {
 
   test('put_raw_data handler threads ctx.sourceId (D21)', async () => {
     const op = getOp('put_raw_data');
-    await op.handler(makeCtx(engine, { sourceId: 'testsrc' }), {
+    await runOp(engine, op, makeCtx(engine, { sourceId: 'testsrc' }), {
       slug: TAG_SLUG, source: 'unit-test', data: { variant: 'testsrc' },
     });
 
