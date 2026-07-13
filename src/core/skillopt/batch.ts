@@ -15,6 +15,7 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { Effect } from 'effect';
 import type { BrainEngine } from '../engine.ts';
 import { runSkillOpt } from './orchestrator.ts';
 import type { RunReceipt, SkillOptOpts } from './types.ts';
@@ -60,78 +61,47 @@ export interface BatchAllResult {
   }>;
 }
 
-export async function runBatchAll(opts: BatchAllOpts): Promise<BatchAllResult> {
+export const runBatchAll = Effect.fn('Skillopt.runBatchAll')(function*(opts: BatchAllOpts) {
   const skills = collectSkillsWithBenchmarks(opts.skillsDir).filter(
-    (s) => !opts.filter || opts.filter(s),
+    (skillName) => !opts.filter || opts.filter(skillName),
   );
   const out: BatchAllResult = {
-    skills_scanned: skills.length,
-    skills_run: 0,
-    accepted: 0,
-    no_improvement: 0,
-    errored: 0,
-    brain_wide_cap_reached: false,
-    cumulative_cost_usd: 0,
-    per_skill: [],
+    skills_scanned: skills.length, skills_run: 0, accepted: 0, no_improvement: 0,
+    errored: 0, brain_wide_cap_reached: false, cumulative_cost_usd: 0, per_skill: [],
   };
-
   for (const skillName of skills) {
     if (out.cumulative_cost_usd >= opts.brainWideMaxCostUsd) {
       out.brain_wide_cap_reached = true;
       out.per_skill.push({ skill: skillName, outcome: 'skipped_cap', cost_usd: 0, reason: 'brain_wide_cap_reached' });
       continue;
     }
-    const remaining = opts.brainWideMaxCostUsd - out.cumulative_cost_usd;
-    const cap = Math.min(opts.perSkillMaxCostUsd, remaining);
-    const benchmarkPath = path.join(opts.skillsDir, skillName, 'skillopt-benchmark.jsonl');
-
-    const skillOptOpts: SkillOptOpts = {
-      engine: opts.engine,
-      skillName,
-      skillsDir: opts.skillsDir,
-      benchmarkPath,
-      epochs: opts.epochs,
-      batchSize: opts.batchSize,
-      lr: opts.lr,
-      lrSchedule: opts.lrSchedule,
-      split: opts.split,
-      optimizerModel: opts.optimizerModel,
-      targetModel: opts.targetModel,
-      judgeModel: opts.judgeModel,
-      mode: 'patch',
-      dryRun: opts.dryRun,
-      noMutate: opts.noMutate,
-      allowMutateBundled: opts.allowMutateBundled,
-      bootstrapReviewed: false,
-      json: true,
-      maxCostUsd: cap,
-      maxRuntimeMin: 30,
-      force: opts.force,
-    };
-
-    try {
-      const result = await runSkillOpt(skillOptOpts);
-      const spent = result.receipt.final_cost_usd ?? 0;
-      out.cumulative_cost_usd += spent;
-      out.skills_run += 1;
-      if (result.outcome === 'accepted') out.accepted += 1;
-      else if (result.outcome === 'no_improvement') out.no_improvement += 1;
-      else if (result.outcome === 'errored') out.errored += 1;
-      out.per_skill.push({
-        skill: skillName,
-        outcome: result.outcome as never,
-        cost_usd: spent,
-        receipt: result.receipt,
-      });
-    } catch (err) {
+    const cap = Math.min(opts.perSkillMaxCostUsd, opts.brainWideMaxCostUsd - out.cumulative_cost_usd);
+    const result = yield* runSkillOpt({
+      engine: opts.engine, skillName, skillsDir: opts.skillsDir,
+      benchmarkPath: path.join(opts.skillsDir, skillName, 'skillopt-benchmark.jsonl'),
+      epochs: opts.epochs, batchSize: opts.batchSize, lr: opts.lr, lrSchedule: opts.lrSchedule,
+      split: opts.split, optimizerModel: opts.optimizerModel, targetModel: opts.targetModel,
+      judgeModel: opts.judgeModel, mode: 'patch', dryRun: opts.dryRun, noMutate: opts.noMutate,
+      allowMutateBundled: opts.allowMutateBundled, bootstrapReviewed: false, json: true,
+      maxCostUsd: cap, maxRuntimeMin: 30, force: opts.force,
+    }).pipe(Effect.either);
+    if (result._tag === 'Left') {
       out.errored += 1;
-      const msg = err instanceof Error ? err.message : String(err);
-      out.per_skill.push({ skill: skillName, outcome: 'errored', cost_usd: 0, reason: msg });
+      out.per_skill.push({ skill: skillName, outcome: 'errored', cost_usd: 0, reason: String(result.left) });
+      continue;
     }
+    const spent = result.right.receipt.final_cost_usd ?? 0;
+    out.cumulative_cost_usd += spent;
+    out.skills_run += 1;
+    if (result.right.outcome === 'accepted') out.accepted += 1;
+    else if (result.right.outcome === 'no_improvement') out.no_improvement += 1;
+    else if (result.right.outcome === 'errored') out.errored += 1;
+    out.per_skill.push({
+      skill: skillName, outcome: result.right.outcome, cost_usd: spent, receipt: result.right.receipt,
+    });
   }
-
   return out;
-}
+});
 
 export interface FleetOpts {
   /** Same shape as SkillOptOpts but with N target models instead of 1. */
@@ -185,93 +155,54 @@ export interface FleetResult {
  * `skills/<name>/skillopt/fleet/<model-slug>/` instead of the canonical
  * `skills/<name>/skillopt/` path, so the receipts don't clobber each other.
  */
-export async function runFleet(opts: FleetOpts): Promise<FleetResult> {
-  if (opts.targetModels.length === 0) {
-    throw new Error('runFleet: targetModels must be non-empty');
-  }
-
-  // Fleet runs are ALWAYS no-mutate. The operator must explicitly pick
-  // a winner and copy its best.md to SKILL.md.
-  const noMutate = true;
-
-  const promises = opts.targetModels.map(async (targetModel) => {
+export const runFleet = Effect.fn('Skillopt.runFleet')(function*(opts: FleetOpts) {
+  if (opts.targetModels.length === 0) throw new Error('runFleet: targetModels must be non-empty');
+  const settled = yield* Effect.forEach(opts.targetModels, (targetModel) => Effect.gen(function*() {
     const slug = slugifyModel(targetModel);
-    // Use a per-model subdirectory by pointing skillsDir at a synthesized
-    // path that includes the slug. Mkdir the path so apply-edits + version-
-    // store work inside it. Copy the SKILL.md into the per-model dir
-    // up-front so each fleet run sees the same baseline.
     const fleetDir = path.join(opts.skillsDir, opts.skillName, 'skillopt', 'fleet', slug);
     fs.mkdirSync(fleetDir, { recursive: true });
-    // Per-model "skills dir" sees only this one skill.
-    const perModelSkillsDir = path.join(opts.skillsDir, opts.skillName, 'skillopt', 'fleet', slug, 'staging');
+    const perModelSkillsDir = path.join(fleetDir, 'staging');
     fs.mkdirSync(path.join(perModelSkillsDir, opts.skillName), { recursive: true });
-    const stagingSkillPath = path.join(perModelSkillsDir, opts.skillName, 'SKILL.md');
-    const baselinePath = path.join(opts.skillsDir, opts.skillName, 'SKILL.md');
-    fs.copyFileSync(baselinePath, stagingSkillPath);
-
-    const skillOptOpts: SkillOptOpts = {
-      engine: opts.engine,
-      skillName: opts.skillName,
-      skillsDir: perModelSkillsDir,
-      benchmarkPath: opts.benchmarkPath,
-      epochs: opts.epochs,
-      batchSize: opts.batchSize,
-      lr: opts.lr,
-      lrSchedule: opts.lrSchedule,
-      split: opts.split,
-      optimizerModel: opts.optimizerModel,
-      targetModel,
-      judgeModel: opts.judgeModel,
-      mode: 'patch',
-      dryRun: opts.dryRun,
-      noMutate,
-      allowMutateBundled: opts.allowMutateBundled,
-      bootstrapReviewed: opts.bootstrapReviewed,
+    fs.copyFileSync(
+      path.join(opts.skillsDir, opts.skillName, 'SKILL.md'),
+      path.join(perModelSkillsDir, opts.skillName, 'SKILL.md'),
+    );
+    const result = yield* runSkillOpt({
+      engine: opts.engine, skillName: opts.skillName, skillsDir: perModelSkillsDir,
+      benchmarkPath: opts.benchmarkPath, epochs: opts.epochs, batchSize: opts.batchSize, lr: opts.lr,
+      lrSchedule: opts.lrSchedule, split: opts.split, optimizerModel: opts.optimizerModel, targetModel,
+      judgeModel: opts.judgeModel, mode: 'patch', dryRun: opts.dryRun, noMutate: true,
+      allowMutateBundled: opts.allowMutateBundled, bootstrapReviewed: opts.bootstrapReviewed,
       ...(opts.heldOutPath ? { heldOutPath: opts.heldOutPath } : {}),
-      json: true,
-      maxCostUsd: opts.maxCostUsd,
-      maxRuntimeMin: opts.maxRuntimeMin,
-      force: opts.force,
-    };
-    const result = await runSkillOpt(skillOptOpts);
+      json: true, maxCostUsd: opts.maxCostUsd, maxRuntimeMin: opts.maxRuntimeMin, force: opts.force,
+    });
     return {
       target_model: targetModel,
-      outcome: result.outcome as 'accepted' | 'no_improvement' | 'aborted' | 'errored',
+      outcome: result.outcome,
       best_sel_score: result.receipt.best_sel_score ?? 0,
       final_cost_usd: result.receipt.final_cost_usd ?? 0,
       receipt: result.receipt,
     };
-  });
-
-  const settled = await Promise.allSettled(promises);
-  const per_model = settled.map((s, i) => {
-    if (s.status === 'fulfilled') return s.value;
-    return {
-      target_model: opts.targetModels[i]!,
-      outcome: 'errored' as const,
-      best_sel_score: 0,
-      final_cost_usd: 0,
-      receipt: {} as RunReceipt,
-    };
-  });
-
+  }).pipe(Effect.either), { concurrency: 'unbounded' });
+  const per_model = settled.map((result, index) => result._tag === 'Right'
+    ? result.right
+    : {
+      target_model: opts.targetModels[index]!, outcome: 'errored' as const,
+      best_sel_score: 0, final_cost_usd: 0, receipt: {} as RunReceipt,
+    });
   const result: FleetResult = { skill: opts.skillName, per_model };
-
-  // Pick the best-scoring model.
-  const winning = per_model.reduce<{ model: string; score: number } | null>((acc, p) => {
-    if (p.outcome !== 'accepted' && p.outcome !== 'no_improvement') return acc;
-    if (acc === null || p.best_sel_score > acc.score) {
-      return { model: p.target_model, score: p.best_sel_score };
-    }
-    return acc;
+  const winning = per_model.reduce<{ model: string; score: number } | null>((best, item) => {
+    if (item.outcome !== 'accepted' && item.outcome !== 'no_improvement') return best;
+    return best === null || item.best_sel_score > best.score
+      ? { model: item.target_model, score: item.best_sel_score }
+      : best;
   }, null);
   if (winning) {
     result.best_model = winning.model;
     result.best_score = winning.score;
   }
-
   return result;
-}
+});
 
 function slugifyModel(model: string): string {
   return model.replace(/[^a-z0-9-]/gi, '-').toLowerCase();

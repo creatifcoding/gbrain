@@ -27,6 +27,7 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { Effect } from 'effect';
 import type { BrainEngine } from '../engine.ts';
 import { loadBenchmark } from './benchmark.ts';
 import { D_SEL_MIN_SIZE } from './types.ts';
@@ -126,13 +127,11 @@ export interface HeldOutGateResult {
  * gate already filtered for noise; held-out is an independent confirmation,
  * not a second discriminator).
  */
-export async function runHeldOutGate(opts: HeldOutGateOpts): Promise<HeldOutGateResult> {
+export const runHeldOutGate = Effect.fn('Skillopt.runHeldOutGate')(function*(opts: HeldOutGateOpts) {
   if (opts.heldOutTasks.length === 0) {
-    // No held-out data: pass vacuously, log a stderr warn.
     process.stderr.write(`[skillopt-heldout] held-out task set is empty; gate passes vacuously\n`);
     return { baselineScore: 0, candidateScore: 0, passed: true };
   }
-
   const scoreOpts = {
     engine: opts.engine,
     tasks: opts.heldOutTasks,
@@ -140,12 +139,7 @@ export async function runHeldOutGate(opts: HeldOutGateOpts): Promise<HeldOutGate
     judgeModel: opts.judgeModel,
     ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
   };
-  const baselineScore = await scoreSkillOnTasks({ ...scoreOpts, skillText: opts.baselineSkillText });
-  const candidateScore = await scoreSkillOnTasks({ ...scoreOpts, skillText: opts.candidateSkillText });
-
-  return {
-    baselineScore,
-    candidateScore,
-    passed: candidateScore >= baselineScore,
-  };
-}
+  const baselineScore = yield* scoreSkillOnTasks({ ...scoreOpts, skillText: opts.baselineSkillText });
+  const candidateScore = yield* scoreSkillOnTasks({ ...scoreOpts, skillText: opts.candidateSkillText });
+  return { baselineScore, candidateScore, passed: candidateScore >= baselineScore };
+});

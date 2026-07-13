@@ -20,7 +20,8 @@
  * which is cached (D11), so the effective cost ~1.3x not 3x.
  */
 
-import { runWithLimit, isMustAbortError } from '../worker-pool.ts';
+import { Effect } from 'effect';
+import { isMustAbortError } from '../worker-pool.ts';
 import { runRollout, type RolloutOpts } from './rollout.ts';
 import { scoreTrajectory } from './score.ts';
 import type { BenchmarkTask, GateInput, GateResult, ScoredRollout } from './types.ts';
@@ -52,14 +53,13 @@ export interface ValidateGateOpts extends Omit<GateInput, 'selSet'> {
  * Run the validation gate against a candidate skill. Returns GateResult
  * with accept/reject + per-task medians for the audit JSONL.
  */
-export async function runValidationGate(opts: ValidateGateOpts): Promise<GateResult> {
+export const runValidationGate = Effect.fn('Skillopt.runValidationGate')(function*(opts: ValidateGateOpts) {
   const rolloutFn = opts.rolloutFn ?? runRollout;
   const scoreFn = opts.scoreFn ?? scoreTrajectory;
   const concurrency = opts.concurrency ?? 4;
   // Forward pass uses 1; sel/baseline use VALIDATION_RUNS_PER_TASK (3). Floor
   // at 1 (a runsPerTask of 0 would silently produce an empty median).
   const runsPerTask = Math.max(1, opts.runsPerTask ?? VALIDATION_RUNS_PER_TASK);
-
   interface PerTask {
     task_id: string;
     median: number;
@@ -67,66 +67,48 @@ export async function runValidationGate(opts: ValidateGateOpts): Promise<GateRes
     rollouts: ScoredRollout[];
   }
 
-  // Per sel-task, run N rollouts + N judges, take median.
-  const settled = await runWithLimit({
-    items: opts.selSet,
-    limit: concurrency,
-    fn: async (task: BenchmarkTask): Promise<PerTask> => {
+  const settled = yield* Effect.forEach(
+    opts.selSet,
+    (task) => Effect.gen(function*() {
       const runs: number[] = [];
       const rollouts: ScoredRollout[] = [];
-      for (let i = 0; i < runsPerTask; i++) {
-        const rolloutOpts: RolloutOpts = {
+      for (let index = 0; index < runsPerTask; index++) {
+        const trajectory = yield* rolloutFn({
           engine: opts.engine,
           skillText: opts.candidateSkillText,
           task,
           targetModel: opts.targetModel,
           abortSignal: opts.abortSignal,
-        };
-        const trajectory = await rolloutFn(rolloutOpts);
-        const scored: ScoredRollout = await scoreFn(trajectory, task.judge, {
-          judgeModel: opts.judgeModel,
         });
+        const scored = yield* scoreFn(trajectory, task.judge, { judgeModel: opts.judgeModel });
         runs.push(scored.score);
         rollouts.push(scored);
       }
-      return { task_id: task.task_id, median: median(runs), runs, rollouts };
-    },
-    signal: opts.abortSignal,
-  });
+      return { task_id: task.task_id, median: median(runs), runs, rollouts } satisfies PerTask;
+    }).pipe(Effect.either),
+    { concurrency },
+  );
 
-  // MUST-ABORT errors (budget exhaustion / no-pricing) are NOT scoring noise —
-  // swallowing them as score=0 turns a pricing/cap crash into a fake "0/N" run
-  // (the bug the SkillOpt eval surfaced: a Haiku run with --max-cost hit
-  // no_pricing on every rollout and the whole gate reported a vacuous 0). Surface
-  // them loudly so the caller aborts instead of recording a hollow measurement.
-  const aborter = settled.find((s) => s && !s.ok && isMustAbortError(s.error));
-  if (aborter && !aborter.ok) throw aborter.error;
+  // Budget/pricing failures are semantic aborts, never pessimistic scoring noise.
+  const aborter = settled.find((result) => result._tag === 'Left' && isMustAbortError(result.left));
+  if (aborter && aborter._tag === 'Left') return yield* Effect.fail(aborter.left);
 
-  // SettledItem<TOut>[] — extract successful results; treat (non-abort) errors as
-  // score=0 (pessimistic fallback consistent with the judge fail-open posture).
-  // Errored tasks contribute no scoredRollouts (caller's reflect sees fewer
-  // trajectories rather than fabricated zero-score entries).
-  const perTaskMedians = settled.map((s, idx) => {
-    if (s && s.ok) return { task_id: s.value.task_id, median: s.value.median, runs: s.value.runs };
-    return { task_id: opts.selSet[idx]!.task_id, median: 0, runs: [] };
-  });
-  const scoredRollouts: ScoredRollout[] = settled.flatMap((s) => (s && s.ok) ? s.value.rollouts : []);
+  const perTaskMedians = settled.map((result, index) =>
+    result._tag === 'Right'
+      ? { task_id: result.right.task_id, median: result.right.median, runs: result.right.runs }
+      : { task_id: opts.selSet[index]!.task_id, median: 0, runs: [] },
+  );
+  const scoredRollouts = settled.flatMap((result) => result._tag === 'Right' ? result.right.rollouts : []);
   const selScore = perTaskMedians.length === 0
     ? 0
-    : perTaskMedians.reduce((acc, r) => acc + r.median, 0) / perTaskMedians.length;
-
-  // D12 accept rule: strict > best + epsilon. Ties/sub-epsilon-gains are
-  // rejected (paper-faithful — protects against noise-as-improvement).
+    : perTaskMedians.reduce((acc, row) => acc + row.median, 0) / perTaskMedians.length;
   const threshold = opts.bestScore + VALIDATION_EPSILON;
   const accepted = selScore > threshold;
-
-  let reason: GateResult['reason'];
-  if (!accepted) {
-    if (selScore <= opts.bestScore) reason = 'below_baseline';
-    else reason = 'no_margin';
-  }
+  const reason: GateResult['reason'] = !accepted
+    ? selScore <= opts.bestScore ? 'below_baseline' : 'no_margin'
+    : undefined;
   return { accepted, perTaskMedians, selScore, scoredRollouts, ...(reason ? { reason } : {}) };
-}
+});
 
 export interface ScoreOnTasksOpts {
   engine: BrainEngine;
@@ -149,8 +131,8 @@ export interface ScoreOnTasksOpts {
  * wrapper over `runValidationGate({ bestScore: -1 })` (any score "accepts"; we
  * only read `.selScore`).
  */
-export async function scoreSkillOnTasks(opts: ScoreOnTasksOpts): Promise<number> {
-  const gate = await runValidationGate({
+export const scoreSkillOnTasks = Effect.fn('Skillopt.scoreSkillOnTasks')(function*(opts: ScoreOnTasksOpts) {
+  const gate = yield* runValidationGate({
     engine: opts.engine,
     candidateSkillText: opts.skillText,
     selSet: opts.tasks,
@@ -163,7 +145,7 @@ export async function scoreSkillOnTasks(opts: ScoreOnTasksOpts): Promise<number>
     ...(opts.scoreFn ? { scoreFn: opts.scoreFn } : {}),
   });
   return gate.selScore;
-}
+});
 
 /** Pure median for an array of numbers. Returns 0 for empty array. */
 export function median(values: readonly number[]): number {

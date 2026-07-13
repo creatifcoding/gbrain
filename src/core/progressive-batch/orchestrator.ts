@@ -40,7 +40,6 @@
  *     stage list.
  */
 
-import { getCurrentBudgetTracker } from '../ai/gateway.ts';
 import type { BudgetTracker } from '../budget/budget-tracker.ts';
 import { logProgressiveBatchEvent } from './audit.ts';
 import { defaultStageReport } from './stage-report.ts';
@@ -409,7 +408,7 @@ export async function runProgressiveBatch<T>(
     );
   }
 
-  const tracker = getCurrentBudgetTracker();
+  const tracker = policy.budgetTracker ?? null;
   const capResult = resolveCostCap(policy, tracker);
 
   // D3 fail-closed safety net.

@@ -1,3 +1,5 @@
+import type { BudgetTracker } from '../budget/budget-tracker.ts';
+
 /**
  * v0.41.16.0 — Progressive-batch primitive type surface.
  *
@@ -220,6 +222,8 @@ export interface Policy {
    * `requireBudgetSafetyNet: false`.
    */
   maxCostUsd?: number;
+  /** Explicit tracker propagation from an Effect-native caller. */
+  budgetTracker?: BudgetTracker;
   /**
    * Caller opt-out of the D3 safety net. Sites that legitimately
    * don't need cost gating (cheap deterministic ops) set this true.

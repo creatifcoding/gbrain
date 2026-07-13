@@ -15,31 +15,32 @@
  * nDCG@k (more discriminating than P@k for the optimization signal).
  */
 
-import { chat as gatewayChat } from '../ai/gateway.ts';
+import { Effect } from 'effect';
+import { AiGateway, type AiGatewayService } from '../ai/gateway.ts';
 import { ndcgAtK } from '../search/eval.ts';
 import type { Judge, RuleCheck, ScoredRollout, Trajectory } from './types.ts';
 
 /** Score a trajectory against a judge. Returns a ScoredRollout. */
-export async function scoreTrajectory(
+export const scoreTrajectory = Effect.fn('Skillopt.scoreTrajectory')(function*(
   trajectory: Trajectory,
   judge: Judge,
   opts: {
     judgeModel?: string;
-    /** Test seam — substitute for gateway.chat. */
-    chatFn?: typeof gatewayChat;
+    /** Effect-native test seam for the gateway chat service. */
+    chatFn?: AiGatewayService['chat'];
     /** Test seam — substitute clock for cache invalidation. */
     now?: () => Date;
   } = {},
-): Promise<ScoredRollout> {
+) {
   switch (judge.kind) {
     case 'rule':
       return { trajectory, score: scoreRule(trajectory, judge.checks) };
     case 'llm':
-      return scoreLlm(trajectory, judge.rubric, judge.model ?? opts.judgeModel, opts);
+      return yield* scoreLlm(trajectory, judge.rubric, judge.model ?? opts.judgeModel, opts);
     case 'qrels':
       return { trajectory, score: scoreQrels(trajectory, judge.expected_slugs, judge.k) };
   }
-}
+});
 
 // ─── Rule judge ──────────────────────────────────────────────────────────
 
@@ -154,48 +155,36 @@ function tryJsonParse(s: string): unknown | null {
   try { return JSON.parse(s); } catch { return null; }
 }
 
-async function scoreLlm(
+const scoreLlm = Effect.fn('Skillopt.scoreLlm')(function*(
   trajectory: Trajectory,
   rubric: string,
   judgeModel: string | undefined,
-  opts: { chatFn?: typeof gatewayChat },
-): Promise<ScoredRollout> {
-  const chat = opts.chatFn ?? gatewayChat;
+  opts: { chatFn?: AiGatewayService['chat'] },
+) {
+  const gateway = opts.chatFn ? undefined : yield* AiGateway;
+  const chat = opts.chatFn ?? gateway!.chat;
   const userMsg = `RUBRIC: ${rubric}\n\nAGENT OUTPUT:\n${trajectory.final_text}\n\nScore the output against the rubric. Reply with the JSON object only.`;
-  try {
-    const result = await chat({
-      model: judgeModel,
-      system: LLM_JUDGE_SYSTEM,
-      messages: [{ role: 'user', content: userMsg }],
-      maxTokens: 200,
-      cacheSystem: true, // D11: judge system prompt is stable across calls.
-    });
-    const parsed = parseJudgeJson(result.text);
-    if (!parsed) {
-      return { trajectory, score: 0, judge_error: 'llm_parse_failed' };
-    }
-    if (!('score' in parsed)) {
-      return { trajectory, score: 0, judge_error: 'llm_parse_no_score_field' };
-    }
-    const raw = parsed.score;
-    let score = typeof raw === 'number' ? raw : Number(raw);
-    if (!Number.isFinite(score)) {
-      return { trajectory, score: 0, judge_error: 'llm_parse_score_not_number' };
-    }
-    if (score < 0) score = 0;
-    if (score > 1) score = 1;
-    const rationale = typeof parsed.rationale === 'string' ? parsed.rationale : undefined;
-    return rationale !== undefined
-      ? { trajectory, score, rationale }
-      : { trajectory, score };
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    // Pessimistic fallback (D12 paper-faithful: judge failure = score 0,
-    // not throw; the median-of-3 + epsilon gate handles a single error
-    // gracefully, only consistent judge failure breaks the run).
-    return { trajectory, score: 0, judge_error: `llm_call_failed: ${msg}` };
+  const result = yield* chat({
+    model: judgeModel,
+    system: LLM_JUDGE_SYSTEM,
+    messages: [{ role: 'user', content: userMsg }],
+    maxTokens: 200,
+    cacheSystem: true, // D11: judge system prompt is stable across calls.
+  }).pipe(Effect.either);
+  if (result._tag === 'Left') {
+    return { trajectory, score: 0, judge_error: `llm_call_failed: ${result.left.message}` };
   }
-}
+  const parsed = parseJudgeJson(result.right.text);
+  if (!parsed) return { trajectory, score: 0, judge_error: 'llm_parse_failed' };
+  if (!('score' in parsed)) return { trajectory, score: 0, judge_error: 'llm_parse_no_score_field' };
+  const raw = parsed.score;
+  let score = typeof raw === 'number' ? raw : Number(raw);
+  if (!Number.isFinite(score)) return { trajectory, score: 0, judge_error: 'llm_parse_score_not_number' };
+  if (score < 0) score = 0;
+  if (score > 1) score = 1;
+  const rationale = typeof parsed.rationale === 'string' ? parsed.rationale : undefined;
+  return rationale !== undefined ? { trajectory, score, rationale } : { trajectory, score };
+});
 
 // ─── Qrels judge (retrieval flavor) ───────────────────────────────────────
 

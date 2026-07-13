@@ -16,12 +16,15 @@
  * caller (orchestrator) feeds the trajectory to the judge for scoring.
  */
 
-import { chat as gatewayChat, toolLoop, type ChatMessage, type ChatToolDef, type ToolHandler } from '../ai/gateway.ts';
+import { Effect } from 'effect';
+import { AiGateway, type AiGatewayService } from '../ai/gateway.ts';
+import type { ChatMessage, ChatToolDef, ToolHandler } from '../ai/gateway-contract.ts';
 import { BRAIN_TOOL_ALLOWLIST } from '../minions/tools/brain-allowlist.ts';
 import { paramDefToSchema } from '../../mcp/tool-defs.ts';
 import { operations, type OperationContext } from '../operations.ts';
 import { loadConfig } from '../config.ts';
 import type { BrainEngine } from '../engine.ts';
+import { buildWriteCaptureRegistry } from './write-capture.ts';
 import { operationServicesFor, runHandler } from '../effect/operation-runtime.ts';
 import type { BenchmarkTask, Trajectory } from './types.ts';
 
@@ -48,10 +51,8 @@ export interface RolloutOpts {
   abortSignal?: AbortSignal;
   /** F10: when true, enable write-capture (virtual put_page/submit_job/file_upload). */
   writeCapture?: boolean;
-  /** Test seam — substitute the toolLoop call. */
-  toolLoopFn?: typeof toolLoop;
-  /** Test seam — substitute chat (currently unused; toolLoop wraps chat). */
-  chatFn?: typeof gatewayChat;
+  /** Effect-native test seam — substitute the gateway tool-loop service. */
+  toolLoopFn?: AiGatewayService['toolLoop'];
 }
 
 /**
@@ -62,7 +63,7 @@ export interface RolloutOpts {
  * Throws ONLY on infrastructure errors (no engine, unknown target model) or
  * BudgetExhausted (which propagates via gateway → MUST_ABORT_ERROR_TAGS).
  */
-export async function runRollout(opts: RolloutOpts): Promise<Trajectory> {
+export const runRollout = Effect.fn('Skillopt.runRollout')(function*(opts: RolloutOpts) {
   const { engine, skillText, task, targetModel } = opts;
   const startedAt = Date.now();
 
@@ -70,62 +71,25 @@ export async function runRollout(opts: RolloutOpts): Promise<Trajectory> {
   // in the virtual-write registry (read-only base + virtual put_page /
   // submit_job / file_upload). Default: read-only allowlist only (D13).
   const ctx = buildOpContext(engine);
-  let defs, handlers;
-  if (opts.writeCapture) {
-    const { buildWriteCaptureRegistry } = await import('./write-capture.ts');
-    const registry = buildWriteCaptureRegistry(engine);
-    defs = registry.defs;
-    handlers = registry.handlers;
-  } else {
-    const r = buildReadOnlyToolRegistry(ctx);
-    defs = r.defs;
-    handlers = r.handlers;
-  }
+  const registry = opts.writeCapture
+    ? buildWriteCaptureRegistry(engine)
+    : buildReadOnlyToolRegistry(ctx);
+  const toolCalls: Trajectory['tool_calls'] = [];
+  const handlers = captureToolCalls(registry.handlers, toolCalls);
 
   // The skill text becomes the system prompt (D11: cacheSystem=true so the
   // candidate skill is cached across all rollouts in a single batch).
-  const system = skillText;
   const initialMessages: ChatMessage[] = [{ role: 'user', content: task.task }];
-
-  const toolLoopImpl = opts.toolLoopFn ?? toolLoop;
-
-  // Capture tool calls as they fire. The toolLoop's callbacks fire in
-  // ordering: onToolCallStart -> handler.execute -> onToolCallComplete|Failed.
-  // We capture outputs in a Map keyed by gbrainToolUseId so we can stitch
-  // them into the trajectory's tool_calls array (preserving call order).
-  const toolCalls: Trajectory['tool_calls'] = [];
-  const callsById = new Map<string, number>(); // gbrainToolUseId -> index in toolCalls
-  let nextOrdinal = 0;
-
-  const result = await toolLoopImpl({
+  const gateway = opts.toolLoopFn ? undefined : yield* AiGateway;
+  const toolLoop = opts.toolLoopFn ?? gateway!.toolLoop;
+  const result = yield* toolLoop({
     model: targetModel,
-    system,
+    system: skillText,
     initialMessages,
-    tools: defs,
+    tools: registry.defs,
     toolHandlers: handlers,
     maxTurns: opts.maxTurns ?? 20,
     cacheSystem: true, // D11: candidate skill is stable for a step's batch.
-    abortSignal: opts.abortSignal,
-    onToolCallStart: async (_turnIdx, _messageIdx, _ordinal, toolName, input, providerToolCallId) => {
-      const gbrainToolUseId = `skillopt-${nextOrdinal++}-${providerToolCallId}`;
-      const idx = toolCalls.length;
-      callsById.set(gbrainToolUseId, idx);
-      toolCalls.push({ name: stripBrainPrefix(toolName), input });
-      return { gbrainToolUseId };
-    },
-    onToolCallComplete: async (gbrainToolUseId, output) => {
-      const idx = callsById.get(gbrainToolUseId);
-      if (idx !== undefined && toolCalls[idx]) {
-        toolCalls[idx]!.output = output;
-      }
-    },
-    onToolCallFailed: async (gbrainToolUseId, error) => {
-      const idx = callsById.get(gbrainToolUseId);
-      if (idx !== undefined && toolCalls[idx]) {
-        toolCalls[idx]!.failed = true;
-        toolCalls[idx]!.output = { error };
-      }
-    },
   });
 
   // Final assistant text: concatenate text blocks from the last assistant message.
@@ -151,9 +115,33 @@ export async function runRollout(opts: RolloutOpts): Promise<Trajectory> {
     stop_reason: result.stopReason,
     duration_ms: Date.now() - startedAt,
   };
-}
+});
 
-// ─── Tool registry construction ──────────────────────────────────────────
+
+function captureToolCalls(
+  handlers: ReadonlyMap<string, ToolHandler>,
+  toolCalls: Trajectory['tool_calls'],
+): Map<string, ToolHandler> {
+  return new Map([...handlers].map(([toolName, handler]) => [
+    toolName,
+    {
+      idempotent: handler.idempotent,
+      execute: async (input: unknown, signal: AbortSignal) => {
+        const call = { name: stripBrainPrefix(toolName), input };
+        toolCalls.push(call);
+        try {
+          const output = await handler.execute(input, signal);
+          call.output = output;
+          return output;
+        } catch (error) {
+          call.failed = true;
+          call.output = { error: error instanceof Error ? error.message : String(error) };
+          throw error;
+        }
+      },
+    },
+  ]));
+}
 
 function buildOpContext(engine: BrainEngine): OperationContext {
   const cfg = loadConfig();

@@ -77,10 +77,10 @@
  * └────────────────────────────────────────────────────────────────────────┘
  */
 
+import { Effect } from 'effect';
 import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import { BudgetTracker } from '../budget/budget-tracker.ts';
-import { withBudgetTracker } from '../ai/gateway.ts';
 import { errorFor } from '../errors.ts';
 import { applyEditBatch, getWorkingTreeStatusForFile, splitFrontmatter } from './apply-edits.ts';
 import { logEvent, sha8 } from './audit.ts';
@@ -96,7 +96,15 @@ import { runReflect, runOneShotRewrite, describeJudges } from './reflect.ts';
 import { acceptCandidate, bestPath, revertAllPending, skillPath, writeProposed } from './version-store.ts';
 import { runValidationGate, scoreSkillOnTasks } from './validate-gate.ts';
 import { ROLLOUT_SUCCESS_THRESHOLD } from './types.ts';
-import type { SkillOptOpts, EditOp, RunReceipt, BenchmarkTask } from './types.ts';
+import type {
+  Benchmark,
+  BenchmarkSplit,
+  BundledSkillContext,
+  SkillOptOpts,
+  EditOp,
+  RunReceipt,
+  BenchmarkTask,
+} from './types.ts';
 
 export interface RunSkillOptResult {
   outcome: 'accepted' | 'no_improvement' | 'aborted' | 'errored';
@@ -109,10 +117,13 @@ export interface RunSkillOptResult {
   proposedPath?: string;
 }
 
-export async function runSkillOpt(opts: SkillOptOpts): Promise<RunSkillOptResult> {
-  const { engine, skillName, skillsDir } = opts;
+interface SkillMutationDecision {
+  readonly mutate: boolean;
+  readonly reason?: string;
+}
 
-  // ── Pre-flight gates (fail-loud BEFORE any LLM spend) ───────────────────
+export const runSkillOpt = Effect.fn('Skillopt.run')(function*(opts: SkillOptOpts) {
+  const { engine, skillName, skillsDir } = opts;
   const skillFile = skillPath(skillsDir, skillName);
   if (!fs.existsSync(skillFile)) {
     throw errorFor({
@@ -122,53 +133,31 @@ export async function runSkillOpt(opts: SkillOptOpts): Promise<RunSkillOptResult
       hint: `Create the skill first via 'gbrain skillify scaffold ${skillName}'.`,
     });
   }
-
-  // Working-tree gate.
-  if (!opts.force) {
-    const status = getWorkingTreeStatusForFile(skillFile);
-    if (status === 'dirty') {
-      throw errorFor({
-        class: 'DirtyTree',
-        code: 'dirty_tree',
-        message: `${skillFile} has uncommitted changes.`,
-        hint: `Commit or stash changes before running skillopt, or pass --force to override.`,
-      });
-    }
+  if (!opts.force && getWorkingTreeStatusForFile(skillFile) === 'dirty') {
+    throw errorFor({
+      class: 'DirtyTree',
+      code: 'dirty_tree',
+      message: `${skillFile} has uncommitted changes.`,
+      hint: `Commit or stash changes before running skillopt, or pass --force to override.`,
+    });
   }
-
-  // Bundled-skill gate (D16).
   const bundledCtx = getBundledSkillContext(skillsDir, skillName);
   const mutateDecision = shouldMutateSkillFile(bundledCtx, {
     noMutate: opts.noMutate,
     allowMutateBundled: opts.allowMutateBundled,
   });
-
-  // Held-out set (F11). Loaded ONCE here so the bundled-mutation ENFORCE gate
-  // and the per-acceptance held-out gate share the same parsed tasks. Empty
-  // when --held-out is not passed.
   const heldOutTasks: BenchmarkTask[] = opts.heldOutPath ? loadHeldOut(opts.heldOutPath) : [];
-
-  // D16 ENFORCE (core mutation policy — fires for EVERY caller: CLI, batch,
-  // fleet, cycle, background job, and the run_skillopt MCP op, since they all
-  // funnel through runSkillOpt). Fail-loud BEFORE the lock + any LLM spend.
   assertBundledMutationHeldOut({
     isBundled: bundledCtx.isBundled,
     willMutate: mutateDecision.mutate,
     heldOutCount: heldOutTasks.length,
     skillName,
   });
-
-  // Load + validate benchmark (D17 floor enforcement, D15 sentinel check).
   const bench = loadBenchmark(opts.benchmarkPath, { bootstrapReviewed: opts.bootstrapReviewed });
   const split = splitBench(bench, opts.split);
-
-  // Held-out must be INDEPENDENT of the benchmark. If a held-out file shares
-  // task_ids with the benchmark, an overfit candidate passes the held-out gate
-  // vacuously — silently voiding the gate's entire benchmark-gaming defense
-  // (the load-bearing safety claim for bundled mutation). Reject on overlap.
   if (heldOutTasks.length > 0) {
-    const benchIds = new Set(bench.tasks.map((t) => t.task_id));
-    const overlap = heldOutTasks.filter((t) => benchIds.has(t.task_id)).map((t) => t.task_id);
+    const benchmarkIds = new Set(bench.tasks.map((task) => task.task_id));
+    const overlap = heldOutTasks.filter((task) => benchmarkIds.has(task.task_id)).map((task) => task.task_id);
     if (overlap.length > 0) {
       throw errorFor({
         class: 'HeldOutOverlap',
@@ -178,8 +167,6 @@ export async function runSkillOpt(opts: SkillOptOpts): Promise<RunSkillOptResult
       });
     }
   }
-
-  // ── Cost preflight (D3) ─────────────────────────────────────────────────
   const preflightResult = preflight({
     epochs: opts.epochs,
     batchSize: opts.batchSize,
@@ -209,8 +196,6 @@ export async function runSkillOpt(opts: SkillOptOpts): Promise<RunSkillOptResult
       hint: `Raise --max-cost-usd or reduce knobs.`,
     });
   }
-
-  // --dry-run short-circuits BEFORE the lock + LLM calls.
   if (opts.dryRun) {
     const receipt: RunReceipt = {
       run_id: opts.resumeRunId ?? randomUUID(),
@@ -230,21 +215,20 @@ export async function runSkillOpt(opts: SkillOptOpts): Promise<RunSkillOptResult
     };
     return { outcome: 'aborted', receipt, finalText: fs.readFileSync(skillFile, 'utf8'), mutatedSkillFile: false };
   }
+  return yield* withSkilloptLock(engine, skillName, () =>
+    runOptimizationLoop(opts, bench, split, bundledCtx, mutateDecision, heldOutTasks),
+  );
+});
 
-  // ── Acquire per-skill lock (D14) ────────────────────────────────────────
-  return await withSkilloptLock(engine, skillName, async () => {
-    return runOptimizationLoop(opts, bench, split, bundledCtx, mutateDecision, heldOutTasks);
-  });
-}
-
-async function runOptimizationLoop(
+const runOptimizationLoop = Effect.fn('Skillopt.runOptimizationLoop')(function*(
   opts: SkillOptOpts,
-  bench: ReturnType<typeof loadBenchmark>,
-  split: ReturnType<typeof splitBench>,
-  bundledCtx: ReturnType<typeof getBundledSkillContext>,
-  mutateDecision: ReturnType<typeof shouldMutateSkillFile>,
+  bench: Benchmark,
+  split: BenchmarkSplit,
+  bundledCtx: BundledSkillContext,
+  mutateDecision: SkillMutationDecision,
   heldOutTasks: BenchmarkTask[],
-): Promise<RunSkillOptResult> {
+) {
+
   const { skillName, skillsDir } = opts;
   const skillFile = skillPath(skillsDir, skillName);
 
@@ -337,10 +321,9 @@ async function runOptimizationLoop(
   const deadline = Date.now() + opts.maxRuntimeMin * 60_000;
 
   try {
-    await withBudgetTracker(tracker, async () => {
       // Baseline eval: score the baseline skill on D_sel to set best_sel_score.
       // We use the FULL validation gate with median-of-3 for a stable baseline.
-      const baselineGate = await runValidationGate({
+      const baselineGate = yield* runValidationGate({
         engine: opts.engine,
         candidateSkillText: baselineText,
         selSet: split.sel,
@@ -364,7 +347,7 @@ async function runOptimizationLoop(
       if (opts.optimizerMode === 'one-shot-rewrite') {
         const { body: baselineBody, bodyStart } = splitFrontmatter(baselineText);
         const fmBlock = baselineText.slice(0, bodyStart);
-        const fwd = await runValidationGate({
+        const fwd = yield* runValidationGate({
           engine: opts.engine,
           candidateSkillText: baselineText,
           selSet: split.sel,
@@ -373,7 +356,7 @@ async function runOptimizationLoop(
           judgeModel: opts.judgeModel,
           runsPerTask: 1,
         });
-        const rewrite = await runOneShotRewrite({
+        const rewrite = yield* runOneShotRewrite({
           skillBodyText: baselineBody,
           successes: fwd.scoredRollouts.filter((r) => r.score >= ROLLOUT_SUCCESS_THRESHOLD),
           failures: fwd.scoredRollouts.filter((r) => r.score < ROLLOUT_SUCCESS_THRESHOLD),
@@ -386,7 +369,7 @@ async function runOptimizationLoop(
           // Held-out gate still applies (independent signal); skipped when unset.
           let promote = true;
           if (heldOutTasks.length > 0) {
-            const ho = await runHeldOutGate({
+            const ho = yield* runHeldOutGate({
               engine: opts.engine,
               candidateSkillText: candidate,
               baselineSkillText: baselineText,
@@ -397,7 +380,7 @@ async function runOptimizationLoop(
             promote = ho.passed;
           }
           if (promote) {
-            const score = await scoreSkillOnTasks({
+            const score = yield* scoreSkillOnTasks({
               engine: opts.engine,
               skillText: candidate,
               tasks: split.sel,
@@ -444,7 +427,7 @@ async function runOptimizationLoop(
           // runsPerTask=1 — for the train batch we only need a rough partition
           // into successes/failures, not the median-of-3 noise rejection the
           // sel-side gate uses. ScoredRollouts come back via GateResult.
-          const forwardGate = await runValidationGate({
+          const forwardGate = yield* runValidationGate({
             engine: opts.engine,
             candidateSkillText: checkpoint!.best_skill_text,
             selSet: batch,
@@ -461,7 +444,7 @@ async function runOptimizationLoop(
 
           // BACKWARD PASS: D7 two reflect calls (failures + successes).
           const rejected = loadRejectedBuffer(skillsDir, skillName);
-          const reflectResult = await runReflect({
+          const reflectResult = yield* runReflect({
             skillBodyText: checkpoint!.best_skill_text,
             successes,
             failures,
@@ -504,7 +487,7 @@ async function runOptimizationLoop(
           }
 
           // VALIDATION GATE (D12 median-of-3 + epsilon=0.05, D4 parallel).
-          const gate = await runValidationGate({
+          const gate = yield* runValidationGate({
             engine: opts.engine,
             candidateSkillText: applied.newText,
             selSet: split.sel,
@@ -526,7 +509,7 @@ async function runOptimizationLoop(
             // that improved D_sel but regresses on the held-out set is refused
             // (benchmark-gaming defense). Skipped when no held-out is configured.
             if (heldOutTasks.length > 0) {
-              const ho = await runHeldOutGate({
+              const ho = yield* runHeldOutGate({
                 engine: opts.engine,
                 candidateSkillText: applied.newText,
                 baselineSkillText: baselineText,
@@ -647,14 +630,14 @@ async function runOptimizationLoop(
       // harnesses also compute this themselves, but a truthful receipt removes
       // the prior hardcoded-0 lie). Skipped when D_test is empty.
       if (split.test.length > 0) {
-        testScore = await scoreSkillOnTasks({
+        testScore = yield* scoreSkillOnTasks({
           engine: opts.engine,
           skillText: checkpoint!.best_skill_text,
           tasks: split.test,
           targetModel: opts.targetModel,
           judgeModel: opts.judgeModel,
         });
-        baselineTestScore = await scoreSkillOnTasks({
+        baselineTestScore = yield* scoreSkillOnTasks({
           engine: opts.engine,
           skillText: baselineText,
           tasks: split.test,
@@ -662,7 +645,6 @@ async function runOptimizationLoop(
           judgeModel: opts.judgeModel,
         });
       }
-    });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     if (msg.includes('BudgetExhausted') || msg.includes('budget_exhausted')) {
@@ -762,7 +744,7 @@ async function runOptimizationLoop(
     mutatedSkillFile,
     ...(proposedPath ? { proposedPath } : {}),
   };
-}
+});
 
 // Re-export parseSplit so the CLI can validate flags without importing
 // benchmark.ts directly.

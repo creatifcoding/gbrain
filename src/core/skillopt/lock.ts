@@ -16,6 +16,7 @@
  *  - Crashed holders auto-release via TTL expiry (no PID-liveness landmine).
  */
 
+import { Effect } from 'effect';
 import { tryAcquireDbLock, type DbLockHandle } from '../db-lock.ts';
 import { errorFor } from '../errors.ts';
 import type { BrainEngine } from '../engine.ts';
@@ -33,13 +34,13 @@ export function lockIdFor(skillName: string): string {
  * has the lock. Caller is responsible for releasing via `handle.release()`
  * (use `withSkilloptLock` for try/finally + refresh-loop semantics).
  */
-export async function tryAcquireSkilloptLock(
+export const tryAcquireSkilloptLock = Effect.fn('Skillopt.tryAcquireLock')(function*(
   engine: BrainEngine,
   skillName: string,
   ttlMinutes: number = DEFAULT_TTL_MINUTES,
-): Promise<DbLockHandle | null> {
-  return tryAcquireDbLock(engine, lockIdFor(skillName), ttlMinutes);
-}
+) {
+  return yield* Effect.tryPromise(() => tryAcquireDbLock(engine, lockIdFor(skillName), ttlMinutes));
+});
 
 /**
  * Run `fn` while holding the per-skill SkillOpt lock with a background
@@ -53,41 +54,38 @@ export async function tryAcquireSkilloptLock(
  * Lock is always released on `fn` completion (success OR throw) via
  * try/finally. The background refresh interval is cleared in the finally.
  */
-export async function withSkilloptLock<T>(
+export const withSkilloptLock = Effect.fn('Skillopt.withLock')(function*<T, E, R>(
   engine: BrainEngine,
   skillName: string,
-  fn: (handle: DbLockHandle) => Promise<T>,
+  fn: (handle: DbLockHandle) => Effect.Effect<T, E, R>,
   ttlMinutes: number = DEFAULT_TTL_MINUTES,
   refreshIntervalMs: number = DEFAULT_REFRESH_INTERVAL_MS,
-): Promise<T> {
-  const handle = await tryAcquireSkilloptLock(engine, skillName, ttlMinutes);
+) {
+  const handle = yield* tryAcquireSkilloptLock(engine, skillName, ttlMinutes);
   if (handle === null) {
-    throw errorFor({
+    return yield* Effect.die(errorFor({
       class: 'LockBusy',
       code: 'lock_busy',
       message: `Another SkillOpt run is in progress for skill '${skillName}'.`,
       hint: `Wait for it to finish, or check 'gbrain jobs supervisor status'. Stale lock holders auto-expire after ${ttlMinutes} minutes.`,
-    });
+    }));
   }
-
   const refresher = setInterval(() => {
-    handle.refresh().catch((err) => {
-      const msg = err instanceof Error ? err.message : String(err);
-      process.stderr.write(`[skillopt-lock] refresh failed for '${skillName}': ${msg}\n`);
+    handle.refresh().catch((error) => {
+      const message = error instanceof Error ? error.message : String(error);
+      process.stderr.write(`[skillopt-lock] refresh failed for '${skillName}': ${message}\n`);
     });
   }, refreshIntervalMs);
-  // Don't keep the event loop alive on the refresh timer alone.
   if (typeof refresher.unref === 'function') refresher.unref();
 
-  try {
-    return await fn(handle);
-  } finally {
-    clearInterval(refresher);
-    try {
-      await handle.release();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      process.stderr.write(`[skillopt-lock] release failed for '${skillName}': ${msg}\n`);
-    }
-  }
-}
+  return yield* fn(handle).pipe(Effect.ensuring(
+    Effect.sync(() => clearInterval(refresher)).pipe(
+      Effect.zipRight(Effect.tryPromise(() => handle.release()).pipe(
+        Effect.catchAll((error) => Effect.sync(() => {
+          const message = error instanceof Error ? error.message : String(error);
+          process.stderr.write(`[skillopt-lock] release failed for '${skillName}': ${message}\n`);
+        })),
+      )),
+    ),
+  ));
+});

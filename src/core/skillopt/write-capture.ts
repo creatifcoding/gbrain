@@ -20,7 +20,7 @@
  * the proposed page text and grade it).
  */
 
-import type { ChatToolDef, ToolHandler } from '../ai/gateway.ts';
+import type { ChatToolDef, ToolHandler } from '../ai/gateway-contract.ts';
 import { operations, type OperationContext, type ParamDef } from '../operations.ts';
 import { paramDefToSchema } from '../../mcp/tool-defs.ts';
 import { loadConfig } from '../config.ts';

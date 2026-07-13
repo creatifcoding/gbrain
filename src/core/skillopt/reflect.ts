@@ -13,7 +13,8 @@
  * context so the optimizer doesn't re-propose previously-failing edits.
  */
 
-import { chat as gatewayChat } from '../ai/gateway.ts';
+import { Effect } from 'effect';
+import { AiGateway, type AiGatewayService } from '../ai/gateway.ts';
 import type { EditOp, ScoredRollout, Judge, RuleCheck } from './types.ts';
 import type { RejectedEntry } from './rejected-buffer.ts';
 
@@ -111,8 +112,9 @@ export interface ReflectOpts {
    * entirely (even when successes are present). Default 'both' (paper-faithful).
    */
   reflectMode?: 'both' | 'failure-only';
-  /** Test seam — substitute for gateway.chat. */
-  chatFn?: typeof gatewayChat;
+  /** Effect-native test seam for the gateway chat service. */
+  chatFn?: AiGatewayService['chat'];
+  /** Retained for caller cancellation API compatibility; provider cancellation is scoped by AiGateway. */
   abortSignal?: AbortSignal;
 }
 
@@ -136,20 +138,22 @@ export interface ReflectResult {
  * D7: fire two reflect calls (failures + successes). Empty batches skip
  * their reflect call (no point asking for edits without data).
  */
-export async function runReflect(opts: ReflectOpts): Promise<ReflectResult> {
+export const runReflect = Effect.fn('Skillopt.runReflect')(function*(opts: ReflectOpts) {
   const usage = { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_creation_tokens: 0 };
   const errors: string[] = [];
+  const gateway = opts.chatFn ? undefined : yield* AiGateway;
+  const chat = opts.chatFn ?? gateway!.chat;
 
   const failureEdits = opts.failures.length > 0
-    ? await callReflect('failure', opts, FAILURE_REFLECT_SYSTEM, opts.failures, usage, errors)
+    ? yield* callReflect('failure', opts, FAILURE_REFLECT_SYSTEM, opts.failures, usage, errors, chat)
     : [];
   // Ablation: 'failure-only' skips the success-reflect call regardless of data.
   const successEdits = opts.reflectMode !== 'failure-only' && opts.successes.length > 0
-    ? await callReflect('success', opts, SUCCESS_REFLECT_SYSTEM, opts.successes, usage, errors)
+    ? yield* callReflect('success', opts, SUCCESS_REFLECT_SYSTEM, opts.successes, usage, errors, chat)
     : [];
 
   return { failureEdits, successEdits, usage, errors };
-}
+});
 
 const ONE_SHOT_REWRITE_SYSTEM = `You are SkillOpt's optimizer in ONE-SHOT REWRITE mode. Given a SKILL document body and a batch of agent rollouts (some failing, some succeeding), rewrite the ENTIRE body ONCE to make the agent succeed more often.
 
@@ -170,66 +174,60 @@ export interface OneShotRewriteResult {
  * through the SAME apply/score path as the loop (the orchestrator feeds the
  * returned body to the gate), so the comparison is apples-to-apples.
  */
-export async function runOneShotRewrite(opts: ReflectOpts): Promise<OneShotRewriteResult> {
+export const runOneShotRewrite = Effect.fn('Skillopt.runOneShotRewrite')(function*(opts: ReflectOpts) {
   const usage = { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_creation_tokens: 0 };
-  const chat = opts.chatFn ?? gatewayChat;
+  const gateway = opts.chatFn ? undefined : yield* AiGateway;
+  const chat = opts.chatFn ?? gateway!.chat;
   const userMsg = buildReflectUserMessage(opts.skillBodyText, [...opts.failures, ...opts.successes], opts.rejected, opts.criteria);
-  try {
-    const result = await chat({
-      model: opts.optimizerModel,
-      system: ONE_SHOT_REWRITE_SYSTEM,
-      messages: [{ role: 'user', content: userMsg }],
-      maxTokens: 4096,
-      cacheSystem: true,
-      abortSignal: opts.abortSignal,
-    });
-    usage.input_tokens += result.usage.input_tokens;
-    usage.output_tokens += result.usage.output_tokens;
-    usage.cache_read_tokens += result.usage.cache_read_tokens;
-    usage.cache_creation_tokens += result.usage.cache_creation_tokens;
-    // Unwrap a fence ONLY when the model wrapped the ENTIRE response in one
-    // (anchored ^```...```$). A non-anchored match would truncate a legitimate
-    // body that contains a code sample down to just that first fenced block.
-    const trimmed = result.text.trim();
-    const wholeFence = trimmed.match(/^```(?:markdown)?\s*\n([\s\S]*)\n```$/i);
-    const newBody = (wholeFence ? wholeFence[1]! : trimmed).trim();
-    return { newBody, usage };
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    return { newBody: '', usage, error: `one_shot_rewrite_failed: ${msg}` };
+  const result = yield* chat({
+    model: opts.optimizerModel,
+    system: ONE_SHOT_REWRITE_SYSTEM,
+    messages: [{ role: 'user', content: userMsg }],
+    maxTokens: 4096,
+    cacheSystem: true,
+  }).pipe(Effect.either);
+  if (result._tag === 'Left') {
+    return { newBody: '', usage, error: `one_shot_rewrite_failed: ${result.left.message}` };
   }
-}
+  usage.input_tokens += result.right.usage.input_tokens;
+  usage.output_tokens += result.right.usage.output_tokens;
+  usage.cache_read_tokens += result.right.usage.cache_read_tokens;
+  usage.cache_creation_tokens += result.right.usage.cache_creation_tokens;
+  // Unwrap a fence ONLY when the model wrapped the ENTIRE response in one
+  // (anchored ^```...```$). A non-anchored match would truncate a legitimate
+  // body that contains a code sample down to just that first fenced block.
+  const trimmed = result.right.text.trim();
+  const wholeFence = trimmed.match(/^```(?:markdown)?\s*\n([\s\S]*)\n```$/i);
+  return { newBody: (wholeFence ? wholeFence[1]! : trimmed).trim(), usage };
+});
 
-async function callReflect(
+const callReflect = Effect.fn('Skillopt.callReflect')(function*(
   mode: 'failure' | 'success',
   opts: ReflectOpts,
   system: string,
   scoredRollouts: ScoredRollout[],
   cumUsage: ReflectResult['usage'],
   errors: string[],
-): Promise<EditOp[]> {
-  const chat = opts.chatFn ?? gatewayChat;
+  chat: AiGatewayService['chat'],
+) {
   const userMsg = buildReflectUserMessage(opts.skillBodyText, scoredRollouts, opts.rejected, opts.criteria);
-  try {
-    const result = await chat({
-      model: opts.optimizerModel,
-      system,
-      messages: [{ role: 'user', content: userMsg }],
-      maxTokens: 2048,
-      cacheSystem: true, // D11
-      abortSignal: opts.abortSignal,
-    });
-    cumUsage.input_tokens += result.usage.input_tokens;
-    cumUsage.output_tokens += result.usage.output_tokens;
-    cumUsage.cache_read_tokens += result.usage.cache_read_tokens;
-    cumUsage.cache_creation_tokens += result.usage.cache_creation_tokens;
-    return parseEditsResponse(result.text);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    errors.push(`reflect_${mode}_failed: ${msg}`);
+  const result = yield* chat({
+    model: opts.optimizerModel,
+    system,
+    messages: [{ role: 'user', content: userMsg }],
+    maxTokens: 2048,
+    cacheSystem: true, // D11
+  }).pipe(Effect.either);
+  if (result._tag === 'Left') {
+    errors.push(`reflect_${mode}_failed: ${result.left.message}`);
     return [];
   }
-}
+  cumUsage.input_tokens += result.right.usage.input_tokens;
+  cumUsage.output_tokens += result.right.usage.output_tokens;
+  cumUsage.cache_read_tokens += result.right.usage.cache_read_tokens;
+  cumUsage.cache_creation_tokens += result.right.usage.cache_creation_tokens;
+  return parseEditsResponse(result.right.text);
+});
 
 function buildReflectUserMessage(
   skillBody: string,
