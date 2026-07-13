@@ -17,6 +17,7 @@
  *   gbrain autopilot --status [--json]
  */
 
+import { Effect } from 'effect';
 import { existsSync, readFileSync, writeFileSync, mkdirSync, appendFileSync, utimesSync, unlinkSync } from 'fs';
 import { setCliExitVerdict } from '../core/cli-force-exit.ts';
 import { join } from 'path';
@@ -25,6 +26,7 @@ import type { BrainEngine } from '../core/engine.ts';
 import { loadPreferences } from '../core/preferences.ts';
 import { loadConfig, saveConfig, gbrainPath as gbrainHomePath } from '../core/config.ts';
 import { ChildWorkerSupervisor } from '../core/minions/child-worker-supervisor.ts';
+import { makeMinionQueueService } from '../core/minions/effect-services.ts';
 import { VERSION } from '../version.ts';
 import {
   canSelfUpdate,
@@ -633,9 +635,8 @@ export async function runAutopilot(engine: BrainEngine, args: string[]) {
       // the two closes the silent-stale-source bug class on
       // poll-only deployments.
       try {
-        const { MinionQueue } = await import('../core/minions/queue.ts');
         const { computeRecommendations, embeddingProviderConfigured, HOSTED_EMBED_KEY_CONFIG } = await import('../core/brain-score-recommendations.ts');
-        const queue = new MinionQueue(engine);
+        const queue = makeMinionQueueService(engine);
         const slotMs = Math.floor(Date.now() / (baseInterval * 1000)) * baseInterval * 1000;
         const slot = new Date(slotMs).toISOString();
         const timeoutMs = Math.max(baseInterval * 2 * 1000, 300_000);
@@ -658,7 +659,7 @@ export async function runAutopilot(engine: BrainEngine, args: string[]) {
               const ageMs = now - lastSyncMs;
               if (ageMs < intervalMs) continue; // fresh enough
               try {
-                const job = await queue.add(
+                const job = await Effect.runPromise(queue.add(
                   'sync',
                   {
                     sourceId: src.id,
@@ -673,7 +674,7 @@ export async function runAutopilot(engine: BrainEngine, args: string[]) {
                     timeout_ms: timeoutMs,
                     maxWaiting: 1,
                   },
-                );
+                ));
                 if (jsonMode) {
                   process.stderr.write(JSON.stringify({
                     event: 'dispatched', job_id: job.id, mode: 'freshness',
@@ -768,7 +769,7 @@ export async function runAutopilot(engine: BrainEngine, args: string[]) {
                         [idemKey],
                       );
                       if (dupe.length > 0) continue; // already queued/drained for this source today
-                      const job = await queue.add(
+                      const job = await Effect.runPromise(queue.add(
                         'extract-atoms-drain',
                         { sourceId: src.id, window: windowSeconds, repoPath: src.local_path },
                         {
@@ -778,7 +779,7 @@ export async function runAutopilot(engine: BrainEngine, args: string[]) {
                           timeout_ms: timeoutMs,
                         },
                         { allowProtectedSubmit: true },
-                      );
+                      ));
                       submittedToday++;
                       if (jsonMode) {
                         process.stderr.write(JSON.stringify({
@@ -933,12 +934,12 @@ export async function runAutopilot(engine: BrainEngine, args: string[]) {
                 timeout_ms: timeoutMs,
                 maxWaiting: 1,
               };
-              const job = await queue.add(
+              const job = await Effect.runPromise(queue.add(
                 step.job,
                 step.params,
                 submitOpts,
                 isProtected ? { allowProtectedSubmit: true } : undefined,
-              );
+              ));
               if (jsonMode) {
                 process.stderr.write(JSON.stringify({ event: 'dispatched', job_id: job.id, mode: 'targeted', step: step.id, score, plan_size: plan.length }) + '\n');
               } else {
