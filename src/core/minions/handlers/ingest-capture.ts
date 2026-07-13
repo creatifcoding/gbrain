@@ -29,6 +29,7 @@
  * pages to canonical homes later.
  */
 
+import { Effect } from 'effect';
 import type { MinionJobContext } from '../types.ts';
 import type { BrainEngine } from '../../engine.ts';
 import type { IngestionEvent } from '../../ingestion/types.ts';
@@ -113,8 +114,9 @@ export function makeIngestCaptureHandler(engine: BrainEngine) {
     // by passing { noEmbed: false } in job.data.
     const noEmbed = (data as { noEmbed?: unknown }).noEmbed !== false;
 
-    const result = await importFromContent(engine, slug, event.content, { noEmbed });
-
+    const result = await Effect.runPromise(
+      importFromContent(engine, slug, event.content, { noEmbed }),
+    );
     return {
       slug,
       status: result.status,
