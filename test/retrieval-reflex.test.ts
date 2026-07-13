@@ -7,6 +7,7 @@
  * covered by exercising the resolver through an injected resolver (the same
  * shape the serve IPC / host ctx.brainQuery supply).
  */
+import { Effect } from 'effect';
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { withEnv } from './helpers/with-env.ts';
@@ -35,7 +36,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await engine.disconnect();
-  await disposeReflex();
+  await Effect.runPromise(disposeReflex());
 });
 
 beforeEach(async () => {
@@ -119,8 +120,7 @@ describe('context-engine assemble() — Retrieval Reflex integration', () => {
       // Inject a resolver the way the OpenClaw host (ctx.brainQuery) or serve IPC would.
       const ce = createGBrainContextEngine({
         workspaceDir: '/tmp/rr-test-ws',
-        resolveEntities: (candidates, opts) =>
-          resolveEntitiesToPointers(engine, 'default', candidates, opts),
+        resolveEntities: (candidates, opts) => Effect.tryPromise({ try: () => resolveEntitiesToPointers(engine, 'default', candidates, opts), catch: () => null }),
       });
       const res = await ce.assemble({
         sessionId: 's1',
@@ -150,7 +150,10 @@ describe('context-engine assemble() — Retrieval Reflex integration', () => {
       let called = false;
       const ce = createGBrainContextEngine({
         workspaceDir: '/tmp/rr-test-ws-3',
-        resolveEntities: async () => { called = true; return null; },
+        resolveEntities: () => Effect.sync(() => {
+          called = true;
+          return null;
+        }),
       });
       const res = await ce.assemble({
         sessionId: 's3',
@@ -166,8 +169,7 @@ describe('context-engine assemble() — Retrieval Reflex integration', () => {
       await seed('people/alice-example', 'Alice Example', 'A founder.');
       const ce = createGBrainContextEngine({
         workspaceDir: '/tmp/rr-test-ws-4',
-        resolveEntities: (candidates, opts) =>
-          resolveEntitiesToPointers(engine, 'default', candidates, opts),
+        resolveEntities: (candidates, opts) => Effect.tryPromise({ try: () => resolveEntitiesToPointers(engine, 'default', candidates, opts), catch: () => null }),
       });
       // The current message names Alice Example; prior context does NOT. Must fire.
       const res = await ce.assemble({
@@ -191,8 +193,7 @@ describe('v0.43 (#2095) — rolling window extraction through assemble()', () =>
       await seed('people/alice-example', 'Alice Example', 'Alice is a founder.');
       const ce = createGBrainContextEngine({
         workspaceDir: '/tmp/rr-test-ws-w1',
-        resolveEntities: (candidates, opts) =>
-          resolveEntitiesToPointers(engine, 'default', candidates, opts),
+        resolveEntities: (candidates, opts) => Effect.tryPromise({ try: () => resolveEntitiesToPointers(engine, 'default', candidates, opts), catch: () => null }),
       });
       // Current turn is a pronoun follow-up; the antecedent was NAMED two
       // turns back by the ASSISTANT. Pre-window this never fired.
@@ -213,8 +214,7 @@ describe('v0.43 (#2095) — rolling window extraction through assemble()', () =>
       await seed('people/alice-example', 'Alice Example', 'Alice is a founder.');
       const ce = createGBrainContextEngine({
         workspaceDir: '/tmp/rr-test-ws-w2',
-        resolveEntities: (candidates, opts) =>
-          resolveEntitiesToPointers(engine, 'default', candidates, opts),
+        resolveEntities: (candidates, opts) => Effect.tryPromise({ try: () => resolveEntitiesToPointers(engine, 'default', candidates, opts), catch: () => null }),
       });
       const res = await ce.assemble({
         sessionId: 'w2',
@@ -233,8 +233,7 @@ describe('v0.43 (#2095) — rolling window extraction through assemble()', () =>
       await seed('people/alice-example', 'Alice Example', 'A founder.');
       const ce = createGBrainContextEngine({
         workspaceDir: '/tmp/rr-test-ws-w3',
-        resolveEntities: (candidates, opts) =>
-          resolveEntitiesToPointers(engine, 'default', candidates, opts),
+        resolveEntities: (candidates, opts) => Effect.tryPromise({ try: () => resolveEntitiesToPointers(engine, 'default', candidates, opts), catch: () => null }),
       });
       // "Alice Example" appears in a PRIOR turn (a bare mention — prior
       // context contains the TITLE). Under the legacy title rule the pointer
@@ -256,8 +255,7 @@ describe('v0.43 (#2095) — rolling window extraction through assemble()', () =>
       await seed('people/alice-example', 'Alice Example', 'A founder.');
       const ce = createGBrainContextEngine({
         workspaceDir: '/tmp/rr-test-ws-w4',
-        resolveEntities: (candidates, opts) =>
-          resolveEntitiesToPointers(engine, 'default', candidates, opts),
+        resolveEntities: (candidates, opts) => Effect.tryPromise({ try: () => resolveEntitiesToPointers(engine, 'default', candidates, opts), catch: () => null }),
       });
       const res = await ce.assemble({
         sessionId: 'w4',
@@ -275,7 +273,7 @@ describe('v0.43 (#2095) — rolling window extraction through assemble()', () =>
       await seed('people/alice-example', 'Alice Example', 'A founder.');
       const ce = createGBrainContextEngine({
         workspaceDir: '/tmp/rr-test-ws-w5',
-        resolveEntities: async () => { throw new Error('resolver exploded'); },
+        resolveEntities: () => Effect.fail(new Error('resolver exploded')),
       });
       const res = await ce.assemble({
         sessionId: 'w5',

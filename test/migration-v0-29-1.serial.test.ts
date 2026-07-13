@@ -1,8 +1,9 @@
+import { Effect } from 'effect';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { createEngine } from '../src/core/engine-factory.ts';
+import { createEngineEffect } from '../src/core/engine-factory.ts'
 import { __testing } from '../src/commands/migrations/v0_29_1.ts';
 
 const opts = {
@@ -28,7 +29,7 @@ describe('v0.29.1 migration', () => {
       JSON.stringify({ engine: 'pglite', database_path: dbPath }, null, 2) + '\n',
     );
 
-    const engine = await createEngine({ engine: 'pglite', database_path: dbPath });
+    const engine = await Effect.runPromise(createEngineEffect({ engine: 'pglite', database_path: dbPath }));
     await engine.connect({ engine: 'pglite', database_path: dbPath });
     try {
       await engine.initSchema();

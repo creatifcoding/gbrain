@@ -7,7 +7,8 @@
  *   gbrain migrate --to <engine> --force  (overwrite non-empty target)
  */
 
-import { createEngine } from '../core/engine-factory.ts';
+import { Effect } from "effect"
+import { createEngineEffect } from '../core/engine-factory.ts'
 import { loadConfig, saveConfig, toEngineConfig, gbrainPath, effectiveEnvDatabaseUrl, type GBrainConfig } from '../core/config.ts';
 import type { BrainEngine } from '../core/engine.ts';
 import type { EngineConfig } from '../core/types.ts';
@@ -103,7 +104,7 @@ export async function runMigrateEngine(sourceEngine: BrainEngine, args: string[]
 
   // Connect to target
   console.log(`Connecting to target (${opts.targetEngine})...`);
-  const targetEngine = await createEngine(targetConfig);
+  const targetEngine = await Effect.runPromise(createEngineEffect(targetConfig));
   await targetEngine.connect(targetConfig);
   await targetEngine.initSchema();
 

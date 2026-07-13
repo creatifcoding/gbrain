@@ -1,3 +1,4 @@
+import { Effect } from 'effect';
 /**
  * gbrain lint — Deterministic brain page quality checker.
  *
@@ -344,12 +345,12 @@ async function resolveLintContentSanity(
     const hasEngineConfig = !!(base?.database_url || base?.database_path);
     if (hasEngineConfig) {
       try {
-        const { createEngine } = await import('../core/engine-factory.ts');
-        const engine = await createEngine({
+        const { createEngineEffect } = await import('../core/engine-factory.ts')
+        const engine = await Effect.runPromise(createEngineEffect({
           engine: base!.engine,
           database_url: base!.database_url,
           database_path: base!.database_path,
-        });
+        }));
         try {
           await engine.connect({});
           const lifted = await loadConfigWithEngine(engine, base);

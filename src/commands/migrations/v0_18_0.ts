@@ -22,7 +22,8 @@
 import type { Migration, OrchestratorOpts, OrchestratorResult, OrchestratorPhaseResult } from './types.ts';
 import { appendCompletedMigration } from '../../core/preferences.ts';
 import { loadConfig, toEngineConfig } from '../../core/config.ts';
-import { createEngine } from '../../core/engine-factory.ts';
+import { Effect } from "effect"
+import { createEngineEffect } from '../../core/engine-factory.ts'
 
 // ── Phase A — Schema ────────────────────────────────────────
 
@@ -46,7 +47,7 @@ async function phaseBBackfillStorage(opts: OrchestratorOpts): Promise<Orchestrat
     const config = loadConfig();
     if (!config) return { name: 'backfill_storage', status: 'skipped', detail: 'no brain configured' };
 
-    const engine = await createEngine(toEngineConfig(config));
+    const engine = await Effect.runPromise(createEngineEffect(toEngineConfig(config)));
     await engine.connect(toEngineConfig(config));
     try {
       if (engine.kind === 'pglite') {
@@ -125,7 +126,7 @@ async function phaseCVerify(opts: OrchestratorOpts): Promise<OrchestratorPhaseRe
     const config = loadConfig();
     if (!config) return { name: 'verify', status: 'skipped', detail: 'no brain configured' };
 
-    const engine = await createEngine(toEngineConfig(config));
+    const engine = await Effect.runPromise(createEngineEffect(toEngineConfig(config)));
     await engine.connect(toEngineConfig(config));
     try {
       // 1. sources('default') exists (Step 1 / v16).

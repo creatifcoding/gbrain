@@ -24,7 +24,8 @@
 import { execSync } from 'child_process';
 
 import { loadConfig, toEngineConfig } from '../../core/config.ts';
-import { createEngine } from '../../core/engine-factory.ts';
+import { Effect } from "effect"
+import { createEngineEffect } from '../../core/engine-factory.ts'
 
 /** Default wall-clock guard for in-process initSchema. Matches the 600s cap
  *  the old `execSync('gbrain init --migrate-only', { timeout: 600_000 })` used,
@@ -77,7 +78,7 @@ export async function runMigrateOnlyCore(opts?: { timeoutMs?: number }): Promise
   });
 
   const timeoutMs = opts?.timeoutMs ?? MIGRATE_ONLY_TIMEOUT_MS;
-  const engine = await createEngine(toEngineConfig(config));
+  const engine = await Effect.runPromise(createEngineEffect(toEngineConfig(config)));
   try {
     await engine.connect(toEngineConfig(config));
     await withTimeout(

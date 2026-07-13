@@ -1,26 +1,39 @@
-import type { BrainEngine } from './engine.ts';
+import { Effect, Schema } from 'effect';
 import type { EngineConfig } from './types.ts';
 
-/**
- * Create an engine instance based on config.
- * Uses dynamic imports so PGLite WASM is never loaded for Postgres users.
- */
-export async function createEngine(config: EngineConfig): Promise<BrainEngine> {
-  const engineType = config.engine || 'postgres';
+export class EngineFactoryFailure extends Schema.TaggedErrorClass<EngineFactoryFailure>(
+  'gbrain/core/EngineFactoryFailure',
+)('EngineFactoryFailure', {
+  engine: Schema.String,
+  reason: Schema.Literals(['dynamic_import_failed', 'unsupported_engine']),
+}) {}
 
-  switch (engineType) {
-    case 'pglite': {
-      const { PGLiteEngine } = await import('./pglite-engine.ts');
-      return new PGLiteEngine();
+/**
+ * Effect-native dynamic-import boundary. The constructors remain lazy so a
+ * Postgres deployment never loads PGLite WASM, while callers inside an Effect
+ * runtime receive a typed failure rather than a rejected Promise.
+ */
+export const createEngineEffect = Effect.fn('EngineFactory.create')(
+  function*(config: EngineConfig) {
+    const engineType = config.engine || 'postgres';
+
+    switch (engineType) {
+      case 'pglite': {
+        const module = yield* Effect.tryPromise({
+          try: () => import('./pglite-engine.ts'),
+          catch: () => new EngineFactoryFailure({ engine: engineType, reason: 'dynamic_import_failed' }),
+        });
+        return new module.PGLiteEngine();
+      }
+      case 'postgres': {
+        const module = yield* Effect.tryPromise({
+          try: () => import('./postgres-engine.ts'),
+          catch: () => new EngineFactoryFailure({ engine: engineType, reason: 'dynamic_import_failed' }),
+        });
+        return new module.PostgresEngine();
+      }
+      default:
+        return yield* Effect.fail(new EngineFactoryFailure({ engine: engineType, reason: 'unsupported_engine' }));
     }
-    case 'postgres': {
-      const { PostgresEngine } = await import('./postgres-engine.ts');
-      return new PostgresEngine();
-    }
-    default:
-      throw new Error(
-        `Unknown engine type: "${engineType}". Supported engines: postgres, pglite.` +
-        (engineType === 'sqlite' ? ' SQLite is not supported. Use pglite instead.' : '')
-      );
-  }
-}
+  },
+);

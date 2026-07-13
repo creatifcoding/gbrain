@@ -7,7 +7,8 @@ import { homedir } from 'os';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 import { saveConfig, loadConfig, loadConfigFileOnly, toEngineConfig, gbrainPath, configPath, isThinClient, effectiveEnvDatabaseUrl, type GBrainConfig } from '../core/config.ts';
-import { createEngine } from '../core/engine-factory.ts';
+import { Effect } from "effect"
+import { createEngineEffect } from '../core/engine-factory.ts'
 import { discoverOAuth, mintClientCredentialsToken, smokeTestMcp } from '../core/remote-mcp-probe.ts';
 import { runInitEmbedCheck } from '../core/init-embed-check.ts';
 
@@ -857,7 +858,7 @@ async function initPGLite(opts: {
     skipFlag: opts.skipEmbedCheck,
   });
 
-  const engine = await createEngine({ engine: 'pglite' });
+  const engine = await Effect.runPromise(createEngineEffect({ engine: 'pglite' }));
   try {
     await engine.connect({ database_path: dbPath, engine: 'pglite' });
 
@@ -1082,7 +1083,7 @@ async function initPostgres(opts: {
   }
 
   console.log('Connecting to database...');
-  const engine = await createEngine({ engine: 'postgres' });
+  const engine = await Effect.runPromise(createEngineEffect({ engine: 'postgres' }));
   try {
     try {
       await engine.connect({ database_url: databaseUrl });

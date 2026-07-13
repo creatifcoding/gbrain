@@ -1,27 +1,33 @@
 import { describe, test, expect } from 'bun:test';
-import { createEngine } from '../src/core/engine-factory.ts';
+import { Effect } from 'effect';
+import {
+  createEngineEffect,
+  EngineFactoryFailure,
+} from '../src/core/engine-factory.ts';
+import type { EngineConfig } from '../src/core/types.ts';
 
-describe('createEngine', () => {
+describe('createEngineEffect', () => {
   test('returns PGLiteEngine for pglite', async () => {
-    const engine = await createEngine({ engine: 'pglite' });
+    const engine = await Effect.runPromise(createEngineEffect({ engine: 'pglite' }));
     expect(engine.constructor.name).toBe('PGLiteEngine');
   });
 
   test('returns PostgresEngine for postgres', async () => {
-    const engine = await createEngine({ engine: 'postgres' });
+    const engine = await Effect.runPromise(createEngineEffect({ engine: 'postgres' }));
     expect(engine.constructor.name).toBe('PostgresEngine');
   });
 
   test('defaults to PostgresEngine when engine is undefined', async () => {
-    const engine = await createEngine({});
+    const engine = await Effect.runPromise(createEngineEffect({}));
     expect(engine.constructor.name).toBe('PostgresEngine');
   });
 
-  test('throws for sqlite with helpful message', async () => {
-    await expect(createEngine({ engine: 'sqlite' as any })).rejects.toThrow('pglite');
-  });
-
-  test('throws for unknown engine', async () => {
-    await expect(createEngine({ engine: 'mysql' as any })).rejects.toThrow('Unknown engine');
+  test('fails with a typed error for unsupported engine names', async () => {
+    // The factory is the untrusted-config boundary; this models an older
+    // persisted config without weakening the production EngineConfig union.
+    const unsupportedConfig = { engine: 'mysql' } as unknown as EngineConfig;
+    await expect(
+      Effect.runPromise(createEngineEffect(unsupportedConfig)),
+    ).rejects.toBeInstanceOf(EngineFactoryFailure);
   });
 });

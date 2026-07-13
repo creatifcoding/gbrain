@@ -15,12 +15,13 @@
  * precondition); column shape is enforced by migration v46 alone.
  */
 
+import { Effect } from 'effect';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
-import { createEngine } from '../src/core/engine-factory.ts';
+import { createEngineEffect } from '../src/core/engine-factory.ts'
 import { __testing, __setTestEngineOverride } from '../src/commands/migrations/v0_31_0.ts';
 import { runMigrationsUpTo } from './e2e/helpers.ts';
 import type { BrainEngine } from '../src/core/engine.ts';
@@ -43,7 +44,7 @@ describe('v0.31.0 orchestrator — phaseASchema gate', () => {
       JSON.stringify({ engine: 'pglite', database_path: dbPath }, null, 2) + '\n',
     );
 
-    engine = await createEngine({ engine: 'pglite', database_path: dbPath });
+    engine = await Effect.runPromise(createEngineEffect({ engine: 'pglite', database_path: dbPath }));
     await engine.connect({ engine: 'pglite', database_path: dbPath });
     await engine.initSchema();
     __setTestEngineOverride(engine);

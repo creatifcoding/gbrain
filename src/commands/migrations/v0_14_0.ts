@@ -26,7 +26,8 @@ import { join } from 'path';
 
 import type { Migration, OrchestratorOpts, OrchestratorResult, OrchestratorPhaseResult } from './types.ts';
 import { loadConfig, toEngineConfig, gbrainPath } from '../../core/config.ts';
-import { createEngine } from '../../core/engine-factory.ts';
+import { Effect } from "effect"
+import { createEngineEffect } from '../../core/engine-factory.ts'
 import type { BrainEngine } from '../../core/engine.ts';
 
 // gbrainPath() honors GBRAIN_HOME at call time (not module-load) and routes
@@ -51,7 +52,7 @@ async function phaseASchema(opts: OrchestratorOpts): Promise<{ result: Orchestra
         engine: null,
       };
     }
-    const engine = await createEngine(toEngineConfig(config));
+    const engine = await Effect.runPromise(createEngineEffect(toEngineConfig(config)));
     await engine.connect(toEngineConfig(config));
     try {
       // Both Postgres and PGLite accept this ALTER. Idempotent at the

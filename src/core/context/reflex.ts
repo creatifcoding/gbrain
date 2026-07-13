@@ -1,3 +1,4 @@
+import { Effect, Semaphore } from 'effect';
 /**
  * Retrieval Reflex — per-turn orchestrator (issue #1981, Layer 1).
  *
@@ -32,6 +33,7 @@ import {
   type PointerBlock,
 } from './retrieval-reflex.ts';
 import { resolveViaIpc, resolveSocketPath, IPC_UNAVAILABLE } from './resolve-ipc.ts';
+import { createEngineEffect } from '../engine-factory.ts';
 
 /** Per-turn resolver options shared by every rung of the ladder. */
 export interface ResolveEntitiesOpts {
@@ -55,7 +57,7 @@ export interface ResolveEntitiesOpts {
 export type ResolveEntitiesFn = (
   candidates: EntityCandidate[],
   opts: ResolveEntitiesOpts,
-) => Promise<PointerBlock | null>;
+) => Effect.Effect<PointerBlock | null, unknown>;
 
 export interface ReflexParams {
   workspaceDir: string;
@@ -113,22 +115,18 @@ function maxPointers(cfg: GBrainConfig | null): number {
 
 /**
  * Build the pointer-block markdown for this turn, or null to inject nothing.
- * Never throws.
+ * Failures and interruption deliberately degrade to no addition.
  */
-export async function buildReflexAddition(params: ReflexParams): Promise<string | null> {
-  try {
-    const cfg = loadConfig();
+const buildReflexAdditionImpl = Effect.fn('RetrievalReflex.buildAddition')(
+  function*(params: ReflexParams) {
+    const cfg = yield* Effect.sync(loadConfig);
     if (!reflexEnabled(cfg)) return null;
 
-    // v0.43 (#2095): widen extraction across the last N turns when a window
-    // is supplied and configured > 1. Window=1 reproduces the legacy
-    // current-turn-only behavior exactly (including suppression mode).
     const windowN = windowTurnCount(cfg);
     const windowed = windowN > 1 && (params.windowTurns?.length ?? 0) > 0;
     const candidates: EntityCandidate[] = windowed
       ? extractCandidatesFromWindow(params.windowTurns!.slice(-windowN))
       : extractCandidates(params.currentUserText);
-    // Zero-candidate fast path: regex passes only, no brain touch.
     if (!candidates.length) return null;
 
     const opts: ResolveEntitiesOpts = {
@@ -136,118 +134,142 @@ export async function buildReflexAddition(params: ReflexParams): Promise<string 
       maxPointers: maxPointers(cfg),
       suppression: windowed ? 'slug-only' : 'slug-and-title',
     };
-    const block = await withTimeout(resolve(params, cfg, candidates, opts), TIMEOUT_MS);
+    const block = yield* resolve(params, cfg, candidates, opts).pipe(
+      Effect.timeoutOrElse({
+        duration: `${TIMEOUT_MS} millis`,
+        orElse: () => Effect.succeed(null),
+      }),
+    );
     if (!block || !block.pointers.length) return null;
 
-    // Accept-side reflex-channel logging (red-team): the block survived the
-    // per-turn timeout, so these pointers ARE being injected. Only the
-    // direct-Postgres rung has an engine here; the IPC rung logs server-side
-    // at delivery; host-injected resolvers can't log (documented gap).
     if (!params.resolveEntities && isPostgres(cfg)) {
-      const engine = await getPostgresEngine(cfg);
+      const engine = yield* getPostgresEngine(cfg);
       if (engine) {
-        const { logDeliveredReflexPointers } = await import('./retrieval-reflex.ts');
-        logDeliveredReflexPointers(engine, block.pointers);
+        yield* Effect.tryPromise({
+          try: () => import('./retrieval-reflex.ts'),
+          catch: () => undefined,
+        }).pipe(
+          Effect.tap((module) =>
+            module
+              ? Effect.sync(() => module.logDeliveredReflexPointers(engine, block.pointers))
+              : Effect.void,
+          ),
+        );
       }
     }
 
-    writeHeartbeat(cfg, block.pointers.length);
+    yield* Effect.sync(() => writeHeartbeat(cfg, block.pointers.length));
     return block.text;
-  } catch {
-    return null; // fail-open: the live-context block still ships
-  }
-}
+  },
+);
+export const buildReflexAddition = (params: ReflexParams) =>
+  buildReflexAdditionImpl(params).pipe(Effect.catch(() => Effect.succeed(null)));
 
-async function resolve(
-  params: ReflexParams,
-  cfg: GBrainConfig | null,
-  candidates: EntityCandidate[],
-  opts: ResolveEntitiesOpts,
-): Promise<PointerBlock | null> {
-  // 1. Host capability (any engine).
-  if (params.resolveEntities) {
-    return params.resolveEntities(candidates, opts);
-  }
-  // 2. PGLite → serve resolve IPC.
-  if (cfg?.engine === 'pglite' && cfg.database_path) {
-    const sock = resolveSocketPath(cfg.database_path);
-    const r = await resolveViaIpc(sock, { candidates, ...opts });
-    return r === IPC_UNAVAILABLE ? null : r;
-  }
-  // 3. Postgres → cached direct connection.
-  if (isPostgres(cfg)) {
-    const engine = await getPostgresEngine(cfg);
+const resolve = Effect.fn('RetrievalReflex.resolve')(
+  function*(params: ReflexParams, cfg: GBrainConfig | null, candidates: EntityCandidate[], opts: ResolveEntitiesOpts) {
+    if (params.resolveEntities) return yield* params.resolveEntities(candidates, opts);
+    if (cfg?.engine === 'pglite' && cfg.database_path) {
+      const socket = resolveSocketPath(cfg.database_path);
+      const resolved = yield* Effect.tryPromise({
+        try: () => resolveViaIpc(socket, { candidates, ...opts }),
+        catch: () => null,
+      });
+      return resolved === IPC_UNAVAILABLE ? null : resolved;
+    }
+    if (!isPostgres(cfg)) return null;
+    const engine = yield* getPostgresEngine(cfg);
     if (!engine) return null;
-    const { resolveSourceId } = await import('../source-resolver.ts');
-    const sourceId = await resolveSourceId(engine, null, params.workspaceDir);
-    return resolveEntitiesToPointers(engine, sourceId, candidates, opts);
-  }
-  // 4. Disabled (PGLite with no serve / unknown engine). Policy skill carries.
-  return null;
-}
+
+    const sourceId = yield* Effect.tryPromise({
+      try: async () => {
+        const { resolveSourceId } = await import('../source-resolver.ts');
+        return resolveSourceId(engine, null, params.workspaceDir);
+      },
+      catch: () => null,
+    });
+    if (!sourceId) return null;
+    return yield* Effect.tryPromise({
+      try: () => resolveEntitiesToPointers(engine, sourceId, candidates, opts),
+      catch: () => null,
+    });
+  },
+);
 
 function isPostgres(cfg: GBrainConfig | null): boolean {
   if (cfg?.engine === 'postgres') return true;
-  // engine unset but a database_url present → postgres (createEngine default).
   return !cfg?.engine && !!cfg?.database_url;
 }
 
-// ── Postgres process-singleton ──────────────────────────────────────────
-// One connection per process, reused across sessions/turns. Avoids the
-// connection-multiplication a per-session open would cause (Codex finding).
-let _pgEngine: BrainEngine | null = null;
-let _pgPending: Promise<BrainEngine | null> | null = null;
-let _pgFailedUntil = 0; // cooldown so a transient connect failure doesn't storm
+// The process singleton is protected by an Effect semaphore. It has no
+// Promise-in-flight cache or wall-clock retry timer: interruption releases the
+// permit and the next scoped run can make a fresh, observable attempt.
+let postgresEngine: BrainEngine | null = null;
+const postgresGate = Semaphore.makeUnsafe(1);
 
-async function getPostgresEngine(cfg: GBrainConfig | null): Promise<BrainEngine | null> {
-  if (_pgEngine) return _pgEngine;
-  if (Date.now() < _pgFailedUntil) return null;
-  if (_pgPending) return _pgPending;
-  _pgPending = (async () => {
-    try {
-      const { createEngine } = await import('../engine-factory.ts');
-      const engineConfig = {
-        engine: 'postgres' as const,
-        database_url: cfg?.database_url,
-        database_path: cfg?.database_path,
-      };
-      const engine = await createEngine(engineConfig);
-      await engine.connect(engineConfig);
-      _pgEngine = engine;
-      return engine;
-    } catch {
-      _pgFailedUntil = Date.now() + 60_000; // 60s cooldown
-      return null;
-    } finally {
-      _pgPending = null;
+const getPostgresEngine = Effect.fn('RetrievalReflex.postgresEngine')(
+  function*(cfg: GBrainConfig | null) {
+    return yield* postgresGate.withPermit(
+      Effect.suspend(() => {
+        if (postgresEngine) return Effect.succeed(postgresEngine);
+        const engineConfig = {
+          engine: 'postgres' as const,
+          database_url: cfg?.database_url,
+          database_path: cfg?.database_path,
+        };
+        return createEngineEffect(engineConfig).pipe(
+          Effect.flatMap((engine) =>
+            Effect.tryPromise({
+              try: () => engine.connect(engineConfig),
+              catch: () => null,
+            }).pipe(
+              Effect.flatMap((connected) => {
+                if (connected === null) {
+                  return Effect.tryPromise({
+                    try: () => engine.disconnect(),
+                    catch: () => undefined,
+                  }).pipe(Effect.as(null));
+                }
+                return Effect.sync(() => {
+                  postgresEngine = engine;
+                  return engine;
+                });
+              }),
+            ),
+          ),
+          Effect.catch(() => Effect.succeed(null)),
+        );
+      }),
+    );
+  },
+);
+
+/** Warm the direct Postgres resolver inside the caller's Effect runtime. */
+export const warmReflex = Effect.fn('RetrievalReflex.warm')(
+  function*() {
+    const cfg = yield* Effect.sync(loadConfig);
+    if (reflexEnabled(cfg) && isPostgres(cfg)) {
+      yield* getPostgresEngine(cfg);
     }
-  })();
-  return _pgPending;
-}
+  },
+);
 
-/**
- * Warm the Postgres connection ahead of the first salient turn (called by the
- * context-engine factory). No-op for PGLite/host paths. Fire-and-forget.
- */
-export function warmReflex(): void {
-  try {
-    const cfg = loadConfig();
-    if (reflexEnabled(cfg) && isPostgres(cfg)) void getPostgresEngine(cfg);
-  } catch {
-    /* best effort */
-  }
-}
-
-/** Dispose the cached Postgres connection (tests + clean shutdown). */
-export async function disposeReflex(): Promise<void> {
-  const e = _pgEngine;
-  _pgEngine = null;
-  _pgPending = null;
-  _pgFailedUntil = 0;
-  if (e) {
-    try { await e.disconnect(); } catch { /* noop */ }
-  }
-}
+/** Dispose the direct Postgres resolver inside the owning Effect runtime. */
+export const disposeReflex = Effect.fn('RetrievalReflex.dispose')(
+  function*() {
+    yield* postgresGate.withPermit(
+      Effect.suspend(() => {
+        const engine = postgresEngine;
+        postgresEngine = null;
+        return engine
+          ? Effect.tryPromise({
+              try: () => engine.disconnect(),
+              catch: () => undefined,
+            }).pipe(Effect.catch(() => Effect.void))
+          : Effect.void;
+      }),
+    );
+  },
+);
 
 function writeHeartbeat(cfg: GBrainConfig | null, count: number): void {
   try {
@@ -260,11 +282,4 @@ function writeHeartbeat(cfg: GBrainConfig | null, count: number): void {
   } catch {
     /* heartbeat is advisory; never block the turn */
   }
-}
-
-async function withTimeout<T>(p: Promise<T>, ms: number): Promise<T | null> {
-  return Promise.race([
-    p,
-    new Promise<null>((r) => setTimeout(() => r(null), ms)),
-  ]);
 }

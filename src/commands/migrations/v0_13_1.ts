@@ -40,7 +40,8 @@ import { join } from 'path';
 
 import type { Migration, OrchestratorOpts, OrchestratorResult, OrchestratorPhaseResult } from './types.ts';
 import { loadConfig, toEngineConfig, gbrainPath } from '../../core/config.ts';
-import { createEngine } from '../../core/engine-factory.ts';
+import { Effect } from "effect"
+import { createEngineEffect } from '../../core/engine-factory.ts'
 import type { BrainEngine } from '../../core/engine.ts';
 // Bug 3 — ledger writes moved to the runner (apply-migrations.ts).
 
@@ -64,7 +65,7 @@ async function phaseAConnect(opts: OrchestratorOpts): Promise<{ result: Orchestr
         engine: null,
       };
     }
-    const engine = await createEngine(toEngineConfig(config));
+    const engine = await Effect.runPromise(createEngineEffect(toEngineConfig(config)));
     await engine.connect(toEngineConfig(config));
     return { result: { name: 'connect', status: 'complete' }, engine };
   } catch (e) {

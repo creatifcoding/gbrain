@@ -31,7 +31,8 @@ import type {
 } from './types.ts';
 import type { BrainEngine } from '../../core/engine.ts';
 import { loadConfig, toEngineConfig, gbrainPath } from '../../core/config.ts';
-import { createEngine } from '../../core/engine-factory.ts';
+import { Effect } from "effect"
+import { createEngineEffect } from '../../core/engine-factory.ts'
 
 let testEngineOverride: BrainEngine | null = null;
 export function __setTestEngineOverride(engine: BrainEngine | null): void {
@@ -196,7 +197,7 @@ async function orchestrator(opts: OrchestratorOpts): Promise<OrchestratorResult>
       const config = loadConfig();
       if (config) {
         const engineConfig = toEngineConfig(config);
-        engine = await createEngine(engineConfig);
+        engine = await Effect.runPromise(createEngineEffect(engineConfig));
         await engine.connect(engineConfig);
         ownsEngine = true;
       }

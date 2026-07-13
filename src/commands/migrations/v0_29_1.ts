@@ -1,3 +1,4 @@
+import { Effect } from 'effect';
 /**
  * v0.29.1 migration orchestrator — backfill effective_date for existing
  * pages.
@@ -40,13 +41,13 @@ async function phaseBBackfill(opts: OrchestratorOpts): Promise<OrchestratorPhase
   if (opts.dryRun) return { name: 'backfill_effective_date', status: 'skipped', detail: 'dry-run' };
   let engine: BrainEngine | null = null;
   try {
-    const { createEngine } = await import('../../core/engine-factory.ts');
+    const { createEngineEffect } = await import('../../core/engine-factory.ts')
     const { loadConfig, toEngineConfig } = await import('../../core/config.ts');
     const { backfillEffectiveDate } = await import('../../core/backfill-effective-date.ts');
     const cfg = loadConfig();
     if (!cfg) throw new Error('No gbrain config; run `gbrain init` first.');
     const engineConfig = toEngineConfig(cfg);
-    engine = await createEngine(engineConfig);
+    engine = await Effect.runPromise(createEngineEffect(engineConfig));
     await engine.connect(engineConfig);
 
     let totalExamined = 0;
@@ -82,12 +83,12 @@ async function phaseCVerify(opts: OrchestratorOpts): Promise<OrchestratorPhaseRe
   if (opts.dryRun) return { name: 'verify', status: 'skipped', detail: 'dry-run' };
   let engine: BrainEngine | null = null;
   try {
-    const { createEngine } = await import('../../core/engine-factory.ts');
+    const { createEngineEffect } = await import('../../core/engine-factory.ts')
     const { loadConfig, toEngineConfig } = await import('../../core/config.ts');
     const cfg = loadConfig();
     if (!cfg) throw new Error('No gbrain config; run `gbrain init` first.');
     const engineConfig = toEngineConfig(cfg);
-    engine = await createEngine(engineConfig);
+    engine = await Effect.runPromise(createEngineEffect(engineConfig));
     await engine.connect(engineConfig);
     // Count rows where effective_date is still NULL but frontmatter HAS a
     // parseable date — those are the rows the backfill should have touched

@@ -20,8 +20,11 @@
  * and independently testable.
  */
 
+import { Effect } from 'effect';
 import { createGBrainContextEngine, ENGINE_ID } from './core/context-engine.ts';
-import type { ResolveEntitiesFn } from './core/context/reflex.ts';
+import type { ResolveEntitiesOpts } from './core/context/reflex.ts';
+import type { EntityCandidate } from './core/context/entity-salience.ts';
+import type { PointerBlock } from './core/context/retrieval-reflex.ts';
 
 /**
  * Plugin-entry shape consumed by the OpenClaw host. The host's plugin loader
@@ -45,6 +48,11 @@ interface PluginApi {
   registerContextEngine(id: string, factory: (ctx: PluginCtx) => unknown): void;
 }
 
+type HostResolveEntitiesFn = (
+  candidates: EntityCandidate[],
+  opts: ResolveEntitiesOpts,
+) => Promise<PointerBlock | null>;
+
 interface PluginCtx {
   workspaceDir: string;
   /**
@@ -57,9 +65,9 @@ interface PluginCtx {
    * Postgres-direct ladder. Additive + guarded, so older hosts (which don't
    * provide it) keep working unchanged — no pluginApi floor bump needed.
    */
-  resolveEntities?: ResolveEntitiesFn;
+  resolveEntities?: HostResolveEntitiesFn;
   /** Back-compat alias some hosts may use for the same capability. */
-  brainQuery?: ResolveEntitiesFn;
+  brainQuery?: HostResolveEntitiesFn;
   [key: string]: unknown;
 }
 
@@ -78,7 +86,13 @@ const entry: PluginEntry = {
             : undefined;
       return createGBrainContextEngine({
         workspaceDir: ctx.workspaceDir,
-        resolveEntities: hostResolver,
+        resolveEntities: hostResolver
+          ? (candidates, opts) =>
+              Effect.tryPromise({
+                try: () => hostResolver(candidates, opts),
+                catch: () => null,
+              })
+          : undefined,
       });
     });
   },

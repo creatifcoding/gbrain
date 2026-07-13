@@ -21,7 +21,8 @@
  */
 import { createHash, randomBytes } from 'crypto';
 import { loadConfig, toEngineConfig } from '../core/config.ts';
-import { createEngine } from '../core/engine-factory.ts';
+import { Effect } from "effect"
+import { createEngineEffect } from '../core/engine-factory.ts'
 import type { BrainEngine } from '../core/engine.ts';
 import { sqlQueryForEngine, executeRawJsonb, type SqlQuery } from '../core/sql-query.ts';
 
@@ -48,7 +49,7 @@ async function withConfiguredSql<T>(
     process.exit(1);
   }
   const engineConfig = toEngineConfig(config);
-  const engine = await createEngine(engineConfig);
+  const engine = await Effect.runPromise(createEngineEffect(engineConfig));
   // v0.32: createEngine returns a disconnected instance. PostgresEngine's `sql`
   // getter falls back to `db.getConnection()` (the module-level singleton)
   // when `_sql` is unset, which throws "connect() has not been called" when

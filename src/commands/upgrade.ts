@@ -1,3 +1,4 @@
+import { Effect } from 'effect';
 import { execSync, execFileSync } from 'child_process';
 import { existsSync, readFileSync, writeFileSync, mkdirSync, appendFileSync, realpathSync } from 'fs';
 import { basename, join, dirname, resolve } from 'path';
@@ -406,10 +407,10 @@ export async function runPostUpgrade(args: string[] = []): Promise<void> {
   // for any path that bypasses upgrade (autopilot, direct CLI on stale brain).
   try {
     const { loadConfig: lcSchema, toEngineConfig: toCfgSchema } = await import('../core/config.ts');
-    const { createEngine } = await import('../core/engine-factory.ts');
+    const { createEngineEffect } = await import('../core/engine-factory.ts')
     const cfgSchema = lcSchema();
     if (cfgSchema) {
-      const engine = await createEngine(toCfgSchema(cfgSchema));
+      const engine = await Effect.runPromise(createEngineEffect(toCfgSchema(cfgSchema)));
       try {
         await engine.connect(toCfgSchema(cfgSchema));
         await engine.initSchema();

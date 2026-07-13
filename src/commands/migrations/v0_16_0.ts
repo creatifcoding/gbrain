@@ -21,7 +21,8 @@
 import type { Migration, OrchestratorOpts, OrchestratorResult, OrchestratorPhaseResult } from './types.ts';
 import { appendCompletedMigration } from '../../core/preferences.ts';
 import { loadConfig, toEngineConfig } from '../../core/config.ts';
-import { createEngine } from '../../core/engine-factory.ts';
+import { Effect } from "effect"
+import { createEngineEffect } from '../../core/engine-factory.ts'
 
 const REQUIRED_TABLES = ['subagent_messages', 'subagent_tool_executions', 'subagent_rate_leases'] as const;
 
@@ -48,7 +49,7 @@ async function phaseBVerify(opts: OrchestratorOpts): Promise<OrchestratorPhaseRe
     if (!config) {
       return { name: 'verify', status: 'skipped', detail: 'no brain configured' };
     }
-    const engine = await createEngine(toEngineConfig(config));
+    const engine = await Effect.runPromise(createEngineEffect(toEngineConfig(config)));
     await engine.connect(toEngineConfig(config));
     try {
       const rows = await engine.executeRaw<{ table_name: string }>(

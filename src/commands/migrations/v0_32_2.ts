@@ -37,7 +37,8 @@ import type {
 } from './types.ts';
 import type { BrainEngine } from '../../core/engine.ts';
 import { loadConfig, toEngineConfig } from '../../core/config.ts';
-import { createEngine } from '../../core/engine-factory.ts';
+import { Effect } from "effect"
+import { createEngineEffect } from '../../core/engine-factory.ts'
 import { upsertFactRow, parseFactsFence } from '../../core/facts-fence.ts';
 
 let testEngineOverride: BrainEngine | null = null;
@@ -51,7 +52,7 @@ async function getEngine(): Promise<BrainEngine | null> {
     const cfg = loadConfig();
     if (!cfg) return null;
     const engineConfig = toEngineConfig(cfg);
-    const engine = await createEngine(engineConfig);
+    const engine = await Effect.runPromise(createEngineEffect(engineConfig));
     await engine.connect(engineConfig);
     return engine;
   } catch {

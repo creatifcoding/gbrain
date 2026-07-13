@@ -1,3 +1,4 @@
+import { Effect } from 'effect';
 import { describe, test, expect, afterEach } from 'bun:test';
 import { mkdtempSync, writeFileSync, rmSync } from 'fs';
 import { join } from 'path';
@@ -219,7 +220,7 @@ describe('BrainRegistry — resolution', () => {
     const reg = new BrainRegistry([
       { id: 'disabled', path: '/tmp/d', engine: 'pglite', database_path: '/tmp/d/.pg', enabled: false },
     ]);
-    await expect(reg.getBrain('disabled')).rejects.toBeInstanceOf(UnknownBrainError);
+    await expect(Effect.runPromise(reg.getBrain('disabled'))).rejects.toBeInstanceOf(UnknownBrainError);
   });
 
   test('unknown id → UnknownBrainError with available list', async () => {
@@ -227,7 +228,7 @@ describe('BrainRegistry — resolution', () => {
       { id: 'yc-media', path: '/tmp/m', engine: 'pglite', database_path: '/tmp/m/.pg', enabled: true },
     ]);
     try {
-      await reg.getBrain('nonexistent');
+      await Effect.runPromise(reg.getBrain('nonexistent'));
       throw new Error('expected throw');
     } catch (e) {
       expect(e).toBeInstanceOf(UnknownBrainError);
@@ -249,8 +250,8 @@ describe('BrainRegistry — resolution', () => {
 
   test('disconnectAll on empty registry is idempotent', async () => {
     const reg = new BrainRegistry([]);
-    await reg.disconnectAll();
-    await reg.disconnectAll(); // second call must not throw
+    await Effect.runPromise(reg.disconnectAll());
+    await Effect.runPromise(reg.disconnectAll()); // second call must not throw
   });
 });
 
@@ -287,9 +288,9 @@ describe('BrainRegistry — lazy init', () => {
       // Expect the host-init path to be attempted (it'll fail on missing
       // <isolated>/.gbrain/config.json, but the error will come from
       // initHostBrain, not UnknownBrainError — proving routing hit host).
-      await expect(reg.getBrain(null)).rejects.not.toBeInstanceOf(UnknownBrainError);
-      await expect(reg.getBrain(undefined)).rejects.not.toBeInstanceOf(UnknownBrainError);
-      await expect(reg.getBrain('')).rejects.not.toBeInstanceOf(UnknownBrainError);
+      await expect(Effect.runPromise(reg.getBrain(null))).rejects.not.toBeInstanceOf(UnknownBrainError);
+      await expect(Effect.runPromise(reg.getBrain(undefined))).rejects.not.toBeInstanceOf(UnknownBrainError);
+      await expect(Effect.runPromise(reg.getBrain(''))).rejects.not.toBeInstanceOf(UnknownBrainError);
     } finally {
       if (savedHome !== undefined) process.env.GBRAIN_HOME = savedHome;
       else delete process.env.GBRAIN_HOME;

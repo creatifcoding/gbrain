@@ -1,3 +1,4 @@
+import { Effect, Semaphore } from 'effect';
 /**
  * BrainRegistry — connected gbrains (v0.19, PR 0).
  *
@@ -29,6 +30,7 @@ import type { BrainEngine } from './engine.ts';
 import type { EngineConfig } from './types.ts';
 import { GBrainError } from './types.ts';
 import { loadConfig, type GBrainConfig } from './config.ts';
+import { createEngineEffect } from './engine-factory.ts';
 
 /** Host brain id. Reserved — users cannot create a mount with this id. */
 export const HOST_BRAIN_ID = 'host';
@@ -315,62 +317,45 @@ function mountToGBrainConfig(mount: MountEntry): GBrainConfig {
 export class BrainRegistry {
   private readonly mounts: Map<string, MountEntry>;
   private readonly handles = new Map<string, BrainHandle>();
-  private readonly pending = new Map<string, Promise<BrainHandle>>();
   private hostHandle: BrainHandle | null = null;
-  private pendingHost: Promise<BrainHandle> | null = null;
+  private readonly gate = Semaphore.makeUnsafe(1);
 
   constructor(mounts: MountEntry[]) {
     this.mounts = new Map();
-    for (const m of mounts) {
-      if (m.enabled !== false) this.mounts.set(m.id, m);
+    for (const mount of mounts) {
+      if (mount.enabled !== false) this.mounts.set(mount.id, mount);
     }
   }
 
   /**
-   * Resolve a brain id to a connected handle. Returns the host brain for
-   * `id === 'host'` (or undefined). Throws UnknownBrainError for unknown ids.
+   * Resolve a brain id to a connected handle. The semaphore replaces the
+   * former Promise single-flight maps: one Effect owns initialization and all
+   * waiters observe its typed result.
    */
-  async getBrain(id: string | undefined | null): Promise<BrainHandle> {
-    const resolved = id && id.length > 0 ? id : HOST_BRAIN_ID;
-    if (resolved === HOST_BRAIN_ID) return this.getDefaultBrain();
+  getBrain(id: string | undefined | null): Effect.Effect<BrainHandle, unknown> {
+    return this.gate.withPermit(
+      Effect.suspend(() => {
+        const resolved = id && id.length > 0 ? id : HOST_BRAIN_ID;
+        if (resolved === HOST_BRAIN_ID) return this.getDefaultBrainLocked();
 
-    const cached = this.handles.get(resolved);
-    if (cached) return cached;
+        const cached = this.handles.get(resolved);
+        if (cached) return Effect.succeed(cached);
 
-    // Dedup concurrent init: if two callers race on the same id, only one
-    // createEngine() fires.
-    const inflight = this.pending.get(resolved);
-    if (inflight) return inflight;
+        const mount = this.mounts.get(resolved);
+        if (!mount) return Effect.fail(new UnknownBrainError(resolved, this.listBrainIds()));
 
-    const mount = this.mounts.get(resolved);
-    if (!mount) throw new UnknownBrainError(resolved, this.listBrainIds());
-
-    const promise = this.initMountBrain(mount);
-    this.pending.set(resolved, promise);
-    try {
-      const handle = await promise;
-      this.handles.set(resolved, handle);
-      return handle;
-    } finally {
-      this.pending.delete(resolved);
-    }
+        return this.initMountBrain(mount).pipe(
+          Effect.tap((handle) => Effect.sync(() => {
+            this.handles.set(resolved, handle);
+          })),
+        );
+      }),
+    );
   }
 
-  /**
-   * Return the host brain handle (from ~/.gbrain/config.json). Lazy-
-   * initialized so callers that only touch mounts don't require host config.
-   */
-  async getDefaultBrain(): Promise<BrainHandle> {
-    if (this.hostHandle) return this.hostHandle;
-    if (this.pendingHost) return this.pendingHost;
-
-    this.pendingHost = this.initHostBrain();
-    try {
-      this.hostHandle = await this.pendingHost;
-      return this.hostHandle;
-    } finally {
-      this.pendingHost = null;
-    }
+  /** Return the lazily connected host brain. */
+  getDefaultBrain(): Effect.Effect<BrainHandle, unknown> {
+    return this.gate.withPermit(this.getDefaultBrainLocked());
   }
 
   /** Return every known brain id (host + enabled mounts). */
@@ -383,54 +368,97 @@ export class BrainRegistry {
     return Array.from(this.mounts.values());
   }
 
-  /** Disconnect every initialized engine. Safe to call repeatedly. */
-  async disconnectAll(): Promise<void> {
-    const handles = [this.hostHandle, ...Array.from(this.handles.values())].filter(
-      (h): h is BrainHandle => h != null,
+  /** Disconnect every initialized engine. Safe to run repeatedly. */
+  disconnectAll(): Effect.Effect<void> {
+    const registry = this;
+    return this.gate.withPermit(
+      Effect.gen(function*() {
+        const handles = [registry.hostHandle, ...Array.from(registry.handles.values())].filter(
+          (handle): handle is BrainHandle => handle !== null,
+        );
+        registry.hostHandle = null;
+        registry.handles.clear();
+        yield* Effect.forEach(
+          handles,
+          (handle) =>
+            Effect.tryPromise({
+              try: () => handle.engine.disconnect(),
+              catch: () => undefined,
+            }).pipe(Effect.catch(() => Effect.void)),
+          { concurrency: 'unbounded', discard: true },
+        );
+      }),
     );
-    this.hostHandle = null;
-    this.handles.clear();
-    await Promise.allSettled(handles.map(h => h.engine.disconnect()));
   }
 
-  private async initHostBrain(): Promise<BrainHandle> {
-    const config = loadConfig();
-    if (!config) {
-      throw new GBrainError(
-        'No host brain configured',
-        '~/.gbrain/config.json is missing and GBRAIN_DATABASE_URL is unset',
-        "Run 'gbrain init' to configure the host brain",
-      );
-    }
-    const { createEngine } = await import('./engine-factory.ts');
-    const engineConfig: EngineConfig = {
-      engine: config.engine,
-      database_url: config.database_url,
-      database_path: config.database_path,
-    };
-    const engine = await createEngine(engineConfig);
-    await engine.connect(engineConfig);
-    return { id: HOST_BRAIN_ID, engine, config, path: null };
+  private getDefaultBrainLocked(): Effect.Effect<BrainHandle, unknown> {
+    if (this.hostHandle) return Effect.succeed(this.hostHandle);
+    return this.initHostBrain().pipe(
+      Effect.tap((handle) => Effect.sync(() => {
+        this.hostHandle = handle;
+      })),
+    );
   }
 
-  private async initMountBrain(mount: MountEntry): Promise<BrainHandle> {
-    const { createEngine } = await import('./engine-factory.ts');
-    const engineConfig = mountToEngineConfig(mount);
-    const engine = await createEngine(engineConfig);
-    // Mounts MUST use per-instance connection pools, never the module
-    // singleton in db.ts. Passing poolSize forces postgres-engine onto the
-    // instance path (postgres-engine.ts:33-60). Without this, two mounts
-    // with different Postgres URLs silently share whichever singleton was
-    // connected first (Codex finding #1). PGLite ignores poolSize — it has
-    // no pool. Hard-coded 5: conservative cap for mounts given N brains
-    // can be mounted at once. Override per-mount is PR 1.
-    await engine.connect({ ...engineConfig, poolSize: 5 } as EngineConfig & { poolSize: number });
-    return {
-      id: mount.id,
-      engine,
-      config: mountToGBrainConfig(mount),
-      path: mount.path,
-    };
+  private initHostBrain(): Effect.Effect<BrainHandle, unknown> {
+    const registry = this;
+    return Effect.gen(function*() {
+      const config = loadConfig();
+      if (!config) {
+        return yield* Effect.fail(
+          new GBrainError(
+            'No host brain configured',
+            '~/.gbrain/config.json is missing and GBRAIN_DATABASE_URL is unset',
+            "Run 'gbrain init' to configure the host brain",
+          ),
+        );
+      }
+      const engineConfig: EngineConfig = {
+        engine: config.engine,
+        database_url: config.database_url,
+        database_path: config.database_path,
+      };
+      const engine = yield* createEngineEffect(engineConfig);
+      yield* registry.connectEngine(engine, engineConfig);
+      return { id: HOST_BRAIN_ID, engine, config, path: null } satisfies BrainHandle;
+    });
+  }
+
+  private initMountBrain(mount: MountEntry): Effect.Effect<BrainHandle, unknown> {
+    const registry = this;
+    return Effect.gen(function*() {
+      const engineConfig = mountToEngineConfig(mount);
+      const engine = yield* createEngineEffect(engineConfig);
+      yield* registry.connectEngine(engine, { ...engineConfig, poolSize: 5 } as EngineConfig & { poolSize: number });
+      return {
+        id: mount.id,
+        engine,
+        config: mountToGBrainConfig(mount),
+        path: mount.path,
+      } satisfies BrainHandle;
+    });
+  }
+
+  private connectEngine(engine: BrainEngine, config: EngineConfig): Effect.Effect<void, GBrainError> {
+    return Effect.tryPromise({
+      try: () => engine.connect(config),
+      catch: () =>
+        new GBrainError(
+          'Failed to connect brain',
+          `Could not connect ${config.engine ?? 'postgres'} brain`,
+          'Check the configured database connection and try again.',
+        ),
+    }).pipe(
+      Effect.catch((error) =>
+        Effect.tryPromise({
+          try: () => engine.disconnect(),
+          catch: () => undefined,
+        }).pipe(
+          Effect.catch(() => Effect.void),
+          Effect.andThen(Effect.fail(error)),
+        ),
+      ),
+    );
   }
 }
 

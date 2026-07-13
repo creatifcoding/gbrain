@@ -26,7 +26,8 @@ import { join } from 'path';
 import type { Migration, OrchestratorOpts, OrchestratorResult, OrchestratorPhaseResult } from './types.ts';
 import type { BrainEngine } from '../../core/engine.ts';
 import { loadConfig, toEngineConfig } from '../../core/config.ts';
-import { createEngine } from '../../core/engine-factory.ts';
+import { Effect } from "effect"
+import { createEngineEffect } from '../../core/engine-factory.ts'
 import { scanBrainSources, type AuditReport } from '../../core/brain-writer.ts';
 
 /** Test-only injection point for the audit phase. When set, phaseBAudit uses
@@ -82,7 +83,7 @@ async function phaseBAudit(opts: OrchestratorOpts): Promise<{ phase: Orchestrato
         };
       }
       const engineConfig = toEngineConfig(config);
-      const engine = await createEngine(engineConfig);
+      const engine = await Effect.runPromise(createEngineEffect(engineConfig));
       await engine.connect(engineConfig);
       try {
         report = await scanBrainSources(engine);

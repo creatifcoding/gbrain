@@ -20,7 +20,8 @@ import { setCliExitVerdict } from '../core/cli-force-exit.ts';
 import { join, relative, resolve } from 'path';
 import type { BrainEngine } from '../core/engine.ts';
 import { loadConfig, toEngineConfig } from '../core/config.ts';
-import { createEngine } from '../core/engine-factory.ts';
+import { Effect } from "effect"
+import { createEngineEffect } from '../core/engine-factory.ts'
 import { parseMarkdown, type ParseValidationCode } from '../core/markdown.ts';
 import {
   autoFixFrontmatter,
@@ -73,7 +74,7 @@ async function connectEngineForAudit(): Promise<BrainEngine> {
     throw new Error('No brain configured. Run: gbrain init');
   }
   const engineConfig = toEngineConfig(config);
-  const engine = await createEngine(engineConfig);
+  const engine = await Effect.runPromise(createEngineEffect(engineConfig));
   await engine.connect(engineConfig);
   return engine;
 }

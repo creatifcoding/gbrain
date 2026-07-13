@@ -1,3 +1,4 @@
+import { Effect } from 'effect';
 /**
  * `gbrain reinit-pglite` — wipe-and-reinit PGLite brain in one command.
  *
@@ -156,13 +157,13 @@ export async function runReinitPglite(args: string[]): Promise<void> {
     try {
       // Need an engine handle to call runSync. Open one against the
       // freshly-init'd brain.
-      const { createEngine } = await import('../core/engine-factory.ts');
+      const { createEngineEffect } = await import('../core/engine-factory.ts')
       const newCfg = loadConfig();
       if (!newCfg) {
         if (!opts.jsonOutput) console.error('Warning: no config after reinit; skipping sync. Run `gbrain sync` manually.');
         return;
       }
-      const engine = await createEngine({ engine: 'pglite' });
+      const engine = await Effect.runPromise(createEngineEffect({ engine: 'pglite' }));
       await engine.connect({ database_path: newCfg.database_path || dbPath, engine: 'pglite' });
       try {
         const { runSync } = await import('./sync.ts');

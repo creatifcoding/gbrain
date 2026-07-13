@@ -23,7 +23,8 @@ import { join } from 'path';
 import { execFileSync } from 'child_process';
 import type { BrainEngine } from '../core/engine.ts';
 import { loadConfig, toEngineConfig } from '../core/config.ts';
-import { createEngine } from '../core/engine-factory.ts';
+import { Effect } from "effect"
+import { createEngineEffect } from '../core/engine-factory.ts'
 
 const HOOK_BANNER = '# gbrain frontmatter pre-commit hook (v0.22.4+)';
 
@@ -87,7 +88,7 @@ export async function runFrontmatterInstallHook(args: string[]): Promise<void> {
     throw new Error('No brain configured. Run: gbrain init');
   }
   const engineConfig = toEngineConfig(config);
-  const engine = await createEngine(engineConfig);
+  const engine = await Effect.runPromise(createEngineEffect(engineConfig));
   await engine.connect(engineConfig);
   try {
     const sources = await listSources(engine, sourceId);

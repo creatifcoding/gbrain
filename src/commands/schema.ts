@@ -1,3 +1,4 @@
+import { Effect } from 'effect';
 // `gbrain schema` CLI surface.
 //
 // The active schema pack drives type inference, link verbs, expert
@@ -432,7 +433,7 @@ function parseFlags(args: string[]): ParsedFlags {
 }
 
 async function withConnectedEngine<T>(fn: (engine: import('../core/engine.ts').BrainEngine) => Promise<T>): Promise<T> {
-  const { createEngine } = await import('../core/engine-factory.ts');
+  const { createEngineEffect } = await import('../core/engine-factory.ts')
   const cfg = loadConfig() ?? {};
   const engineKind = (cfg as { engine?: string }).engine === 'postgres' ? 'postgres' : 'pglite';
   // PR #1321 (closed) defensive fix retained: build the EngineConfig once and
@@ -443,7 +444,7 @@ async function withConnectedEngine<T>(fn: (engine: import('../core/engine.ts').B
     engine: engineKind,
     database_url: (cfg as { database_url?: string }).database_url,
   };
-  const engine = await createEngine(connectConfig);
+  const engine = await Effect.runPromise(createEngineEffect(connectConfig));
   await engine.connect(connectConfig);
   try {
     return await fn(engine);

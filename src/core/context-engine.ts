@@ -13,6 +13,7 @@
  * @see https://docs.openclaw.ai/concepts/context-engine
  */
 
+import { Effect } from 'effect';
 import { readFileSync, existsSync, statSync } from 'fs';
 import { join } from 'path';
 import { buildReflexAddition, warmReflex, type ResolveEntitiesFn as ReflexResolveEntitiesFn } from './context/reflex.ts';
@@ -635,7 +636,7 @@ export function createGBrainContextEngine(ctx: {
   const workspaceDir = ctx.workspaceDir ?? process.cwd();
   // Warm the Postgres connection ahead of the first salient turn (no-op for
   // PGLite/host paths). Fire-and-forget; never blocks engine construction.
-  warmReflex();
+  Effect.runFork(warmReflex());
 
   const engine: ContextEngine = {
     info: {
@@ -668,7 +669,7 @@ export function createGBrainContextEngine(ctx: {
       // resolve to existing brain pages and inject compact pointers. Zero-LLM,
       // fail-open, time-bounded — returns null (no addition) on any error or when
       // nothing salient resolves. Detect + point, never auto-dump bodies.
-      const reflexAddition = await buildReflexAddition({
+      const reflexAddition = await Effect.runPromise(buildReflexAddition({
         workspaceDir,
         currentUserText: getLastUserText(messages),
         priorContextText: getPriorContextText(messages),
@@ -676,7 +677,7 @@ export function createGBrainContextEngine(ctx: {
         // named-antecedent follow-ups from recent turns now resolve too.
         windowTurns: getWindowTurns(messages),
         resolveEntities: ctx.resolveEntities,
-      });
+      }));
 
       // 3. Combine: live context + memory prompt + reflex pointers
       const parts = [contextBlock];

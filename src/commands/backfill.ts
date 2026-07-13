@@ -1,3 +1,4 @@
+import { Effect } from 'effect';
 /**
  * gbrain backfill — first-class bulk operations (v0.30.1 Fix 3).
  *
@@ -154,8 +155,8 @@ export async function runBackfillCommand(args: string[]): Promise<void> {
   const { effective: concurrency, warning } = clampConcurrency(cli.concurrency);
   if (warning) console.warn(warning);
 
-  const { createEngine } = await import('../core/engine-factory.ts');
-  const engine = await createEngine(toEngineConfig(config));
+  const { createEngineEffect } = await import('../core/engine-factory.ts')
+  const engine = await Effect.runPromise(createEngineEffect(toEngineConfig(config)));
   await engine.connect(toEngineConfig(config));
 
   if (cli.fresh) {

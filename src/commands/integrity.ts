@@ -28,7 +28,8 @@ import { appendFileSync, existsSync, readFileSync, mkdirSync, writeFileSync } fr
 import { dirname } from 'path';
 
 import { loadConfig, toEngineConfig, gbrainPath } from '../core/config.ts';
-import { createEngine } from '../core/engine-factory.ts';
+import { Effect } from "effect"
+import { createEngineEffect } from '../core/engine-factory.ts'
 import type { BrainEngine } from '../core/engine.ts';
 import * as db from '../core/db.ts';
 import { BrainWriter } from '../core/output/writer.ts';
@@ -714,7 +715,7 @@ async function connect(): Promise<BrainEngine> {
     console.error('No brain configured. Run: gbrain init');
     process.exit(1);
   }
-  const engine = await createEngine(toEngineConfig(config));
+  const engine = await Effect.runPromise(createEngineEffect(toEngineConfig(config)));
   await engine.connect(toEngineConfig(config));
   return engine;
 }

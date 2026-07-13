@@ -1,3 +1,4 @@
+import { Effect } from 'effect';
 /**
  * v0.29.1 — `gbrain reindex-frontmatter`.
  *
@@ -173,7 +174,7 @@ export async function reindexFrontmatterCli(args: string[]): Promise<void> {
     }
   }
 
-  const { createEngine } = await import('../core/engine-factory.ts');
+  const { createEngineEffect } = await import('../core/engine-factory.ts')
   const { loadConfig, toEngineConfig } = await import('../core/config.ts');
   const cfg = loadConfig();
   if (!cfg) {
@@ -181,7 +182,7 @@ export async function reindexFrontmatterCli(args: string[]): Promise<void> {
     process.exit(1);
   }
   const engineConfig = toEngineConfig(cfg);
-  const engine = await createEngine(engineConfig);
+  const engine = await Effect.runPromise(createEngineEffect(engineConfig));
   // v0.37.7.0 #1225: createEngine() only constructs; callers MUST connect
   // before any executeRaw call. Pre-fix, the first query in countAffected
   // crashed with "PGLite not connected. Call connect() first." even on
