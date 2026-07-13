@@ -29,7 +29,9 @@
  * fans out one job per source when --source is omitted.
  */
 
+import { Effect } from 'effect';
 import type { BrainEngine } from '../core/engine.ts';
+import { makeMinionQueueService } from '../core/minions/effect-services.ts';
 import type { EnrichCandidate, PageType } from '../core/types.ts';
 import { operations } from '../core/operations.ts';
 import type { OperationContext } from '../core/operations.ts';
@@ -781,15 +783,14 @@ export async function runEnrich(engine: BrainEngine, args: string[]): Promise<vo
       if (backgrounded) return;
     } else {
       // Multi-source fan-out: one job per source.
-      const { MinionQueue } = await import('../core/minions/queue.ts');
-      const queue = new MinionQueue(engine);
+      const queue = makeMinionQueueService(engine);
       const ids: number[] = [];
       for (const sid of sourceIds) {
-        const job = await queue.add(
+        const job = await Effect.runPromise(queue.add(
           'enrich',
           { ...buildJobParams(args), sourceId: sid },
           { idempotency_key: backgroundIdempotencyKey(sid, args) },
-        );
+        ));
         ids.push(job.id);
       }
       console.log(`Submitted ${ids.length} enrich job(s) (one per source): ${ids.map((i) => `job_id=${i}`).join(' ')}`);

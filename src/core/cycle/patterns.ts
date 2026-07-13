@@ -18,12 +18,13 @@
  *     ON CONFLICT semantics in importFromContent).
  */
 
+import { Effect } from 'effect';
 import { join, dirname } from 'node:path';
 import { mkdirSync, writeFileSync, existsSync, readFileSync } from 'node:fs';
 import type { BrainEngine } from '../engine.ts';
 import type { PhaseResult, PhaseError } from '../cycle.ts';
-import { MinionQueue } from '../minions/queue.ts';
-import { waitForCompletion, TimeoutError } from '../minions/wait-for-completion.ts';
+import { makeMinionQueueService } from '../minions/effect-services.ts';
+import { waitForCompletion, MinionWaitError } from '../minions/wait-for-completion.ts';
 import type { MinionJobInput, SubagentHandlerData } from '../minions/types.ts';
 import { serializeMarkdown } from '../markdown.ts';
 import type { Page, PageType } from '../types.ts';
@@ -74,7 +75,7 @@ export async function runPhasePatterns(
         'skills/_brain-filing-rules.json missing dream_synthesize_paths.globs'));
     }
 
-    const queue = new MinionQueue(engine);
+    const queue = makeMinionQueueService(engine);
     const data: SubagentHandlerData = {
       prompt: buildPatternsPrompt(reflections, config.minEvidence),
       model: config.model,
@@ -85,19 +86,22 @@ export async function runPhasePatterns(
       max_stalled: 3,
       timeout_ms: 30 * 60 * 1000,
     };
-    const job = await queue.add('subagent', data as unknown as Record<string, unknown>, submitOpts, {
-      allowProtectedSubmit: true,
-    });
+    const job = await Effect.runPromise(queue.add(
+      'subagent',
+      data as unknown as Record<string, unknown>,
+      submitOpts,
+      { allowProtectedSubmit: true },
+    ));
 
     let outcome: string;
     try {
-      const final = await waitForCompletion(queue, job.id, {
+      const final = await Effect.runPromise(waitForCompletion(queue, job.id, {
         timeoutMs: 35 * 60 * 1000,
         pollMs: 5 * 1000,
-      });
+      }));
       outcome = final.status;
     } catch (e) {
-      if (e instanceof TimeoutError) outcome = 'timeout';
+      if (e instanceof MinionWaitError && e.reason === 'timeout') outcome = 'timeout';
       else throw e;
     }
 

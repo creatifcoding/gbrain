@@ -26,6 +26,7 @@
  *   - Daily token budget cap (cooldown bounds spend at v1 scale).
  */
 
+import { Effect } from 'effect';
 import type Anthropic from '@anthropic-ai/sdk';
 import { readFileSync, existsSync, writeFileSync, mkdirSync } from 'node:fs';
 import { chat as gatewayChat, validateModelId, type ChatResult } from '../ai/gateway.ts';
@@ -35,8 +36,8 @@ import { hasAnthropicKey } from '../ai/anthropic-key.ts';
 import { join, dirname, isAbsolute, resolve } from 'node:path';
 import type { BrainEngine } from '../engine.ts';
 import type { PhaseResult, PhaseError } from '../cycle.ts';
-import { MinionQueue } from '../minions/queue.ts';
-import { waitForCompletion, TimeoutError } from '../minions/wait-for-completion.ts';
+import { makeMinionQueueService } from '../minions/effect-services.ts';
+import { waitForCompletion, MinionWaitError } from '../minions/wait-for-completion.ts';
 import type { MinionJobInput, SubagentHandlerData } from '../minions/types.ts';
 import { discoverTranscripts, type DiscoveredTranscript } from './transcript-discovery.ts';
 import { serializeMarkdown, serializePageToMarkdown } from '../markdown.ts';
@@ -403,7 +404,7 @@ export async function runPhaseSynthesize(
         'skills/_brain-filing-rules.json missing dream_synthesize_paths.globs'));
     }
 
-    const queue = new MinionQueue(engine);
+    const queue = makeMinionQueueService(engine);
     const childIds: number[] = [];
     /** Map child job_id → chunk metadata for D6 orchestrator-side slug rewrite. */
     const chunkInfo = new Map<number, { idx: number; hash6: string }>();
@@ -480,12 +481,12 @@ export async function runPhaseSynthesize(
           idempotency_key,
           timeout_ms: 30 * 60 * 1000, // 30 min per chunk
         };
-        const child = await queue.add(
+        const child = await Effect.runPromise(queue.add(
           'subagent',
           childData as unknown as Record<string, unknown>,
           submitOpts,
           { allowProtectedSubmit: true },
-        );
+        ));
         childIds.push(child.id);
         if (isChunked) {
           chunkInfo.set(child.id, { idx: i, hash6 });
@@ -498,13 +499,13 @@ export async function runPhaseSynthesize(
     const childOutcomes: Array<{ jobId: number; status: string }> = [];
     for (const jobId of childIds) {
       try {
-        const job = await waitForCompletion(queue, jobId, {
+        const job = await Effect.runPromise(waitForCompletion(queue, jobId, {
           timeoutMs: 35 * 60 * 1000,
           pollMs: 5 * 1000,
-        });
+        }));
         childOutcomes.push({ jobId, status: job.status });
       } catch (e) {
-        if (e instanceof TimeoutError) {
+        if (e instanceof MinionWaitError && e.reason === 'timeout') {
           childOutcomes.push({ jobId, status: 'timeout' });
         } else {
           throw e;

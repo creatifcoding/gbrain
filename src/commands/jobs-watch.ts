@@ -38,8 +38,9 @@
  * via the engine).
  */
 
+import { Effect } from 'effect';
 import type { BrainEngine } from '../core/engine.ts';
-import { MinionQueue } from '../core/minions/queue.ts';
+import { makeMinionQueueService } from '../core/minions/effect-services.ts';
 import { clusterErrors, type ErrorCluster } from '../core/minions/error-classify.ts';
 import { countRecentLeasePressure } from '../core/minions/lease-pressure-audit.ts';
 
@@ -128,8 +129,8 @@ export function renderSnapshot(s: WatchSnapshot, opts: { useAnsi?: boolean } = {
 
 /** Read a single snapshot of dashboard state from the engine. */
 export async function readSnapshot(engine: BrainEngine): Promise<WatchSnapshot> {
-  const queue = new MinionQueue(engine);
-  const stats = await queue.getStats();
+  const queue = makeMinionQueueService(engine);
+  const stats = await Effect.runPromise(queue.getStats());
 
   // Lease pressure (best-effort; pre-v93 brains return 0).
   let lease_pressure_1h = 0;
