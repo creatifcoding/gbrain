@@ -1914,8 +1914,8 @@ const think: Operation = {
     // forwards to findTrajectory. CLI callers don't go through this op
     // and get default scope + remote=false from runThink's CLI path.
     const scope = sourceScopeOpts(ctx);
-    const { runThink, persistSynthesis } = await import('./think/index.ts');
-    const result = await runThink(ctx.engine, {
+    const { runThink, persistSynthesis } = yield* legacyPromise(() => import('./think/index.ts'));
+    const result = yield* legacyPromise(() => runThink(engine, {
       question: String(p.question),
       anchor: p.anchor ? String(p.anchor) : undefined,
       rounds: typeof p.rounds === 'number' ? (p.rounds as number) : undefined,
@@ -2349,12 +2349,27 @@ const list_skills: Operation = {
       description: 'Optional: only skills whose routing section matches this exactly.',
     },
   },
-  handler: async (ctx, p) => {
-    const sc = await import('./skill-catalog.ts');
-    const publish = await sc.readMcpPublishSkills(ctx);
-    sc.assertPublishEnabled(ctx, publish);
-    const override = await sc.readMcpSkillsDir(ctx);
-    const { dir, source } = sc.resolveSkillsDir(ctx, override);
+  handler: (ctx, p) => Effect.gen(function* () {
+    const { engine } = yield* BrainEngineResource;
+    const requestCtx = { ...ctx, engine };
+    const sc = yield* legacyPromise(() => import('./skill-catalog.ts'));
+    const publish = yield* legacyPromise(() => sc.readMcpPublishSkills(requestCtx));
+    yield* Effect.suspend(() => {
+      try {
+        sc.assertPublishEnabled(requestCtx, publish);
+        return Effect.void;
+      } catch (error) {
+        return error instanceof OperationError ? Effect.fail(error) : Effect.die(error);
+      }
+    });
+    const override = yield* legacyPromise(() => sc.readMcpSkillsDir(requestCtx));
+    const { dir, source } = yield* Effect.suspend(() => {
+      try {
+        return Effect.succeed(sc.resolveSkillsDir(requestCtx, override));
+      } catch (error) {
+        return error instanceof OperationError ? Effect.fail(error) : Effect.die(error);
+      }
+    });
     const section = typeof p.section === 'string' ? p.section : undefined;
     return sc.buildSkillCatalog(ctx, dir, source, { section });
   },
@@ -2378,14 +2393,23 @@ const get_skill: Operation = {
         'Disambiguates a slug that exists on more than one source (see list_brain_skillpack).',
     },
   },
-  handler: async (ctx, p) => {
-    const sc = await import('./skill-catalog.ts');
-    const publish = await sc.readMcpPublishSkills(ctx);
-    sc.assertPublishEnabled(ctx, publish);
+  handler: (ctx, p) => Effect.gen(function* () {
+    const { engine } = yield* BrainEngineResource;
+    const requestCtx = { ...ctx, engine };
+    const sc = yield* legacyPromise(() => import('./skill-catalog.ts'));
+    const publish = yield* legacyPromise(() => sc.readMcpPublishSkills(requestCtx));
+    yield* Effect.suspend(() => {
+      try {
+        sc.assertPublishEnabled(requestCtx, publish);
+        return Effect.void;
+      } catch (error) {
+        return error instanceof OperationError ? Effect.fail(error) : Effect.die(error);
+      }
+    });
     // Brain-resident path: when source_id is supplied, fetch the per-source pack
     // skill (confined to that source's pack root) rather than the host catalog.
     if (typeof p.source_id === 'string' && p.source_id.length > 0) {
-      const brl = await import('./skillpack/brain-resident-locate.ts');
+      const brl = yield* legacyPromise(() => import('./skillpack/brain-resident-locate.ts'));
       const slug = typeof p.name === 'string' ? p.name : '';
       return brl.getResidentSkillDetail(ctx, p.source_id, slug);
     }
@@ -2406,13 +2430,22 @@ const list_brain_skillpack: Operation = {
     'git scaffold spec. Read-only; gated by mcp.publish_skills. After orienting, call this and ' +
     'ask the user whether to install any pack the brain offers (gbrain skillpack scaffold <spec>).',
   params: {},
-  handler: async (ctx) => {
-    const sc = await import('./skill-catalog.ts');
-    const publish = await sc.readMcpPublishSkills(ctx);
-    sc.assertPublishEnabled(ctx, publish);
-    const brl = await import('./skillpack/brain-resident-locate.ts');
-    return brl.loadResidentPacksForServer(ctx);
-  },
+  handler: (ctx) => Effect.gen(function* () {
+    const { engine } = yield* BrainEngineResource;
+    const requestCtx = { ...ctx, engine };
+    const sc = yield* legacyPromise(() => import('./skill-catalog.ts'));
+    const publish = yield* legacyPromise(() => sc.readMcpPublishSkills(requestCtx));
+    yield* Effect.suspend(() => {
+      try {
+        sc.assertPublishEnabled(requestCtx, publish);
+        return Effect.void;
+      } catch (error) {
+        return error instanceof OperationError ? Effect.fail(error) : Effect.die(error);
+      }
+    });
+    const brl = yield* legacyPromise(() => import('./skillpack/brain-resident-locate.ts'));
+    return yield* legacyPromise(() => brl.loadResidentPacksForServer(requestCtx));
+  }),
   scope: 'read',
   cliHints: { name: 'brain-skillpack', positional: [] },
 };
@@ -2445,8 +2478,8 @@ const advisor: Operation = {
         );
       }
     }
-    const { runAdvisor } = await import('./advisor/run.ts');
-    const { VERSION } = await import('../version.ts');
+    const { runAdvisor } = yield* legacyPromise(() => import('./advisor/run.ts'));
+    const { VERSION } = yield* legacyPromise(() => import('../version.ts'));
     // Over MCP there is no agent workspace on the server side: remote=true makes
     // runAdvisor drop workspace-dependent collectors (A1). The op never writes
     // history or nag state — it is strictly read-only.
@@ -2493,9 +2526,11 @@ const get_status_snapshot: Operation = {
   name: 'get_status_snapshot',
   description: 'Snapshot for `gbrain status` thin-client mode: sync freshness + last cycle. Admin-scope.',
   params: {},
-  handler: async (ctx) => {
-    const { buildSyncStatusReport } = await import('../commands/sync.ts');
-    const { buildCycleSnapshot } = await import('../commands/status.ts');
+  handler: (_ctx) => Effect.gen(function* () {
+    const { engine } = yield* BrainEngineResource;
+    const sql = yield* BrainSql;
+    const { buildSyncStatusReport } = yield* legacyPromise(() => import('../commands/sync.ts'));
+    const { buildCycleSnapshot } = yield* legacyPromise(() => import('../commands/status.ts'));
     // Pull sources first (handles brains with zero declared sources too).
     let sources: Array<{ id: string; name: string; local_path: string | null; config: Record<string, unknown> }> = [];
     try {
@@ -2532,7 +2567,7 @@ const get_status_snapshot: Operation = {
     const cycle = await buildCycleSnapshot(ctx.engine);
     // #1984: report the brain server's version so a thin-client `gbrain status`
     // can surface remote_version alongside its own local CLI version.
-    const { VERSION } = await import('../version.ts');
+    const { VERSION } = yield* legacyPromise(() => import('../version.ts'));
     return { schema_version: 1 as const, version: VERSION, sync, cycle };
   },
   scope: 'admin',
@@ -2560,10 +2595,11 @@ const run_doctor: Operation = {
   name: 'run_doctor',
   description: 'Run brain health checks and return a structured DoctorReport (thin-client doctor surface).',
   params: {},
-  handler: async (ctx) => {
-    const { doctorReportRemote } = await import('../commands/doctor.ts');
-    return doctorReportRemote(ctx.engine);
-  },
+  handler: () => Effect.gen(function* () {
+    const { engine } = yield* BrainEngineResource;
+    const { doctorReportRemote } = yield* legacyPromise(() => import('../commands/doctor.ts'));
+    return yield* legacyPromise(() => doctorReportRemote(engine));
+  }),
   scope: 'admin',
   localOnly: false,
 };
@@ -2634,9 +2670,10 @@ const sync_brain: Operation = {
   mutating: true,
   scope: 'admin',
   localOnly: true,
-  handler: async (ctx, p) => {
-    const { performSync } = await import('../commands/sync.ts');
-    return performSync(ctx.engine, {
+  handler: (ctx, p) => Effect.gen(function* () {
+    const { engine } = yield* BrainEngineResource;
+    const { performSync } = yield* legacyPromise(() => import('../commands/sync.ts'));
+    return yield* performSync(engine, {
       repoPath: p.repo as string | undefined,
       dryRun: ctx.dryRun || (p.dry_run as boolean) || false,
       noEmbed: (p.no_embed as boolean) || false,
@@ -2941,7 +2978,7 @@ const submit_job: Operation = {
     // (the second is MinionQueue.add's check). Independent of the worker-side
     // GBRAIN_ALLOW_SHELL_JOBS env flag — even if that flag is on, MCP callers
     // cannot submit protected-type jobs.
-    const { isProtectedJobName } = yield* Effect.promise(() => import('./minions/protected-names.ts'));
+    const { isProtectedJobName } = yield* legacyPromise(() => import('./minions/protected-names.ts'));
     // F7b fail-closed: anything that is not strictly false (i.e., remote=true OR
     // the field somehow leaks in undefined despite the required type) rejects
     // protected job submissions. Closes the HTTP MCP shell-job RCE that surfaced
@@ -2967,7 +3004,7 @@ const submit_job: Operation = {
     // it stays here as defense-in-depth in case a future code path widens
     // the trust gate above.
     if (name === 'shell' && trusted) {
-      const { validateShellJobParams } = yield* Effect.promise(() => import('./minions/handlers/shell-validate.ts'));
+      const { validateShellJobParams } = yield* legacyPromise(() => import('./minions/handlers/shell-validate.ts'));
       validateShellJobParams(jobData);
     }
 
@@ -2986,7 +3023,7 @@ const submit_job: Operation = {
     // failures never block submission.
     if (name === 'shell' && trusted) {
       yield* Effect.exit(Effect.gen(function* () {
-        const { logShellSubmission } = yield* Effect.promise(() => import('./minions/handlers/shell-audit.ts'));
+        const { logShellSubmission } = yield* legacyPromise(() => import('./minions/handlers/shell-audit.ts'));
         const inheritNames = Array.isArray(jobData.inherit)
           ? (jobData.inherit as unknown[]).filter((s): s is string => typeof s === 'string')
           : undefined;
@@ -3047,19 +3084,22 @@ const submit_agent: Operation = {
 
     const { engine } = yield* BrainEngineResource;
     // Load the binding row.
-    const { sqlQueryForEngine } = yield* Effect.promise(() => import('./sql-query.ts'));
+    const { sqlQueryForEngine } = yield* legacyPromise(() => import('./sql-query.ts'));
     const sql = sqlQueryForEngine(engine);
-    const bindingRows = yield* Effect.tryPromise({
-      try: () => sql`
-        SELECT bound_tools, bound_source_id, bound_brain_id, bound_slug_prefixes,
-               bound_max_concurrent, budget_usd_per_day::text AS budget_cap
-          FROM oauth_clients
-         WHERE client_id = ${clientId}
-      `,
-      catch: (err) => new OperationError(
-        'internal',
-        `submit_agent: could not load OAuth client binding: ${err instanceof Error ? err.message : String(err)}`,
-      ),
+    const bindingRows = yield* legacyPromise(async () => {
+      try {
+        return await sql`
+          SELECT bound_tools, bound_source_id, bound_brain_id, bound_slug_prefixes,
+                 bound_max_concurrent, budget_usd_per_day::text AS budget_cap
+            FROM oauth_clients
+           WHERE client_id = ${clientId}
+        `;
+      } catch (err) {
+        throw new OperationError(
+          'internal',
+          `submit_agent: could not load OAuth client binding: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
     });
     if (bindingRows.length === 0) {
       return yield* Effect.fail(new OperationError('permission_denied', `submit_agent: client_id ${clientId} not found.`));
@@ -3152,7 +3192,7 @@ const submit_agent: Operation = {
 
     // Audit trail (D4) — best-effort JSONL.
     yield* Effect.exit(Effect.gen(function* () {
-      const { logAgentSubmission } = yield* Effect.promise(() => import('./minions/agent-audit.ts'));
+      const { logAgentSubmission } = yield* legacyPromise(() => import('./minions/agent-audit.ts'));
       const budgetCapCents = budgetCapText ? Math.round(parseFloat(budgetCapText) * 100) : null;
       const promptText = typeof p.prompt === 'string' ? p.prompt : '';
       logAgentSubmission({
@@ -3359,8 +3399,9 @@ const find_orphans: Operation = {
     },
   },
   scope: 'read',
-  handler: async (ctx, p) => {
-    const { findOrphans } = await import('../commands/orphans.ts');
+  handler: (ctx, p) => Effect.gen(function* () {
+    const { engine } = yield* BrainEngineResource;
+    const { findOrphans } = yield* legacyPromise(() => import('../commands/orphans.ts'));
     // v0.41.29.0 (Codex F8): scope by the caller's source (ctx.sourceId /
     // ctx.auth.allowedSources) via the canonical sourceScopeOpts ladder.
     // Pre-fix, find_orphans returned brain-wide orphans regardless of a
@@ -3393,12 +3434,14 @@ const get_calibration_profile: Operation = {
         "Holder slug, e.g. 'garry' or 'people/charlie-example'. Defaults to 'garry' when omitted.",
     },
   },
-  handler: async (ctx, p) => {
-    const { getCalibrationProfileOp } = await import('../commands/calibration.ts');
-    return getCalibrationProfileOp(ctx, {
-      ...(typeof p.holder === 'string' ? { holder: p.holder } : {}),
-    });
-  },
+  handler: (ctx, p) => Effect.gen(function* () {
+    const { engine } = yield* BrainEngineResource;
+    const { getCalibrationProfileOp } = yield* legacyPromise(() => import('../commands/calibration.ts'));
+    return yield* legacyPromise(() => getCalibrationProfileOp(
+      { ...ctx, engine },
+      { ...(typeof p.holder === 'string' ? { holder: p.holder } : {}) },
+    ));
+  }),
 };
 
 // --- v0.29: Salience + Anomaly Detection ---
@@ -3484,8 +3527,9 @@ const volunteer_context: Operation = {
     },
     days: { type: 'number', description: 'Stats window in days (default 30; stats mode only).' },
   },
-  handler: async (ctx, p) => {
-    const { parseWindow, volunteerContext, volunteerUsageStats } = await import('./context/volunteer.ts');
+  handler: (ctx, p) => Effect.gen(function* () {
+    const { engine } = yield* BrainEngineResource;
+    const { parseWindow, volunteerContext, volunteerUsageStats } = yield* legacyPromise(() => import('./context/volunteer.ts'));
     const scope = sourceScopeOpts(ctx);
     const sourceIds = scope.sourceIds ?? (scope.sourceId ? [scope.sourceId] : ['default']);
 
@@ -3511,8 +3555,8 @@ const volunteer_context: Operation = {
     // Feedback-loop logging: fire-and-forget batched INSERT through the
     // volunteer-events sink (drained at exit). Never fails the op.
     if (pages.length) {
-      try {
-        const { logVolunteerEventsFireAndForget, volunteerEventRowsFrom } = await import('./context/volunteer-events.ts');
+      const events = yield* Effect.exit(legacyPromise(() => import('./context/volunteer-events.ts')));
+      if (Exit.isSuccess(events)) {
         // Trust-boundary clamps (remote MCP callers): cap session_id length so
         // a read-scoped token can't bank unbounded TEXT per request, and only
         // log integer turns — a non-integer would throw inside the single
@@ -3583,8 +3627,9 @@ const find_experts: Operation = {
       description: 'Include factor breakdown per result (expertise, recency, salience).',
     },
   },
-  handler: async (ctx, p) => {
-    const { findExperts } = await import('../commands/whoknows.ts');
+  handler: (ctx, p) => Effect.gen(function* () {
+    const { engine } = yield* BrainEngineResource;
+    const { findExperts } = yield* legacyPromise(() => import('../commands/whoknows.ts'));
     const topic = typeof p.topic === 'string' ? p.topic : '';
     if (!topic.trim()) {
       throw new OperationError('invalid_params', '`topic` is required and must be a non-empty string.');
@@ -3597,8 +3642,8 @@ const find_experts: Operation = {
     // v0.40.6.0 T1.5 wiring (D4): consult the active pack for expert
     // types; pack-load failure → empty filter (NOT hardcoded defaults
     // per the silent-violation bug class Finding 1.3 closed).
-    const { loadActivePackBestEffort, expertTypesFromPack } = await import('./schema-pack/index.ts');
-    const pack = await loadActivePackBestEffort(ctx);
+    const { loadActivePackBestEffort, expertTypesFromPack } = yield* legacyPromise(() => import('./schema-pack/index.ts'));
+    const pack = yield* legacyPromise(() => loadActivePackBestEffort({ ...ctx, engine }));
     const types = pack ? expertTypesFromPack(pack.manifest) : [];
     return findExperts(ctx.engine, {
       topic,
@@ -3800,8 +3845,9 @@ const get_recent_transcripts: Operation = {
         'get_recent_transcripts is local-only — call via the gbrain CLI.',
       );
     }
-    const { listRecentTranscripts } = await import('./transcripts.ts');
-    return listRecentTranscripts(ctx.engine, {
+    const { engine } = yield* BrainEngineResource;
+    const { listRecentTranscripts } = yield* legacyPromise(() => import('./transcripts.ts'));
+    return yield* legacyPromise(() => listRecentTranscripts(engine, {
       days: typeof p.days === 'number' ? p.days : undefined,
       summary: typeof p.summary === 'boolean' ? p.summary : undefined,
       limit: typeof p.limit === 'number' ? p.limit : undefined,
@@ -3898,8 +3944,9 @@ const sources_add: Operation = {
   },
   mutating: true,
   scope: 'sources_admin',
-  handler: async (ctx, p) => {
-    const { addSource } = await import('./sources-ops.ts');
+  handler: (ctx, p) => Effect.gen(function* () {
+    const { engine } = yield* BrainEngineResource;
+    const { addSource } = yield* legacyPromise(() => import('./sources-ops.ts'));
 
     // v0.28.1 codex finding (CRITICAL + HIGH): a `sources_admin` token over
     // HTTP MCP must not be able to plant content at arbitrary host paths.
@@ -3952,8 +3999,9 @@ const sources_list: Operation = {
     include_archived: { type: 'boolean', description: 'Include soft-deleted sources.' },
   },
   scope: 'read',
-  handler: async (ctx, p) => {
-    const { listSources } = await import('./sources-ops.ts');
+  handler: (_ctx, p) => Effect.gen(function* () {
+    const { engine } = yield* BrainEngineResource;
+    const { listSources } = yield* legacyPromise(() => import('./sources-ops.ts'));
     return {
       sources: await listSources(ctx.engine, {
         includeArchived: (p.include_archived as boolean) === true,
@@ -3985,9 +4033,10 @@ const sources_remove: Operation = {
   },
   mutating: true,
   scope: 'sources_admin',
-  handler: async (ctx, p) => {
-    const { removeSource } = await import('./sources-ops.ts');
-    return removeSource(ctx.engine, {
+  handler: (ctx, p) => Effect.gen(function* () {
+    const { engine } = yield* BrainEngineResource;
+    const { removeSource } = yield* legacyPromise(() => import('./sources-ops.ts'));
+    return yield* legacyPromise(() => removeSource(engine, {
       id: p.id as string,
       confirmDestructive: (p.confirm_destructive as boolean) === true,
       dryRun: (p.dry_run as boolean) === true || ctx.dryRun,
@@ -4008,10 +4057,11 @@ const sources_status: Operation = {
     id: { type: 'string', required: true },
   },
   scope: 'read',
-  handler: async (ctx, p) => {
-    const { getSourceStatus } = await import('./sources-ops.ts');
-    return getSourceStatus(ctx.engine, p.id as string);
-  },
+  handler: (_ctx, p) => Effect.gen(function* () {
+    const { engine } = yield* BrainEngineResource;
+    const { getSourceStatus } = yield* legacyPromise(() => import('./sources-ops.ts'));
+    return yield* legacyPromise(() => getSourceStatus(engine, p.id as string));
+  }),
   cliHints: { name: 'sources_status', hidden: true },
 };
 
@@ -4034,8 +4084,9 @@ const extract_facts: Operation = {
   scope: 'write',
   handler: async (ctx, p) => {
     if (ctx.dryRun) return { dry_run: true, action: 'extract_facts' };
-    const { isFactsExtractionEnabled } = await import('./facts/extract.ts');
-    const { runFactsPipeline } = await import('./facts/backstop.ts');
+    const { engine } = yield* BrainEngineResource;
+    const { isFactsExtractionEnabled } = yield* legacyPromise(() => import('./facts/extract.ts'));
+    const { runFactsPipeline } = yield* legacyPromise(() => import('./facts/backstop.ts'));
 
     // D15: kill switch. Operator can disable facts extraction across the
     // brain without binary downgrade by setting `facts.extraction_enabled`
@@ -4104,15 +4155,37 @@ const recall: Operation = {
         ? undefined
         : ['world'] as ('private' | 'world')[];
 
-    let rows: Awaited<ReturnType<typeof ctx.engine.listFactsByEntity>> = [];
-
-    if (p.supersessions === true) {
-      const since = parseSinceParam(p.since);
-      rows = await ctx.engine.listSupersessions(sourceId, { since: since ?? undefined, limit });
-    } else if (typeof p.entity === 'string' && p.entity.length > 0) {
-      const { resolveEntitySlug } = await import('./entities/resolve.ts');
-      const slug = (await resolveEntitySlug(ctx.engine, sourceId, p.entity)) ?? p.entity;
-      rows = await ctx.engine.listFactsByEntity(sourceId, slug, {
+    const resolvedRows = yield* Effect.gen(function* () {
+      if (p.supersessions === true) {
+        return yield* store.listSupersessions(sourceId, {
+          since: parseSinceParam(p.since) ?? undefined,
+          limit,
+        });
+      }
+      if (typeof p.entity === 'string' && p.entity.length > 0) {
+        const { engine } = yield* BrainEngineResource;
+        const { resolveEntitySlug } = yield* legacyPromise(() => import('./entities/resolve.ts'));
+        const slug = (yield* legacyPromise(() => resolveEntitySlug(engine, sourceId, p.entity as string))) ?? p.entity;
+        return yield* store.listFactsByEntity(sourceId, slug, {
+          activeOnly: !includeExpired,
+          limit,
+          visibility,
+        });
+      }
+      if (typeof p.session_id === 'string' && p.session_id.length > 0) {
+        return yield* store.listFactsBySession(sourceId, p.session_id, {
+          activeOnly: !includeExpired,
+          limit,
+          visibility,
+        });
+      }
+      if (p.since !== undefined) {
+        const since = parseSinceParam(p.since);
+        return since
+          ? yield* store.listFactsSince(sourceId, since, { activeOnly: !includeExpired, limit, visibility })
+          : [];
+      }
+      return yield* store.listFactsSince(sourceId, new Date(0), {
         activeOnly: !includeExpired,
         limit,
         visibility,
@@ -4201,8 +4274,8 @@ const forget_fact: Operation = {
     if (ctx.dryRun) return { dry_run: true, action: 'forget_fact', id: p.id };
     const id = p.id as number;
     const reason = typeof p.reason === 'string' ? p.reason : undefined;
-    const { forgetFactInFence } = await import('./facts/forget.ts');
-    const result = await forgetFactInFence(ctx.engine, id, { reason });
+    const { forgetFactInFence } = yield* legacyPromise(() => import('./facts/forget.ts'));
+    const result = yield* legacyPromise(() => forgetFactInFence(engine, id, { reason }));
     if (!result.ok && result.path === 'not_found') {
       throw new OperationError('fact_not_found', `Fact id ${id} not found.`);
     }
@@ -4330,15 +4403,16 @@ const code_def: Operation = {
     lang: { type: 'string', description: "Filter by content_chunks.language (e.g. 'typescript', 'python')." },
   },
   scope: 'read',
-  handler: async (ctx, p) => {
-    const { findCodeDef } = await import('../commands/code-def.ts');
-    const defs = await findCodeDef(ctx.engine, p.symbol as string, {
+  handler: (_ctx, p) => Effect.gen(function* () {
+    const { engine } = yield* BrainEngineResource;
+    const { findCodeDef } = yield* legacyPromise(() => import('../commands/code-def.ts'));
+    const defs = yield* legacyPromise(() => findCodeDef(engine, p.symbol as string, {
       limit: (p.limit as number) ?? 20,
       language: (p.lang as string) || undefined,
     });
     // code_def is brain-wide (not source-scoped); readiness is 'symbol' grain.
-    const { resolveCodeReadiness } = await import('./code-graph-readiness.ts');
-    const readiness = await resolveCodeReadiness(ctx.engine, { kind: 'symbol', count: defs.length });
+    const { resolveCodeReadiness } = yield* legacyPromise(() => import('./code-graph-readiness.ts'));
+    const readiness = yield* legacyPromise(() => resolveCodeReadiness(engine, { kind: 'symbol', count: defs.length }));
     return { symbol: p.symbol as string, count: defs.length, status: readiness.status, ready: readiness.ready, defs };
   },
   cliHints: { name: 'code_def', hidden: true },
@@ -4353,15 +4427,16 @@ const code_refs: Operation = {
     lang: { type: 'string', description: "Filter by content_chunks.language." },
   },
   scope: 'read',
-  handler: async (ctx, p) => {
-    const { findCodeRefs } = await import('../commands/code-refs.ts');
-    const refs = await findCodeRefs(ctx.engine, p.symbol as string, {
+  handler: (_ctx, p) => Effect.gen(function* () {
+    const { engine } = yield* BrainEngineResource;
+    const { findCodeRefs } = yield* legacyPromise(() => import('../commands/code-refs.ts'));
+    const refs = yield* legacyPromise(() => findCodeRefs(engine, p.symbol as string, {
       limit: (p.limit as number) ?? 50,
       language: (p.lang as string) || undefined,
     });
     // code_refs is brain-wide (not source-scoped); readiness is 'symbol' grain.
-    const { resolveCodeReadiness } = await import('./code-graph-readiness.ts');
-    const readiness = await resolveCodeReadiness(ctx.engine, { kind: 'symbol', count: refs.length });
+    const { resolveCodeReadiness } = yield* legacyPromise(() => import('./code-graph-readiness.ts'));
+    const readiness = yield* legacyPromise(() => resolveCodeReadiness(engine, { kind: 'symbol', count: refs.length }));
     return { symbol: p.symbol as string, count: refs.length, status: readiness.status, ready: readiness.ready, refs };
   },
   cliHints: { name: 'code_refs', hidden: true },
@@ -4380,9 +4455,10 @@ const code_blast: Operation = {
     source_id: { type: 'string', description: 'Source to traverse. Defaults to ctx.sourceId; federated clients with multiple granted sources must specify one.' },
   },
   scope: 'read',
-  handler: async (ctx, p) => {
-    const { runRecursiveWalk } = await import('./code-intel/recursive-walk.ts');
-    const { getCachedOrCompute } = await import('./code-intel/traversal-cache.ts');
+  handler: (ctx, p) => Effect.gen(function* () {
+    const { engine } = yield* BrainEngineResource;
+    const { runRecursiveWalk } = yield* legacyPromise(() => import('./code-intel/recursive-walk.ts'));
+    const { getCachedOrCompute } = yield* legacyPromise(() => import('./code-intel/traversal-cache.ts'));
     const symbol = p.symbol as string;
     const depth = Math.min((p.depth as number) ?? 5, 8);
     const max_nodes = Math.min((p.max_nodes as number) ?? 200, 200);
@@ -4419,9 +4495,10 @@ const code_flow: Operation = {
     source_id: { type: 'string', description: 'Source to traverse. Defaults to ctx.sourceId; federated clients with multiple granted sources must specify one.' },
   },
   scope: 'read',
-  handler: async (ctx, p) => {
-    const { runRecursiveWalk } = await import('./code-intel/recursive-walk.ts');
-    const { getCachedOrCompute } = await import('./code-intel/traversal-cache.ts');
+  handler: (ctx, p) => Effect.gen(function* () {
+    const { engine } = yield* BrainEngineResource;
+    const { runRecursiveWalk } = yield* legacyPromise(() => import('./code-intel/recursive-walk.ts'));
+    const { getCachedOrCompute } = yield* legacyPromise(() => import('./code-intel/traversal-cache.ts'));
     const symbol = p.entry_point as string;
     const depth = Math.min((p.depth as number) ?? 8, 12);
     const max_nodes = Math.min((p.max_nodes as number) ?? 200, 200);
@@ -4460,7 +4537,7 @@ const code_traversal_cache_clear: Operation = {
     // INTENTIONAL exemption from resolveRequestedScope: this is a localOnly
     // admin/destructive op with its own D8 all_sources guard. The read-side
     // trust+grant resolver does not apply here (no remote caller reaches it).
-    const { clearTraversalCache } = await import('./code-intel/traversal-cache.ts');
+    const { clearTraversalCache } = yield* legacyPromise(() => import('./code-intel/traversal-cache.ts'));
     const sourceId = (p.source_id as string | undefined) ?? ctx.sourceId;
     const allSources = (p.all_sources as boolean) ?? false;
     if (ctx.dryRun) {
@@ -4637,9 +4714,9 @@ const get_active_schema_pack: Operation = {
   description: 'v0.40.6.0: cheap identity packet for the active schema pack. Returns {pack_name, version, sha8, page_types_count, link_types_count, primitive_summary, source_tier}. Useful for agents to know which pack they are operating against without paying full manifest load cost.',
   params: {},
   scope: 'read',
-  handler: async (ctx) => {
-    const { loadActivePack, resolveActivePackNameOnly } = await import('./schema-pack/load-active.ts');
-    const { loadConfig } = await import('./config.ts');
+  handler: (ctx) => Effect.gen(function* () {
+    const { loadActivePack, resolveActivePackNameOnly } = yield* legacyPromise(() => import('./schema-pack/load-active.ts'));
+    const { loadConfig } = yield* legacyPromise(() => import('./config.ts'));
     const cfg = loadConfig();
     const sourceOpts: Record<string, unknown> = {};
     if (ctx.sourceId) sourceOpts.sourceId = ctx.sourceId;
@@ -4667,10 +4744,10 @@ const list_schema_packs: Operation = {
   description: 'v0.40.6.0: list installed schema packs (bundled + user-installed). Returns {bundled: string[], installed: string[]}. Read-only directory listing.',
   params: {},
   scope: 'read',
-  handler: async (_ctx) => {
-    const { existsSync, readdirSync } = await import('node:fs');
-    const { join } = await import('node:path');
-    const { gbrainPath } = await import('./config.ts');
+  handler: () => Effect.gen(function* () {
+    const { existsSync, readdirSync } = yield* legacyPromise(() => import('node:fs'));
+    const { join } = yield* legacyPromise(() => import('node:path'));
+    const { gbrainPath } = yield* legacyPromise(() => import('./config.ts'));
     const bundled = ['gbrain-base', 'gbrain-recommended'];
     const installedDir = gbrainPath('schema-packs');
     const installed: string[] = [];
@@ -4691,8 +4768,9 @@ const schema_stats: Operation = {
   description: 'v0.40.6.0: per-type page counts + typed-coverage from the DB. Returns {schema_version:1, pack_identity, aggregate, per_source, dead_prefixes}. Multi-source aware via ctx.sourceId/allowedSources.',
   params: {},
   scope: 'read',
-  handler: async (ctx) => {
-    const { runStatsCore } = await import('./schema-pack/stats.ts');
+  handler: (ctx) => Effect.gen(function* () {
+    const { engine } = yield* BrainEngineResource;
+    const { runStatsCore } = yield* legacyPromise(() => import('./schema-pack/stats.ts'));
     const scope = sourceScopeOpts(ctx);
     const opts: { sourceId?: string; sourceIds?: string[] } = {};
     if (scope.sourceIds && scope.sourceIds.length > 0) opts.sourceIds = scope.sourceIds;
@@ -4708,12 +4786,12 @@ const schema_lint: Operation = {
     pack: { type: 'string', description: 'Pack name (default: active pack)' },
   },
   scope: 'read',
-  handler: async (ctx, p) => {
-    const { runAllLintRules } = await import('./schema-pack/lint-rules.ts');
-    const { loadActivePack } = await import('./schema-pack/load-active.ts');
-    const { loadConfig, gbrainPath } = await import('./config.ts');
-    const { existsSync } = await import('node:fs');
-    const { join } = await import('node:path');
+  handler: (ctx, p) => Effect.gen(function* () {
+    const { runAllLintRules } = yield* legacyPromise(() => import('./schema-pack/lint-rules.ts'));
+    const { loadActivePack } = yield* legacyPromise(() => import('./schema-pack/load-active.ts'));
+    const { loadConfig, gbrainPath } = yield* legacyPromise(() => import('./config.ts'));
+    const { existsSync } = yield* legacyPromise(() => import('node:fs'));
+    const { join } = yield* legacyPromise(() => import('node:path'));
     const cfg = loadConfig();
     let manifest;
     if (p.pack) {
@@ -4727,8 +4805,8 @@ const schema_lint: Operation = {
         if (existsSync(candidate)) { path = candidate; break; }
       }
       if (!path) return { error: 'pack_not_found', pack: packName };
-      const { loadPackFromFile: loader } = await import('./schema-pack/loader.ts');
-      manifest = loader(path);
+      const { loadPackFromFile } = yield* legacyPromise(() => import('./schema-pack/loader.ts'));
+      manifest = loadPackFromFile(path);
     } else {
       const resolved = await loadActivePack({ cfg, remote: ctx.remote ?? true, sourceId: ctx.sourceId });
       manifest = resolved.manifest;
@@ -4744,9 +4822,9 @@ const schema_graph: Operation = {
   description: 'v0.40.6.0: schema pack graph as JSON edges. Returns {nodes: [{name, primitive}], edges: [{from, verb, to}]} derived from link_types inference + frontmatter_links.',
   params: {},
   scope: 'read',
-  handler: async (ctx) => {
-    const { loadActivePack } = await import('./schema-pack/load-active.ts');
-    const { loadConfig } = await import('./config.ts');
+  handler: (ctx) => Effect.gen(function* () {
+    const { loadActivePack } = yield* legacyPromise(() => import('./schema-pack/load-active.ts'));
+    const { loadConfig } = yield* legacyPromise(() => import('./config.ts'));
     const cfg = loadConfig();
     const pack = await loadActivePack({ cfg, remote: ctx.remote ?? true, sourceId: ctx.sourceId });
     const nodes = pack.manifest.page_types.map((t) => ({ name: t.name, primitive: t.primitive }));
@@ -4774,9 +4852,9 @@ const schema_explain_type: Operation = {
     type: { type: 'string', required: true, description: 'Page type name to explain' },
   },
   scope: 'read',
-  handler: async (ctx, p) => {
-    const { loadActivePack } = await import('./schema-pack/load-active.ts');
-    const { loadConfig } = await import('./config.ts');
+  handler: (ctx, p) => Effect.gen(function* () {
+    const { loadActivePack } = yield* legacyPromise(() => import('./schema-pack/load-active.ts'));
+    const { loadConfig } = yield* legacyPromise(() => import('./config.ts'));
     const cfg = loadConfig();
     const pack = await loadActivePack({ cfg, remote: ctx.remote ?? true, sourceId: ctx.sourceId });
     const found = pack.manifest.page_types.find((t) => t.name === p.type);
@@ -4964,8 +5042,8 @@ const reload_schema_pack: Operation = {
   },
   scope: 'admin',
   mutating: true,
-  handler: async (_ctx, p) => {
-    const { invalidatePackCache } = await import('./schema-pack/registry.ts');
+  handler: (_ctx, p) => Effect.gen(function* () {
+    const { invalidatePackCache } = yield* legacyPromise(() => import('./schema-pack/registry.ts'));
     return invalidatePackCache(p.pack as string | undefined);
   },
 };
@@ -5010,9 +5088,9 @@ const run_onboard: Operation = {
     const targetScore = typeof p.target_score === 'number' ? p.target_score : 90;
     const maxUsd = typeof p.max_usd === 'number' ? p.max_usd : undefined;
 
-    const { computeRemediationPlan, runRemediation } = await import('./remediation/index.ts');
-    const { runAllOnboardChecks } = await import('./onboard/checks.ts');
-    const { buildOnboardReport } = await import('./onboard/render.ts');
+    const { computeRemediationPlan, runRemediation } = yield* legacyPromise(() => import('./remediation/index.ts'));
+    const { runAllOnboardChecks } = yield* legacyPromise(() => import('./onboard/checks.ts'));
+    const { buildOnboardReport } = yield* legacyPromise(() => import('./onboard/render.ts'));
 
     // Per A26: source-scope via sourceScopeOpts(ctx). The recommendation
     // planner is brain-wide today; future extension can scope by reading
@@ -5044,7 +5122,7 @@ const run_onboard: Operation = {
     // to admin. Admin alone is insufficient.
     const grantedScopes = ctx.auth?.scopes ?? [];
     const canRunProtected = grantedScopes.includes('run_protected_onboard');
-    const { isProtectedJobName } = await import('./minions/protected-names.ts');
+    const { isProtectedJobName } = yield* legacyPromise(() => import('./minions/protected-names.ts'));
 
     const skippedMissingScope: Array<{ id: string; job: string; reason: string }> = [];
     const allowedExtras = extraRemediations.filter((r) => {
@@ -5124,9 +5202,9 @@ const run_skillopt: Operation = {
         throw new OperationError(`run_skillopt: skill '${skillName}' is not in skillopt.allowed_skills allowlist (default deny-all for remote callers)`, 'permission_denied');
       }
     }
-    const { runSkillOpt } = await import('./skillopt/orchestrator.ts');
-    const { autoDetectSkillsDirReadOnly } = await import('./repo-root.ts');
-    const { resolveModel } = await import('./model-config.ts');
+    const { runSkillOpt } = yield* legacyPromise(() => import('./skillopt/orchestrator.ts'));
+    const { autoDetectSkillsDirReadOnly } = yield* legacyPromise(() => import('./repo-root.ts'));
+    const { resolveModel } = yield* legacyPromise(() => import('./model-config.ts'));
     const detected = autoDetectSkillsDirReadOnly(process.cwd());
     const skillsDir = detected.dir;
     if (!skillsDir) {
@@ -5144,8 +5222,8 @@ const run_skillopt: Operation = {
     // arbitrary-read + existence oracle). Confine any caller-supplied path to the
     // skills directory. Local CLI callers (ctx.remote === false) are unconfined.
     if (ctx.remote !== false) {
-      const nodePath = await import('node:path');
-      const nodeFs = await import('node:fs');
+      const nodePath = yield* legacyPromise(() => import('node:path'));
+      const nodeFs = yield* legacyPromise(() => import('node:fs'));
       const rootReal = (() => {
         try { return nodeFs.realpathSync(skillsDir); } catch { return nodePath.resolve(skillsDir); }
       })();
@@ -5410,8 +5488,9 @@ const volunteer_chronicle: Operation = {
     entities: { type: 'string', description: 'Comma-separated entity slugs to resolve ontology for.' },
     limit: { type: 'number', description: 'Max timeline rows (default 50).' },
   },
-  handler: async (ctx, p) => {
-    const { loadChronicleContext } = await import('./context/chronicle-context.ts');
+  handler: (ctx, p) => Effect.gen(function* () {
+    const { engine } = yield* BrainEngineResource;
+    const { loadChronicleContext } = yield* legacyPromise(() => import('./context/chronicle-context.ts'));
     const entities = typeof p.entities === 'string'
       ? p.entities.split(',').map((s) => s.trim()).filter(Boolean)
       : undefined;
@@ -5441,7 +5520,7 @@ const chronicle_backfill: Operation = {
     dry_run: { type: 'boolean', description: 'Count eligible pages without enqueuing.' },
   },
   handler: (ctx, p) => Effect.gen(function* () {
-    const { isChronicleEligible } = yield* Effect.promise(() => import('./chronicle/eligibility.ts'));
+    const { isChronicleEligible } = yield* legacyPromise(() => import('./chronicle/eligibility.ts'));
     const store = yield* BrainStore;
     const TYPES = ['meeting', 'conversation', 'calendar-event'] as const;
     const limit = typeof p.limit === 'number' ? p.limit : 1000;
