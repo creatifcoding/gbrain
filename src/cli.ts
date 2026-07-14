@@ -1360,7 +1360,7 @@ async function handleCliOnly(command: string, args: string[]) {
   // The handler self-configures the AI gateway from loadConfig() + process.env.
   if (command === 'eval' && args[0] === 'cross-modal') {
     const { runEvalCrossModal } = await import('./commands/eval-cross-modal.ts');
-    setCliExitVerdict(await runEvalCrossModal(args.slice(1)));
+    setCliExitVerdict(await Effect.runPromise(runEvalCrossModal(args.slice(1))));
     return;
   }
 
