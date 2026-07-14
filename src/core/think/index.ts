@@ -271,7 +271,7 @@ export const runThink = Effect.fn('Think.runThink')(function*(engine: BrainEngin
     ? `<anchor>${opts.anchor}</anchor>\nReachable: ${gather.graphSlugs.slice(0, 30).join(', ')}`
     : undefined;
 
-  const optional = yield* Effect.tryPromise(() => loadThinkOptionalContext(engine, opts, gather.pages.map((page: SearchResult) => page.slug)));
+  const optional = yield* loadThinkOptionalContext(engine, opts, gather.pages.map((page: SearchResult) => page.slug));
   warnings.push(...optional.warnings);
   if (optional.trajectoryPointsCount > 0) {
     warnings.push(`TRAJECTORY_INJECTED_${optional.trajectoryPointsCount}_POINTS`);
@@ -449,70 +449,70 @@ function makeGatewayThinkClient(
   };
 }
 
-async function loadThinkOptionalContext(
+const loadThinkOptionalContext = Effect.fn('Think.loadOptionalContext')(function*(
   engine: BrainEngine,
   opts: RunThinkOpts,
   retrievedSlugs: string[],
-): Promise<{
-  calibration?: { holder: string; patternStatements: string[]; activeBiasTags: string[]; brier?: number | null };
-  trajectoryBlock: string;
-  trajectoryPointsCount: number;
-  warnings: string[];
-}> {
+) {
   const warnings: string[] = [];
   let calibration: { holder: string; patternStatements: string[]; activeBiasTags: string[]; brier?: number | null } | undefined;
   if (opts.withCalibration) {
-    try {
-      const profile = await getLatestProfile(engine, { holder: opts.calibrationHolder ?? 'garry' });
-      if (profile) {
-        calibration = {
-          holder: profile.holder,
-          patternStatements: profile.pattern_statements,
-          activeBiasTags: profile.active_bias_tags,
-          brier: profile.brier,
-        };
-      } else {
-        warnings.push('NO_CALIBRATION_PROFILE');
-      }
-    } catch (error) {
-      warnings.push(`CALIBRATION_FETCH_FAILED: ${errorMessage(error)}`);
+    const profileResult = yield* Effect.tryPromise(() =>
+      getLatestProfile(engine, { holder: opts.calibrationHolder ?? 'garry' }),
+    ).pipe(Effect.result);
+    if (profileResult._tag === 'Failure') {
+      warnings.push(`CALIBRATION_FETCH_FAILED: ${errorMessage(profileResult.failure)}`);
+    } else if (profileResult.success) {
+      calibration = {
+        holder: profileResult.success.holder,
+        patternStatements: profileResult.success.pattern_statements,
+        activeBiasTags: profileResult.success.active_bias_tags,
+        brier: profileResult.success.brier,
+      };
+    } else {
+      warnings.push('NO_CALIBRATION_PROFILE');
     }
   }
-
-  if (opts.withTrajectory === false || !(await readThinkTrajectoryEnabled(engine))) {
+  const trajectoryEnabled = yield* Effect.tryPromise(() => readThinkTrajectoryEnabled(engine));
+  if (opts.withTrajectory === false || !trajectoryEnabled) {
     return { calibration, trajectoryBlock: '', trajectoryPointsCount: 0, warnings };
   }
   const intent = classifyIntent(opts.question);
   if (intent !== 'temporal' && intent !== 'knowledge_update') {
     return { calibration, trajectoryBlock: '', trajectoryPointsCount: 0, warnings };
   }
-  try {
-    const seen = new Set<string>();
-    const blocks: string[] = [];
-    let trajectoryPointsCount = 0;
-    for (const candidate of extractCandidateEntities(opts.question, retrievedSlugs)) {
-      const resolved = await resolveEntitySlugWithSource(engine, opts.sourceId ?? 'default', candidate.raw);
-      if (!resolved || resolved.source === 'fallback_slugify' || seen.has(resolved.slug)) continue;
-      seen.add(resolved.slug);
-      const points = await engine.findTrajectory({
-        entitySlug: resolved.slug,
-        ...(opts.sourceId !== undefined ? { sourceId: opts.sourceId } : {}),
-        ...(opts.allowedSources !== undefined ? { sourceIds: opts.allowedSources } : {}),
-        ...(opts.remote !== undefined ? { remote: opts.remote } : {}),
-        kind: 'all',
-        limit: 100,
-      });
-      const formatted = formatTrajectoryBlock(points, resolved.slug, { intent });
-      if (formatted.rendered.length === 0) continue;
-      blocks.push(formatted.rendered);
-      trajectoryPointsCount += formatted.emittedPoints;
+  const seen = new Set<string>();
+  const blocks: string[] = [];
+  let trajectoryPointsCount = 0;
+  for (const candidate of extractCandidateEntities(opts.question, retrievedSlugs)) {
+    const resolvedResult = yield* Effect.tryPromise(() =>
+      resolveEntitySlugWithSource(engine, opts.sourceId ?? 'default', candidate.raw),
+    ).pipe(Effect.result);
+    if (resolvedResult._tag === 'Failure') {
+      warnings.push(`TRAJECTORY_INJECTION_FAILED: ${errorMessage(resolvedResult.failure)}`);
+      continue;
     }
-    return { calibration, trajectoryBlock: blocks.join('\n\n'), trajectoryPointsCount, warnings };
-  } catch (error) {
-    warnings.push(`TRAJECTORY_INJECTION_FAILED: ${errorMessage(error)}`);
-    return { calibration, trajectoryBlock: '', trajectoryPointsCount: 0, warnings };
+    const resolved = resolvedResult.success;
+    if (!resolved || resolved.source === 'fallback_slugify' || seen.has(resolved.slug)) continue;
+    const pointsResult = yield* Effect.tryPromise(() => engine.findTrajectory({
+      entitySlug: resolved.slug,
+      ...(opts.sourceId !== undefined ? { sourceId: opts.sourceId } : {}),
+      ...(opts.allowedSources !== undefined ? { sourceIds: opts.allowedSources } : {}),
+      ...(opts.remote !== undefined ? { remote: opts.remote } : {}),
+      kind: 'all',
+      limit: 100,
+    })).pipe(Effect.result);
+    if (pointsResult._tag === 'Failure') {
+      warnings.push(`TRAJECTORY_INJECTION_FAILED: ${errorMessage(pointsResult.failure)}`);
+      continue;
+    }
+    const formatted = formatTrajectoryBlock(pointsResult.success, resolved.slug, { intent });
+    if (formatted.rendered.length === 0) continue;
+    blocks.push(formatted.rendered);
+    trajectoryPointsCount += formatted.emittedPoints;
   }
-}
+  return { calibration, trajectoryBlock: blocks.join('\n\n'), trajectoryPointsCount, warnings };
+});
 
 async function readThinkTrajectoryEnabled(engine: BrainEngine): Promise<boolean> {
   try {
