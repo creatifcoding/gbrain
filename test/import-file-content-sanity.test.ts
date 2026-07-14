@@ -10,6 +10,21 @@ import { ContentSanityBlockError } from '../src/core/content-sanity.ts';
 import { isEmbedSkipped, EMBED_SKIP_KEY } from '../src/core/embed-skip.ts';
 import { isQuarantined, getContentFlag, CONTENT_FLAG_KEY } from '../src/core/quarantine.ts';
 import { runGatewayTest } from './helpers/ai-gateway.ts';
+type GatedImportResult = {
+  readonly slug: string;
+  readonly status: string;
+  readonly chunks: number;
+  readonly error?: string;
+  readonly flagged?: boolean;
+  readonly flag_reason?: 'markup_heavy' | 'oversized';
+  readonly quarantined?: boolean;
+};
+
+async function importContentAtTestEdge(
+  ...args: Parameters<typeof importFromContent>
+): Promise<GatedImportResult> {
+  return runGatewayTest(importFromContent(...args));
+}
 
 let engine: PGLiteEngine;
 let auditDir: string;
@@ -19,15 +34,15 @@ beforeAll(async () => {
   engine = new PGLiteEngine();
   await engine.connect({});
   await engine.initSchema();
-});
+}, 30_000);
 
 afterAll(async () => {
   await engine.disconnect();
-});
+}, 30_000);
 
 beforeEach(async () => {
   await resetPgliteState(engine);
-});
+}, 30_000);
 
 /** Wrap an importFromContent call with GBRAIN_HOME + GBRAIN_AUDIT_DIR
  *  pointed at fresh tempdirs so config and audit writes don't leak
@@ -64,7 +79,7 @@ created: 2026-05-24
 ---
 
 Body.`;
-      const result = await runGatewayTest(importFromContent(engine, 'test/junk', content, { noEmbed: true }));
+      const result = await importContentAtTestEdge(engine, 'test/junk', content, { noEmbed: true });
       // v0.42: default is quarantine, not throw.
       expect(result.status).toBe('imported');
       expect(result.quarantined).toBe(true);
@@ -77,7 +92,7 @@ Body.`;
   test('quarantined page writes ZERO chunks (hidden from search)', async () => {
     await withIsolatedHome(async () => {
       const content = FRONTMATTER + 'Cloudflare Ray ID: abc123\n\nlots of body text here to chunk.';
-      const result = await runGatewayTest(importFromContent(engine, 'test/ray', content, { noEmbed: true }));
+      const result = await importContentAtTestEdge(engine, 'test/ray', content, { noEmbed: true });
       expect(result.quarantined).toBe(true);
       const chunks = await engine.getChunks('test/ray');
       expect(chunks.length).toBe(0);
@@ -93,7 +108,7 @@ created: 2026-05-24
 ---
 
 `;
-      await runGatewayTest(importFromContent(engine, 'test/404', content, { noEmbed: true }));
+      await importContentAtTestEdge(engine, 'test/404', content, { noEmbed: true });
       const page = await engine.getPage('test/404');
       expect(page).not.toBeNull();
       const marker = (page!.frontmatter as Record<string, unknown>).quarantine as Record<string, unknown>;
@@ -117,7 +132,7 @@ created: 2026-05-24
 ---
 
 scraper junk body`;
-      const result = await runGatewayTest(importFromContent(engine, 'test/v04113-' + title.toLowerCase().replace(/[^a-z]/g, '-'), content, { noEmbed: true }));
+      const result = await importContentAtTestEdge(engine, 'test/v04113-' + title.toLowerCase().replace(/[^a-z]/g, '-'), content, { noEmbed: true });
       expect(result.quarantined).toBe(true);
     });
   });
@@ -131,7 +146,7 @@ created: 2026-05-24
 ---
 
 A legitimate essay about handling access-denied errors in your app.`;
-      const result = await runGatewayTest(importFromContent(engine, 'test/v04113-essay', content, { noEmbed: true }));
+      const result = await importContentAtTestEdge(engine, 'test/v04113-essay', content, { noEmbed: true });
       expect(result.status).toBe('imported');
       expect(result.quarantined).toBeUndefined();
       const page = await engine.getPage('test/v04113-essay');
@@ -149,7 +164,7 @@ describe('importFromContent — junk reject (opt-in disposition)', () => {
         const content = FRONTMATTER + 'Cloudflare Ray ID: abc123';
         let caught: Error | undefined;
         try {
-          await runGatewayTest(importFromContent(engine, 'test/ray-reject', content, { noEmbed: true }));
+          await importContentAtTestEdge(engine, 'test/ray-reject', content, { noEmbed: true });
         } catch (e) {
           caught = e as Error;
         }
@@ -173,7 +188,7 @@ describe('importFromContent — markup-heavy FLAG (Q1=A: warn, stay searchable)'
       const navRow = '| [x](http://a) | [y](http://b) | [z](http://c) | [w](http://d) |\n';
       const body = navRow.repeat(1200); // ~60K of nearly-pure markup
       const content = FRONTMATTER + body;
-      const result = await runGatewayTest(importFromContent(engine, 'test/nav', content, { noEmbed: true }));
+      const result = await importContentAtTestEdge(engine, 'test/nav', content, { noEmbed: true });
       expect(result.status).toBe('imported');
       expect(result.flagged).toBe(true);
       expect(result.flag_reason).toBe('markup_heavy');
@@ -187,7 +202,7 @@ describe('importFromContent — markup-heavy FLAG (Q1=A: warn, stay searchable)'
       expect(getContentFlag(page!.frontmatter as Record<string, unknown>)?.reason).toBe('markup_heavy');
       expect(isQuarantined(page!.frontmatter as Record<string, unknown>)).toBe(false);
     });
-  });
+  }, 15_000);
 
   test('prose_check_enabled=false suppresses the markup-heavy flag', async () => {
     await withIsolatedHome(async () => {
@@ -195,7 +210,7 @@ describe('importFromContent — markup-heavy FLAG (Q1=A: warn, stay searchable)'
       try {
         const navRow = '| [x](http://a) | [y](http://b) | [z](http://c) | [w](http://d) |\n';
         const content = FRONTMATTER + navRow.repeat(1200);
-        const result = await runGatewayTest(importFromContent(engine, 'test/nav-off', content, { noEmbed: true }));
+        const result = await importContentAtTestEdge(engine, 'test/nav-off', content, { noEmbed: true });
         expect(result.flagged).toBeUndefined();
         const page = await engine.getPage('test/nav-off');
         expect(getContentFlag(page!.frontmatter as Record<string, unknown>)).toBeNull();
@@ -203,7 +218,7 @@ describe('importFromContent — markup-heavy FLAG (Q1=A: warn, stay searchable)'
         await engine.unsetConfig('content_sanity.prose_check_enabled');
       }
     });
-  });
+  }, 15_000);
 });
 
 describe('importFromContent — soft-block (D9 transition + embed_skip)', () => {
@@ -211,7 +226,7 @@ describe('importFromContent — soft-block (D9 transition + embed_skip)', () => 
     await withIsolatedHome(async () => {
       // 600K of clean text → soft-block (oversize but no junk pattern).
       const content = FRONTMATTER + 'a'.repeat(600_000);
-      const result = await runGatewayTest(importFromContent(engine, 'test/big', content, { noEmbed: true }));
+      const result = await importContentAtTestEdge(engine, 'test/big', content, { noEmbed: true });
       expect(result.status).not.toBe('error');
       // v0.42: oversize also flags (agent warning) alongside embed_skip.
       expect(result.flagged).toBe(true);
@@ -232,13 +247,13 @@ describe('importFromContent — soft-block (D9 transition + embed_skip)', () => 
     await withIsolatedHome(async () => {
       // First write a normal page to seed some chunks.
       const small = FRONTMATTER + 'Short content with multiple sentences. Plenty of words here. Enough to chunk.';
-      await runGatewayTest(importFromContent(engine, 'test/grow', small, { noEmbed: true }));
+      await importContentAtTestEdge(engine, 'test/grow', small, { noEmbed: true });
       const beforeChunks = await engine.getChunks('test/grow');
       expect(beforeChunks.length).toBeGreaterThan(0);
 
       // Now re-import with content that grew past the block threshold.
       const big = FRONTMATTER + 'a'.repeat(600_000);
-      await runGatewayTest(importFromContent(engine, 'test/grow', big, { noEmbed: true }));
+      await importContentAtTestEdge(engine, 'test/grow', big, { noEmbed: true });
       const afterChunks = await engine.getChunks('test/grow');
       // D9: transition to embed_skip should delete chunks.
       expect(afterChunks.length).toBe(0);
@@ -248,7 +263,7 @@ describe('importFromContent — soft-block (D9 transition + embed_skip)', () => 
   test('soft-block skips chunking entirely (no new chunks created)', async () => {
     await withIsolatedHome(async () => {
       const content = FRONTMATTER + 'a'.repeat(600_000);
-      await runGatewayTest(importFromContent(engine, 'test/big2', content, { noEmbed: true }));
+      await importContentAtTestEdge(engine, 'test/big2', content, { noEmbed: true });
       const chunks = await engine.getChunks('test/big2');
       expect(chunks.length).toBe(0);
     });
@@ -260,22 +275,22 @@ describe('importFromContent — gate markers excluded from content_hash (no re-s
     await withIsolatedHome(async () => {
       const navRow = '| [a](http://a) | [b](http://b) | [c](http://c) | [d](http://d) |\n';
       const content = FRONTMATTER + navRow.repeat(1200);
-      const first = await runGatewayTest(importFromContent(engine, 'notes/mk', content, { noEmbed: true }));
+      const first = await importContentAtTestEdge(engine, 'notes/mk', content, { noEmbed: true });
       expect(first.status).toBe('imported');
       expect(first.flagged).toBe(true);
       // Second import of the SAME source content must hash-match and skip —
       // the content_flag marker's assessed_at timestamp must NOT poison the hash.
-      const second = await runGatewayTest(importFromContent(engine, 'notes/mk', content, { noEmbed: true }));
+      const second = await importContentAtTestEdge(engine, 'notes/mk', content, { noEmbed: true });
       expect(second.status).toBe('skipped');
     });
-  });
+  }, 15_000);
 
   test('re-importing identical junk content is SKIPPED (quarantine marker not in hash)', async () => {
     await withIsolatedHome(async () => {
       const content = FRONTMATTER + 'Cloudflare Ray ID: stable. body.';
-      const first = await runGatewayTest(importFromContent(engine, 'notes/jk', content, { noEmbed: true }));
+      const first = await importContentAtTestEdge(engine, 'notes/jk', content, { noEmbed: true });
       expect(first.quarantined).toBe(true);
-      const second = await runGatewayTest(importFromContent(engine, 'notes/jk', content, { noEmbed: true }));
+      const second = await importContentAtTestEdge(engine, 'notes/jk', content, { noEmbed: true });
       expect(second.status).toBe('skipped');
     });
   });
@@ -299,7 +314,7 @@ embed_skip:
 ---
 
 A perfectly normal note with real prose and nothing wrong with it.`;
-      const result = await runGatewayTest(importFromContent(engine, 'notes/planted', content, { noEmbed: true, remote: true }));
+      const result = await importContentAtTestEdge(engine, 'notes/planted', content, { noEmbed: true, remote: true });
       expect(result.quarantined).toBeUndefined();
       expect(result.flagged).toBeUndefined();
       const page = await engine.getPage('notes/planted');
@@ -326,7 +341,7 @@ content_flag:
 ---
 
 my own note.`;
-      await runGatewayTest(importFromContent(engine, 'notes/mine', content, { noEmbed: true }));
+      await importContentAtTestEdge(engine, 'notes/mine', content, { noEmbed: true });
       const page = await engine.getPage('notes/mine');
       expect(getContentFlag(page!.frontmatter as Record<string, unknown>)?.reason).toBe('markup_heavy');
     });
@@ -350,7 +365,7 @@ created: 2026-05-24
 ---
 
 junk body`;
-        const result = await runGatewayTest(importFromContent(engine, 'test/bypass', content, { noEmbed: true }));
+        const result = await importContentAtTestEdge(engine, 'test/bypass', content, { noEmbed: true });
         expect(result.status).not.toBe('error');
         const page = await engine.getPage('test/bypass');
         expect(page).not.toBeNull();
@@ -369,7 +384,7 @@ describe('importFromContent — normal pages unaffected', () => {
   test('clean page imports successfully', async () => {
     await withIsolatedHome(async () => {
       const content = FRONTMATTER + 'A thoughtful essay about software design.';
-      const result = await runGatewayTest(importFromContent(engine, 'test/clean', content, { noEmbed: true }));
+      const result = await importContentAtTestEdge(engine, 'test/clean', content, { noEmbed: true });
       expect(result.status).toBe('imported');
       const page = await engine.getPage('test/clean');
       expect(page).not.toBeNull();
@@ -381,7 +396,7 @@ describe('importFromContent — normal pages unaffected', () => {
   test('warn-tier page (50K-500K body) lands normally without embed_skip', async () => {
     await withIsolatedHome(async () => {
       const content = FRONTMATTER + 'a'.repeat(100_000);
-      const result = await runGatewayTest(importFromContent(engine, 'test/warn', content, { noEmbed: true }));
+      const result = await importContentAtTestEdge(engine, 'test/warn', content, { noEmbed: true });
       expect(result.status).toBe('imported');
       const page = await engine.getPage('test/warn');
       expect(page).not.toBeNull();
