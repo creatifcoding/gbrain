@@ -18,6 +18,7 @@ import {
   runHeldOutGate,
   MIN_HELD_OUT_SIZE,
 } from '../../src/core/skillopt/held-out.ts';
+import { runGatewayTest } from '../helpers/ai-gateway.ts';
 import { assertBundledMutationHeldOut } from '../../src/core/skillopt/bundled-skill-gate.ts';
 
 let tmp: string;
@@ -99,7 +100,7 @@ describe('F11 loadHeldOut', () => {
 describe('F11 runHeldOutGate vacuous case', () => {
   test('empty held-out tasks passes vacuously with warn', async () => {
     // We don't need a real engine for the empty-case branch.
-    const result = await Effect.runPromise(runHeldOutGate({
+    const result = await runGatewayTest(runHeldOutGate({
       engine: {} as never,
       candidateSkillText: 'x',
       baselineSkillText: 'x',

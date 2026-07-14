@@ -10,8 +10,11 @@
  */
 
 import { describe, expect, test } from 'bun:test';
+import { Effect } from 'effect';
+import type { AiGatewayService, ToolLoopOpts } from '../../src/core/ai/gateway.ts';
 import { runRollout, READ_ONLY_BRAIN_TOOLS } from '../../src/core/skillopt/rollout.ts';
 import type { BenchmarkTask } from '../../src/core/skillopt/types.ts';
+import { runGatewayTest } from '../helpers/ai-gateway.ts';
 
 const TASK: BenchmarkTask = {
   task_id: 't1',
@@ -20,9 +23,8 @@ const TASK: BenchmarkTask = {
 };
 
 /** Build a stubbed toolLoop that records the tool defs it was handed. */
-function makeStubLoop(opts: { capturedTools?: Array<{ name: string }>; finalText?: string }) {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  return async (loopOpts: any) => {
+function makeStubLoop(opts: { capturedTools?: Array<{ name: string }>; finalText?: string }): AiGatewayService['toolLoop'] {
+  return <E>(loopOpts: ToolLoopOpts<E>) => Effect.sync(() => {
     if (opts.capturedTools) opts.capturedTools.push(...loopOpts.tools);
     return {
       messages: [
@@ -31,9 +33,10 @@ function makeStubLoop(opts: { capturedTools?: Array<{ name: string }>; finalText
       ],
       totalUsage: { input_tokens: 10, output_tokens: 5, cache_read_tokens: 0, cache_creation_tokens: 0 },
       totalTurns: 2,
-      stopReason: 'end',
+      stopReason: 'end' as const,
+      finalText: opts.finalText ?? 'done',
     };
-  };
+  });
 }
 
 describe('rollout — READ_ONLY_BRAIN_TOOLS zero-write invariant', () => {
@@ -47,13 +50,13 @@ describe('rollout — READ_ONLY_BRAIN_TOOLS zero-write invariant', () => {
 
 describe('rollout — trajectory capture', () => {
   test('returns a Trajectory with the expected shape + threaded usage/stop_reason', async () => {
-    const traj = await runRollout({
+    const traj = await runGatewayTest(runRollout({
       engine: {} as never,
       skillText: 'skill body',
       task: TASK,
       targetModel: 'anthropic:claude-sonnet-4-6',
-      toolLoopFn: makeStubLoop({ finalText: 'the answer' }) as never,
-    });
+      toolLoopFn: makeStubLoop({ finalText: 'the answer' }),
+    }));
     expect(traj.task_id).toBe('t1');
     expect(traj.task).toBe('do the thing');
     expect(traj.final_text).toBe('the answer');
@@ -69,13 +72,13 @@ describe('rollout — trajectory capture', () => {
 describe('rollout — tool registry routing', () => {
   test('default rollout passes ONLY read-only tools (no write defs)', async () => {
     const capturedTools: Array<{ name: string }> = [];
-    await runRollout({
+    await runGatewayTest(runRollout({
       engine: {} as never,
       skillText: 's',
       task: TASK,
       targetModel: 'm',
-      toolLoopFn: makeStubLoop({ capturedTools }) as never,
-    });
+      toolLoopFn: makeStubLoop({ capturedTools }),
+    }));
     const names = capturedTools.map((d) => d.name);
     expect(names).toContain('brain_search');
     expect(names).not.toContain('brain_put_page');
@@ -85,14 +88,14 @@ describe('rollout — tool registry routing', () => {
 
   test('--write-capture routes to the virtual write registry (put_page present, captured not real)', async () => {
     const capturedTools: Array<{ name: string }> = [];
-    await runRollout({
+    await runGatewayTest(runRollout({
       engine: {} as never,
       skillText: 's',
       task: TASK,
       targetModel: 'm',
       writeCapture: true,
-      toolLoopFn: makeStubLoop({ capturedTools }) as never,
-    });
+      toolLoopFn: makeStubLoop({ capturedTools }),
+    }));
     const names = capturedTools.map((d) => d.name);
     expect(names).toContain('brain_put_page');
     expect(names).toContain('brain_submit_job');
@@ -102,20 +105,22 @@ describe('rollout — tool registry routing', () => {
 
 describe('rollout — tool-call ordering', () => {
   test('onToolCallStart records calls in order with the brain_ prefix stripped', async () => {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const loop = async (loopOpts: any) => {
-      await loopOpts.onToolCallStart?.(0, 0, 0, 'brain_search', { q: 'x' }, 'pc1');
-      await loopOpts.onToolCallStart?.(0, 1, 1, 'brain_get_page', { slug: 'y' }, 'pc2');
+    const loop: AiGatewayService['toolLoop'] = (loopOpts) => Effect.gen(function*() {
+      const search = loopOpts.onToolCallStart?.(0, 0, 0, 'brain_search', { q: 'x' }, 'pc1');
+      if (search) yield* search;
+      const page = loopOpts.onToolCallStart?.(0, 1, 1, 'brain_get_page', { slug: 'y' }, 'pc2');
+      if (page) yield* page;
       return {
         messages: [{ role: 'assistant', content: 'ok' }],
         totalUsage: { input_tokens: 1, output_tokens: 1, cache_read_tokens: 0, cache_creation_tokens: 0 },
         totalTurns: 1,
-        stopReason: 'end',
+        stopReason: 'end' as const,
+        finalText: 'ok',
       };
-    };
-    const traj = await runRollout({
-      engine: {} as never, skillText: 's', task: TASK, targetModel: 'm', toolLoopFn: loop as never,
     });
+    const traj = await runGatewayTest(runRollout({
+      engine: {} as never, skillText: 's', task: TASK, targetModel: 'm', toolLoopFn: loop,
+    }));
     expect(traj.tool_calls).toHaveLength(2);
     expect(traj.tool_calls[0]!.name).toBe('search');
     expect(traj.tool_calls[1]!.name).toBe('get_page');

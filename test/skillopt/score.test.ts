@@ -13,7 +13,9 @@ import {
   scoreRule,
   scoreTrajectory,
 } from '../../src/core/skillopt/score.ts';
+import { AiError } from '../../src/core/effect/errors.ts';
 import type { Trajectory } from '../../src/core/skillopt/types.ts';
+import { runGatewayTest } from '../helpers/ai-gateway.ts';
 
 function makeTrajectory(overrides: Partial<Trajectory> = {}): Trajectory {
   return {
@@ -191,9 +193,9 @@ describe('scoreTrajectory (llm judge via DI)', () => {
       model: 'test',
       providerId: 'test',
     });
-    const r = await Effect.runPromise(scoreTrajectory(t, { kind: 'llm', rubric: 'is it good?' }, { chatFn: stub }));
+    const r = await runGatewayTest(scoreTrajectory(t, { kind: 'llm', rubric: 'is it good?' }, { chatFn: stub }));
     expect(r.score).toBeCloseTo(0.85, 2);
-    expect(r.rationale).toBe('good');
+    expect('rationale' in r && r.rationale).toBe('good');
   });
 
   test('returns score=0 on parse failure (pessimistic fallback)', async () => {
@@ -206,9 +208,9 @@ describe('scoreTrajectory (llm judge via DI)', () => {
       model: 'test',
       providerId: 'test',
     });
-    const r = await Effect.runPromise(scoreTrajectory(t, { kind: 'llm', rubric: 'r' }, { chatFn: stub }));
+    const r = await runGatewayTest(scoreTrajectory(t, { kind: 'llm', rubric: 'r' }, { chatFn: stub }));
     expect(r.score).toBe(0);
-    expect(r.judge_error).toBeDefined();
+    expect('judge_error' in r && r.judge_error).toBeDefined();
   });
 
   test('clamps out-of-range scores to [0,1]', async () => {
@@ -221,15 +223,15 @@ describe('scoreTrajectory (llm judge via DI)', () => {
       model: 'test',
       providerId: 'test',
     });
-    const r = await Effect.runPromise(scoreTrajectory(t, { kind: 'llm', rubric: 'r' }, { chatFn: stub }));
+    const r = await runGatewayTest(scoreTrajectory(t, { kind: 'llm', rubric: 'r' }, { chatFn: stub }));
     expect(r.score).toBe(1);
   });
 
   test('returns score=0 + judge_error when chat throws', async () => {
     const t = makeTrajectory();
-    const stub = () => Effect.fail(new Error('network down'));
-    const r = await Effect.runPromise(scoreTrajectory(t, { kind: 'llm', rubric: 'r' }, { chatFn: stub }));
+    const stub = () => Effect.fail(new AiError({ reason: 'network_failure', provider: 'test', operation: 'chat', retryable: true }));
+    const r = await runGatewayTest(scoreTrajectory(t, { kind: 'llm', rubric: 'r' }, { chatFn: stub }));
     expect(r.score).toBe(0);
-    expect(r.judge_error).toMatch(/llm_call_failed.*network down/);
+    expect('judge_error' in r && r.judge_error).toMatch(/llm_call_failed.*network_failure/);
   });
 });

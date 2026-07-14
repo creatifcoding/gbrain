@@ -7,35 +7,22 @@
  * AND that each failure mode the loop is supposed to catch actually does
  * the right thing.
  *
- * Stub strategy: install one composite chat transport via
- * `__setChatTransportForTests`. The stub branches on `chatOpts.system`:
- *
- *   - If system starts with "You are SkillOpt's optimizer", the call is
- *     a reflect call. Branches further on FAILURE vs SUCCESS prompt.
- *   - Otherwise, the call is a target-agent rollout. The stub emits
- *     deterministic markdown based on which sections appear in the skill,
- *     so applied edits change the rollout output → change the score.
- *
- * Hermetic: no real LLM calls, no `DATABASE_URL`, no API keys. PGLite
- * in-memory engine + tempdir SKILL.md + tempdir benchmark JSONL.
- *
- * .serial.test.ts because the stub installs module-state (the chat
- * transport) and the orchestrator walks multi-epoch shared disk state.
+ * Stub strategy: each case builds an isolated provider adapter whose chat and
+ * tool-loop responses branch on the request system prompt. The adapter is
+ * supplied with a fresh AiGateway/BudgetTracker runtime layer for every run:
+ * no gateway singleton, reset hook, or cross-test transport can leak.
  */
 
-import { describe, expect, test, beforeAll, afterAll, beforeEach, afterEach } from 'bun:test';
+import { describe, expect, test, beforeAll, afterAll, beforeEach } from 'bun:test';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { resetPgliteState } from '../helpers/reset-pglite.ts';
 import { withEnv } from '../helpers/with-env.ts';
-import {
-  __setChatTransportForTests,
-  type ChatOpts,
-  type ChatResult,
-} from '../../src/core/ai/gateway.ts';
-import { runSkillOpt } from '../../src/core/skillopt/orchestrator.ts';
+import type { AiProviderAdapterService, ChatResult } from '../../src/core/ai/gateway.ts';
+import { runGatewayRuntimeTest } from '../helpers/ai-gateway.ts';
+import { runSkillOpt, type RunSkillOptResult } from '../../src/core/skillopt/orchestrator.ts';
 import {
   bestPath,
   loadHistory,
@@ -60,13 +47,6 @@ beforeEach(async () => {
   await resetPgliteState(engine);
 });
 
-afterEach(() => {
-  // Belt-and-suspenders: ensure no test leaks a stub transport into the
-  // next test. Every test path also clears explicitly in its finally block,
-  // but a failed assertion mid-stub would skip that; this catches the
-  // skipped-cleanup case.
-  __setChatTransportForTests(null);
-});
 
 // ─── Fixture helpers ────────────────────────────────────────────────────────
 
@@ -248,38 +228,37 @@ function makeChatResult(
   };
 }
 
-function installStub(opts: StubOpts): void {
+function makeStubProvider(opts: StubOpts): Pick<AiProviderAdapterService, 'chat' | 'toolLoop'> {
   const usage = opts.perCallUsage ?? { input: 100, output: 20 };
-  __setChatTransportForTests(async (chatOpts: ChatOpts): Promise<ChatResult> => {
+  const chat: AiProviderAdapterService['chat'] = async (_config, chatOpts) => {
     const sys = chatOpts.system ?? '';
     const isOptimizerCall = sys.startsWith(REFLECT_OPTIMIZER_PREFIX);
-
-    if (isOptimizerCall) {
-      const model = chatOpts.model ?? 'anthropic:claude-opus-4-7';
-      // ONE-SHOT REWRITE mode returns a raw body, not edits JSON.
-      if (sys.includes(ONE_SHOT_MARKER)) {
-        if (opts.stats) opts.stats.oneShotCalls += 1;
-        return makeChatResult(opts.oneShotBody ?? '', model, usage);
-      }
-      if (opts.optimizerRaw !== undefined) {
-        return makeChatResult(opts.optimizerRaw, model, usage);
-      }
-      const isFailureMode = sys.includes(FAILURE_REFLECT_MARKER);
-      if (!isFailureMode && opts.stats) opts.stats.successReflectCalls += 1;
-      const edit = isFailureMode ? opts.failureEdit : opts.successEdit;
-      const text = JSON.stringify({ edits: edit ? [edit] : [] });
-      return makeChatResult(text, model, usage);
+    if (!isOptimizerCall) {
+      throw new Error('SkillOpt gateway chat is only expected for optimizer and judge calls');
     }
-
-    // Target-agent rollout.
-    const model = chatOpts.model ?? 'anthropic:claude-sonnet-4-6';
-    const fn = opts.targetText ?? defaultTargetText;
-    return makeChatResult(fn(sys), model, usage);
-  });
-}
-
-function uninstallStub(): void {
-  __setChatTransportForTests(null);
+    const model = chatOpts.model ?? 'anthropic:claude-opus-4-7';
+    if (sys.includes(ONE_SHOT_MARKER)) {
+      if (opts.stats) opts.stats.oneShotCalls += 1;
+      return makeChatResult(opts.oneShotBody ?? '', model, usage);
+    }
+    if (opts.optimizerRaw !== undefined) return makeChatResult(opts.optimizerRaw, model, usage);
+    const isFailureMode = sys.includes(FAILURE_REFLECT_MARKER);
+    if (!isFailureMode && opts.stats) opts.stats.successReflectCalls += 1;
+    const edit = isFailureMode ? opts.failureEdit : opts.successEdit;
+    return makeChatResult(JSON.stringify({ edits: edit ? [edit] : [] }), model, usage);
+  };
+  const toolLoop: AiProviderAdapterService['toolLoop'] = async (_config, loopOpts) => {
+    const model = loopOpts.model ?? 'anthropic:claude-sonnet-4-6';
+    const text = (opts.targetText ?? defaultTargetText)(loopOpts.system ?? '');
+    return {
+      finalText: text,
+      totalTurns: 1,
+      totalUsage: makeChatResult(text, model, usage).usage,
+      stopReason: 'end',
+      messages: [{ role: 'assistant', content: text }],
+    };
+  };
+  return { chat, toolLoop };
 }
 
 // ─── Common runSkillOpt invocation ──────────────────────────────────────────
@@ -296,8 +275,14 @@ interface RunOptsOverride {
   maxRuntimeMin?: number;
 }
 
-async function runOnce(fixture: Fixture, over: RunOptsOverride = {}) {
-  return runSkillOpt({
+function runOnce(
+  fixture: Fixture,
+  provider: Pick<AiProviderAdapterService, 'chat' | 'toolLoop'>,
+  over: RunOptsOverride = {},
+): Promise<RunSkillOptResult> {
+  const maxCostUsd = over.maxCostUsd ?? 100;
+  const maxRuntimeMin = over.maxRuntimeMin ?? 1;
+  return runGatewayRuntimeTest(runSkillOpt({
     engine,
     skillName: SKILL,
     skillsDir: fixture.skillsDir,
@@ -316,13 +301,17 @@ async function runOnce(fixture: Fixture, over: RunOptsOverride = {}) {
     allowMutateBundled: true,
     bootstrapReviewed: false,
     json: true,
-    maxCostUsd: over.maxCostUsd ?? 100,
-    maxRuntimeMin: over.maxRuntimeMin ?? 1,
-    force: true, // bypass dirty-tree (tempdir isn't a git repo)
+    maxCostUsd,
+    maxRuntimeMin,
+    force: true,
     ...(over.heldOutPath ? { heldOutPath: over.heldOutPath } : {}),
     ...(over.optimizerMode ? { optimizerMode: over.optimizerMode } : {}),
     ...(over.reflectMode ? { reflectMode: over.reflectMode } : {}),
     ...(over.disableValidationGate ? { disableValidationGate: over.disableValidationGate } : {}),
+  }), {
+    config: { chat_model: 'anthropic:claude-sonnet-4-6' },
+    provider,
+    budget: { maxCostUsd, maxRuntimeMs: maxRuntimeMin * 60_000, label: 'skillopt-loop-test' },
   });
 }
 
@@ -336,7 +325,7 @@ describe('skillopt full-loop E2E (happy path + broken cases)', () => {
       // after the ## People heading. After apply, the agent emits both sections
       // → every rollout passes → sel score goes from 0.5 (baseline) to 1.0,
       // delta = 0.5 ≫ epsilon=0.05 → ACCEPT.
-      installStub({
+      const provider = makeStubProvider({
         failureEdit: {
           op: 'add',
           anchor: 'People',
@@ -347,7 +336,7 @@ describe('skillopt full-loop E2E (happy path + broken cases)', () => {
       });
       try {
         await withEnv({ GBRAIN_AUDIT_DIR: fixture.skillsDir }, async () => {
-          const result = await runOnce(fixture);
+          const result = await runOnce(fixture, provider);
 
           // Outcome contract: accepted + mutated.
           expect(result.outcome).toBe('accepted');
@@ -382,7 +371,7 @@ describe('skillopt full-loop E2E (happy path + broken cases)', () => {
           expect(result.receipt.epochs_completed).toBe(1);
         });
       } finally {
-        uninstallStub();
+        
       }
     } finally {
       fixture.cleanup();
@@ -397,7 +386,7 @@ describe('skillopt full-loop E2E (happy path + broken cases)', () => {
     // on-disk SKILL.md MUST stay byte-identical to the baseline.
     const fixture = setupFixture(SKILL_BOTH_SECTIONS);
     try {
-      installStub({
+      const provider = makeStubProvider({
         failureEdit: null,
         successEdit: {
           op: 'delete',
@@ -407,7 +396,7 @@ describe('skillopt full-loop E2E (happy path + broken cases)', () => {
       });
       try {
         await withEnv({ GBRAIN_AUDIT_DIR: fixture.skillsDir }, async () => {
-          const result = await runOnce(fixture);
+          const result = await runOnce(fixture, provider);
 
           // Outcome contract: no acceptance + no mutation.
           expect(result.outcome).toBe('no_improvement');
@@ -433,7 +422,7 @@ describe('skillopt full-loop E2E (happy path + broken cases)', () => {
           )).toBe(true);
         });
       } finally {
-        uninstallStub();
+        
       }
     } finally {
       fixture.cleanup();
@@ -448,14 +437,14 @@ describe('skillopt full-loop E2E (happy path + broken cases)', () => {
     // does NOT crash on malformed optimizer output (graceful degradation).
     const fixture = setupFixture(SKILL_PEOPLE_ONLY);
     try {
-      installStub({
+      const provider = makeStubProvider({
         // Adversarial: looks like JSON but isn't. Different broken shapes
         // hit different fallback paths in tryExtractEdits.
         optimizerRaw: '{"edits": [BROKEN, no quotes, trailing comma,]',
       });
       try {
         await withEnv({ GBRAIN_AUDIT_DIR: fixture.skillsDir }, async () => {
-          const result = await runOnce(fixture);
+          const result = await runOnce(fixture, provider);
 
           expect(result.outcome).toBe('no_improvement');
           expect(result.mutatedSkillFile).toBe(false);
@@ -465,7 +454,7 @@ describe('skillopt full-loop E2E (happy path + broken cases)', () => {
             .toHaveLength(0);
         });
       } finally {
-        uninstallStub();
+        
       }
     } finally {
       fixture.cleanup();
@@ -481,7 +470,7 @@ describe('skillopt full-loop E2E (happy path + broken cases)', () => {
     // reason 'apply_failed' (separate from gate-rejected entries).
     const fixture = setupFixture(SKILL_PEOPLE_ONLY);
     try {
-      installStub({
+      const provider = makeStubProvider({
         failureEdit: {
           op: 'add',
           anchor: 'NonExistentHeading',
@@ -491,7 +480,7 @@ describe('skillopt full-loop E2E (happy path + broken cases)', () => {
       });
       try {
         await withEnv({ GBRAIN_AUDIT_DIR: fixture.skillsDir }, async () => {
-          const result = await runOnce(fixture);
+          const result = await runOnce(fixture, provider);
 
           expect(result.outcome).toBe('no_improvement');
           expect(result.mutatedSkillFile).toBe(false);
@@ -505,7 +494,7 @@ describe('skillopt full-loop E2E (happy path + broken cases)', () => {
           expect(rejected.some((e) => e.reason === 'apply_failed')).toBe(true);
         });
       } finally {
-        uninstallStub();
+        
       }
     } finally {
       fixture.cleanup();
@@ -521,7 +510,7 @@ describe('skillopt full-loop E2E (happy path + broken cases)', () => {
     // half-mutated state).
     const fixture = setupFixture(SKILL_PEOPLE_ONLY);
     try {
-      installStub({
+      const provider = makeStubProvider({
         failureEdit: {
           op: 'add',
           anchor: 'People',
@@ -541,7 +530,7 @@ describe('skillopt full-loop E2E (happy path + broken cases)', () => {
           // exceed the cap before the loop completes.
           let result: Awaited<ReturnType<typeof runOnce>>;
           try {
-            result = await runOnce(fixture, { maxCostUsd: 5.0 });
+            result = await runOnce(fixture, provider, { maxCostUsd: 5.0 });
           } catch (err) {
             // Acceptable: preflight may refuse before the loop starts if its
             // estimator now overshoots. In that case the contract becomes
@@ -572,7 +561,7 @@ describe('skillopt full-loop E2E (happy path + broken cases)', () => {
           }
         });
       } finally {
-        uninstallStub();
+        
       }
     } finally {
       fixture.cleanup();
@@ -589,13 +578,13 @@ describe('skillopt full-loop E2E (happy path + broken cases)', () => {
     // path that protects against thrash on a well-tuned starting point.
     const fixture = setupFixture(SKILL_BOTH_SECTIONS);
     try {
-      installStub({
+      const provider = makeStubProvider({
         failureEdit: null, // wouldn't be called anyway — baseline has no failures
         successEdit: null, // success-mode stub returns empty edits
       });
       try {
         await withEnv({ GBRAIN_AUDIT_DIR: fixture.skillsDir }, async () => {
-          const result = await runOnce(fixture);
+          const result = await runOnce(fixture, provider);
 
           expect(result.outcome).toBe('no_improvement');
           expect(result.mutatedSkillFile).toBe(false);
@@ -610,7 +599,7 @@ describe('skillopt full-loop E2E (happy path + broken cases)', () => {
             .toHaveLength(0);
         });
       } finally {
-        uninstallStub();
+        
       }
     } finally {
       fixture.cleanup();
@@ -641,15 +630,15 @@ describe('skillopt full-loop E2E (happy path + broken cases)', () => {
       };
 
       // Run 1: accept.
-      installStub(stubConfig);
+      const provider = makeStubProvider(stubConfig);
       try {
         await withEnv({ GBRAIN_AUDIT_DIR: fixture.skillsDir }, async () => {
-          const result1 = await runOnce(fixture);
+          const result1 = await runOnce(fixture, provider);
           expect(result1.outcome).toBe('accepted');
           expect(result1.mutatedSkillFile).toBe(true);
         });
       } finally {
-        uninstallStub();
+        
       }
 
       const afterRun1 = fs.readFileSync(skillPath(fixture.skillsDir, SKILL), 'utf8');
@@ -658,15 +647,15 @@ describe('skillopt full-loop E2E (happy path + broken cases)', () => {
 
       // Run 2: same stub, but loop should observe the improved baseline and
       // converge without further mutation.
-      installStub(stubConfig);
+      const provider2 = makeStubProvider(stubConfig);
       try {
         await withEnv({ GBRAIN_AUDIT_DIR: fixture.skillsDir }, async () => {
-          const result2 = await runOnce(fixture);
+          const result2 = await runOnce(fixture, provider2);
           expect(result2.outcome).toBe('no_improvement');
           expect(result2.mutatedSkillFile).toBe(false);
         });
       } finally {
-        uninstallStub();
+        
       }
 
       // SKILL.md byte-identical to its state after run 1.
@@ -693,7 +682,7 @@ describe('skillopt T3 — F11 held-out gate, ablation opts, no-DB-pollution', ()
     const fixture = setupFixture(SKILL_PEOPLE_ONLY, CITATIONS_BENCHMARK);
     const heldOutPath = writeHeldOut(fixture, PEOPLE_HELDOUT);
     try {
-      installStub({
+      const provider = makeStubProvider({
         failureEdit: {
           op: 'replace',
           target: '## People\nList people mentioned.',
@@ -704,7 +693,7 @@ describe('skillopt T3 — F11 held-out gate, ablation opts, no-DB-pollution', ()
       });
       try {
         await withEnv({ GBRAIN_AUDIT_DIR: fixture.skillsDir }, async () => {
-          const result = await runOnce(fixture, { heldOutPath });
+          const result = await runOnce(fixture, provider, { heldOutPath });
           // Held-out gate blocked the promotion.
           expect(result.outcome).toBe('no_improvement');
           // SKILL.md unchanged: still People-only, never swapped to Citations.
@@ -714,7 +703,7 @@ describe('skillopt T3 — F11 held-out gate, ablation opts, no-DB-pollution', ()
           // No committed history row.
           expect(loadHistory(fixture.skillsDir, SKILL).filter((r) => r.status === 'committed')).toHaveLength(0);
         });
-      } finally { uninstallStub(); }
+      } finally {  }
     } finally { fixture.cleanup(); }
   });
 
@@ -724,33 +713,33 @@ describe('skillopt T3 — F11 held-out gate, ablation opts, no-DB-pollution', ()
     const fixture = setupFixture(SKILL_PEOPLE_ONLY, CITATIONS_BENCHMARK);
     const heldOutPath = writeHeldOut(fixture, PEOPLE_HELDOUT);
     try {
-      installStub({
+      const provider = makeStubProvider({
         failureEdit: { op: 'add', anchor: 'People', content: '## Citations\nCite the source.', reason: 'add Citations' },
         successEdit: null,
       });
       try {
         await withEnv({ GBRAIN_AUDIT_DIR: fixture.skillsDir }, async () => {
-          const result = await runOnce(fixture, { heldOutPath });
+          const result = await runOnce(fixture, provider, { heldOutPath });
           expect(result.outcome).toBe('accepted');
           const skill = fs.readFileSync(skillPath(fixture.skillsDir, SKILL), 'utf8');
           expect(skill).toContain('## People');
           expect(skill).toContain('## Citations');
           expect(loadHistory(fixture.skillsDir, SKILL).filter((r) => r.status === 'committed')).toHaveLength(1);
         });
-      } finally { uninstallStub(); }
+      } finally {  }
     } finally { fixture.cleanup(); }
   });
 
   test('--no-mutate writes proposed.md (best.md), leaves SKILL.md untouched', async () => {
     const fixture = setupFixture(SKILL_PEOPLE_ONLY, CITATIONS_BENCHMARK);
     try {
-      installStub({
+      const provider = makeStubProvider({
         failureEdit: { op: 'add', anchor: 'People', content: '## Citations\nCite the source.', reason: 'add Citations' },
         successEdit: null,
       });
       try {
         await withEnv({ GBRAIN_AUDIT_DIR: fixture.skillsDir }, async () => {
-          const result = await runOnce(fixture, { noMutate: true });
+          const result = await runOnce(fixture, provider, { noMutate: true });
           expect(result.outcome).toBe('accepted');
           expect(result.mutatedSkillFile).toBe(false);
           expect(result.proposedPath).toBeDefined();
@@ -761,7 +750,7 @@ describe('skillopt T3 — F11 held-out gate, ablation opts, no-DB-pollution', ()
           const skill = fs.readFileSync(skillPath(fixture.skillsDir, SKILL), 'utf8');
           expect(skill).not.toContain('## Citations');
         });
-      } finally { uninstallStub(); }
+      } finally {  }
     } finally { fixture.cleanup(); }
   });
 
@@ -769,14 +758,14 @@ describe('skillopt T3 — F11 held-out gate, ablation opts, no-DB-pollution', ()
     const fixture = setupFixture(SKILL_PEOPLE_ONLY, CITATIONS_BENCHMARK);
     const stats = { successReflectCalls: 0, oneShotCalls: 0 };
     try {
-      installStub({
+      const provider = makeStubProvider({
         stats,
         // Body-only rewrite (frontmatter re-attached by the orchestrator).
         oneShotBody: '# E2E Loop Test Skill\n\nProduce a structured output.\n\n## People\nList people.\n\n## Citations\nCite the source.\n',
       });
       try {
         await withEnv({ GBRAIN_AUDIT_DIR: fixture.skillsDir }, async () => {
-          const result = await runOnce(fixture, { optimizerMode: 'one-shot-rewrite' });
+          const result = await runOnce(fixture, provider, { optimizerMode: 'one-shot-rewrite' });
           expect(result.outcome).toBe('accepted');
           expect(result.receipt.optimizer_mode).toBe('one-shot-rewrite');
           // Exactly ONE optimizer rewrite call — no epoch loop.
@@ -787,7 +776,7 @@ describe('skillopt T3 — F11 held-out gate, ablation opts, no-DB-pollution', ()
           // Frontmatter preserved (D5).
           expect(skill).toContain('name: e2e-loop-skill');
         });
-      } finally { uninstallStub(); }
+      } finally {  }
     } finally { fixture.cleanup(); }
   });
 
@@ -797,33 +786,33 @@ describe('skillopt T3 — F11 held-out gate, ablation opts, no-DB-pollution', ()
     const failOnly = { successReflectCalls: 0, oneShotCalls: 0 };
     const fixtureA = setupFixture(SKILL_PEOPLE_ONLY, SAMPLE_BENCHMARK);
     try {
-      installStub({
+      const provider = makeStubProvider({
         stats: failOnly,
         failureEdit: { op: 'add', anchor: 'People', content: '## Citations\nCite.', reason: 'add' },
         successEdit: { op: 'add', anchor: 'People', content: '<!-- success note -->', reason: 'note' },
       });
       try {
         await withEnv({ GBRAIN_AUDIT_DIR: fixtureA.skillsDir }, async () => {
-          await runOnce(fixtureA, { reflectMode: 'failure-only' });
+          await runOnce(fixtureA, provider, { reflectMode: 'failure-only' });
           expect(failOnly.successReflectCalls).toBe(0);
         });
-      } finally { uninstallStub(); }
+      } finally {  }
     } finally { fixtureA.cleanup(); }
 
     const both = { successReflectCalls: 0, oneShotCalls: 0 };
     const fixtureB = setupFixture(SKILL_PEOPLE_ONLY, SAMPLE_BENCHMARK);
     try {
-      installStub({
+      const provider = makeStubProvider({
         stats: both,
         failureEdit: { op: 'add', anchor: 'People', content: '## Citations\nCite.', reason: 'add' },
         successEdit: { op: 'add', anchor: 'People', content: '<!-- success note -->', reason: 'note' },
       });
       try {
         await withEnv({ GBRAIN_AUDIT_DIR: fixtureB.skillsDir }, async () => {
-          await runOnce(fixtureB);
+          await runOnce(fixtureB, provider);
           expect(both.successReflectCalls).toBeGreaterThan(0);
         });
-      } finally { uninstallStub(); }
+      } finally {  }
     } finally { fixtureB.cleanup(); }
   });
 
@@ -834,25 +823,25 @@ describe('skillopt T3 — F11 held-out gate, ablation opts, no-DB-pollution', ()
 
     const fixtureGated = setupFixture(SKILL_BOTH_SECTIONS, SAMPLE_BENCHMARK);
     try {
-      installStub({ successEdit: benignEdit, failureEdit: null });
+      const provider = makeStubProvider({ successEdit: benignEdit, failureEdit: null });
       try {
         await withEnv({ GBRAIN_AUDIT_DIR: fixtureGated.skillsDir }, async () => {
-          const result = await runOnce(fixtureGated);
+          const result = await runOnce(fixtureGated, provider);
           expect(result.outcome).toBe('no_improvement'); // gate rejected
         });
-      } finally { uninstallStub(); }
+      } finally {  }
     } finally { fixtureGated.cleanup(); }
 
     const fixtureGreedy = setupFixture(SKILL_BOTH_SECTIONS, SAMPLE_BENCHMARK);
     try {
-      installStub({ successEdit: benignEdit, failureEdit: null });
+      const provider = makeStubProvider({ successEdit: benignEdit, failureEdit: null });
       try {
         await withEnv({ GBRAIN_AUDIT_DIR: fixtureGreedy.skillsDir }, async () => {
-          const result = await runOnce(fixtureGreedy, { disableValidationGate: true });
+          const result = await runOnce(fixtureGreedy, provider, { disableValidationGate: true });
           expect(result.outcome).toBe('accepted'); // greedy
           expect(result.receipt.validation_gate_disabled).toBe(true);
         });
-      } finally { uninstallStub(); }
+      } finally {  }
     } finally { fixtureGreedy.cleanup(); }
   });
 
@@ -865,15 +854,15 @@ describe('skillopt T3 — F11 held-out gate, ablation opts, no-DB-pollution', ()
     };
     try {
       const before = await countMessages();
-      installStub({
+      const provider = makeStubProvider({
         failureEdit: { op: 'add', anchor: 'People', content: '## Citations\nCite the source.', reason: 'add' },
         successEdit: null,
       });
       try {
         await withEnv({ GBRAIN_AUDIT_DIR: fixture.skillsDir }, async () => {
-          await runOnce(fixture);
+          await runOnce(fixture, provider);
         });
-      } finally { uninstallStub(); }
+      } finally {  }
       const after = await countMessages();
       // Rollouts use gateway.toolLoop with no-op persistence (D2) → zero rows written.
       expect(after).toBe(before);
@@ -887,7 +876,7 @@ describe('skillopt T3 — runtime deadline + receipt score honesty', () => {
   test('maxRuntimeMin deadline aborts cleanly with no commit', async () => {
     const fixture = setupFixture(SKILL_PEOPLE_ONLY, CITATIONS_BENCHMARK);
     try {
-      installStub({
+      const provider = makeStubProvider({
         failureEdit: { op: 'add', anchor: 'People', content: '## Citations\nCite the source.', reason: 'add' },
         successEdit: null,
       });
@@ -895,14 +884,14 @@ describe('skillopt T3 — runtime deadline + receipt score honesty', () => {
         await withEnv({ GBRAIN_AUDIT_DIR: fixture.skillsDir }, async () => {
           // maxRuntimeMin:0 → deadline == run start; the first step's deadline
           // check fires after the baseline eval has already elapsed → abort.
-          const result = await runOnce(fixture, { maxRuntimeMin: 0 });
+          const result = await runOnce(fixture, provider, { maxRuntimeMin: 0 });
           expect(result.outcome).toBe('aborted');
           // No commit: SKILL.md unchanged, no committed history row.
           const skill = fs.readFileSync(skillPath(fixture.skillsDir, SKILL), 'utf8');
           expect(skill).not.toContain('## Citations');
           expect(loadHistory(fixture.skillsDir, SKILL).filter((r) => r.status === 'committed')).toHaveLength(0);
         });
-      } finally { uninstallStub(); }
+      } finally {  }
     } finally { fixture.cleanup(); }
   });
 
@@ -911,10 +900,10 @@ describe('skillopt T3 — runtime deadline + receipt score honesty', () => {
     // baseline read is ~1.0 — a hardcoded-0 receipt would fail this immediately.
     const fixture = setupFixture(SKILL_BOTH_SECTIONS, SAMPLE_BENCHMARK);
     try {
-      installStub({ successEdit: null, failureEdit: null }); // baseline already perfect; no edits
+      const provider = makeStubProvider({ successEdit: null, failureEdit: null }); // baseline already perfect; no edits
       try {
         await withEnv({ GBRAIN_AUDIT_DIR: fixture.skillsDir }, async () => {
-          const r = (await runOnce(fixture)).receipt;
+          const r = (await runOnce(fixture, provider)).receipt;
           // Real baseline, not the old hardcoded 0.
           expect(r.baseline_sel_score).toBeGreaterThan(0.9);
           // Final-test eval populated both test scores (D_test non-empty under 4:1:5).
@@ -922,7 +911,7 @@ describe('skillopt T3 — runtime deadline + receipt score honesty', () => {
           expect(typeof r.baseline_test_score).toBe('number');
           expect(r.baseline_test_score!).toBeGreaterThan(0.9);
         });
-      } finally { uninstallStub(); }
+      } finally {  }
     } finally { fixture.cleanup(); }
   });
 });
@@ -934,15 +923,15 @@ describe('skillopt T3 — held-out independence guard', () => {
     // before any optimization, since an overlapping held-out can't catch overfit.
     const heldOutPath = writeHeldOut(fixture, CITATIONS_BENCHMARK.slice(0, 6));
     try {
-      installStub({
+      const provider = makeStubProvider({
         failureEdit: { op: 'add', anchor: 'People', content: '## Citations\nCite.', reason: 'add' },
         successEdit: null,
       });
       try {
         await withEnv({ GBRAIN_AUDIT_DIR: fixture.skillsDir }, async () => {
-          await expect(runOnce(fixture, { heldOutPath })).rejects.toThrow(/independent|shares .* task_id/i);
+          await expect(runOnce(fixture, provider, { heldOutPath })).rejects.toThrow(/independent|shares .* task_id/i);
         });
-      } finally { uninstallStub(); }
+      } finally {  }
     } finally { fixture.cleanup(); }
   });
 });

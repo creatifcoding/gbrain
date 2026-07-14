@@ -16,6 +16,9 @@ import * as path from 'node:path';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { resetPgliteState } from '../helpers/reset-pglite.ts';
 import { withEnv } from '../helpers/with-env.ts';
+import type { AiProviderAdapterService, ChatResult } from '../../src/core/ai/gateway.ts';
+import { runGatewayRuntimeTest } from '../helpers/ai-gateway.ts';
+import { runSkillOpt } from '../../src/core/skillopt/orchestrator.ts';
 import {
   bestPath,
   loadHistory,
@@ -89,8 +92,7 @@ describe('skillopt E2E (PGLite + DI LLM)', () => {
     const fixture = setupSkillFixture();
     try {
       await withEnv({ GBRAIN_AUDIT_DIR: fixture.skillsDir }, async () => {
-        const { runSkillOpt } = await import('../../src/core/skillopt/orchestrator.ts');
-        const result = await runSkillOpt({
+        const result = await runGatewayRuntimeTest(runSkillOpt({
           engine,
           skillName: SKILL,
           skillsDir: fixture.skillsDir,
@@ -112,6 +114,9 @@ describe('skillopt E2E (PGLite + DI LLM)', () => {
           maxCostUsd: 100, // dry-run: cap is irrelevant
           maxRuntimeMin: 1,
           force: false,
+        }), {
+          config: { chat_model: 'anthropic:claude-sonnet-4-6' },
+          budget: { maxCostUsd: 100, maxRuntimeMs: 60_000, label: 'skillopt-pglite-dry-run' },
         });
         expect(result.outcome).toBe('aborted'); // dry-run convention
         expect(result.mutatedSkillFile).toBe(false);
@@ -129,62 +134,62 @@ describe('skillopt E2E (PGLite + DI LLM)', () => {
     const fixture = setupSkillFixture();
     try {
       await withEnv({ GBRAIN_AUDIT_DIR: fixture.skillsDir }, async () => {
-        // Stub the runValidationGate by stubbing the gateway.chat that
-        // underlies score.scoreLlm. For rule-only benchmarks, no chat is
-        // called — runRollout's toolLoop IS called. Stub gateway.toolLoop
-        // to return an empty trajectory; runRollout then yields finalText='',
-        // which fails all `contains` checks. Score is 0 ⇒ gate rejects.
-        const { __setChatTransportForTests } = await import('../../src/core/ai/gateway.ts');
-        // Stub chat for any reflect/judge call.
-        __setChatTransportForTests(async () => ({
-          text: '{"edits": []}', // empty edit set — nothing applied
-          blocks: [],
-          stopReason: 'end' as const,
-          usage: {
-            input_tokens: 100,
-            output_tokens: 20,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
-          },
-          model: 'stub',
-          providerId: 'stub',
-        }));
-        try {
-          const { runSkillOpt } = await import('../../src/core/skillopt/orchestrator.ts');
-          // Cap LOW so the run aborts even before completing all epochs.
-          const result = await runSkillOpt({
-            engine,
-            skillName: SKILL,
-            skillsDir: fixture.skillsDir,
-            benchmarkPath: fixture.benchmarkPath,
-            epochs: 1,
-            batchSize: 2,
-            lr: 2,
-            lrSchedule: 'constant',
-            split: [4, 1, 5],
-            optimizerModel: 'anthropic:claude-opus-4-7',
-            targetModel: 'anthropic:claude-sonnet-4-6',
-            judgeModel: 'anthropic:claude-sonnet-4-6',
-            mode: 'patch',
-            dryRun: false,
-            noMutate: false,
-            allowMutateBundled: true,
-            bootstrapReviewed: false,
-            json: true,
-            maxCostUsd: 100, // preflight estimator passes; LLM is stubbed so no real spend
-            maxRuntimeMin: 1,
-            force: true, // bypass dirty-tree (tempdir isn't a git repo)
-          });
-          // The outcome is no_improvement OR aborted (budget might trip first
-          // on a real-LLM stub that returns usage). Both are valid "didn't
-          // mutate" outcomes for the E2E contract.
-          expect(['no_improvement', 'aborted', 'errored']).toContain(result.outcome);
-          // SKILL.md MUST be unchanged on these outcomes.
-          if (result.outcome !== 'accepted') {
-            expect(fs.readFileSync(skillPath(fixture.skillsDir, SKILL), 'utf8')).toBe(SAMPLE_SKILL);
-          }
-        } finally {
-          __setChatTransportForTests(null);
+        const provider: Pick<AiProviderAdapterService, 'chat' | 'toolLoop'> = {
+          chat: async (): Promise<ChatResult> => ({
+            text: '{"edits": []}',
+            blocks: [],
+            stopReason: 'end',
+            usage: {
+              input_tokens: 100,
+              output_tokens: 20,
+              cache_read_tokens: 0,
+              cache_creation_tokens: 0,
+            },
+            model: 'stub',
+            providerId: 'stub',
+          }),
+          toolLoop: async () => ({
+            finalText: '',
+            totalTurns: 1,
+            totalUsage: { input_tokens: 100, output_tokens: 20, cache_read_tokens: 0, cache_creation_tokens: 0 },
+            stopReason: 'end' as const,
+            messages: [{ role: 'assistant' as const, content: '' }],
+          }),
+        };
+        const result = await runGatewayRuntimeTest(runSkillOpt({
+          engine,
+          skillName: SKILL,
+          skillsDir: fixture.skillsDir,
+          benchmarkPath: fixture.benchmarkPath,
+          epochs: 1,
+          batchSize: 2,
+          lr: 2,
+          lrSchedule: 'constant',
+          split: [4, 1, 5],
+          optimizerModel: 'anthropic:claude-opus-4-7',
+          targetModel: 'anthropic:claude-sonnet-4-6',
+          judgeModel: 'anthropic:claude-sonnet-4-6',
+          mode: 'patch',
+          dryRun: false,
+          noMutate: false,
+          allowMutateBundled: true,
+          bootstrapReviewed: false,
+          json: true,
+          maxCostUsd: 100,
+          maxRuntimeMin: 1,
+          force: true,
+        }), {
+          config: { chat_model: 'anthropic:claude-sonnet-4-6' },
+          provider,
+          budget: { maxCostUsd: 100, maxRuntimeMs: 60_000, label: 'skillopt-pglite-reject' },
+        });
+        // The outcome is no_improvement OR aborted (budget might trip first
+        // on a real-LLM stub that returns usage). Both are valid "didn't
+        // mutate" outcomes for the E2E contract.
+        expect(['no_improvement', 'aborted', 'errored']).toContain(result.outcome);
+        // SKILL.md MUST be unchanged on these outcomes.
+        if (result.outcome !== 'accepted') {
+          expect(fs.readFileSync(skillPath(fixture.skillsDir, SKILL), 'utf8')).toBe(SAMPLE_SKILL);
         }
       });
     } finally {

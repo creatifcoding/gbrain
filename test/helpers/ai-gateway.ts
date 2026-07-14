@@ -6,7 +6,7 @@ import {
   makeAiGatewayLayer,
   type AiProviderAdapterService,
 } from '../../src/core/ai/gateway.ts';
-import { makeBudgetTrackerLayer, type BudgetTrackerOpts } from '../../src/core/budget/budget-tracker.ts';
+import { BudgetTrackerService, makeBudgetTrackerLayer, type BudgetTrackerOpts } from '../../src/core/budget/budget-tracker.ts';
 import type { AIGatewayConfig } from '../../src/core/ai/types.ts';
 
 /**
@@ -80,6 +80,32 @@ export function makeGatewayTestLayer(
   return makeAiGatewayLayer(makeGatewayTestConfig(options.config)).pipe(
     Layer.provide(dependencies),
   );
+}
+
+/**
+ * The canonical isolated runtime for programs that consume both gateway and
+ * budget services. `provideMerge` retains the exact tracker used to construct
+ * the gateway, so capped tests observe one deterministic ledger.
+ */
+export function makeGatewayTestRuntimeLayer(
+  options: GatewayTestLayerOptions = {},
+): Layer.Layer<AiGateway | AiProviderAdapter | BudgetTrackerService> {
+  const adapter = makeGatewayTestAdapter(options.provider);
+  const dependencies = Layer.merge(
+    Layer.succeed(AiProviderAdapter)(adapter),
+    makeBudgetTrackerLayer({ label: 'gateway-test', ...options.budget }),
+  );
+  return makeAiGatewayLayer(makeGatewayTestConfig(options.config)).pipe(
+    Layer.provideMerge(dependencies),
+  );
+}
+
+/** Runs a gateway-and-budget Effect with a single fresh deterministic runtime. */
+export function runGatewayRuntimeTest<A, E>(
+  program: Effect.Effect<A, E, AiGateway | BudgetTrackerService>,
+  options: GatewayTestLayerOptions = {},
+): Promise<A> {
+  return Effect.runPromise(program.pipe(Effect.provide(makeGatewayTestRuntimeLayer(options))));
 }
 
 /** Runs a gateway Effect with a freshly-built deterministic layer. */

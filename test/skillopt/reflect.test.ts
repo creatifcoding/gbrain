@@ -20,8 +20,10 @@
 import { describe, expect, test } from 'bun:test';
 import { Effect } from 'effect';
 import { parseEditsResponse, runReflect, runOneShotRewrite, describeJudge, describeJudges } from '../../src/core/skillopt/reflect.ts';
-import type { ChatOpts, ChatResult } from '../../src/core/ai/gateway.ts';
+import type { ChatResult } from '../../src/core/ai/gateway.ts';
+import { AiError } from '../../src/core/effect/errors.ts';
 import type { ScoredRollout, Trajectory } from '../../src/core/skillopt/types.ts';
+import { runGatewayTest } from '../helpers/ai-gateway.ts';
 
 // ─── parseEditsResponse ─────────────────────────────────────────────────────
 
@@ -137,32 +139,27 @@ function makeChatResult(text: string): ChatResult {
   };
 }
 
-function asEffectChat(chat: (opts: ChatOpts) => Promise<ChatResult>) {
-  return (opts: Omit<ChatOpts, 'abortSignal'>) => Effect.tryPromise({
-    try: () => chat(opts),
-    catch: (error) => error as never,
-  });
-}
+type ReflectChatFn = NonNullable<Parameters<typeof runReflect>[0]['chatFn']>;
 
 describe('runReflect (D7 two-call contract)', () => {
   test('non-empty failures + non-empty successes: both modes fire, edits collected', async () => {
     const calls: Array<{ mode: 'failure' | 'success' }> = [];
-    const chatFn = async (opts: ChatOpts): Promise<ChatResult> => {
+    const chatFn: ReflectChatFn = (opts) => Effect.sync(() => {
       const isFailure = (opts.system ?? '').includes('FAILURE TRAJECTORIES');
       calls.push({ mode: isFailure ? 'failure' : 'success' });
       const edit = isFailure
         ? { op: 'add', anchor: 'Failures', content: 'C1' }
         : { op: 'add', anchor: 'Successes', content: 'C2' };
       return makeChatResult(JSON.stringify({ edits: [edit] }));
-    };
+    });
 
-    const result = await Effect.runPromise(runReflect({
+    const result = await runGatewayTest(runReflect({
       skillBodyText: '# Test',
       successes: [makeScored('s-1', 1.0)],
       failures: [makeScored('f-1', 0.0)],
       rejected: [],
       optimizerModel: 'anthropic:claude-opus-4-7',
-      chatFn: asEffectChat(chatFn),
+      chatFn,
     }));
 
     expect(calls).toHaveLength(2);
@@ -181,18 +178,18 @@ describe('runReflect (D7 two-call contract)', () => {
 
   test('empty failures skips failure call; non-empty successes still fires success', async () => {
     const callModes: string[] = [];
-    const chatFn = async (opts: ChatOpts): Promise<ChatResult> => {
+    const chatFn: ReflectChatFn = (opts) => Effect.sync(() => {
       callModes.push((opts.system ?? '').includes('FAILURE') ? 'failure' : 'success');
       return makeChatResult(JSON.stringify({ edits: [{ op: 'delete', target: 'x' }] }));
-    };
+    });
 
-    const result = await Effect.runPromise(runReflect({
+    const result = await runGatewayTest(runReflect({
       skillBodyText: '# Test',
       successes: [makeScored('s-1', 1.0)],
       failures: [],
       rejected: [],
       optimizerModel: 'anthropic:claude-opus-4-7',
-      chatFn: asEffectChat(chatFn),
+      chatFn,
     }));
 
     expect(callModes).toEqual(['success']);
@@ -202,18 +199,18 @@ describe('runReflect (D7 two-call contract)', () => {
 
   test('empty successes skips success call; non-empty failures still fires failure', async () => {
     const callModes: string[] = [];
-    const chatFn = async (opts: ChatOpts): Promise<ChatResult> => {
+    const chatFn: ReflectChatFn = (opts) => Effect.sync(() => {
       callModes.push((opts.system ?? '').includes('FAILURE') ? 'failure' : 'success');
       return makeChatResult(JSON.stringify({ edits: [{ op: 'add', anchor: 'H', content: 'C' }] }));
-    };
+    });
 
-    const result = await Effect.runPromise(runReflect({
+    const result = await runGatewayTest(runReflect({
       skillBodyText: '# Test',
       successes: [],
       failures: [makeScored('f-1', 0.0)],
       rejected: [],
       optimizerModel: 'anthropic:claude-opus-4-7',
-      chatFn: asEffectChat(chatFn),
+      chatFn,
     }));
 
     expect(callModes).toEqual(['failure']);
@@ -223,18 +220,18 @@ describe('runReflect (D7 two-call contract)', () => {
 
   test('both empty: neither call fires (cost-conscious short-circuit)', async () => {
     let callCount = 0;
-    const chatFn = async (): Promise<ChatResult> => {
+    const chatFn: ReflectChatFn = () => Effect.sync(() => {
       callCount += 1;
       return makeChatResult('{"edits":[]}');
-    };
+    });
 
-    const result = await Effect.runPromise(runReflect({
+    const result = await runGatewayTest(runReflect({
       skillBodyText: '# Test',
       successes: [],
       failures: [],
       rejected: [],
       optimizerModel: 'anthropic:claude-opus-4-7',
-      chatFn: asEffectChat(chatFn),
+      chatFn,
     }));
 
     expect(callCount).toBe(0);
@@ -243,19 +240,20 @@ describe('runReflect (D7 two-call contract)', () => {
   });
 
   test('one mode throws: error recorded, other mode still produces edits', async () => {
-    const chatFn = async (opts: ChatOpts): Promise<ChatResult> => {
+    const chatFn: ReflectChatFn = (opts) => {
       const isFailure = (opts.system ?? '').includes('FAILURE');
-      if (isFailure) throw new Error('rate_limit on failure call');
-      return makeChatResult(JSON.stringify({ edits: [{ op: 'add', anchor: 'OK', content: 'C' }] }));
+      return isFailure
+        ? Effect.fail(new AiError({ reason: 'rate_limited', provider: 'test', operation: 'chat', retryable: true }))
+        : Effect.succeed(makeChatResult(JSON.stringify({ edits: [{ op: 'add', anchor: 'OK', content: 'C' }]})));
     };
 
-    const result = await Effect.runPromise(runReflect({
+    const result = await runGatewayTest(runReflect({
       skillBodyText: '# Test',
       successes: [makeScored('s-1', 1.0)],
       failures: [makeScored('f-1', 0.0)],
       rejected: [],
       optimizerModel: 'anthropic:claude-opus-4-7',
-      chatFn: asEffectChat(chatFn),
+      chatFn,
     }));
 
     expect(result.failureEdits).toEqual([]);
@@ -263,18 +261,18 @@ describe('runReflect (D7 two-call contract)', () => {
     expect(result.successEdits[0]).toMatchObject({ anchor: 'OK' });
     expect(result.errors).toHaveLength(1);
     expect(result.errors[0]).toContain('reflect_failure_failed');
-    expect(result.errors[0]).toContain('rate_limit');
+    expect(result.errors[0]).toContain('rate_limited');
   });
 
   test('rejected-buffer context flows into the user message (anti-bias)', async () => {
     let observedUserMsg = '';
-    const chatFn = async (opts: ChatOpts): Promise<ChatResult> => {
+    const chatFn: ReflectChatFn = (opts) => Effect.sync(() => {
       const userMsg = opts.messages[0]?.content;
       if (typeof userMsg === 'string') observedUserMsg = userMsg;
       return makeChatResult('{"edits":[]}');
-    };
+    });
 
-    await Effect.runPromise(runReflect({
+    await runGatewayTest(runReflect({
       skillBodyText: '# Test',
       successes: [],
       failures: [makeScored('f-1', 0.0)],
@@ -288,7 +286,7 @@ describe('runReflect (D7 two-call contract)', () => {
         },
       ],
       optimizerModel: 'anthropic:claude-opus-4-7',
-      chatFn: asEffectChat(chatFn),
+      chatFn,
     }));
 
     expect(observedUserMsg).toContain('PREVIOUSLY REJECTED EDITS');
@@ -299,14 +297,14 @@ describe('runReflect (D7 two-call contract)', () => {
 // ─── runOneShotRewrite (cat31 config C baseline) ────────────────────────────
 
 function oneShotChatStub(text: string): NonNullable<Parameters<typeof runOneShotRewrite>[0]['chatFn']> {
-  return (async (_opts: ChatOpts): Promise<ChatResult> => ({
+  return () => Effect.succeed({
     text,
     blocks: [{ type: 'text', text }],
     stopReason: 'end',
     usage: { input_tokens: 1, output_tokens: 1, cache_read_tokens: 0, cache_creation_tokens: 0 },
     model: 'm',
     providerId: 'anthropic',
-  })) as NonNullable<Parameters<typeof runOneShotRewrite>[0]['chatFn']>;
+  });
 }
 
 const ONE_SHOT_BASE = { skillBodyText: '# Skill', successes: [] as ScoredRollout[], failures: [] as ScoredRollout[], rejected: [], optimizerModel: 'm' };
@@ -314,22 +312,22 @@ const ONE_SHOT_BASE = { skillBodyText: '# Skill', successes: [] as ScoredRollout
 describe('runOneShotRewrite', () => {
   test('unwraps a whole-response code fence', async () => {
     const body = '# Skill\n\n## People\nList people.';
-    const r = await Effect.runPromise(runOneShotRewrite({ ...ONE_SHOT_BASE, chatFn: asEffectChat(oneShotChatStub('```markdown\n' + body + '\n```')) }));
+    const r = await runGatewayTest(runOneShotRewrite({ ...ONE_SHOT_BASE, chatFn: oneShotChatStub('```markdown\n' + body + '\n```') }));
     expect(r.newBody).toBe(body);
     expect(r.error).toBeUndefined();
   });
 
   test('preserves an EMBEDDED code fence — does not truncate to the first block', async () => {
     const body = '# Skill\n\nRun this:\n```bash\nls -la\n```\n\n## People\nList people.';
-    const r = await Effect.runPromise(runOneShotRewrite({ ...ONE_SHOT_BASE, chatFn: asEffectChat(oneShotChatStub(body)) }));
+    const r = await runGatewayTest(runOneShotRewrite({ ...ONE_SHOT_BASE, chatFn: oneShotChatStub(body) }));
     expect(r.newBody).toBe(body);
     expect(r.newBody).toContain('## People'); // regression: old non-anchored regex truncated to the bash block
   });
 
   test('chat error returns empty newBody + error (caller treats as no-change)', async () => {
-    const r = await Effect.runPromise(runOneShotRewrite({
+    const r = await runGatewayTest(runOneShotRewrite({
       ...ONE_SHOT_BASE,
-      chatFn: asEffectChat(async () => { throw new Error('boom'); }),
+      chatFn: () => Effect.fail(new AiError({ reason: 'network_failure', provider: 'test', operation: 'chat', retryable: true })),
     }));
     expect(r.newBody).toBe('');
     expect(r.error).toContain('one_shot_rewrite_failed');
@@ -369,19 +367,19 @@ describe('describeJudge / criteria threading', () => {
 
   test('runReflect injects the criteria block into the optimizer prompt', async () => {
     let seenUser = '';
-    const chatFn = async (opts: ChatOpts): Promise<ChatResult> => {
+    const chatFn: ReflectChatFn = (opts) => Effect.sync(() => {
       const u = opts.messages[0]?.content;
       seenUser = typeof u === 'string' ? u : '';
       return makeChatResult(JSON.stringify({ edits: [] }));
-    };
-    await Effect.runPromise(runReflect({
+    });
+    await runGatewayTest(runReflect({
       skillBodyText: '# Test',
       successes: [],
       failures: [makeScored('f-1', 0.0)],
       rejected: [],
       criteria: 'CRITERIA: must include a Confidence: line',
       optimizerModel: 'anthropic:claude-opus-4-7',
-      chatFn: asEffectChat(chatFn),
+      chatFn,
     }));
     expect(seenUser).toContain('SUCCESS CRITERIA');
     expect(seenUser).toContain('must include a Confidence: line');
@@ -389,18 +387,18 @@ describe('describeJudge / criteria threading', () => {
 
   test('runReflect omits the criteria block when none is given', async () => {
     let seenUser = '';
-    const chatFn = async (opts: ChatOpts): Promise<ChatResult> => {
+    const chatFn: ReflectChatFn = (opts) => Effect.sync(() => {
       const u = opts.messages[0]?.content;
       seenUser = typeof u === 'string' ? u : '';
       return makeChatResult(JSON.stringify({ edits: [] }));
-    };
-    await Effect.runPromise(runReflect({
+    });
+    await runGatewayTest(runReflect({
       skillBodyText: '# Test',
       successes: [],
       failures: [makeScored('f-1', 0.0)],
       rejected: [],
       optimizerModel: 'anthropic:claude-opus-4-7',
-      chatFn: asEffectChat(chatFn),
+      chatFn,
     }));
     expect(seenUser).not.toContain('SUCCESS CRITERIA');
   });
