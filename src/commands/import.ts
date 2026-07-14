@@ -74,7 +74,7 @@ export async function runImport(
     // "missing OPENAI_API_KEY" failures into sync-failures.jsonl.
     const { validateEmbeddingCreds, EmbeddingCredentialError } = await import('../core/embed-preflight.ts');
     try {
-      validateEmbeddingCreds();
+      validateEmbeddingCreds(gatewayConfig);
     } catch (e) {
       if (e instanceof EmbeddingCredentialError) {
         if (jsonOutput) {

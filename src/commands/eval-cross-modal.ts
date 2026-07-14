@@ -265,7 +265,10 @@ function gatewayConfigForCli(): AIGatewayConfig {
   const config = loadConfig();
   return config
     ? buildGatewayConfig(config)
-    : { credentials: Redacted.make({ ...process.env }, { label: 'ai-provider-credentials' }) };
+    : { credentials: Redacted.make(
+      Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined)),
+      { label: 'ai-provider-credentials' },
+    ) };
 }
 
 /**

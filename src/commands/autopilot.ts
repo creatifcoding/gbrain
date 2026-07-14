@@ -27,6 +27,8 @@ import { loadPreferences } from '../core/preferences.ts';
 import { loadConfig, saveConfig, gbrainPath as gbrainHomePath } from '../core/config.ts';
 import { ChildWorkerSupervisor } from '../core/minions/child-worker-supervisor.ts';
 import { makeMinionQueueService } from '../core/minions/effect-services.ts';
+import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
+import { runWithAiGateway } from './ai-gateway-runtime.ts';
 import { VERSION } from '../version.ts';
 import {
   canSelfUpdate,
@@ -952,16 +954,17 @@ export async function runAutopilot(engine: BrainEngine, args: string[]) {
       // path's phase set). Now both converge on the same primitive.
       try {
         const { runCycle } = await import('../core/cycle.ts');
-        const report = await runCycle(engine, {
-          brainDir: repoPath,
-          // Autopilot daemon path: pulls by default (matches
-          // pre-v0.17 autopilot behavior). CLI dream defaults false
-          // for cron safety; that choice is scoped to dream only.
-          pull: true,
-          yieldBetweenPhases: async () => {
-            await new Promise(r => setImmediate(r));
-          },
-        });
+        const report = await runWithAiGateway(
+          buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }),
+          runCycle(engine, {
+            brainDir: repoPath,
+            // Autopilot daemon path: pulls by default (matches
+            // pre-v0.17 autopilot behavior). CLI dream defaults false
+            // for cron safety; that choice is scoped to dream only.
+            pull: true,
+            yieldBetweenPhases: () => Effect.promise(() => new Promise<void>((resolve) => setImmediate(resolve))),
+          }),
+        );
         // Only 'failed' (every attempted phase failed) trips the autopilot
         // circuit breaker. 'partial' means at least one phase warned or
         // failed while others ran — that's a soft signal, not a fatal

@@ -793,7 +793,9 @@ const withPageLock = Effect.fn('ExtractConversationFacts.withPageLock')(
     interval.unref?.();
     return yield* work.pipe(Effect.ensuring(
       Effect.sync(() => clearInterval(interval)).pipe(
-        Effect.andThen(Effect.tryPromise({ try: () => handle.release(), catch: () => undefined })),
+        Effect.andThen(
+          Effect.tryPromise({ try: () => handle.release(), catch: () => undefined }).pipe(Effect.ignore),
+        ),
         Effect.asVoid,
       ),
     ));

@@ -1,3 +1,4 @@
+import { Effect } from 'effect';
 import type { BrainEngine } from '../core/engine.ts';
 import { embedBatch, currentEmbeddingSignature } from '../core/embedding.ts';
 import type { ChunkInput } from '../core/types.ts';
@@ -7,6 +8,7 @@ import { getCliOptions, cliOptsToProgressOptions } from '../core/cli-options.ts'
 import { assertEmbeddingEnabled } from '../core/embedding-dim-check.ts';
 import { loadConfig } from '../core/config.ts';
 import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
+import { runWithAiGateway } from './ai-gateway-runtime.ts';
 import { validateEmbeddingCreds } from '../core/embed-preflight.ts';
 import { slog, serr } from '../core/console-prefix.ts';
 import { filterOutEmbedSkipped } from '../core/embed-skip.ts';
@@ -190,7 +192,7 @@ async function preflightDimMismatch(engine: BrainEngine, dryRun: boolean): Promi
   const { readContentChunksEmbeddingDim, embeddingMismatchMessage } = await import('../core/embedding-dim-check.ts');
   let existing;
   try {
-    existing = await readContentChunksEmbeddingDim(engine);
+    existing = await Effect.runPromise(readContentChunksEmbeddingDim(engine));
   } catch {
     return; // probe failure shouldn't block embed; the worker pool will surface real errors
   }
@@ -227,7 +229,7 @@ export async function runEmbedCore(engine: BrainEngine, opts: EmbedOpts): Promis
   // gracefully fail-the-phase without killing the worker process. The CLI
   // wrapper at src/commands/embed.ts:runEmbed catches and exits.
   if (!opts.dryRun) {
-    validateEmbeddingCreds(buildGatewayConfig(loadConfig()));
+    validateEmbeddingCreds(buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }));
   }
 
   // v0.37.11.0 (Lane D.2): pre-flight dim-mismatch check. Catches the headline
@@ -571,7 +573,10 @@ async function embedPage(
     return;
   }
 
-  const embeddings = await embedBatch(toEmbed.map(c => c.chunk_text), { abortSignal: signal });
+  const embeddings = await runWithAiGateway(
+    buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }),
+    embedBatch(toEmbed.map(c => c.chunk_text)),
+  );
   const embeddingMap = new Map<number, Float32Array>();
   for (let j = 0; j < toEmbed.length; j++) {
     embeddingMap.set(toEmbed[j].chunk_index, embeddings[j]);
@@ -593,7 +598,13 @@ async function embedPage(
   // page is mixed — don't claim it's current. `embed --all` fully re-embeds
   // such a page and then stamps it.
   if (toEmbed.length === chunks.length) {
-    await engine.setPageEmbeddingSignature(slug, { sourceId, signature: currentEmbeddingSignature() });
+    await engine.setPageEmbeddingSignature(slug, {
+      sourceId,
+      signature: await runWithAiGateway(
+        buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }),
+        currentEmbeddingSignature(),
+      ),
+    });
   }
   result.embedded += toEmbed.length;
   result.pages_processed++;
@@ -621,7 +632,10 @@ async function embedAll(
   // v0.41.31: current embedding provenance signature. Stamped onto pages
   // when their chunks are (re)embedded so a later model/dimension swap is
   // detectable as stale.
-  const signature = currentEmbeddingSignature();
+  const signature = await runWithAiGateway(
+    buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }),
+    currentEmbeddingSignature(),
+  );
   // ─────────────────────────────────────────────────────────────
   // Stale-only fast path: avoid the listPages + per-page getChunks
   // bomb that pulled every page row + every chunk's embedding column
@@ -706,7 +720,10 @@ async function embedAll(
     }
 
     try {
-      const embeddings = await embedBatch(toEmbed.map(c => c.chunk_text));
+      const embeddings = await runWithAiGateway(
+        buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }),
+        embedBatch(toEmbed.map(c => c.chunk_text)),
+      );
       // Build a map of new embeddings by chunk_index
       const embeddingMap = new Map<number, Float32Array>();
       for (let j = 0; j < toEmbed.length; j++) {
@@ -724,7 +741,10 @@ async function embedAll(
       // v0.41.31: stamp embedding provenance so a later model swap is
       // detectable as stale.
       await observed(pacer, () =>
-        engine.setPageEmbeddingSignature(page.slug, { sourceId: pageSourceId, signature }),
+        engine.setPageEmbeddingSignature(page.slug, {
+          sourceId: pageSourceId,
+          signature,
+        }),
       );
       result.embedded += toEmbed.length;
     } catch (e: unknown) {
@@ -1203,7 +1223,10 @@ export async function embedBatchWithBackoff(
       // D4a + D8: maxRetries:0 disables the SDK's stacked retries (so this
       // wrapper is the single source of truth) and abortSignal threads
       // through to the gateway so an in-flight HTTP request cancels mid-fetch.
-      return await embedBatch(texts, { maxRetries: 0, ...(signal && { abortSignal: signal }) });
+      return await runWithAiGateway(
+        buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }),
+        embedBatch(texts, { maxRetries: 0 }),
+      );
     } catch (e: unknown) {
       // If the budget fired we may have been aborted mid-fetch; bubble out.
       if (signal?.aborted) throw e;
@@ -1221,5 +1244,8 @@ export async function embedBatchWithBackoff(
     }
   }
   // Unreachable, but TypeScript needs it.
-  return embedBatch(texts);
+  return runWithAiGateway(
+    buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }),
+    embedBatch(texts),
+  );
 }

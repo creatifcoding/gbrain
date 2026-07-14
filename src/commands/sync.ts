@@ -588,12 +588,20 @@ async function runInlineCostGate(
   // never blocks the sync. Signature-aware (model/dims swap surfaces here).
   let staleChars = 0;
   try {
-    staleChars = await engine.sumStaleChunkChars({ signature: currentEmbeddingSignature() });
+    staleChars = await engine.sumStaleChunkChars({
+      signature: await runWithAiGateway(
+        buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }),
+        currentEmbeddingSignature(),
+      ),
+    });
   } catch {
     staleChars = 0;
   }
-  const staleCostUsd = estimateCostFromChars(staleChars, currentEmbeddingPricePerMTok());
-  const embeddingModelName = getEmbeddingModelName();
+  const [embeddingPricePerMTok, embeddingModelName] = await Promise.all([
+    runWithAiGateway(buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }), currentEmbeddingPricePerMTok()),
+    runWithAiGateway(buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }), getEmbeddingModelName()),
+  ]);
+  const staleCostUsd = estimateCostFromChars(staleChars, embeddingPricePerMTok);
   const floorUsd = await resolveCostGateFloorUsd(engine);
   const posture = await resolveSpendPosture(engine);
 
@@ -636,7 +644,10 @@ async function runInlineCostGate(
   }
 
   // ── Inline path ───────────────────────────────────────────────
-  const inline = estimateInlineNewTokens(sources, String(CHUNKER_VERSION));
+  const inline = await runWithAiGateway(
+    buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }),
+    estimateInlineNewTokens(sources, String(CHUNKER_VERSION)),
+  );
   // D7A: `--full` runs `performFullSync` → `runEmbedCore({stale:true})`, which
   // sweeps the pre-existing stale backlog INLINE on top of the delta. Price it.
   const costUsd = estimateEmbeddingCostUsd(inline.tokens) + (full ? staleCostUsd : 0);
@@ -3467,7 +3478,7 @@ See also:
   if (!noEmbed && !dryRun) {
     const { validateEmbeddingCreds, EmbeddingCredentialError } = await import('../core/embed-preflight.ts');
     try {
-      validateEmbeddingCreds();
+      validateEmbeddingCreds(buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }));
     } catch (e) {
       if (e instanceof EmbeddingCredentialError) {
         if (jsonOut) {

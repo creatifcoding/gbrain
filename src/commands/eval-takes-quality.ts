@@ -164,7 +164,7 @@ export async function runEvalTakesQuality(engine: BrainEngine, args: string[]): 
     let result;
     try {
       result = await runWithAiGateway(
-        buildGatewayConfig((loadConfig() ?? {}) as GBrainConfig),
+        buildGatewayConfig((loadConfig() ?? { engine: 'pglite' }) as GBrainConfig),
         runEval(engine, { limit, cycles, models, budgetUsd, slugPrefix, source }),
       );
     } catch (error) {
@@ -172,7 +172,7 @@ export async function runEvalTakesQuality(engine: BrainEngine, args: string[]): 
       process.exit(1);
     }
     try {
-      await writeReceipt(engine, result.receipt);
+      await writeReceipt(engine, result.receipt as Parameters<typeof writeReceipt>[1]);
     } catch (e) {
       process.stderr.write(`receipt-write to DB failed: ${e instanceof Error ? e.message : String(e)}\n`);
       process.exit(1);
@@ -222,15 +222,18 @@ export async function runEvalTakesQuality(engine: BrainEngine, args: string[]): 
     if (!json) {
       process.stderr.write(`[eval takes-quality regress] running fresh eval (cycles: ${cycles}${cyclesSuffix}) to compare against ${againstPath}\n`);
     }
-    const result = await runEval(engine, {
-      limit,
-      cycles,
-      models: prior.models, // re-use the same panel for apples-to-apples
-      slugPrefix: prior.corpus.slug_prefix,
-      source: prior.corpus.source,
-    });
+    const result = await runWithAiGateway(
+      buildGatewayConfig((loadConfig() ?? { engine: 'pglite' }) as GBrainConfig),
+      runEval(engine, {
+        limit,
+        cycles,
+        models: prior.models, // re-use the same panel for apples-to-apples
+        slugPrefix: prior.corpus.slug_prefix,
+        source: prior.corpus.source,
+      }),
+    );
     try {
-      await writeReceipt(engine, result.receipt);
+      await writeReceipt(engine, result.receipt as Parameters<typeof writeReceipt>[1]);
     } catch {
       // best-effort: do NOT fail the regress comparison just because we
       // couldn't persist this run's receipt
