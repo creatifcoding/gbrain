@@ -142,14 +142,14 @@ export const runGather = Effect.fn('Think.runGather')(function*(
     (hit: TakeHit) => `${hit.page_slug}#${hit.row_num}`,
   ).slice(0, takesLimit);
   return {
-    pages: pages.slice(0, gatherLimit),
+    pages: pageHits.slice(0, gatherLimit),
     takes: fusedTakes,
-    graphSlugs,
+    graphSlugs: graph,
     diagnostics: {
-      pagesFromHybrid: pages.length,
-      takesFromKeyword: takesKw.length,
-      takesFromVector: takesVec.length,
-      graphHits: graphSlugs.length,
+      pagesFromHybrid: pageHits.length,
+      takesFromKeyword: keywordTakes.length,
+      takesFromVector: vectorTakes.length,
+      graphHits: graph.length,
       questionSanitizedFor: sanitizedQuestion === opts.question ? 'none' : 'expansion',
     },
   } satisfies ThinkGatherResult;

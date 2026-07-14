@@ -1499,6 +1499,7 @@ const search: Operation = {
     offset: { type: 'number', description: 'Skip first N results (for pagination)' },
     mode: { type: 'string', description: 'Search mode (conservative|balanced|tokenmax). Local callers only.' },
   },
+  requiresAiGateway: true,
   handler: (ctx, p) => Effect.gen(function* () {
     const { engine } = yield* BrainEngineResource;
     const store = yield* BrainStore;
@@ -1534,14 +1535,19 @@ const search: Operation = {
     // Cheap-hybrid (D4/D15): full vector+keyword+RRF+pool+title+alias, but
     // expansion OFF (no per-call LLM cost). `query` op is the full-control variant.
     let capturedMeta: HybridSearchMeta | null = null;
-    const results = yield* legacyPromise(() => hybridSearchCached(engine, queryText, {
+    const results = yield* hybridSearchCached(engine, queryText, {
       limit,
       offset,
       expansion: false,
       ...scope,
       ...(perCallMode ? { mode: perCallMode } : {}),
       onMeta: (m) => { capturedMeta = m; },
-    }));
+    }).pipe(
+      Effect.mapError((error) => new OperationError(
+        'storage_error',
+        `Search failed: ${error instanceof Error ? error.message : String(error)}`,
+      )),
+    );
     const latency_ms = Date.now() - startedAt;
     bumpLastRetrievedAt(engine, results.map((r) => r.page_id));
     maybeCaptureSearch(ctx, queryText, results, latency_ms, true, capturedMeta);
@@ -1717,7 +1723,7 @@ const query: Operation = {
     // v0.32.x search-lite: route the query op through hybridSearchCached so
     // semantic cache + token budget + intent weighting fire automatically.
     // Plain hybridSearch remains the bare API for callers that opt out.
-    const results = yield* legacyPromise(() => hybridSearchCached(engine, queryText, {
+    const results = yield* hybridSearchCached(engine, queryText, {
       limit: (p.limit as number) || 20,
       offset: (p.offset as number) || 0,
       expansion: expand,
@@ -1757,7 +1763,12 @@ const query: Operation = {
       autocut: typeof p.autocut === 'boolean' ? (p.autocut as boolean) : undefined,
       // v0.43 — relational recall override. Omitted = smart default (mode bundle).
       relationalRetrieval: typeof p.relational === 'boolean' ? (p.relational as boolean) : undefined,
-    }));
+    }).pipe(
+      Effect.mapError((error) => new OperationError(
+        'storage_error',
+        `Query failed: ${error instanceof Error ? error.message : String(error)}`,
+      )),
+    );
     const latency_ms = Date.now() - startedAt;
 
     // v0.37.0 (D11): op-layer last_retrieved_at write-back. Same shape as the
