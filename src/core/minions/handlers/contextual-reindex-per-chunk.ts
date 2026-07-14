@@ -85,7 +85,7 @@ function parseJobData(raw: Record<string, unknown>): ContextualReindexJobData {
 function tryLoadPageAcrossSources(
   engine: BrainEngine,
   pageSlug: string,
-): Effect.Effect<{ source_id: string } | null> {
+): Effect.Effect<{ source_id: string } | null, Error> {
   return Effect.gen(function*() {
     const defaultPage = yield* engineEffect(
       'contextual_reindex.get-default-page',

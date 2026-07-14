@@ -1,4 +1,5 @@
 import { Effect } from 'effect';
+import { AiGateway } from '../../ai/gateway.ts';
 import { tryAcquireDbLock } from '../../db-lock.ts';
 import { BudgetExhausted, BudgetTrackerService } from '../../budget/budget-tracker.ts';
 import { embedStaleForSource } from '../../embed-stale.ts';
@@ -46,7 +47,7 @@ const promiseBoundary = <A>(operation: string, try_: (signal: AbortSignal) => Pr
 const resolveBackfillPacer = (
   engine: BrainEngine,
   jobData: Record<string, unknown>,
-): Effect.Effect<BackfillPacer> =>
+): Effect.Effect<BackfillPacer, Error> =>
   promiseBoundary('embed-backfill.resolve-pacer', async () => {
     try {
       const cfg = await loadPaceModeConfig(engine);
@@ -69,7 +70,7 @@ const resolveBackfillPacer = (
     }
   });
 
-const readMaxUsd = (engine: BrainEngine): Effect.Effect<number | undefined> =>
+const readMaxUsd = (engine: BrainEngine): Effect.Effect<number | undefined, Error> =>
   promiseBoundary('embed-backfill.read-budget', async () => {
     const posture = await resolveSpendPosture(engine);
     if (posture === 'tokenmax') return undefined;
@@ -103,7 +104,7 @@ const emptyResult = (sourceId: string): EmbedBackfillResult => ({
  * worker Effect scope. No AsyncLocalStorage gateway state or compatibility job
  * context participates in the handler lifecycle.
  */
-export function makeEmbedBackfillHandler(engine: BrainEngine): EffectMinionHandler<EmbedBackfillResult, BudgetTrackerService> {
+export function makeEmbedBackfillHandler(engine: BrainEngine): EffectMinionHandler<EmbedBackfillResult, BudgetTrackerService | AiGateway> {
   return (job) => Effect.gen(function*() {
     const { sourceId, batchSize } = yield* Effect.sync(() => parseParams(job.data));
     const lock = yield* promiseBoundary(
@@ -115,6 +116,7 @@ export function makeEmbedBackfillHandler(engine: BrainEngine): EffectMinionHandl
     const budget = yield* BudgetTrackerService;
     const capUsd = yield* readMaxUsd(engine);
     const { pacer, concurrency } = yield* resolveBackfillPacer(engine, job.data);
+    const embeddingSignature = yield* currentEmbeddingSignature();
 
     const releaseLock = promiseBoundary('embed-backfill.release-lock', () => lock.release()).pipe(
       Effect.catch(() => Effect.void),
@@ -126,7 +128,7 @@ export function makeEmbedBackfillHandler(engine: BrainEngine): EffectMinionHandl
         signal,
         pacer,
         ...(concurrency === undefined ? {} : { concurrency }),
-        embeddingSignature: currentEmbeddingSignature(),
+        embeddingSignature,
       }),
     ).pipe(
       Effect.flatMap((result) =>
