@@ -881,7 +881,7 @@ export async function packDeclaresPhase(
   } catch {
     return false;
   }
-}const runPhaseSync = Effect.fn("Cycle.runPhaseSync")(function* (engine: BrainEngine, brainDir: string, dryRun: boolean, pull: boolean, willRunExtractPhase: boolean): Effect.Effect<SyncPhaseResult, unknown, AiGateway | BudgetTrackerService> {
+}const runPhaseSync = Effect.fn("Cycle.runPhaseSync")(function* (engine: BrainEngine, brainDir: string, dryRun: boolean, pull: boolean, willRunExtractPhase: boolean) {
     try {
         const { performSync } = yield* Effect.tryPromise({
             try: () => import('../commands/sync.ts'),
@@ -1009,7 +1009,7 @@ async function runPhaseExtract(
       error: makeErrorFromException(e),
     };
   }
-}const runPhaseExtractFacts = Effect.fn("Cycle.runPhaseExtractFacts")(function* (engine: BrainEngine, brainDir: string | null, sourceId: string, dryRun: boolean, changedSlugs?: string[], signal?: AbortSignal): Effect.Effect<PhaseResult, unknown, AiGateway | BudgetTrackerService> {
+}const runPhaseExtractFacts = Effect.fn("Cycle.runPhaseExtractFacts")(function* (engine: BrainEngine, brainDir: string | null, sourceId: string, dryRun: boolean, changedSlugs?: string[], signal?: AbortSignal) {
     try {
         const { runExtractFacts } = yield* Effect.tryPromise({
             try: () => import('./cycle/extract-facts.ts'),
@@ -1383,7 +1383,7 @@ async function runPhaseOrphans(engine: BrainEngine): Promise<PhaseResult> {
       error: makeErrorFromException(e),
     };
   }
-}export const runCycle = Effect.fn("Cycle.run")(function* (engine: BrainEngine | null, opts: CycleOpts): Effect.Effect<CycleReport, unknown, AiGateway | BudgetTrackerService> {
+}export const runCycle = Effect.fn("Cycle.run")(function* (engine: BrainEngine | null, opts: CycleOpts) {
     const start = performance.now();
     const phases = opts.phases ?? ALL_PHASES;
     const dryRun = !!opts.dryRun;
