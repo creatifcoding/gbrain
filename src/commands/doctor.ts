@@ -3,6 +3,7 @@ import { AiGateway } from '../core/ai/gateway.ts';
 import { makeAiGatewayLiveLayer } from '../core/ai/provider-adapter-live.ts';
 import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
 import { makeBudgetTrackerLayer } from '../core/budget/budget-tracker.ts';
+import { runWithAiGateway } from './ai-gateway-runtime.ts';
 import type { BrainEngine } from '../core/engine.ts';
 import { setCliExitVerdict } from '../core/cli-force-exit.ts';
 import * as db from '../core/db.ts';
@@ -1966,7 +1967,7 @@ export async function checkBrainstormHealth(engine: BrainEngine): Promise<Check>
  * `gbrain doctor` run to spend tokens. Surfaces a paste-ready fix when the
  * key is missing.
  */
-export async function checkZeEmbeddingHealth(engine: BrainEngine): Promise<Check> {
+async function checkZeEmbeddingHealthImpl(engine: BrainEngine): Promise<Check> {
   try {
     // v0.37 fix wave (Lane E.3 + CDX2-10): read from gateway, not DB.
     // The file plane is canonical post-v0.37; the DB config table is
@@ -2010,6 +2011,16 @@ export async function checkZeEmbeddingHealth(engine: BrainEngine): Promise<Check
   }
 }
 
+export const checkZeEmbeddingHealth = Effect.fn('Doctor.checkZeEmbeddingHealth')(
+  function*(engine: BrainEngine) {
+    yield* AiGateway;
+    return yield* Effect.tryPromise({
+      try: () => checkZeEmbeddingHealthImpl(engine),
+      catch: (cause) => cause,
+    });
+  },
+);
+
 /**
  * v0.36.0.0 (A5): embedding_width_consistency doctor check.
  *
@@ -2019,7 +2030,7 @@ export async function checkZeEmbeddingHealth(engine: BrainEngine): Promise<Check
  * crashed, or vice versa). Surfaces a paste-ready `gbrain ze-switch
  * --resume` hint.
  */
-export async function checkEmbeddingWidthConsistency(engine: BrainEngine): Promise<Check> {
+async function checkEmbeddingWidthConsistencyImpl(engine: BrainEngine): Promise<Check> {
   try {
     // v0.37 fix wave (Lane E.1 + CDX-8): read from gateway, not DB. The
     // file plane is canonical post-v0.37; the DB config table is
@@ -2089,6 +2100,16 @@ export async function checkEmbeddingWidthConsistency(engine: BrainEngine): Promi
     };
   }
 }
+
+export const checkEmbeddingWidthConsistency = Effect.fn('Doctor.checkEmbeddingWidthConsistency')(
+  function*(engine: BrainEngine) {
+    yield* AiGateway;
+    return yield* Effect.tryPromise({
+      try: () => checkEmbeddingWidthConsistencyImpl(engine),
+      catch: (cause) => cause,
+    });
+  },
+);
 
 /**
  * v0.41.15.0 (T6, codex #19/#20) — facts.embedding column drift check.
@@ -7276,9 +7297,15 @@ export async function buildChecks(
     checks.push(await checkLinkResolutionOpportunity(engine, progress));
     // v0.36.0.0 (A5): ZE embedding key health + schema/config width consistency.
     progress.heartbeat('ze_embedding_health');
-    checks.push(await checkZeEmbeddingHealth(engine));
+    checks.push(await runWithAiGateway(
+      buildGatewayConfig(loadConfig() ?? { engine: engine.kind }),
+      checkZeEmbeddingHealth(engine),
+    ));
     progress.heartbeat('embedding_width_consistency');
-    checks.push(await checkEmbeddingWidthConsistency(engine));
+    checks.push(await runWithAiGateway(
+      buildGatewayConfig(loadConfig() ?? { engine: engine.kind }),
+      checkEmbeddingWidthConsistency(engine),
+    ));
     // v0.41.15.0 (T6, codex #19/#20) — facts.embedding column drift
     // parity check. Same drift class as content_chunks, separate column.
     progress.heartbeat('facts_embedding_width_consistency');
