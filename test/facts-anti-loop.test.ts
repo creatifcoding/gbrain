@@ -19,7 +19,7 @@ import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:tes
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { dispatchToolCall } from '../src/mcp/dispatch.ts';
 import { extractFactsFromTurn } from '../src/core/facts/extract.ts';
-import { resetGateway } from '../src/core/ai/gateway.ts';
+import { runGatewayTest } from './helpers/ai-gateway.ts';
 
 let engine: PGLiteEngine;
 
@@ -31,10 +31,6 @@ beforeAll(async () => {
   await engine.initSchema();
 }, 60_000);
 
-// Empty gateway → put_page's embed step is a graceful no-op (see header).
-beforeEach(() => {
-  resetGateway();
-});
 
 afterAll(async () => {
   await engine.disconnect();
@@ -42,20 +38,20 @@ afterAll(async () => {
 
 describe('anti-loop dream_generated marker', () => {
   test('extractFactsFromTurn skips when isDreamGenerated:true', async () => {
-    const r = await extractFactsFromTurn({
+    const r = await runGatewayTest(extractFactsFromTurn({
       turnText: 'This would normally produce facts about Sam.',
       source: 'test',
       isDreamGenerated: true,
-    });
+    }));
     expect(r).toEqual([]);
   });
 
   test('extractFactsFromTurn does NOT skip on isDreamGenerated:false', async () => {
-    const r = await extractFactsFromTurn({
+    const r = await runGatewayTest(extractFactsFromTurn({
       turnText: '',
       source: 'test',
       isDreamGenerated: false,
-    });
+    }));
     // Empty turn returns [] for a different reason (no content). Just
     // confirms the false branch doesn't short-circuit before the empty
     // check.

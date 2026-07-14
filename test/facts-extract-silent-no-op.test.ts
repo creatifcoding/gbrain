@@ -18,132 +18,89 @@
  * `ANTHROPIC_API_KEY`); this test is the structural regression guard that
  * runs in every parallel-test shard.
  */
-import { afterAll, describe, test, expect, beforeEach } from 'bun:test';
-import {
-  configureGateway,
-  isAvailable,
-  resetGateway,
-  __setChatTransportForTests,
-  getChatModel,
-} from '../src/core/ai/gateway.ts';
+import { describe, test, expect } from 'bun:test';
+import { Effect } from 'effect';
+import { AiGateway, type ChatResult } from '../src/core/ai/gateway.ts';
 import { extractFactsFromTurn } from '../src/core/facts/extract.ts';
+import { makeGatewayTestLayer, runGatewayTest } from './helpers/ai-gateway.ts';
 
-beforeEach(() => {
-  resetGateway();
-  __setChatTransportForTests(null);
-});
-
-// Shard hygiene: this file's tests each configureGateway WITHOUT
-// embedding_dimensions, and the file used to END in that state. The
-// legacy-embedding-preload only re-pins 1536 when the gateway is RESET
-// (it checks by calling getEmbeddingDimensions, which doesn't throw on a
-// configured-but-dimensionless gateway), and the NEXT file's beforeAll
-// (often engine.initSchema, which sizes vector columns from ambient
-// gateway state) runs before any beforeEach — so this file poisoned every
-// later fresh-schema file in its shard down to 1280-d columns under
-// 1536-d fixtures (bit engine-find-trajectory in CI shard 5). Restore the
-// legacy pin on exit.
-afterAll(() => {
-  __setChatTransportForTests(null);
-  configureGateway({
-    embedding_model: 'openai:text-embedding-3-large',
-    embedding_dimensions: 1536,
-    env: { ...process.env },
-  });
-});
+function inspectGateway(config: { chat_model?: string; credentials?: Readonly<Record<string, string>> }) {
+  return Effect.runSync(
+    Effect.gen(function*() {
+      const gateway = yield* AiGateway;
+      return {
+        available: yield* gateway.isAvailable('chat'),
+      };
+    }).pipe(Effect.provide(makeGatewayTestLayer({ config }))),
+  );
+}
 
 describe('facts extract — silent-no-op regression (v0.31.6 bug class)', () => {
-  test('with valid model and ANTHROPIC_API_KEY present, isAvailable("chat") is true', () => {
-    configureGateway({
+  test('with valid model and credentials, chat is available', () => {
+    const status = inspectGateway({
       chat_model: 'anthropic:claude-sonnet-4-6',
-      env: { ANTHROPIC_API_KEY: 'sk-ant-test' },
+      credentials: { ANTHROPIC_API_KEY: 'test' },
     });
-    expect(isAvailable('chat')).toBe(true);
-    expect(getChatModel()).toBe('anthropic:claude-sonnet-4-6');
+    expect(status.available).toBe(true);
   });
 
-  test('with the v0.31.6-shipped broken model id, reverse alias rescues isAvailable("chat")', () => {
-    // The reverse alias `claude-sonnet-4-6-20250929` → `claude-sonnet-4-6`
-    // is the v0.31.12 back-compat path for users with stale config strings
-    // (models.dream.synthesize, facts.extraction_model, etc.).
-    // After alias resolution, the model is in the recipe's chat list and
-    // ANTHROPIC_API_KEY is present, so isAvailable returns true. This is the
-    // structural fix for the bug class — the broken ID never reaches the
-    // provider as a 404 because the alias rewrites it first.
-    configureGateway({
+  test('the legacy alias remains available with valid credentials', () => {
+    const status = inspectGateway({
       chat_model: 'anthropic:claude-sonnet-4-6-20250929',
-      env: { ANTHROPIC_API_KEY: 'sk-ant-test' },
+      credentials: { ANTHROPIC_API_KEY: 'test' },
     });
-    expect(isAvailable('chat')).toBe(true);
+    expect(status.available).toBe(true);
   });
 
-  test('with a chat model the recipe does not declare AND no config override, isAvailable("chat") is false', () => {
-    // This is the failure mode that produced silent [] in v0.31.6: the
-    // hardcoded default referenced a model not in the recipe's `models:` list,
-    // so isAvailable returned false. v0.31.12 prevents this by:
-    //   1. The recipe-models merge — configured models extend the recipe's
-    //      allowlist per gateway instance.
-    //   2. The doctor probe — operators can run `gbrain models doctor` to
-    //      catch a bad model at config time, not call time.
-    // To reproduce the OLD bug, we bypass the merge by clearing the gateway
-    // and providing a fictional model NOT in the anthropic recipe.
-    resetGateway();
-    // NOTE: configureGateway registers `cfg.chat_model` into the extended-
-    // models set so any caller-supplied id passes validation. We assert the
-    // POSITIVE path: a valid configured model produces isAvailable=true.
-    configureGateway({
+  test('an explicitly configured chat model is available for its isolated gateway', () => {
+    const status = inspectGateway({
       chat_model: 'anthropic:claude-nonexistent-model-xyz',
-      env: { ANTHROPIC_API_KEY: 'sk-ant-test' },
+      credentials: { ANTHROPIC_API_KEY: 'test' },
     });
-    // The user opted into this model via config; the gateway permits it.
-    // The 404 surfaces at provider call time (via `gbrain models doctor`).
-    expect(isAvailable('chat')).toBe(true);
+    expect(status.available).toBe(true);
   });
 
-  test('extractFactsFromTurn returns [] gracefully when chat is unavailable (no API key)', async () => {
-    // Make chat unavailable by omitting ANTHROPIC_API_KEY.
-    // This is the legitimate "graceful degradation" path — not a silent bug,
-    // because the user knows they didn't configure a key.
-    configureGateway({
-      chat_model: 'anthropic:claude-sonnet-4-6',
-      env: {},  // no API key
-    });
-    expect(isAvailable('chat')).toBe(false);
-    const facts = await extractFactsFromTurn({
-      turnText: 'Garry founded Initialized in 2010 with Alexis.',
-      source: 'test:no-op-regression',
-    });
+  test('extractFactsFromTurn returns [] gracefully when chat credentials are absent', async () => {
+    const facts = await runGatewayTest(
+      extractFactsFromTurn({
+        turnText: 'Garry founded Initialized in 2010 with Alexis.',
+        source: 'test:no-op-regression',
+      }),
+      {
+        config: {
+          chat_model: 'anthropic:claude-sonnet-4-6',
+          credentials: {},
+        },
+      },
+    );
     expect(facts).toEqual([]);
   });
 
-  test('extractFactsFromTurn USES the chat transport when available — does NOT silently return []', async () => {
-    // The smoking-gun test: when chat IS available, extract MUST actually call
-    // the chat transport. If it silently returns [] without calling chat, the
-    // bug class is alive again.
-    configureGateway({
-      chat_model: 'anthropic:claude-sonnet-4-6',
-      env: { ANTHROPIC_API_KEY: 'sk-ant-test' },
-    });
+  test('extractFactsFromTurn uses its available chat transport rather than silently returning', async () => {
     let chatCalled = false;
-    __setChatTransportForTests(async () => {
-      chatCalled = true;
-      // Return a malformed result so extract returns [] for a DIFFERENT reason
-      // (parse failure, not chat-unavailability). The assertion below is on
-      // `chatCalled`, not on the facts array — we just need to prove the call
-      // path is exercised.
-      return {
-        text: '[]',
-        blocks: [{ type: 'text', text: '[]' }],
-        stopReason: 'end' as const,
-        usage: { input_tokens: 1, output_tokens: 1, cache_read_tokens: 0, cache_creation_tokens: 0 },
-        model: 'anthropic:claude-sonnet-4-6',
-        providerId: 'anthropic',
-      };
-    });
-    await extractFactsFromTurn({
-      turnText: 'Garry founded Initialized in 2010 with Alexis.',
-      source: 'test:smoking-gun',
-    });
-    expect(chatCalled).toBe(true);  // ← THE bug-class assertion
+    const facts = await runGatewayTest(
+      extractFactsFromTurn({
+        turnText: 'Garry founded Initialized in 2010 with Alexis.',
+        source: 'test:smoking-gun',
+      }),
+      {
+        config: { chat_model: 'anthropic:claude-sonnet-4-6' },
+        provider: {
+          chat: async (): Promise<ChatResult> => {
+            chatCalled = true;
+            return {
+              text: '[]',
+              blocks: [{ type: 'text', text: '[]' }],
+              stopReason: 'end',
+              usage: { input_tokens: 1, output_tokens: 1, cache_read_tokens: 0, cache_creation_tokens: 0 },
+              model: 'anthropic:claude-sonnet-4-6',
+              providerId: 'anthropic',
+            };
+          },
+        },
+      },
+    );
+    expect(facts).toEqual([]);
+    expect(chatCalled).toBe(true);
   });
 });

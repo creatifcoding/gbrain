@@ -12,6 +12,7 @@
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { runExtractFacts } from '../src/core/cycle/extract-facts.ts';
+import { runGatewayTest } from './helpers/ai-gateway.ts';
 
 let engine: PGLiteEngine;
 
@@ -63,7 +64,7 @@ describe('runExtractFacts — happy path', () => {
     );
     await putPage('people/alice', body);
 
-    const r = await runExtractFacts(engine, { slugs: ['people/alice'] });
+    const r = await runGatewayTest(runExtractFacts(engine, { slugs: ['people/alice'] }));
     expect(r.pagesScanned).toBe(1);
     expect(r.pagesWithFacts).toBe(1);
     expect(r.factsInserted).toBe(2);
@@ -86,13 +87,13 @@ describe('runExtractFacts — happy path', () => {
     );
     await putPage('people/alice', body);
 
-    await runExtractFacts(engine, { slugs: ['people/alice'] });
+    await runGatewayTest(runExtractFacts(engine, { slugs: ['people/alice'] }));
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const after1 = await (engine as any).db.query(
       `SELECT fact, row_num FROM facts ORDER BY row_num`,
     );
 
-    const r2 = await runExtractFacts(engine, { slugs: ['people/alice'] });
+    const r2 = await runGatewayTest(runExtractFacts(engine, { slugs: ['people/alice'] }));
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const after2 = await (engine as any).db.query(
       `SELECT fact, row_num FROM facts ORDER BY row_num`,
@@ -110,14 +111,14 @@ describe('runExtractFacts — happy path', () => {
       `| 1 | A | fact | 1.0 | world | medium | 2026-01-01 |  | s |  |
 | 2 | B | fact | 1.0 | world | medium | 2026-01-01 |  | s |  |`,
     ));
-    await runExtractFacts(engine, { slugs: ['people/alice'] });
+    await runGatewayTest(runExtractFacts(engine, { slugs: ['people/alice'] }));
 
     // Edit the page to remove row 2.
     await putPage('people/alice', FACT_FENCE(
       `| 1 | A | fact | 1.0 | world | medium | 2026-01-01 |  | s |  |`,
     ));
 
-    await runExtractFacts(engine, { slugs: ['people/alice'] });
+    await runGatewayTest(runExtractFacts(engine, { slugs: ['people/alice'] }));
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const rows = await (engine as any).db.query(
@@ -131,11 +132,11 @@ describe('runExtractFacts — happy path', () => {
     await putPage('people/alice', FACT_FENCE(
       `| 1 | seeded | fact | 1.0 | world | medium | 2026-01-01 |  | s |  |`,
     ));
-    await runExtractFacts(engine, { slugs: ['people/alice'] });
+    await runGatewayTest(runExtractFacts(engine, { slugs: ['people/alice'] }));
 
     // Now write a fact-less version of the page.
     await putPage('people/alice', '# Just a page\n\nNo fence.\n');
-    const r = await runExtractFacts(engine, { slugs: ['people/alice'] });
+    const r = await runGatewayTest(runExtractFacts(engine, { slugs: ['people/alice'] }));
 
     expect(r.pagesWithFacts).toBe(0);
     expect(r.factsInserted).toBe(0);
@@ -152,7 +153,7 @@ describe('runExtractFacts — happy path', () => {
     await putPage('people/alice', FACT_FENCE(
       `| 1 | A | fact | 1.0 | world | medium | 2026-01-01 |  | s |  |`,
     ));
-    const r = await runExtractFacts(engine, { slugs: ['people/alice'], dryRun: true });
+    const r = await runGatewayTest(runExtractFacts(engine, { slugs: ['people/alice'], dryRun: true }));
     expect(r.pagesScanned).toBe(1);
     expect(r.pagesWithFacts).toBe(1);
     expect(r.factsInserted).toBe(0);
@@ -171,7 +172,7 @@ describe('runExtractFacts — happy path', () => {
       `| 1 | C1 | fact | 1.0 | world | medium | 2026-01-01 |  | s |  |`,
     ));
 
-    const r = await runExtractFacts(engine);  // no slugs filter
+    const r = await runGatewayTest(runExtractFacts(engine));  // no slugs filter
     expect(r.pagesScanned).toBe(2);
     expect(r.factsInserted).toBe(2);
   });
@@ -194,7 +195,7 @@ describe('runExtractFacts — empty-fence guard (Codex R2-#7)', () => {
       `| 1 | new fact | fact | 1.0 | world | high | 2026-01-01 |  | s |  |`,
     ));
 
-    const r = await runExtractFacts(engine, { slugs: ['people/alice'] });
+    const r = await runGatewayTest(runExtractFacts(engine, { slugs: ['people/alice'] }));
 
     expect(r.guardTriggered).toBe(true);
     expect(r.legacyRowsPending).toBe(1);
@@ -224,7 +225,7 @@ describe('runExtractFacts — empty-fence guard (Codex R2-#7)', () => {
       `| 1 | F1 | fact | 1.0 | world | high | 2026-01-01 |  | s |  |`,
     ));
 
-    const r = await runExtractFacts(engine, { slugs: ['people/alice'] });
+    const r = await runGatewayTest(runExtractFacts(engine, { slugs: ['people/alice'] }));
     expect(r.guardTriggered).toBe(false);
     expect(r.legacyRowsPending).toBe(0);
     expect(r.factsInserted).toBe(1);
@@ -243,7 +244,7 @@ describe('runExtractFacts — empty-fence guard (Codex R2-#7)', () => {
       `| 1 | F | fact | 1.0 | world | medium | 2026-01-01 |  | s |  |`,
     ));
 
-    const r = await runExtractFacts(engine, { slugs: ['people/alice'] });
+    const r = await runGatewayTest(runExtractFacts(engine, { slugs: ['people/alice'] }));
     expect(r.guardTriggered).toBe(false);
     expect(r.factsInserted).toBe(1);
   });
@@ -274,7 +275,7 @@ describe('runExtractFacts — multi-source isolation', () => {
       `| 1 | default fact | fact | 1.0 | world | medium | 2026-01-01 |  | s |  |`,
     ));
 
-    await runExtractFacts(engine, { slugs: ['people/alice'], sourceId: 'default' });
+    await runGatewayTest(runExtractFacts(engine, { slugs: ['people/alice'], sourceId: 'default' }));
 
     // The home-source row should survive — deleteFactsForPage('people/alice', 'default')
     // never matched it.
@@ -295,14 +296,14 @@ describe('runExtractFacts — empty-slugs guard (v0.36.x #1096 regression)', () 
     for (let i = 0; i < 5; i++) {
       await putPage(`people/seed-${i}`, FACT_FENCE(`| 1 | Seed ${i} | fact | 1.0 | world | high | 2017-01-01 |  | seed |  |`));
     }
-    const r = await runExtractFacts(engine, { slugs: [] });
+    const r = await runGatewayTest(runExtractFacts(engine, { slugs: [] }));
     expect(r.pagesScanned).toBe(0);
     expect(r.factsInserted).toBe(0);
   });
 
   test('slugs:undefined still triggers full-brain walk (regression guard for the other side of the bug)', async () => {
     await putPage('people/unscoped-walk', FACT_FENCE(`| 1 | Unscoped fact | fact | 1.0 | world | high | 2017-01-01 |  | seed |  |`));
-    const r = await runExtractFacts(engine, {});
+    const r = await runGatewayTest(runExtractFacts(engine, {}));
     expect(r.pagesScanned).toBeGreaterThan(0);
     // The unscoped fact should be seen at least once
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -315,7 +316,7 @@ describe('runExtractFacts — empty-slugs guard (v0.36.x #1096 regression)', () 
   test('slugs:["a"] walks just the one slug, no full-brain fallback', async () => {
     await putPage('people/just-this-one', FACT_FENCE(`| 1 | Just one fact | fact | 1.0 | world | high | 2017-01-01 |  | seed |  |`));
     await putPage('people/sibling', FACT_FENCE(`| 1 | Sibling fact | fact | 1.0 | world | high | 2017-01-01 |  | seed |  |`));
-    const r = await runExtractFacts(engine, { slugs: ['people/just-this-one'] });
+    const r = await runGatewayTest(runExtractFacts(engine, { slugs: ['people/just-this-one'] }));
     expect(r.pagesScanned).toBe(1);
   });
 });

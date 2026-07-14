@@ -6,17 +6,26 @@
  * (dry-run never calls the LLM), so no API key / no mock.module is needed.
  */
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
+import { Effect } from 'effect';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { resetPgliteState } from './helpers/reset-pglite.ts';
 import { runPhaseEnrichThin } from '../src/core/cycle/enrich-thin.ts';
+import { runGatewayRuntimeTest } from './helpers/ai-gateway.ts';
+import type { AiGateway } from '../src/core/ai/gateway.ts';
+import type { BudgetTrackerService } from '../src/core/budget/budget-tracker.ts';
 
 let engine: PGLiteEngine;
+
+function runPhase<A, E>(effect: Effect.Effect<A, E, AiGateway | BudgetTrackerService>) {
+  return runGatewayRuntimeTest(effect);
+}
+
 
 beforeAll(async () => {
   engine = new PGLiteEngine();
   await engine.connect({});
   await engine.initSchema();
-});
+}, 60_000);
 
 afterAll(async () => {
   await engine.disconnect();
@@ -38,7 +47,7 @@ async function seedStub(slug: string, title: string) {
 
 describe('runPhaseEnrichThin', () => {
   test('disabled by default → skipped with enable hint', async () => {
-    const r = await runPhaseEnrichThin(engine, {});
+    const r = await runPhase(runPhaseEnrichThin(engine, {}));
     expect(r.status).toBe('skipped');
     expect(r.details.reason).toBe('disabled');
     expect(String(r.details.enable_hint)).toContain('cycle.enrich_thin.enabled true');
@@ -48,7 +57,7 @@ describe('runPhaseEnrichThin', () => {
     await engine.setConfig('cycle.enrich_thin.enabled', 'true');
     // No stub pages seeded → zero candidates; dry-run never calls the LLM, so
     // this is deterministic regardless of whether a chat gateway is configured.
-    const r = await runPhaseEnrichThin(engine, { dryRun: true });
+    const r = await runPhase(runPhaseEnrichThin(engine, { dryRun: true }));
     expect(r.status).toBe('ok');
     const perSource = r.details.per_source as Record<string, { pages_enriched: number; candidates_considered: number }>;
     expect(perSource['default'].pages_enriched).toBe(0);
@@ -60,7 +69,7 @@ describe('runPhaseEnrichThin', () => {
     await engine.setConfig('cycle.enrich_thin.max_pages_per_tick', '2');
     for (let i = 0; i < 5; i++) await seedStub(`people/p${i}-example`, `P${i} Example`);
 
-    const r = await runPhaseEnrichThin(engine, { dryRun: true });
+    const r = await runPhase(runPhaseEnrichThin(engine, { dryRun: true }));
     expect(r.status).toBe('ok');
     const perSource = r.details.per_source as Record<string, { candidates_considered: number; pages_enriched: number }>;
     const def = perSource['default'];
@@ -78,7 +87,7 @@ describe('runPhaseEnrichThin', () => {
   test('details carry config knobs for observability', async () => {
     await engine.setConfig('cycle.enrich_thin.enabled', 'true');
     await engine.setConfig('cycle.enrich_thin.order', 'updated');
-    const r = await runPhaseEnrichThin(engine, { dryRun: true });
+    const r = await runPhase(runPhaseEnrichThin(engine, { dryRun: true }));
     expect(r.status).toBe('ok');
     expect(r.details.order).toBe('updated');
     expect(r.details.max_pages_per_tick).toBe(3); // default
@@ -92,7 +101,7 @@ describe('runPhaseEnrichThin', () => {
     // and appears in details. Defaults: per-source 1.0, brain-wide 5.0.
     await engine.setConfig('cycle.enrich_thin.enabled', 'true');
     await engine.setConfig('cycle.enrich_thin.max_cost_usd', '0.5');
-    const r = await runPhaseEnrichThin(engine, { dryRun: true });
+    const r = await runPhase(runPhaseEnrichThin(engine, { dryRun: true }));
     expect(r.status).toBe('ok');
     expect(r.details.max_cost_usd).toBe(0.5);
     expect(r.details.max_total_cost_usd).toBe(5.0); // brain-wide default unchanged

@@ -9,7 +9,7 @@
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { resetPgliteState } from '../helpers/reset-pglite.ts';
-import { Effect, Layer } from 'effect';
+import { Effect } from 'effect';
 import {
   runEnrichCore,
   enrichFingerprint,
@@ -17,12 +17,7 @@ import {
   type EnrichCoreOpts,
   type SynthesizeFn,
 } from '../../src/commands/enrich.ts';
-import { makeAiGatewayLiveLayer } from '../../src/core/ai/provider-adapter-live.ts';
-import { buildGatewayConfig } from '../../src/core/ai/build-gateway-config.ts';
-import {
-  BudgetTrackerService,
-  makeBudgetTrackerLayer,
-} from '../../src/core/budget/budget-tracker.ts';
+import { makeGatewayTestRuntimeLayer } from '../helpers/ai-gateway.ts';
 import { recordCompleted, loadOpCheckpoint } from '../../src/core/op-checkpoint.ts';
 import { tryAcquireDbLock } from '../../src/core/db-lock.ts';
 
@@ -78,10 +73,7 @@ const goodSynth: SynthesizeFn = () =>
 function runCore(opts: EnrichCoreOpts, maxCostUsd?: number) {
   return Effect.runPromise(
     runEnrichCore(engine, opts).pipe(
-      Effect.provide(Layer.mergeAll(
-        makeAiGatewayLiveLayer(buildGatewayConfig({ engine: 'pglite' })),
-        makeBudgetTrackerLayer({ label: 'enrich-test', maxCostUsd }),
-      )),
+      Effect.provide(makeGatewayTestRuntimeLayer({ budget: { label: 'enrich-test', maxCostUsd } })),
     ),
   );
 }

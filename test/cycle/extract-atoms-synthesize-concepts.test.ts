@@ -19,6 +19,8 @@ import { runPhaseExtractAtoms, parseAtomsResponse } from '../../src/core/cycle/e
 import { runPhaseSynthesizeConcepts } from '../../src/core/cycle/synthesize-concepts.ts';
 import { resetPgliteState } from '../helpers/reset-pglite.ts';
 import type { ChatResult, ChatOpts } from '../../src/core/ai/gateway.ts';
+import { AiError } from '../../src/core/effect/errors.ts';
+import { runGatewayRuntimeTest } from '../helpers/ai-gateway.ts';
 
 let engine: PGLiteEngine;
 
@@ -36,8 +38,11 @@ beforeEach(async () => {
   await resetPgliteState(engine);
 });
 
-function stubChat(text: string, opts: { input_tokens?: number; output_tokens?: number } = {}): (o: ChatOpts) => Promise<ChatResult> {
-  return async (_o: ChatOpts) => ({
+function stubChat(
+  text: string,
+  opts: { input_tokens?: number; output_tokens?: number } = {},
+): NonNullable<Parameters<typeof runPhaseExtractAtoms>[1]>['_chat'] {
+  return () => Effect.succeed({
     text,
     blocks: [{ type: 'text', text }],
     stopReason: 'end',
@@ -126,7 +131,7 @@ describe('v0.41 T5: runPhaseExtractAtoms via stubbed chat', () => {
     // v0.41.2.1: _pages:[] suppresses page-discovery so this matches the
     // pre-v0.41.2.1 "transcript-only no-op" path. Reason changed from
     // 'no_transcripts' to 'no_work' to reflect the dual-source design.
-    const result = await runPhaseExtractAtoms(engine, { _transcripts: [], _pages: [] });
+    const result = await runGatewayRuntimeTest(runPhaseExtractAtoms(engine, { _transcripts: [], _pages: [] }));
     expect(result.status).toBe('skipped');
     expect(result.details?.reason).toBe('no_work');
   });
@@ -136,11 +141,11 @@ describe('v0.41 T5: runPhaseExtractAtoms via stubbed chat', () => {
       {"title":"Renders vs physical proof","atom_type":"insight","body":"Enterprise buyers want tangible prototypes."},
       {"title":"Founder lesson","atom_type":"anecdote","body":"Story about a founder."}
     ]`);
-    const result = await runPhaseExtractAtoms(engine, {
+    const result = await runGatewayRuntimeTest(runPhaseExtractAtoms(engine, {
       _transcripts: [{ filePath: '/fake/meeting.txt', content: 'content', contentHash: 'abc123def' }],
       _pages: [], // suppress page discovery — transcript-only test
       _chat: chat,
-    });
+    }));
     expect(result.status).toBe('ok');
     expect(result.details?.atoms_extracted).toBe(2);
     expect(result.details?.transcripts_processed).toBe(1);
@@ -154,12 +159,12 @@ describe('v0.41 T5: runPhaseExtractAtoms via stubbed chat', () => {
 
   test('dry-run counts but does NOT write', async () => {
     const chat = stubChat(`[{"title":"x","atom_type":"insight","body":"b"}]`);
-    const result = await runPhaseExtractAtoms(engine, {
+    const result = await runGatewayRuntimeTest(runPhaseExtractAtoms(engine, {
       _transcripts: [{ filePath: '/x.txt', content: 'c', contentHash: 'h' }],
       _pages: [],
       _chat: chat,
       dryRun: true,
-    });
+    }));
     expect(result.details?.atoms_extracted).toBe(1);
     expect(result.details?.dry_run).toBe(true);
     const rows = await engine.executeRaw<{ count: number }>(
@@ -170,26 +175,33 @@ describe('v0.41 T5: runPhaseExtractAtoms via stubbed chat', () => {
 
   test('failures tracked per-transcript without halting', async () => {
     let callCount = 0;
-    const chat = async (_o: ChatOpts) => {
+    const chat: NonNullable<Parameters<typeof runPhaseExtractAtoms>[1]>['_chat'] = () => {
       callCount++;
-      if (callCount === 1) throw new Error('rate limit');
-      return {
+      if (callCount === 1) {
+        return Effect.fail(new AiError({
+          reason: 'rate_limited',
+          provider: 'anthropic',
+          operation: 'chat',
+          retryable: true,
+        }));
+      }
+      return Effect.succeed({
         text: `[{"title":"t","atom_type":"insight","body":"b"}]`,
         blocks: [],
         stopReason: 'end' as const,
         usage: { input_tokens: 100, output_tokens: 50, cache_read_tokens: 0, cache_creation_tokens: 0 },
         model: 'anthropic:claude-haiku-4-5',
         providerId: 'anthropic',
-      };
+      });
     };
-    const result = await runPhaseExtractAtoms(engine, {
+    const result = await runGatewayRuntimeTest(runPhaseExtractAtoms(engine, {
       _transcripts: [
         { filePath: '/a.txt', content: 'a', contentHash: 'ha' },
         { filePath: '/b.txt', content: 'b', contentHash: 'hb' },
       ],
       _pages: [],
-      _chat: chat as typeof import('../../src/core/ai/gateway.ts').chat,
-    });
+      _chat: chat,
+    }));
     expect(result.status).toBe('warn');
     expect(result.details?.atoms_extracted).toBe(1);
     expect((result.details?.failures as unknown[]).length).toBe(1);
@@ -202,11 +214,11 @@ describe('v0.41 T5: runPhaseExtractAtoms via stubbed chat', () => {
   // are zeros. Closes the "transcript path silently regresses" risk.
   test('legacy transcript-only fields unchanged when _pages:[] (regression guard)', async () => {
     const chat = stubChat(`[{"title":"r","atom_type":"insight","body":"b"}]`);
-    const result = await runPhaseExtractAtoms(engine, {
+    const result = await runGatewayRuntimeTest(runPhaseExtractAtoms(engine, {
       _transcripts: [{ filePath: '/regression.txt', content: 'c', contentHash: 'rH' }],
       _pages: [],
       _chat: chat,
-    });
+    }));
     expect(result.status).toBe('ok');
     // Pre-existing fields — must keep their pre-fix values verbatim
     expect(result.details?.atoms_extracted).toBe(1);

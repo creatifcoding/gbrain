@@ -13,12 +13,8 @@ import { describe, test, expect, beforeAll, afterAll, afterEach } from 'bun:test
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { runFactsBackstop } from '../src/core/facts/backstop.ts';
 import type { FactsBackstopCtx } from '../src/core/facts/backstop.ts';
-import {
-  __setChatTransportForTests,
-  resetGateway,
-  type ChatResult,
-} from '../src/core/ai/gateway.ts';
-import { __resetFactsQueueForTests } from '../src/core/facts/queue.ts';
+import type { ChatResult } from '../src/core/ai/gateway.ts';
+import { runGatewayTest } from './helpers/ai-gateway.ts';
 
 let engine: PGLiteEngine;
 
@@ -32,16 +28,11 @@ afterAll(async () => {
   await engine.disconnect();
 });
 
-afterEach(() => {
-  __setChatTransportForTests(null);
-  resetGateway();
-  __resetFactsQueueForTests();
-});
 
 const LONG_BODY = 'this is a real meeting note longer than 80 chars '.repeat(3);
 
 function chatStub(facts: Array<{ fact: string; kind: string; notability: 'high' | 'medium' | 'low'; entity?: string | null }>) {
-  __setChatTransportForTests(async (): Promise<ChatResult> => ({
+  return async (): Promise<ChatResult> => ({
     text: JSON.stringify({
       facts: facts.map(f => ({
         fact: f.fact,
@@ -56,7 +47,18 @@ function chatStub(facts: Array<{ fact: string; kind: string; notability: 'high' 
     usage: { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_creation_tokens: 0 },
     model: 'test:stub',
     providerId: 'test',
-  }));
+  });
+}
+
+function runBackstop(
+  page: Parameters<typeof runFactsBackstop>[0],
+  ctx: FactsBackstopCtx,
+  chat = chatStub([]),
+) {
+  return runGatewayTest(runFactsBackstop(page, ctx), {
+    config: { chat_model: 'anthropic:claude-haiku-4-5' },
+    provider: { chat },
+  });
 }
 
 function makeCtx(overrides: Partial<FactsBackstopCtx> = {}): FactsBackstopCtx {
@@ -79,27 +81,22 @@ const meetingPage = (slug = 'meetings/test-' + Math.random().toString(36).slice(
 describe('runFactsBackstop — eligibility + kill-switch gates', () => {
   test('skips with extraction_disabled when kill-switch off', async () => {
     await engine.setConfig('facts.extraction_enabled', 'false');
-    const r = await runFactsBackstop(meetingPage(), makeCtx({ mode: 'inline' }));
+    const r = await runBackstop(meetingPage(), makeCtx({ mode: 'inline' }));
     expect(r.mode).toBe('inline');
     if (r.mode === 'inline') expect(r.skipped).toBe('extraction_disabled');
     await engine.setConfig('facts.extraction_enabled', 'true');
   });
 
   test('skips with eligibility_failed:<reason> when subagent namespace', async () => {
-    chatStub([]);
-    const r = await runFactsBackstop(
-      { ...meetingPage('wiki/agents/scratch/foo'), type: 'meeting' },
-      makeCtx({ mode: 'inline' }),
-    );
+    const r = await runBackstop({ ...meetingPage('wiki/agents/scratch/foo'), type: 'meeting' }, makeCtx({ mode: 'inline' }));
     expect(r.mode).toBe('inline');
     if (r.mode === 'inline') expect(r.skipped).toBe('eligibility_failed:subagent_namespace');
   });
 
   test('skips with eligibility_failed:dream_generated when frontmatter set', async () => {
-    chatStub([]);
     const page = meetingPage();
     page.frontmatter = { dream_generated: true };
-    const r = await runFactsBackstop(page, makeCtx({ mode: 'inline' }));
+    const r = await runBackstop(page, makeCtx({ mode: 'inline' }));
     expect(r.mode).toBe('inline');
     if (r.mode === 'inline') expect(r.skipped).toBe('eligibility_failed:dream_generated');
   });
@@ -107,11 +104,11 @@ describe('runFactsBackstop — eligibility + kill-switch gates', () => {
 
 describe('runFactsBackstop — mode: inline', () => {
   test('inserts the LLM-extracted facts and returns counts', async () => {
-    chatStub([
+    const chat = chatStub([
       { fact: 'mode-inline-event-1', kind: 'event', notability: 'high', entity: 'people/alice-example' },
       { fact: 'mode-inline-event-2', kind: 'event', notability: 'medium', entity: 'people/alice-example' },
     ]);
-    const r = await runFactsBackstop(meetingPage(), makeCtx({ mode: 'inline' }));
+    const r = await runBackstop(meetingPage(), makeCtx({ mode: 'inline' }), chat);
     expect(r.mode).toBe('inline');
     if (r.mode === 'inline') {
       expect(r.inserted).toBe(2);
@@ -121,15 +118,12 @@ describe('runFactsBackstop — mode: inline', () => {
   });
 
   test('notabilityFilter=high-only drops MEDIUM + LOW from the insert path', async () => {
-    chatStub([
+    const chat = chatStub([
       { fact: 'high-only-1', kind: 'event', notability: 'high', entity: 'people/bob-test' },
       { fact: 'high-only-2-skip', kind: 'event', notability: 'medium', entity: 'people/bob-test' },
       { fact: 'high-only-3-skip', kind: 'event', notability: 'low', entity: 'people/bob-test' },
     ]);
-    const r = await runFactsBackstop(
-      meetingPage(),
-      makeCtx({ mode: 'inline', notabilityFilter: 'high-only' }),
-    );
+    const r = await runBackstop(meetingPage(), makeCtx({ mode: 'inline', notabilityFilter: 'high-only' }), chat);
     expect(r.mode).toBe('inline');
     if (r.mode === 'inline') {
       expect(r.inserted).toBe(1);
@@ -139,11 +133,8 @@ describe('runFactsBackstop — mode: inline', () => {
 
   test('source string lands on the inserted row', async () => {
     const sessionId = 'source-pin-session-' + Math.random().toString(36).slice(2, 9);
-    chatStub([{ fact: 'source-pin-fact', kind: 'fact', notability: 'medium', entity: null }]);
-    const r = await runFactsBackstop(
-      meetingPage(),
-      makeCtx({ mode: 'inline', source: 'sync:import', sessionId }),
-    );
+    const chat = chatStub([{ fact: 'source-pin-fact', kind: 'fact', notability: 'medium', entity: null }]);
+    const r = await runBackstop(meetingPage(), makeCtx({ mode: 'inline', source: 'sync:import', sessionId }), chat);
     expect(r.mode).toBe('inline');
     if (r.mode === 'inline' && r.fact_ids.length > 0) {
       // Query by source_session (deterministic, no resolveEntitySlug rewrite).
@@ -155,8 +146,7 @@ describe('runFactsBackstop — mode: inline', () => {
   });
 
   test('empty extraction → zero counts', async () => {
-    chatStub([]);
-    const r = await runFactsBackstop(meetingPage(), makeCtx({ mode: 'inline' }));
+    const r = await runBackstop(meetingPage(), makeCtx({ mode: 'inline' }));
     expect(r.mode).toBe('inline');
     if (r.mode === 'inline') {
       expect(r.inserted).toBe(0);
@@ -166,13 +156,9 @@ describe('runFactsBackstop — mode: inline', () => {
   });
 
   test('aborted before LLM call → zero counts, no throw', async () => {
-    chatStub([]);
     const ac = new AbortController();
     ac.abort();
-    const r = await runFactsBackstop(
-      meetingPage(),
-      makeCtx({ mode: 'inline', abortSignal: ac.signal }),
-    );
+    const r = await runBackstop(meetingPage(), makeCtx({ mode: 'inline', abortSignal: ac.signal }));
     expect(r.mode).toBe('inline');
     if (r.mode === 'inline') expect(r.inserted).toBe(0);
   });
@@ -180,8 +166,7 @@ describe('runFactsBackstop — mode: inline', () => {
 
 describe('runFactsBackstop — mode: queue', () => {
   test('default mode is queue; returns enqueued: true', async () => {
-    chatStub([{ fact: 'queue-default-1', kind: 'event', notability: 'high', entity: 'people/queue-test' }]);
-    const r = await runFactsBackstop(meetingPage(), makeCtx());  // no mode → default 'queue'
+    const r = await runBackstop(meetingPage(), makeCtx());  // no mode → default 'queue'
     expect(r.mode).toBe('queue');
     if (r.mode === 'queue') {
       expect(r.enqueued).toBe(true);
@@ -190,15 +175,14 @@ describe('runFactsBackstop — mode: queue', () => {
   });
 
   test('explicit mode=queue returns immediately with enqueued: true', async () => {
-    chatStub([{ fact: 'queue-explicit', kind: 'event', notability: 'high', entity: 'people/queue-explicit' }]);
-    const r = await runFactsBackstop(meetingPage(), makeCtx({ mode: 'queue' }));
+    const r = await runBackstop(meetingPage(), makeCtx({ mode: 'queue' }));
     expect(r.mode).toBe('queue');
     if (r.mode === 'queue') expect(r.enqueued).toBe(true);
   });
 
   test('queue mode with extraction_disabled returns enqueued: false + skipped reason', async () => {
     await engine.setConfig('facts.extraction_enabled', 'false');
-    const r = await runFactsBackstop(meetingPage(), makeCtx({ mode: 'queue' }));
+    const r = await runBackstop(meetingPage(), makeCtx({ mode: 'queue' }));
     expect(r.mode).toBe('queue');
     if (r.mode === 'queue') {
       expect(r.enqueued).toBe(false);
@@ -215,20 +199,20 @@ describe('runFactsBackstop — dedup fast-path', () => {
     // path's stubbed transport means embedding stays null (gateway not
     // configured), so the dedup path needs candidates with embeddings.
     // Skip the embedding-match assertion here and pin the no-dedup path:
-    chatStub([
+    const firstChat = chatStub([
       { fact: 'distinct-fact-A', kind: 'event', notability: 'high', entity: 'people/dedup-a' },
     ]);
-    const r1 = await runFactsBackstop(meetingPage(), makeCtx({ mode: 'inline' }));
+    const r1 = await runBackstop(meetingPage(), makeCtx({ mode: 'inline' }), firstChat);
     expect(r1.mode).toBe('inline');
     if (r1.mode === 'inline') expect(r1.inserted).toBe(1);
 
     // Without embeddings present, dedup short-circuits; the second call
     // inserts a new row (insertFact does no further dedup unless caller
     // passes supersedeId). That's the contract for queue+inline backstop.
-    chatStub([
+    const secondChat = chatStub([
       { fact: 'distinct-fact-A', kind: 'event', notability: 'high', entity: 'people/dedup-a' },
     ]);
-    const r2 = await runFactsBackstop(meetingPage(), makeCtx({ mode: 'inline' }));
+    const r2 = await runBackstop(meetingPage(), makeCtx({ mode: 'inline' }), secondChat);
     expect(r2.mode).toBe('inline');
     if (r2.mode === 'inline') {
       // Without embeddings the dedup fast-path can't fire; second insert lands.
@@ -266,11 +250,11 @@ describe('runFactsBackstop — stub guard routing (v0.34.5)', () => {
       // The bare slug then trips the stub guard in writeFactsToFence,
       // which returns stubGuardBlocked: true, and backstop routes the
       // fact to engine.insertFact (DB-only).
-      chatStub([
+      const chat = chatStub([
         { fact: 'said hello at the meeting', kind: 'event', notability: 'high', entity: 'noresolvable' },
       ]);
 
-      const r = await runFactsBackstop(meetingPage(), makeCtx({ mode: 'inline' }));
+      const r = await runBackstop(meetingPage(), makeCtx({ mode: 'inline' }), chat);
 
       expect(r.mode).toBe('inline');
       if (r.mode === 'inline') {

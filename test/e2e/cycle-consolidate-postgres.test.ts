@@ -11,6 +11,7 @@
  */
 
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
+import { Effect } from 'effect';
 import { setupDB, teardownDB, hasDatabase, getEngine } from './helpers.ts';
 import { runPhaseConsolidate } from '../../src/core/cycle/phases/consolidate.ts';
 
@@ -47,7 +48,7 @@ d('cycle consolidate phase (Postgres)', () => {
       );
     }
 
-    const result = await runPhaseConsolidate(engine, {});
+    const result = await Effect.runPromise(runPhaseConsolidate(engine, {}));
     expect(result.details.facts_consolidated).toBe(4);
     expect(result.details.takes_written).toBe(1);
 
@@ -88,7 +89,7 @@ d('cycle consolidate phase (Postgres)', () => {
         [`recent fact ${i}`, recent, unitVec()],
       );
     }
-    const result = await runPhaseConsolidate(engine, {});
+    const result = await Effect.runPromise(runPhaseConsolidate(engine, {}));
     // 'cons-recent' bucket should be skipped (oldest fact too young).
     const takes = await engine.executeRaw<{ id: number }>(
       `SELECT t.id FROM takes t JOIN pages p ON p.id = t.page_id WHERE p.slug = 'cons-recent'`,
@@ -112,7 +113,7 @@ d('cycle consolidate phase (Postgres)', () => {
     const before = await engine.executeRaw<{ count: number }>(
       `SELECT COUNT(*)::int AS count FROM takes t JOIN pages p ON p.id = t.page_id WHERE p.slug = 'cons-dryrun-pg'`,
     );
-    const result = await runPhaseConsolidate(engine, { dryRun: true });
+    const result = await Effect.runPromise(runPhaseConsolidate(engine, { dryRun: true }));
     expect(result.details.dryRun).toBe(true);
     expect(result.details.facts_consolidated).toBe(3);
     expect(result.details.takes_written).toBe(1);

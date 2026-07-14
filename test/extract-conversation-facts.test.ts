@@ -74,14 +74,16 @@ const factsProvider: AiProviderAdapterService = {
   rerank: async () => [],
 };
 
-const factsCoreTestLayer = Layer.merge(
-  makeAiGatewayLayer({
-    chat_model: 'anthropic:claude-sonnet-4-6',
-    embedding_model: 'zeroentropyai:zembed-1',
-    embedding_dimensions: 1280,
-    credentials: Redacted.make({ ANTHROPIC_API_KEY: 'test', ZEROENTROPY_API_KEY: 'test' }),
-  }).pipe(Layer.provide(Layer.succeed(AiProviderAdapter)(factsProvider))),
-  makeBudgetTrackerLayer({ label: 'extract-conversation-facts:test', maxCostUsd: 5 }),
+const factsCoreTestLayer = makeAiGatewayLayer({
+  chat_model: 'anthropic:claude-sonnet-4-6',
+  embedding_model: 'zeroentropyai:zembed-1',
+  embedding_dimensions: 1280,
+  credentials: Redacted.make({ ANTHROPIC_API_KEY: 'test', ZEROENTROPY_API_KEY: 'test' }),
+}).pipe(
+  Layer.provideMerge(Layer.merge(
+    Layer.succeed(AiProviderAdapter)(factsProvider),
+    makeBudgetTrackerLayer({ label: 'extract-conversation-facts:test', maxCostUsd: 5 }),
+  )),
 );
 
 function runFactsCore(engine: PGLiteEngine, opts: Parameters<typeof runExtractConversationFactsCore>[1]) {

@@ -15,130 +15,65 @@
  * absorbs that into a NULL embedding, which is fine for this smoke.
  */
 
-import { describe, test, expect, afterEach } from 'bun:test';
-import {
-  __setChatTransportForTests,
-  resetGateway,
-  type ChatResult,
-} from '../src/core/ai/gateway.ts';
+import { describe, test, expect } from 'bun:test';
+import type { ChatResult } from '../src/core/ai/gateway.ts';
 import { extractFactsFromTurn } from '../src/core/facts/extract.ts';
+import { runGatewayTest } from './helpers/ai-gateway.ts';
 
-afterEach(() => {
-  __setChatTransportForTests(null);
-  resetGateway();
-});
+function chatStub(facts: ReadonlyArray<Record<string, unknown>>) {
+  return async (): Promise<ChatResult> => ({
+    text: JSON.stringify({ facts }),
+    blocks: [],
+    stopReason: 'end',
+    usage: { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_creation_tokens: 0 },
+    model: 'test:stub',
+    providerId: 'test',
+  });
+}
+
+function extract(turnText: string, facts: ReadonlyArray<Record<string, unknown>>) {
+  return runGatewayTest(
+    extractFactsFromTurn({ turnText, source: 'test:smoke' }),
+    {
+      config: { chat_model: 'anthropic:claude-haiku-4-5' },
+      provider: { chat: chatStub(facts) },
+    },
+  );
+}
 
 describe('extractFactsFromTurn — B1 end-to-end smoke', () => {
   test('notability:high from stubbed LLM survives all the way to ExtractedFact', async () => {
-    // Stub the LLM to return what a well-tuned Sonnet would emit for a
-    // life-event input.
-    __setChatTransportForTests(async (): Promise<ChatResult> => ({
-      text: JSON.stringify({
-        facts: [
-          {
-            fact: 'Sold the company today',
-            kind: 'event',
-            entity: null,
-            confidence: 1.0,
-            notability: 'high',
-          },
-        ],
-      }),
-      blocks: [],
-      stopReason: 'end',
-      usage: { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_creation_tokens: 0 },
-      model: 'test:stub',
-      providerId: 'test',
-    }));
-
-    const facts = await extractFactsFromTurn({
-      turnText: 'I sold the company today.',
-      source: 'test:smoke',
-    });
-
+    const facts = await extract('I sold the company today.', [{
+      fact: 'Sold the company today', kind: 'event', entity: null, confidence: 1.0, notability: 'high',
+    }]);
     expect(facts).toHaveLength(1);
     expect(facts[0].fact).toBe('Sold the company today');
     expect(facts[0].kind).toBe('event');
-    // The headline assertion. If notability is 'medium' here, B1 has
-    // re-regressed (or a new field-drop bug landed).
     expect(facts[0].notability).toBe('high');
   });
 
   test('notability:low from stubbed LLM also threads through correctly', async () => {
-    __setChatTransportForTests(async (): Promise<ChatResult> => ({
-      text: JSON.stringify({
-        facts: [
-          {
-            fact: 'we ate at Tartine',
-            kind: 'event',
-            entity: null,
-            confidence: 0.9,
-            notability: 'low',
-          },
-        ],
-      }),
-      blocks: [],
-      stopReason: 'end',
-      usage: { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_creation_tokens: 0 },
-      model: 'test:stub',
-      providerId: 'test',
-    }));
-
-    const facts = await extractFactsFromTurn({
-      turnText: 'we ate at Tartine for breakfast',
-      source: 'test:smoke',
-    });
-
+    const facts = await extract('we ate at Tartine for breakfast', [{
+      fact: 'we ate at Tartine', kind: 'event', entity: null, confidence: 0.9, notability: 'low',
+    }]);
     expect(facts).toHaveLength(1);
     expect(facts[0].notability).toBe('low');
   });
 
   test('LLM omitting notability defaults to medium (legacy compat)', async () => {
-    // Older prompt versions (pre-v0.31.2) didn't ask for notability. The
-    // outer loop's default keeps backward compatibility.
-    __setChatTransportForTests(async (): Promise<ChatResult> => ({
-      text: JSON.stringify({
-        facts: [
-          { fact: 'something happened', kind: 'event', entity: null, confidence: 1.0 },
-        ],
-      }),
-      blocks: [],
-      stopReason: 'end',
-      usage: { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_creation_tokens: 0 },
-      model: 'test:stub',
-      providerId: 'test',
-    }));
-
-    const facts = await extractFactsFromTurn({
-      turnText: 'something happened',
-      source: 'test:smoke',
-    });
-
+    const facts = await extract('something happened', [
+      { fact: 'something happened', kind: 'event', entity: null, confidence: 1.0 },
+    ]);
     expect(facts).toHaveLength(1);
     expect(facts[0].notability).toBe('medium');
   });
 
   test('mixed-tier batch — every tier survives in correct order', async () => {
-    __setChatTransportForTests(async (): Promise<ChatResult> => ({
-      text: JSON.stringify({
-        facts: [
-          { fact: 'separation', kind: 'event', entity: null, confidence: 1.0, notability: 'high' },
-          { fact: 'I prefer dark roast', kind: 'preference', entity: null, confidence: 0.9, notability: 'medium' },
-          { fact: 'parking spot 4B', kind: 'fact', entity: null, confidence: 0.8, notability: 'low' },
-        ],
-      }),
-      blocks: [],
-      stopReason: 'end',
-      usage: { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_creation_tokens: 0 },
-      model: 'test:stub',
-      providerId: 'test',
-    }));
-
-    const facts = await extractFactsFromTurn({
-      turnText: 'long meeting transcript',
-      source: 'test:smoke',
-    });
-
+    const facts = await extract('long meeting transcript', [
+      { fact: 'separation', kind: 'event', entity: null, confidence: 1.0, notability: 'high' },
+      { fact: 'I prefer dark roast', kind: 'preference', entity: null, confidence: 0.9, notability: 'medium' },
+      { fact: 'parking spot 4B', kind: 'fact', entity: null, confidence: 0.8, notability: 'low' },
+    ]);
     expect(facts).toHaveLength(3);
     expect(facts.map(f => f.notability)).toEqual(['high', 'medium', 'low']);
   });

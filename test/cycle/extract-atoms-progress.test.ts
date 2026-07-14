@@ -7,11 +7,13 @@
 // / heartbeat (cycle.ts owns start / finish).
 
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
+import { Effect } from 'effect';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { runPhaseExtractAtoms } from '../../src/core/cycle/extract-atoms.ts';
 import { resetPgliteState } from '../helpers/reset-pglite.ts';
 import type { ProgressReporter } from '../../src/core/progress.ts';
 import type { ChatResult, ChatOpts } from '../../src/core/ai/gateway.ts';
+import { runGatewayRuntimeTest } from '../helpers/ai-gateway.ts';
 
 let engine: PGLiteEngine;
 
@@ -47,8 +49,8 @@ function makeMockReporter(): {
   return { reporter, events };
 }
 
-function stubChat(text: string): (o: ChatOpts) => Promise<ChatResult> {
-  return async (_o: ChatOpts) => ({
+function stubChat(text: string): NonNullable<Parameters<typeof runPhaseExtractAtoms>[1]>['_chat'] {
+  return () => Effect.succeed({
     text,
     blocks: [{ type: 'text', text }],
     stopReason: 'end',
@@ -64,7 +66,7 @@ describe('extract_atoms progress wiring (T4)', () => {
     const validAtomJson = JSON.stringify([
       { title: 'A', atom_type: 'insight', body: 'body a' },
     ]);
-    await runPhaseExtractAtoms(engine, {
+    await runGatewayRuntimeTest(runPhaseExtractAtoms(engine, {
       sourceId: 'default',
       _transcripts: [
         { filePath: '/tmp/t1.txt', content: 'transcript 1 body', contentHash: 'h1'.repeat(8) },
@@ -72,7 +74,7 @@ describe('extract_atoms progress wiring (T4)', () => {
       _pages: [],
       _chat: stubChat(validAtomJson),
       progress: reporter,
-    });
+    }));
     const startEvents = events.filter(e => e.kind === 'start');
     const finishEvents = events.filter(e => e.kind === 'finish');
     expect(startEvents.length).toBe(0);
@@ -81,7 +83,7 @@ describe('extract_atoms progress wiring (T4)', () => {
 
   test('emits a heartbeat before the batch idempotency check', async () => {
     const { reporter, events } = makeMockReporter();
-    await runPhaseExtractAtoms(engine, {
+    await runGatewayRuntimeTest(runPhaseExtractAtoms(engine, {
       sourceId: 'default',
       _transcripts: [
         { filePath: '/tmp/t1.txt', content: 'transcript', contentHash: 'h1'.repeat(8) },
@@ -89,7 +91,7 @@ describe('extract_atoms progress wiring (T4)', () => {
       _pages: [],
       _chat: stubChat('[]'),
       progress: reporter,
-    });
+    }));
     const heartbeats = events.filter(e => e.kind === 'heartbeat');
     expect(heartbeats.length).toBeGreaterThanOrEqual(1);
     // Note mentions the count
@@ -101,7 +103,7 @@ describe('extract_atoms progress wiring (T4)', () => {
     const validAtomJson = JSON.stringify([
       { title: 'A', atom_type: 'insight', body: 'body a' },
     ]);
-    await runPhaseExtractAtoms(engine, {
+    await runGatewayRuntimeTest(runPhaseExtractAtoms(engine, {
       sourceId: 'default',
       _transcripts: [
         { filePath: '/tmp/t1.txt', content: 'a', contentHash: 'h1'.repeat(8) },
@@ -111,7 +113,7 @@ describe('extract_atoms progress wiring (T4)', () => {
       _pages: [],
       _chat: stubChat(validAtomJson),
       progress: reporter,
-    });
+    }));
     const ticks = events.filter(e => e.kind === 'tick');
     expect(ticks.length).toBe(3);
     expect(ticks[0].note).toMatch(/atoms.*skipped/);
@@ -119,11 +121,11 @@ describe('extract_atoms progress wiring (T4)', () => {
 
   test('no progress wiring required — opts.progress is optional', async () => {
     // Sanity: phase works without a reporter.
-    const result = await runPhaseExtractAtoms(engine, {
+    const result = await runGatewayRuntimeTest(runPhaseExtractAtoms(engine, {
       sourceId: 'default',
       _transcripts: [],
       _pages: [],
-    });
+    }));
     expect(result.phase).toBe('extract_atoms');
   });
 });

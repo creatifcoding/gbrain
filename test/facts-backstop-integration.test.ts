@@ -21,12 +21,9 @@
 import { describe, test, expect, beforeAll, afterAll, afterEach } from 'bun:test';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { runFactsBackstop, runFactsPipeline } from '../src/core/facts/backstop.ts';
-import {
-  __setChatTransportForTests,
-  resetGateway,
-  type ChatResult,
-} from '../src/core/ai/gateway.ts';
+import type { ChatResult } from '../src/core/ai/gateway.ts';
 import { __resetFactsQueueForTests, getFactsQueue } from '../src/core/facts/queue.ts';
+import { runGatewayTest } from './helpers/ai-gateway.ts';
 
 let engine: PGLiteEngine;
 
@@ -41,15 +38,13 @@ afterAll(async () => {
 });
 
 afterEach(() => {
-  __setChatTransportForTests(null);
-  resetGateway();
   __resetFactsQueueForTests();
 });
 
 const LONG_BODY = 'integration-test meeting note '.repeat(20);
 
 function chatStub(facts: Array<{ fact: string; kind: string; notability: 'high' | 'medium' | 'low'; entity?: string | null }>) {
-  __setChatTransportForTests(async (): Promise<ChatResult> => ({
+  return async (): Promise<ChatResult> => ({
     text: JSON.stringify({
       facts: facts.map(f => ({
         fact: f.fact,
@@ -64,21 +59,39 @@ function chatStub(facts: Array<{ fact: string; kind: string; notability: 'high' 
     usage: { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_creation_tokens: 0 },
     model: 'test:stub',
     providerId: 'test',
-  }));
+  });
+}
+
+function runPipeline(turnText: string, ctx: Parameters<typeof runFactsPipeline>[1], chat = chatStub([])) {
+  return runGatewayTest(runFactsPipeline(turnText, ctx), {
+    config: { chat_model: 'anthropic:claude-haiku-4-5' },
+    provider: { chat },
+  });
+}
+
+function runBackstop(
+  page: Parameters<typeof runFactsBackstop>[0],
+  ctx: Parameters<typeof runFactsBackstop>[1],
+  chat = chatStub([]),
+) {
+  return runGatewayTest(runFactsBackstop(page, ctx), {
+    config: { chat_model: 'anthropic:claude-haiku-4-5' },
+    provider: { chat },
+  });
 }
 
 describe('runFactsPipeline (extract_facts MCP op path) — response shape stability', () => {
   test('returns {inserted, duplicate, superseded, fact_ids} on successful extraction', async () => {
-    chatStub([
+    const chat = chatStub([
       { fact: 'pipeline-shape-1', kind: 'fact', notability: 'medium', entity: null },
       { fact: 'pipeline-shape-2', kind: 'event', notability: 'high', entity: null },
     ]);
-    const r = await runFactsPipeline('a real conversation turn', {
+    const r = await runPipeline('a real conversation turn', {
       engine,
       sourceId: 'default',
       sessionId: 'pipeline-shape-test',
       source: 'mcp:extract_facts',
-    });
+    }, chat);
 
     // The contract extract_facts MCP op surfaces — agents (Claude
     // Desktop, Cursor) display fact-add counts in their UI based on
@@ -98,8 +111,7 @@ describe('runFactsPipeline (extract_facts MCP op path) — response shape stabil
   });
 
   test('empty extraction → zero counts (no NaN, no undefined)', async () => {
-    chatStub([]);
-    const r = await runFactsPipeline('nothing claim-worthy here', {
+    const r = await runPipeline('nothing claim-worthy here', {
       engine,
       sourceId: 'default',
       sessionId: 'empty-test',
@@ -184,10 +196,10 @@ describe('facts:absorb — multi-source isolation', () => {
 
 describe('queue-mode → drains successfully on happy path', () => {
   test('queue worker completes; counters reflect work done', async () => {
-    chatStub([{ fact: 'queue-drain-test', kind: 'fact', notability: 'medium', entity: null }]);
+    const chat = chatStub([{ fact: 'queue-drain-test', kind: 'fact', notability: 'medium', entity: null }]);
 
     const slug = 'meetings/queue-drain-' + Math.random().toString(36).slice(2, 8);
-    const r = await runFactsBackstop(
+    const r = await runBackstop(
       {
         slug,
         type: 'meeting',
@@ -196,11 +208,12 @@ describe('queue-mode → drains successfully on happy path', () => {
       },
       {
         engine,
-        sourceId: 'queue-drain-source',
+        sourceId: 'default',
         sessionId: 'queue-drain-session',
         source: 'sync:import',
         mode: 'queue',
       },
+      chat,
     );
 
     expect(r.mode).toBe('queue');
@@ -224,12 +237,12 @@ describe('queue-mode → drains successfully on happy path', () => {
     // errors from layers ABOVE extract — resolver, dedup, insert. Document
     // this here so future work that wants chat-error visibility knows to
     // rewire extract.ts itself rather than the backstop catch.
-    __setChatTransportForTests(async () => {
+    const failingChat = async (): Promise<ChatResult> => {
       throw new Error('429 rate limit');
-    });
+    };
 
     const slug = 'meetings/silent-absorb-' + Math.random().toString(36).slice(2, 8);
-    const r = await runFactsBackstop(
+    const r = await runBackstop(
       {
         slug,
         type: 'meeting',
@@ -243,6 +256,7 @@ describe('queue-mode → drains successfully on happy path', () => {
         source: 'mcp:put_page',
         mode: 'inline',
       },
+      failingChat,
     );
 
     // Inline-mode envelope returns zero counts; no error thrown.

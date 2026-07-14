@@ -13,33 +13,26 @@
  */
 
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
+import { Effect } from 'effect';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { runPhaseConsolidate } from '../src/core/cycle/phases/consolidate.ts';
-import { configureGateway, resetGateway } from '../src/core/ai/gateway.ts';
 
 let engine: PGLiteEngine;
 
 beforeAll(async () => {
-  // v0.36.2.0: DEFAULT_EMBEDDING_DIMENSIONS flipped to 1280 (ZE Matryoshka).
-  // This test inserts 1536-dim unit vectors (line ~38). If another test file
-  // in the shard configured the gateway before us, initSchema() would size
-  // facts.embedding at vector(1280) and the inserts below would throw
-  // "expected 1280 dimensions, not 1536". Pin the gateway to 1536d so this
-  // file is hermetic against cross-file state.
-  resetGateway();
-  configureGateway({
-    embedding_model: 'openai:text-embedding-3-large',
-    embedding_dimensions: 1536,
-    env: { OPENAI_API_KEY: 'sk-fake' },
-  });
+  // The engine, not a process-global gateway, owns schema vector sizing.
+  // These tests insert 1536-dimension vectors, so pin that deterministic
+  // database runtime configuration before the schema is initialized.
   engine = new PGLiteEngine();
-  await engine.connect({});
+  await engine.connect({
+    embeddingModel: 'openai:text-embedding-3-large',
+    embeddingDimensions: 1536,
+  });
   await engine.initSchema();
 });
 
 afterAll(async () => {
   await engine.disconnect();
-  resetGateway();
 });
 
 beforeEach(async () => {
@@ -106,7 +99,7 @@ describe('R4a — chronological valid_until writeback', () => {
       valid_from: newest,
     });
 
-    const r = await runPhaseConsolidate(engine, {});
+    const r = await Effect.runPromise(runPhaseConsolidate(engine, {}));
     expect(r.details.facts_consolidated).toBe(3);
     expect(r.details.takes_written).toBe(1);
 
@@ -134,7 +127,7 @@ describe('R4a — chronological valid_until writeback', () => {
     const idB = await insertFact({ entity_slug: 'cdx4-acme-sameday', text: 'same day', valid_from: sameDay });
     const idC = await insertFact({ entity_slug: 'cdx4-acme-sameday', text: 'same day', valid_from: sameDay });
 
-    await runPhaseConsolidate(engine, {});
+    await Effect.runPromise(runPhaseConsolidate(engine, {}));
 
     // All three valid_from values are equal; the (id ASC) tiebreaker
     // makes the lowest-id row the "oldest" chronologically. Pin that
@@ -168,7 +161,7 @@ describe('R4b / R7 — cycle idempotency: re-run consolidate produces zero new t
     }
 
     // First run: 1 take, 4 facts consolidated.
-    const r1 = await runPhaseConsolidate(engine, {});
+    const r1 = await Effect.runPromise(runPhaseConsolidate(engine, {}));
     expect(r1.details.takes_written).toBe(1);
     const countAfter1 = await engine.executeRaw<{ n: string }>(
       `SELECT COUNT(*)::text AS n FROM takes WHERE page_id = (SELECT id FROM pages WHERE slug = 'cdx4-idempo-1')`,
@@ -186,7 +179,7 @@ describe('R4b / R7 — cycle idempotency: re-run consolidate produces zero new t
     );
 
     // Second run: must NOT append another take.
-    const r2 = await runPhaseConsolidate(engine, {});
+    const r2 = await Effect.runPromise(runPhaseConsolidate(engine, {}));
     expect(r2.details.facts_consolidated).toBe(4);
     // takes_written reports the NEW takes inserted this run; on the upsert
     // hit path it's 0 (no new INSERT) but facts still get marked consolidated.
@@ -213,7 +206,7 @@ describe('R4b / R7 — cycle idempotency: re-run consolidate produces zero new t
     await insertFact({ entity_slug: 'cdx4-idempo-2', text: 'iterable', valid_from: t2 });
     await insertFact({ entity_slug: 'cdx4-idempo-2', text: 'iterable', valid_from: t3 });
 
-    await runPhaseConsolidate(engine, {});
+    await Effect.runPromise(runPhaseConsolidate(engine, {}));
     const before = await engine.executeRaw<{ id: number; valid_until: Date | null }>(
       `SELECT id, valid_until FROM facts WHERE entity_slug = 'cdx4-idempo-2' ORDER BY valid_from ASC`,
     );
@@ -224,7 +217,7 @@ describe('R4b / R7 — cycle idempotency: re-run consolidate produces zero new t
        WHERE entity_slug = 'cdx4-idempo-2'`,
     );
 
-    await runPhaseConsolidate(engine, {});
+    await Effect.runPromise(runPhaseConsolidate(engine, {}));
     const after = await engine.executeRaw<{ id: number; valid_until: Date | null }>(
       `SELECT id, valid_until FROM facts WHERE entity_slug = 'cdx4-idempo-2' ORDER BY valid_from ASC`,
     );
