@@ -1,11 +1,9 @@
 /**
  * Pure lock-renewal tick (v0.41.22.2).
  *
- * Extracted from `MinionWorker.launchJob`'s setInterval body so the
- * lock-renewal state machine is testable without timer / process
- * surface. The worker reduces to a thin sync wrapper that calls
- * `runLockRenewalTick` from inside `setInterval(() => {...})`; all
- * decision logic, error-handling, and audit hooks live here as a pure
+ * Extracted into an independently testable lease state machine. The scoped
+ * worker invokes `runLockRenewalTick` from its renewal fiber; all lock
+ * decision logic, error handling, and audit hooks live here as a pure
  * function over injected dependencies.
  *
  * Closes the v0.41.22.1 production crash class

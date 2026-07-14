@@ -1,6 +1,6 @@
 /**
  * CLI handler for `gbrain jobs` subcommands.
- * Thin wrapper around MinionQueue and MinionWorker.
+ * Runtime edge around the queue and scoped Effect worker.
  */
 
 import { Effect, Layer } from 'effect';
