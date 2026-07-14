@@ -101,7 +101,7 @@ export interface ExtractAtomsOpts {
    * (Minion job-lock renewal). Without it a long phase loses the lock
    * after the v0.41.19.0 TTL drop 30→5min.
    */
-  yieldDuringPhase?: () => Effect.Effect<void>;
+  yieldDuringPhase?: () => Effect.Effect<void, unknown>;
   /**
    * v0.41.19.0 (T4): progress reporter for in-phase ticks. Cycle.ts
    * passes the SAME reporter (not a child — codex caught the path-
