@@ -35,7 +35,7 @@ export interface PatternsPhaseOpts {
   yieldDuringPhase?: () => Effect.Effect<void, unknown>;
 }
 
-export const runPhasePatterns = Effect.fn('Cycle.runPhasePatterns')(
+export const runPhasePatterns = (engine: BrainEngine, opts: PatternsPhaseOpts): Effect.Effect<PhaseResult> => Effect.fn('Cycle.runPhasePatterns')(
   function* (engine: BrainEngine, opts: PatternsPhaseOpts) {
     const config = yield* Effect.tryPromise({
       try: () => loadPatternsConfig(engine),
@@ -109,7 +109,7 @@ export const runPhasePatterns = Effect.fn('Cycle.runPhasePatterns')(
       job_id: job.id,
     });
   },
-).pipe(Effect.catch((e) => Effect.succeed(failed(makeError(
+)(engine, opts).pipe(Effect.catch((e) => Effect.succeed(failed(makeError(
   'InternalError',
   'PATTERNS_PHASE_FAIL',
   e instanceof Error ? (e.message || 'patterns phase threw') : String(e),

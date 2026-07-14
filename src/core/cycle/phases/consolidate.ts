@@ -22,6 +22,7 @@
  * extractTotals (cycle.ts) — facts_consolidated + takes_written.
  */
 
+import { Effect } from 'effect';
 import type { BrainEngine, FactRow } from '../../engine.ts';
 import type { PhaseResult } from '../../cycle.ts';
 import { cosineSimilarity } from '../../facts/classify.ts';
@@ -30,7 +31,7 @@ import { isAborted } from '../../abort-check.ts';
 export interface ConsolidatePhaseOpts {
   dryRun?: boolean;
   /** In-phase keepalive callback. Awaited between buckets. */
-  yieldDuringPhase?: () => Promise<void>;
+  yieldDuringPhase?: () => Effect.Effect<void, unknown>;
   /**
    * #1972: cooperative-abort signal. Checked at the top of the bucket loop so a
    * long consolidate relinquishes its worker slot well under the 30s
@@ -45,10 +46,7 @@ export interface ConsolidatePhaseOpts {
   minOldestAgeMs?: number;
 }
 
-export async function runPhaseConsolidate(
-  engine: BrainEngine,
-  opts: ConsolidatePhaseOpts = {},
-): Promise<PhaseResult> {
+export const runPhaseConsolidate = (engine: BrainEngine, opts: ConsolidatePhaseOpts = {}): Effect.Effect<PhaseResult, unknown> => Effect.fn('Cycle.runPhaseConsolidate')(function* () {
   const dryRun = opts.dryRun === true;
   const threshold = opts.clusterThreshold ?? 0.85;
   const minPerBucket = opts.minFactsPerBucket ?? 3;
@@ -63,7 +61,7 @@ export async function runPhaseConsolidate(
   // Uses the partial idx_facts_unconsolidated index.
   let buckets: Array<{ source_id: string; entity_slug: string; count: number }>;
   try {
-    buckets = await engine.executeRaw<{
+    buckets = yield* Effect.tryPromise({ try: () => engine.executeRaw<{
       source_id: string; entity_slug: string; count: number;
     }>(`
       SELECT source_id, entity_slug, COUNT(*)::int AS count
@@ -73,9 +71,9 @@ export async function runPhaseConsolidate(
         AND entity_slug IS NOT NULL
       GROUP BY source_id, entity_slug
       HAVING COUNT(*) >= ${minPerBucket}
-    `);
+    `), catch: cause => cause });
   } catch (err) {
-    return {
+    const failure: PhaseResult = {
       phase: 'consolidate',
       status: 'fail',
       duration_ms: 0,
@@ -87,6 +85,7 @@ export async function runPhaseConsolidate(
         message: err instanceof Error ? err.message : String(err),
       },
     };
+    return failure;
   }
 
   for (const b of buckets) {
@@ -96,13 +95,13 @@ export async function runPhaseConsolidate(
     // so no inner guard is needed).
     if (isAborted(opts.signal)) break;
     if (opts.yieldDuringPhase) {
-      try { await opts.yieldDuringPhase(); } catch { /* keepalive errors non-fatal */ }
+      try { yield* opts.yieldDuringPhase().pipe(Effect.catch(() => Effect.void)); } catch { /* keepalive errors non-fatal */ }
     }
 
-    const facts = await engine.listFactsByEntity(b.source_id, b.entity_slug, {
+    const facts = yield* Effect.tryPromise({ try: () => engine.listFactsByEntity(b.source_id, b.entity_slug, {
       activeOnly: true,
       limit: 100,
-    });
+    }), catch: cause => cause });
     // Re-filter to unconsolidated since listFactsByEntity returns all active.
     const unconsolidated = facts.filter(f => f.consolidated_at == null);
     if (unconsolidated.length < minPerBucket) {
@@ -123,18 +122,18 @@ export async function runPhaseConsolidate(
     const clusters = clusterFacts(unconsolidated, threshold);
 
     // Resolve entity_slug → page_id. If page missing in this source, skip.
-    const pageRows = await engine.executeRaw<{ id: number }>(
+    const pageRows = yield* Effect.tryPromise({ try: () => engine.executeRaw<{ id: number }>(
       `SELECT id FROM pages WHERE source_id = $1 AND slug = $2 AND deleted_at IS NULL LIMIT 1`,
       [b.source_id, b.entity_slug],
-    );
+    ), catch: cause => cause });
     if (pageRows.length === 0) continue;
     const pageId = pageRows[0].id;
 
     // Existing row_num max for this page → start appending after it.
-    const rowMaxRows = await engine.executeRaw<{ max: number }>(
+    const rowMaxRows = yield* Effect.tryPromise({ try: () => engine.executeRaw<{ max: number }>(
       `SELECT COALESCE(MAX(row_num), 0)::int AS max FROM takes WHERE page_id = $1`,
       [pageId],
-    );
+    ), catch: cause => cause });
     let nextRowNum = (rowMaxRows[0]?.max ?? 0) + 1;
 
     for (const cluster of clusters) {
@@ -167,12 +166,12 @@ export async function runPhaseConsolidate(
       // `MAX(row_num)+1`, silently poisoning trajectory + scorecard data.
       // Match on (page_id, claim, since_date) — the natural identity of a
       // promoted take.
-      const existing = await engine.executeRaw<{ id: number }>(
+      const existing = yield* Effect.tryPromise({ try: () => engine.executeRaw<{ id: number }>(
         `SELECT id FROM takes
          WHERE page_id = $1 AND claim = $2 AND since_date = $3
          LIMIT 1`,
         [pageId, best.fact, sinceISO],
-      );
+      ), catch: cause => cause });
 
       let takeId: number;
       if (existing.length > 0) {
@@ -181,12 +180,15 @@ export async function runPhaseConsolidate(
         // source_session values that the prior run didn't see); leave
         // row_num + weight untouched to keep the take's identity stable.
         takeId = existing[0].id;
-        await engine.executeRaw(
-          `UPDATE takes SET source = $1, updated_at = now() WHERE id = $2`,
-          [sources.slice(0, 200), takeId],
-        );
+        yield* Effect.tryPromise({
+          try: () => engine.executeRaw(
+            `UPDATE takes SET source = $1, updated_at = now() WHERE id = $2`,
+            [sources.slice(0, 200), takeId],
+          ),
+          catch: cause => cause,
+        });
       } else {
-        const inserted = await engine.addTakesBatch([{
+        const inserted = yield* Effect.tryPromise({ try: () => engine.addTakesBatch([{
           page_id: pageId,
           row_num: nextRowNum,
           claim: best.fact,
@@ -196,13 +198,16 @@ export async function runPhaseConsolidate(
           since_date: sinceISO,
           source: sources.slice(0, 200),
           active: true,
-        }]);
+        }]), catch: cause => cause });
         if (inserted < 1) continue;
 
-        const idRows = await engine.executeRaw<{ id: number }>(
-          `SELECT id FROM takes WHERE page_id = $1 AND row_num = $2`,
-          [pageId, nextRowNum],
-        );
+        const idRows = yield* Effect.tryPromise({
+          try: () => engine.executeRaw<{ id: number }>(
+            `SELECT id FROM takes WHERE page_id = $1 AND row_num = $2`,
+            [pageId, nextRowNum],
+          ),
+          catch: cause => cause,
+        });
         if (idRows.length === 0) {
           nextRowNum += 1;
           continue;
@@ -214,7 +219,7 @@ export async function runPhaseConsolidate(
 
       // Mark all contributing facts consolidated.
       for (const f of cluster) {
-        await engine.consolidateFact(f.id, takeId);
+        yield* Effect.tryPromise({ try: () => engine.consolidateFact(f.id, takeId), catch: cause => cause });
         factsConsolidated += 1;
       }
 
@@ -237,23 +242,23 @@ export async function runPhaseConsolidate(
       for (let i = 0; i < chronological.length - 1; i++) {
         const older = chronological[i];
         const newer = chronological[i + 1];
-        await engine.executeRaw(
-          // Only UPDATE when the new value would actually change. Avoids
-          // touching updated_at on no-op rewrites and keeps idempotency
-          // observable in the DB (zero affected rows on stable re-run).
-          `UPDATE facts
-             SET valid_until = $1
-           WHERE id = $2
-             AND (valid_until IS DISTINCT FROM $1)`,
-          [newer.valid_from, older.id],
-        );
+        yield* Effect.tryPromise({
+          try: () => engine.executeRaw(
+            `UPDATE facts
+               SET valid_until = $1
+             WHERE id = $2
+               AND (valid_until IS DISTINCT FROM $1)`,
+            [newer.valid_from, older.id],
+          ),
+          catch: cause => cause,
+        });
       }
     }
   }
 
-  return {
+  const result: PhaseResult = {
     phase: 'consolidate',
-    status: factsConsolidated > 0 ? 'ok' : 'ok',
+    status: 'ok',
     duration_ms: 0,
     summary: dryRun
       ? `(dry-run) would promote ${factsConsolidated} facts into ${takesWritten} takes across ${bucketsProcessed} buckets`
@@ -266,7 +271,8 @@ export async function runPhaseConsolidate(
       buckets_skipped: bucketsSkipped,
     },
   };
-}
+  return result;
+})();
 
 /**
  * Greedy cosine clustering. Iterate facts sorted by valid_from DESC; each

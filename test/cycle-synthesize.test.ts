@@ -7,6 +7,7 @@
  * cycle E2E lives in test/e2e/.
  */
 
+import { Effect } from 'effect';
 import { describe, test, expect, beforeEach } from 'bun:test';
 import { mkdtempSync, writeFileSync, rmSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -307,30 +308,30 @@ describe('judgeSignificance', () => {
 
   function mockClient(captured: { model?: string }): JudgeClient {
     return {
-      create: async (p: any) => {
+      create: (p: Parameters<JudgeClient['create']>[0]) => {
         captured.model = p.model;
-        return { content: [{ type: 'text', text: '{"worth_processing": true, "reasons": ["test"]}' }] } as any;
+        return Effect.succeed('{"worth_processing": true, "reasons": ["test"]}');
       },
     };
   }
 
   test('passes verdict_model override to client.create', async () => {
     const captured: { model?: string } = {};
-    await judgeSignificance(mockClient(captured), makeTranscript(), 'claude-sonnet-4-6');
+    await Effect.runPromise(judgeSignificance(mockClient(captured), makeTranscript(), 'claude-sonnet-4-6'));
     expect(captured.model).toBe('claude-sonnet-4-6');
   });
 
   test('defaults to claude-haiku-4-5-20251001 when model omitted', async () => {
     const captured: { model?: string } = {};
-    await judgeSignificance(mockClient(captured), makeTranscript());
+    await Effect.runPromise(judgeSignificance(mockClient(captured), makeTranscript()));
     expect(captured.model).toBe('claude-haiku-4-5-20251001');
   });
 
   test('returns worth_processing=false when judge returns unparseable text', async () => {
     const client: JudgeClient = {
-      create: async () => ({ content: [{ type: 'text', text: 'no json here' }] } as any),
+      create: () => Effect.succeed('no json here'),
     };
-    const r = await judgeSignificance(client, makeTranscript());
+    const r = await Effect.runPromise(judgeSignificance(client, makeTranscript()));
     expect(r.worth_processing).toBe(false);
     expect(r.reasons[0]).toContain('unparseable');
   });
@@ -376,12 +377,12 @@ describe('judgeSignificance — UTF-16 safety (v0.41.13)', () => {
   function makeCapturingClient(): { client: JudgeClient; captured: { userMessage: string | null } } {
     const captured: { userMessage: string | null } = { userMessage: null };
     const client: JudgeClient = {
-      create: async (p: any) => {
+      create: (p: Parameters<JudgeClient['create']>[0]) => {
         // judgeSignificance posts `Transcript ${basename}:\n\n${trimmed}` as
         // the user message. Capture for post-call scanning.
         const userMsg = p.messages[0]?.content;
         captured.userMessage = typeof userMsg === 'string' ? userMsg : null;
-        return { content: [{ type: 'text', text: '{"worth_processing": false, "reasons": ["stub"]}' }] } as any;
+        return Effect.succeed('{"worth_processing": false, "reasons": ["stub"]}');
       },
     };
     return { client, captured };
@@ -425,7 +426,7 @@ describe('judgeSignificance — UTF-16 safety (v0.41.13)', () => {
     async (offset) => {
       const content = buildContentWithEmojiAt(8001, offset);
       const { client, captured } = makeCapturingClient();
-      await judgeSignificance(client, makeLongTranscript(content));
+      await Effect.runPromise(judgeSignificance(client, makeLongTranscript(content)));
       expect(captured.userMessage).not.toBeNull();
       const result = scanForUnpairedSurrogates(captured.userMessage!);
       expect(result).toBeNull();
@@ -440,7 +441,7 @@ describe('judgeSignificance — UTF-16 safety (v0.41.13)', () => {
       // 8001 - 4000 = 4001 is the tail boundary; we test around it.
       const content = buildContentWithEmojiAt(8001, offset);
       const { client, captured } = makeCapturingClient();
-      await judgeSignificance(client, makeLongTranscript(content));
+      await Effect.runPromise(judgeSignificance(client, makeLongTranscript(content)));
       expect(captured.userMessage).not.toBeNull();
       const result = scanForUnpairedSurrogates(captured.userMessage!);
       expect(result).toBeNull();
@@ -452,7 +453,7 @@ describe('judgeSignificance — UTF-16 safety (v0.41.13)', () => {
   test('content <= 8000 chars: no slicing applied, emoji passes through unchanged', async () => {
     const content = 'a'.repeat(100) + ROBOT + 'b'.repeat(100); // 202 chars total
     const { client, captured } = makeCapturingClient();
-    await judgeSignificance(client, makeLongTranscript(content));
+    await Effect.runPromise(judgeSignificance(client, makeLongTranscript(content)));
     expect(captured.userMessage).not.toBeNull();
     expect(scanForUnpairedSurrogates(captured.userMessage!)).toBeNull();
     // Emoji's full pair must appear at least once.

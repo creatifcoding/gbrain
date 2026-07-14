@@ -1906,14 +1906,11 @@ async function runPhaseOrphans(engine: BrainEngine): Promise<PhaseResult> {
                     try: () => import('./cycle/patterns.ts'),
                     catch: cause => cause
                 });
-                const { result, duration_ms } = yield* Effect.tryPromise({
-                    try: () => timePhase(() => runPhasePatterns(engine, {
-                        brainDir,
-                        dryRun,
-                        yieldDuringPhase: opts.yieldDuringPhase,
-                    })),
-                    catch: cause => cause
-                });
+                const { result, duration_ms } = yield* timePhaseEffect(() => runPhasePatterns(engine, {
+                    brainDir,
+                    dryRun,
+                    yieldDuringPhase: opts.yieldDuringPhase,
+                }));
                 result.duration_ms = duration_ms;
                 phaseResults.push(result);
                 progress.finish();
@@ -2035,14 +2032,11 @@ async function runPhaseOrphans(engine: BrainEngine): Promise<PhaseResult> {
                     try: () => import('./cycle/phases/consolidate.ts'),
                     catch: cause => cause
                 });
-                const { result, duration_ms } = yield* Effect.tryPromise({
-                    try: () => timePhase(() => runPhaseConsolidate(engine, {
-                        dryRun,
-                        yieldDuringPhase: opts.yieldDuringPhase,
-                        signal: opts.signal,
-                    })),
-                    catch: cause => cause
-                });
+                const { result, duration_ms } = yield* timePhaseEffect(() => runPhaseConsolidate(engine, {
+                    dryRun,
+                    yieldDuringPhase: opts.yieldDuringPhase,
+                    signal: opts.signal,
+                }));
                 result.duration_ms = duration_ms;
                 phaseResults.push(result);
                 progress.finish();
@@ -2309,7 +2303,7 @@ async function runPhaseOrphans(engine: BrainEngine): Promise<PhaseResult> {
                         phase: 'schema-suggest' as const,
                         status: (r.skipped ? 'skipped' : 'ok') as PhaseStatus,
                         duration_ms,
-                        summary: r.skipped ? `skipped: ${r.reason ?? 'unknown'}` : `${r.suggestions_emitted} suggestions emitted`,
+                        summary: r.skipped ? `skipped: ${'reason' in r ? r.reason : 'unknown'}` : `${r.suggestions_emitted} suggestions emitted`,
                         details: { ...r },
                     };
                     result.duration_ms = duration_ms;
@@ -2406,6 +2400,7 @@ async function runPhaseOrphans(engine: BrainEngine): Promise<PhaseResult> {
     // The cost of writing the wrong timestamp post-failure is higher than
     // the cost of missing a successful write (next cycle will redo work).
     if (opts.sourceId && engine && !dryRun && !aborted && (status === 'ok' || status === 'clean' || status === 'partial')) {
+        const sourceId = opts.sourceId;
         try {
             const nowIso = new Date().toISOString();
             // #2194 fix #3 (the cycle split): `last_source_cycle_at` is the NEW gate
@@ -2416,7 +2411,7 @@ async function runPhaseOrphans(engine: BrainEngine): Promise<PhaseResult> {
             // source-only cycle does not re-introduce the freshness poisoning codex
             // flagged in the rejected skip-based design.
             yield* Effect.tryPromise({
-                try: () => engine.updateSourceConfig(opts.sourceId, {
+                try: () => engine.updateSourceConfig(sourceId, {
                     last_source_cycle_at: nowIso,
                     last_full_cycle_at: nowIso,
                 }),

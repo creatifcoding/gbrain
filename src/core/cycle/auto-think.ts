@@ -14,6 +14,7 @@
  *   gbrain config set dream.auto_think.questions '["What patterns ...","Who ..."]'
  */
 
+import { Effect } from 'effect';
 import type { BrainEngine } from '../engine.ts';
 import { runThink, persistSynthesis, type ThinkLLMClient } from '../think/index.ts';
 import { resolveModel } from '../model-config.ts';
@@ -91,113 +92,90 @@ function skipped(_reason: string, detail: string): DreamPhaseResult {
   return { name: 'auto_think', status: 'skipped', detail, duration_ms: 0 };
 }
 
-export async function runPhaseAutoThink(
-  engine: BrainEngine,
-  opts: AutoThinkPhaseOpts,
-): Promise<DreamPhaseResult> {
-  const start = Date.now();
-  const config = await loadConfig(engine);
+export const runPhaseAutoThink = Effect.fn('Cycle.runPhaseAutoThink')(
+  function* (engine: BrainEngine, opts: AutoThinkPhaseOpts) {
+    const start = Date.now();
+    const config = yield* Effect.tryPromise({ try: () => loadConfig(engine), catch: cause => cause });
+    if (!config.enabled) return skipped('not_configured', 'dream.auto_think.enabled is false');
+    if (config.questions.length === 0) return skipped('no_questions', 'dream.auto_think.questions is empty');
+    if (yield* Effect.tryPromise({ try: () => isCoolingDown(engine, config.cooldownDays), catch: cause => cause })) {
+      return skipped('cooldown_active', `auto_think cooled down (${config.cooldownDays}d cooldown)`);
+    }
 
-  if (!config.enabled) {
-    return skipped('not_configured', 'dream.auto_think.enabled is false');
-  }
-  if (config.questions.length === 0) {
-    return skipped('no_questions', 'dream.auto_think.questions is empty');
-  }
-  if (await isCoolingDown(engine, config.cooldownDays)) {
-    return skipped('cooldown_active', `auto_think cooled down (${config.cooldownDays}d cooldown)`);
-  }
-
-  const meter = new BudgetMeter({
-    budgetUsd: config.budgetUsd,
-    phase: 'auto_think',
-    auditPath: opts.auditPath,
-  });
-
-  const modelId = await resolveModel(engine, {
-    configKey: 'models.auto_think',
-    deprecatedConfigKey: 'dream.auto_think.model',
-    tier: 'deep',
-    fallback: 'opus',
-  });
-
-  const limit = Math.min(config.questions.length, config.maxPerCycle);
-  const results: Array<{ question: string; status: string; slug?: string; warnings?: string[] }> = [];
-
-  for (let i = 0; i < limit; i++) {
-    const q = config.questions[i];
-
-    // Pre-check budget for the planned synthesize call. Estimate ~5K input tokens
-    // (system + ~30 takes + 20 page chunks) and 4K output cap.
-    const check = meter.check({
-      modelId,
-      estimatedInputTokens: 5_000,
-      maxOutputTokens: 4_000,
-      label: `auto_think:${q.slice(0, 40)}`,
+    const meter = new BudgetMeter({ budgetUsd: config.budgetUsd, phase: 'auto_think', auditPath: opts.auditPath });
+    const modelId = yield* Effect.tryPromise({
+      try: () => resolveModel(engine, {
+        configKey: 'models.auto_think',
+        deprecatedConfigKey: 'dream.auto_think.model',
+        tier: 'deep',
+        fallback: 'opus',
+      }),
+      catch: cause => cause,
     });
-    if (!check.allowed) {
-      results.push({ question: q, status: 'budget_exhausted' });
-      break;
-    }
+    const limit = Math.min(config.questions.length, config.maxPerCycle);
+    const results: Array<{ question: string; status: string; slug?: string; warnings?: string[] }> = [];
 
-    if (opts.dryRun) {
-      results.push({ question: q, status: 'dry_run' });
-      continue;
-    }
-
-    try {
-      const result = await runThink(engine, {
+    for (let i = 0; i < limit; i++) {
+      const q = config.questions[i];
+      const check = meter.check({
+        modelId,
+        estimatedInputTokens: 5_000,
+        maxOutputTokens: 4_000,
+        label: `auto_think:${q.slice(0, 40)}`,
+      });
+      if (!check.allowed) {
+        results.push({ question: q, status: 'budget_exhausted' });
+        break;
+      }
+      if (opts.dryRun) {
+        results.push({ question: q, status: 'dry_run' });
+        continue;
+      }
+      const outcome = yield* runThink(engine, {
         question: q,
         save: config.autoCommit,
         client: opts.client,
         model: modelId,
-      });
-      // #1698: an empty synthesis (no LLM available / malformed output / empty-JSON answer)
-      // must NOT count as complete or advance the cooldown — that is the same silent-success
-      // the CLI + MCP think paths now guard against. runThink sets synthesisOk=false; the
-      // empty page is never written, and persistSynthesis returns slug '' + the
-      // SYNTHESIS_EMPTY_NOT_PERSISTED warning. Mark these 'partial' so `anyComplete` below
-      // stays false on empty-only runs and the cooldown timestamp isn't advanced (so the
-      // next cycle retries) — and surface the warning instead of dropping it.
-      const emptySynthesis = result.synthesisOk === false;
+      }).pipe(Effect.match({
+        onFailure: (left) => ({ _tag: 'Left' as const, left }),
+        onSuccess: (right) => ({ _tag: 'Right' as const, right }),
+      }));
+      if (outcome._tag === 'Left') {
+        results.push({ question: q, status: 'failed', warnings: [outcome.left instanceof Error ? outcome.left.message : String(outcome.left)] });
+        continue;
+      }
+      const result = outcome.right;
       const warnings = [...result.warnings];
       let slug: string | undefined;
       if (config.autoCommit) {
-        const persisted = await persistSynthesis(engine, result);
-        slug = persisted.slug || undefined;  // '' = persist-skip signal (#1698)
+        const persisted = yield* persistSynthesis(engine, result);
+        slug = persisted.slug || undefined;
         warnings.push(...persisted.warnings);
       }
       results.push({
         question: q,
-        status: emptySynthesis ? 'partial' : 'complete',
+        status: result.synthesisOk === false ? 'partial' : 'complete',
         slug,
         warnings: warnings.length ? warnings : undefined,
       });
-    } catch (e) {
-      results.push({
-        question: q,
-        status: 'failed',
-        warnings: [(e as Error).message],
+    }
+
+    const anyComplete = results.some(r => r.status === 'complete');
+    if (anyComplete && !opts.dryRun) {
+      yield* Effect.tryPromise({
+        try: () => engine.setConfig('dream.auto_think.last_completion_ts', new Date().toISOString()),
+        catch: cause => cause,
       });
     }
-  }
-
-  // Update cooldown timestamp ONLY when at least one synthesis completed.
-  const anyComplete = results.some(r => r.status === 'complete');
-  if (anyComplete && !opts.dryRun) {
-    await engine.setConfig('dream.auto_think.last_completion_ts', new Date().toISOString());
-  }
-
-  const detail = `${results.filter(r => r.status === 'complete').length} synthesized, ` +
-    `${results.filter(r => r.status === 'budget_exhausted').length} skipped (budget), ` +
-    `${results.filter(r => r.status === 'failed').length} failed. ` +
-    `Cumulative cost: $${meter.totalSpent.toFixed(4)} / $${config.budgetUsd.toFixed(2)}`;
-
-  return {
-    name: 'auto_think',
-    status: anyComplete ? 'complete' : (results.length === 0 ? 'skipped' : 'partial'),
-    detail,
-    totals: { questions_run: results.length, synthesized: results.filter(r => r.status === 'complete').length },
-    duration_ms: Date.now() - start,
-  };
-}
+    return {
+      name: 'auto_think',
+      status: anyComplete ? 'complete' : (results.length === 0 ? 'skipped' : 'partial'),
+      detail: `${results.filter(r => r.status === 'complete').length} synthesized, ` +
+        `${results.filter(r => r.status === 'budget_exhausted').length} skipped (budget), ` +
+        `${results.filter(r => r.status === 'failed').length} failed. ` +
+        `Cumulative cost: $${meter.totalSpent.toFixed(4)} / $${config.budgetUsd.toFixed(2)}`,
+      totals: { questions_run: results.length, synthesized: results.filter(r => r.status === 'complete').length },
+      duration_ms: Date.now() - start,
+    };
+  },
+);

@@ -7,6 +7,7 @@ import { runPhaseAutoThink } from '../src/core/cycle/auto-think.ts';
 import { runPhaseDrift, __testing as driftTesting } from '../src/core/cycle/drift.ts';
 import { _resetBudgetMeterWarningsForTest } from '../src/core/cycle/budget-meter.ts';
 import type { ThinkLLMClient } from '../src/core/think/index.ts';
+import { runCyclePhase } from './helpers/cycle-effect-runtime.ts';
 
 let engine: PGLiteEngine;
 let alicePageId: number;
@@ -59,7 +60,7 @@ beforeEach(() => {
 
 describe('runPhaseAutoThink', () => {
   test('skipped when not enabled', async () => {
-    const r = await runPhaseAutoThink(engine, { dryRun: false, auditPath: join(tmpDir, 'budget.jsonl') });
+    const r = await runCyclePhase(runPhaseAutoThink(engine, { dryRun: false, auditPath: join(tmpDir, 'budget.jsonl') }));
     expect(r.status).toBe('skipped');
     expect(r.detail).toContain('false');
   });
@@ -67,7 +68,7 @@ describe('runPhaseAutoThink', () => {
   test('skipped when enabled but no questions', async () => {
     await engine.setConfig('dream.auto_think.enabled', 'true');
     await engine.setConfig('dream.auto_think.questions', '[]');
-    const r = await runPhaseAutoThink(engine, { dryRun: false, auditPath: join(tmpDir, 'b1.jsonl') });
+    const r = await runCyclePhase(runPhaseAutoThink(engine, { dryRun: false, auditPath: join(tmpDir, 'b1.jsonl') }));
     expect(r.status).toBe('skipped');
     expect(r.detail).toContain('empty');
     await engine.setConfig('dream.auto_think.enabled', 'false');
@@ -81,11 +82,11 @@ describe('runPhaseAutoThink', () => {
     await engine.setConfig('dream.auto_think.auto_commit', 'false');
     // Clear any prior cooldown
     await engine.setConfig('dream.auto_think.last_completion_ts', '');
-    const r = await runPhaseAutoThink(engine, {
+    const r = await runCyclePhase(runPhaseAutoThink(engine, {
       dryRun: false,
       client: makeStubClient('Alice [people/alice-example#2] is a strong founder.'),
       auditPath: join(tmpDir, 'b2.jsonl'),
-    });
+    }));
     expect(r.status).toBe('complete');
     expect((r.totals as { synthesized?: number }).synthesized).toBe(1);
     const ts = await engine.getConfig('dream.auto_think.last_completion_ts');
@@ -105,11 +106,11 @@ describe('runPhaseAutoThink', () => {
     await engine.setConfig('dream.auto_think.auto_commit', 'false');
     await engine.setConfig('dream.auto_think.cooldown_days', '30');
     await engine.setConfig('dream.auto_think.last_completion_ts', '');
-    const r = await runPhaseAutoThink(engine, {
+    const r = await runCyclePhase(runPhaseAutoThink(engine, {
       dryRun: false,
       client: makeStubClient(''),  // empty answer → synthesisOk=false
       auditPath: join(tmpDir, 'b-empty.jsonl'),
-    });
+    }));
     expect(r.status).toBe('partial');
     expect((r.totals as { synthesized?: number }).synthesized).toBe(0);
     // Cooldown must stay empty so the next cycle retries (no silent success).
@@ -125,7 +126,7 @@ describe('runPhaseAutoThink', () => {
     await engine.setConfig('dream.auto_think.cooldown_days', '30');
     // Set a recent completion ts
     await engine.setConfig('dream.auto_think.last_completion_ts', new Date().toISOString());
-    const r = await runPhaseAutoThink(engine, { dryRun: false, auditPath: join(tmpDir, 'b3.jsonl') });
+    const r = await runCyclePhase(runPhaseAutoThink(engine, { dryRun: false, auditPath: join(tmpDir, 'b3.jsonl') }));
     expect(r.status).toBe('skipped');
     expect(r.detail).toContain('cooled down');
     await engine.setConfig('dream.auto_think.enabled', 'false');
@@ -141,11 +142,11 @@ describe('runPhaseAutoThink', () => {
     await engine.setConfig('dream.auto_think.last_completion_ts', '');
     // Ensure a clean meter state (no warn-once leftover)
     _resetBudgetMeterWarningsForTest();
-    const r = await runPhaseAutoThink(engine, {
+    const r = await runCyclePhase(runPhaseAutoThink(engine, {
       dryRun: false,
       client: makeStubClient('test'),
       auditPath: join(tmpDir, 'b4.jsonl'),
-    });
+    }));
     // First submit denied → no syntheses → status 'partial' if any attempts, else 'skipped'.
     // Our impl returns 'partial' when results.length > 0 and anyComplete=false.
     expect(['partial', 'skipped']).toContain(r.status);
