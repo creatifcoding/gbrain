@@ -13,6 +13,7 @@
  */
 
 import { describe, test, expect } from 'bun:test';
+import { runCyclePhase } from '../helpers/cycle-effect-runtime.ts'
 import { mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -74,10 +75,10 @@ describe('E2E synthesize — disabled / not_configured', () => {
   test('not_configured when enabled=false (default)', async () => {
     const rig = await setupRig();
     try {
-      const result = await runPhaseSynthesize(rig.engine, {
+      const result = await runCyclePhase(runPhaseSynthesize(rig.engine, {
         brainDir: rig.brainDir,
         dryRun: false,
-      });
+      }));
       expect(result.status).toBe('skipped');
       expect((result.details as { reason?: string }).reason).toBe('not_configured');
     } finally {
@@ -89,10 +90,10 @@ describe('E2E synthesize — disabled / not_configured', () => {
     const rig = await setupRig();
     try {
       await rig.engine.setConfig('dream.synthesize.enabled', 'true');
-      const result = await runPhaseSynthesize(rig.engine, {
+      const result = await runCyclePhase(runPhaseSynthesize(rig.engine, {
         brainDir: rig.brainDir,
         dryRun: false,
-      });
+      }));
       expect(result.status).toBe('skipped');
       expect((result.details as { reason?: string }).reason).toBe('not_configured');
     } finally {
@@ -107,10 +108,10 @@ describe('E2E synthesize — empty corpus', () => {
     try {
       await rig.engine.setConfig('dream.synthesize.enabled', 'true');
       await rig.engine.setConfig('dream.synthesize.session_corpus_dir', rig.corpusDir);
-      const result = await runPhaseSynthesize(rig.engine, {
+      const result = await runCyclePhase(runPhaseSynthesize(rig.engine, {
         brainDir: rig.brainDir,
         dryRun: false,
-      });
+      }));
       expect(result.status).toBe('ok');
       expect((result.details as { transcripts_processed: number }).transcripts_processed).toBe(0);
       expect((result.details as { pages_written: number }).pages_written).toBe(0);
@@ -149,10 +150,10 @@ describe('E2E synthesize — gateway-adapter mid-run AIConfigError catch (v0.41 
           'a meaningful conversation\n'.repeat(200),
         );
 
-        const result = await runPhaseSynthesize(rig.engine, {
+        const result = await runCyclePhase(runPhaseSynthesize(rig.engine, {
           brainDir: rig.brainDir,
           dryRun: false,
-        });
+        }));
 
         // The phase did NOT throw; it converted the AIConfigError into a
         // per-transcript "worth=false, reasons=['gateway error: ...']"
@@ -185,10 +186,10 @@ describe('E2E synthesize — no API key skip path', () => {
         'a meaningful conversation\n'.repeat(200),
       );
       await withoutAnthropicKey(async () => {
-        const result = await runPhaseSynthesize(rig.engine, {
+        const result = await runCyclePhase(runPhaseSynthesize(rig.engine, {
           brainDir: rig.brainDir,
           dryRun: false,
-        });
+        }));
         expect(result.status).toBe('ok');
         expect((result.details as { transcripts_processed: number }).transcripts_processed).toBe(0);
         expect((result.details as { pages_written: number }).pages_written).toBe(0);
@@ -218,10 +219,10 @@ describe('E2E synthesize — dry-run skips Sonnet (Codex finding #8)', () => {
         'a meaningful conversation\n'.repeat(200),
       );
       await withoutAnthropicKey(async () => {
-        const result = await runPhaseSynthesize(rig.engine, {
+        const result = await runCyclePhase(runPhaseSynthesize(rig.engine, {
           brainDir: rig.brainDir,
           dryRun: true,
-        });
+        }));
         expect(result.status).toBe('ok');
         expect((result.details as { dryRun: boolean }).dryRun).toBe(true);
         expect((result.details as { pages_written: number }).pages_written).toBe(0);
@@ -241,10 +242,10 @@ describe('E2E synthesize — cooldown', () => {
       await rig.engine.setConfig('dream.synthesize.session_corpus_dir', rig.corpusDir);
       await rig.engine.setConfig('dream.synthesize.last_completion_ts', new Date().toISOString());
       await rig.engine.setConfig('dream.synthesize.cooldown_hours', '12');
-      const result = await runPhaseSynthesize(rig.engine, {
+      const result = await runCyclePhase(runPhaseSynthesize(rig.engine, {
         brainDir: rig.brainDir,
         dryRun: false,
-      });
+      }));
       expect(result.status).toBe('skipped');
       expect((result.details as { reason?: string }).reason).toBe('cooldown_active');
     } finally {
@@ -263,11 +264,11 @@ describe('E2E synthesize — cooldown', () => {
       writeFileSync(adHoc, 'hello world '.repeat(300));
       try {
         await withoutAnthropicKey(async () => {
-          const result = await runPhaseSynthesize(rig.engine, {
+          const result = await runCyclePhase(runPhaseSynthesize(rig.engine, {
             brainDir: rig.brainDir,
             dryRun: false,
             inputFile: adHoc,
-          });
+          }));
           expect(result.status).toBe('ok');
           expect((result.details as { reason?: string }).reason).toBeUndefined();
         });
@@ -495,17 +496,17 @@ describe('E2E synthesize — verdict cache (Q-2)', () => {
       const body = 'a meaningful conversation\n'.repeat(200);
       writeFileSync(filePath, body);
       await withoutAnthropicKey(async () => {
-        await runPhaseSynthesize(rig.engine, { brainDir: rig.brainDir, dryRun: false });
+        await runCyclePhase(runPhaseSynthesize(rig.engine, { brainDir: rig.brainDir, dryRun: false }));
         const { createHash } = await import('node:crypto');
         const hash = createHash('sha256').update(body, 'utf8').digest('hex');
         await rig.engine.putDreamVerdict(filePath, hash, {
           worth_processing: false,
           reasons: ['cached test verdict'],
         });
-        const result = await runPhaseSynthesize(rig.engine, {
+        const result = await runCyclePhase(runPhaseSynthesize(rig.engine, {
           brainDir: rig.brainDir,
           dryRun: false,
-        });
+        }));
         expect(result.status).toBe('ok');
         const verdicts = (result.details as { verdicts: Array<{ cached: boolean }> }).verdicts;
         expect(verdicts).toHaveLength(1);

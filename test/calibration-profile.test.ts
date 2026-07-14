@@ -13,6 +13,8 @@
  */
 
 import { describe, test, expect } from 'bun:test';
+import { Effect } from 'effect'
+import { runCyclePhase } from './helpers/cycle-effect-runtime.ts'
 import {
   runPhaseCalibrationProfile,
   parsePatternStatementsOutput,
@@ -59,8 +61,9 @@ function buildCtx(engine: BrainEngine): OperationContext {
   };
 }
 
-const passJudge: VoiceGateJudge = async () => ({ verdict: 'conversational', reason: 'fine' });
-const rejectJudge: VoiceGateJudge = async () => ({ verdict: 'academic', reason: 'clinical' });
+const passJudge: VoiceGateJudge = () => Effect.succeed({ verdict: 'conversational', reason: 'fine' });
+const rejectJudge: VoiceGateJudge = () => Effect.succeed({ verdict: 'academic', reason: 'clinical' });
+const emptyBiasTags: BiasTagsGenerator = () => Effect.succeed([]);
 
 // ─── Parsers ────────────────────────────────────────────────────────
 
@@ -199,7 +202,7 @@ describe('runPhaseCalibrationProfile — phase integration', () => {
     const { engine, captured } = buildMockEngine({
       scorecard: { ...ENOUGH_RESOLVED_SCORECARD, resolved: 3 },
     });
-    const result = await runPhaseCalibrationProfile(buildCtx(engine), {});
+    const result = await runCyclePhase(runPhaseCalibrationProfile(buildCtx(engine), {}));
     expect(result.status).toBe('ok');
     expect((result.details as Record<string, unknown>).profile_written).toBe(false);
     expect((result.details as Record<string, unknown>).skipped).toBe('insufficient_data');
@@ -208,16 +211,16 @@ describe('runPhaseCalibrationProfile — phase integration', () => {
 
   test('happy path: row written with passed voice gate', async () => {
     const { engine, captured } = buildMockEngine({ scorecard: ENOUGH_RESOLVED_SCORECARD });
-    const patternsGenerator: PatternStatementsGenerator = async () => [
+    const patternsGenerator: PatternStatementsGenerator = () => Effect.succeed([
       'You called early-stage tactics well — 8 of 10 held up.',
       'Geography is your blind spot — 4 of 6 missed.',
-    ];
-    const biasTagsGenerator: BiasTagsGenerator = async () => ['over-confident-geography'];
-    const result = await runPhaseCalibrationProfile(buildCtx(engine), {
+    ])
+    const biasTagsGenerator: BiasTagsGenerator = () => Effect.succeed(['over-confident-geography'])
+    const result = await runCyclePhase(runPhaseCalibrationProfile(buildCtx(engine), {
       patternsGenerator,
       biasTagsGenerator,
       voiceGateJudge: passJudge,
-    });
+    }));
     expect(result.status).toBe('ok');
     const details = result.details as Record<string, unknown>;
     expect(details.profile_written).toBe(true);
@@ -241,13 +244,14 @@ describe('runPhaseCalibrationProfile — phase integration', () => {
 
   test('voice gate rejects both attempts → template fallback written, voice_gate_passed=false', async () => {
     const { engine, captured } = buildMockEngine({ scorecard: ENOUGH_RESOLVED_SCORECARD });
-    const patternsGenerator: PatternStatementsGenerator = async () => [
+    const patternsGenerator: PatternStatementsGenerator = () => Effect.succeed([
       'Per our analysis, the data indicates patterns.',
-    ];
-    const result = await runPhaseCalibrationProfile(buildCtx(engine), {
+    ])
+    const result = await runCyclePhase(runPhaseCalibrationProfile(buildCtx(engine), {
       patternsGenerator,
+      biasTagsGenerator: emptyBiasTags,
       voiceGateJudge: rejectJudge,
-    });
+    }));
     const details = result.details as Record<string, unknown>;
     expect(details.voice_gate_passed).toBe(false);
     expect(details.voice_gate_attempts).toBe(2);
@@ -263,27 +267,26 @@ describe('runPhaseCalibrationProfile — phase integration', () => {
 
   test('grade_completion is plumbed through to the row', async () => {
     const { engine, captured } = buildMockEngine({ scorecard: ENOUGH_RESOLVED_SCORECARD });
-    const patternsGenerator: PatternStatementsGenerator = async () => ['fine pattern'];
-    await runPhaseCalibrationProfile(buildCtx(engine), {
+    const patternsGenerator: PatternStatementsGenerator = () => Effect.succeed(['fine pattern'])
+    await runCyclePhase(runPhaseCalibrationProfile(buildCtx(engine), {
       patternsGenerator,
+      biasTagsGenerator: emptyBiasTags,
       voiceGateJudge: passJudge,
       gradeCompletion: 0.6,
-    });
+    }));
     const insert = captured.find(c => c.sql.includes('INSERT INTO calibration_profiles'));
     expect(insert!.params[6]).toBe(0.6); // grade_completion
   });
 
   test('bias_tags_generator failure logs warning + phase continues', async () => {
     const { engine } = buildMockEngine({ scorecard: ENOUGH_RESOLVED_SCORECARD });
-    const patternsGenerator: PatternStatementsGenerator = async () => ['fine pattern'];
-    const biasTagsGenerator: BiasTagsGenerator = async () => {
-      throw new Error('Haiku timed out');
-    };
-    const result = await runPhaseCalibrationProfile(buildCtx(engine), {
+    const patternsGenerator: PatternStatementsGenerator = () => Effect.succeed(['fine pattern'])
+    const biasTagsGenerator: BiasTagsGenerator = () => Effect.fail(new Error('Haiku timed out'));
+    const result = await runCyclePhase(runPhaseCalibrationProfile(buildCtx(engine), {
       patternsGenerator,
       biasTagsGenerator,
       voiceGateJudge: passJudge,
-    });
+    }));
     expect(result.status).toBe('ok');
     const details = result.details as Record<string, unknown>;
     expect(details.profile_written).toBe(true);
@@ -292,12 +295,13 @@ describe('runPhaseCalibrationProfile — phase integration', () => {
 
   test('source_id from ctx scope reaches the INSERT params', async () => {
     const { engine, captured } = buildMockEngine({ scorecard: ENOUGH_RESOLVED_SCORECARD });
-    const patternsGenerator: PatternStatementsGenerator = async () => ['fine pattern'];
+    const patternsGenerator: PatternStatementsGenerator = () => Effect.succeed(['fine pattern'])
     const ctx = { ...buildCtx(engine), sourceId: 'tenant-b' };
-    await runPhaseCalibrationProfile(ctx, {
+    await runCyclePhase(runPhaseCalibrationProfile(ctx, {
       patternsGenerator,
+      biasTagsGenerator: emptyBiasTags,
       voiceGateJudge: passJudge,
-    });
+    }));
     const insert = captured.find(c => c.sql.includes('INSERT INTO calibration_profiles'));
     expect(insert!.params[0]).toBe('tenant-b');
   });

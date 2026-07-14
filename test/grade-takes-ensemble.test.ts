@@ -16,6 +16,8 @@
  */
 
 import { describe, test, expect } from 'bun:test';
+import { Effect } from 'effect'
+import { runCyclePhase } from './helpers/cycle-effect-runtime.ts'
 import {
   runPhaseGradeTakes,
   __testing,
@@ -178,13 +180,13 @@ describe('runPhaseGradeTakes ensemble — when does the tiebreaker fire?', () =>
   test('useEnsemble=false (T4 default): ensemble never fires', async () => {
     const takes = [buildTake({ id: 1, sinceDate: '2023-01-01' })];
     const { engine } = buildMockEngine({ takes });
-    const judge: JudgeFn = async () => ({ verdict: 'correct', confidence: 0.7, reasoning: 'maybe' });
+    const judge: JudgeFn = () => Effect.succeed(({ verdict: 'correct', confidence: 0.7, reasoning: 'maybe' }))
     let ensembleCalls = 0;
-    const ensembleFn: JudgeFn = async () => {
+    const ensembleFn: JudgeFn = () => Effect.sync(() => {
       ensembleCalls++;
-      return { verdict: 'correct', confidence: 0.9, reasoning: '' };
-    };
-    const result = await runPhaseGradeTakes(buildCtx(engine), {
+      return { verdict: 'correct' as const, confidence: 0.9, reasoning: '' };
+    });
+    const result = await runCyclePhase(runPhaseGradeTakes(buildCtx(engine), {
       judge,
       useEnsemble: false,
       ensembleJudges: [
@@ -192,7 +194,7 @@ describe('runPhaseGradeTakes ensemble — when does the tiebreaker fire?', () =>
         { modelId: 'b', fn: ensembleFn },
         { modelId: 'c', fn: ensembleFn },
       ],
-    });
+    }));
     expect(ensembleCalls).toBe(0);
     expect((result.details as Record<string, unknown>).ensemble_invoked).toBe(0);
   });
@@ -200,13 +202,13 @@ describe('runPhaseGradeTakes ensemble — when does the tiebreaker fire?', () =>
   test('useEnsemble=true + confidence in [0.6, 0.95): ensemble fires', async () => {
     const takes = [buildTake({ id: 1, sinceDate: '2023-01-01' })];
     const { engine } = buildMockEngine({ takes });
-    const judge: JudgeFn = async () => ({ verdict: 'correct', confidence: 0.75, reasoning: 'borderline' });
+    const judge: JudgeFn = () => Effect.succeed(({ verdict: 'correct', confidence: 0.75, reasoning: 'borderline' }))
     let ensembleCalls = 0;
-    const ensembleFn: JudgeFn = async () => {
+    const ensembleFn: JudgeFn = () => Effect.sync(() => {
       ensembleCalls++;
-      return { verdict: 'correct', confidence: 0.9, reasoning: '' };
-    };
-    const result = await runPhaseGradeTakes(buildCtx(engine), {
+      return { verdict: 'correct' as const, confidence: 0.9, reasoning: '' };
+    });
+    const result = await runCyclePhase(runPhaseGradeTakes(buildCtx(engine), {
       judge,
       useEnsemble: true,
       ensembleJudges: [
@@ -214,7 +216,7 @@ describe('runPhaseGradeTakes ensemble — when does the tiebreaker fire?', () =>
         { modelId: 'anthropic:claude-sonnet-4-6', fn: ensembleFn },
         { modelId: 'google:gemini-1.5-pro', fn: ensembleFn },
       ],
-    });
+    }));
     expect(ensembleCalls).toBe(3);
     expect((result.details as Record<string, unknown>).ensemble_invoked).toBe(1);
     expect((result.details as Record<string, unknown>).ensemble_unanimous).toBe(1);
@@ -223,51 +225,51 @@ describe('runPhaseGradeTakes ensemble — when does the tiebreaker fire?', () =>
   test('useEnsemble=true + single-model >= 0.95: ensemble does NOT fire (single sufficient)', async () => {
     const takes = [buildTake({ id: 1, sinceDate: '2023-01-01' })];
     const { engine } = buildMockEngine({ takes });
-    const judge: JudgeFn = async () => ({ verdict: 'correct', confidence: 0.97, reasoning: 'high' });
+    const judge: JudgeFn = () => Effect.succeed(({ verdict: 'correct', confidence: 0.97, reasoning: 'high' }))
     let ensembleCalls = 0;
-    const ensembleFn: JudgeFn = async () => {
+    const ensembleFn: JudgeFn = () => Effect.sync(() => {
       ensembleCalls++;
-      return { verdict: 'correct', confidence: 0.9, reasoning: '' };
-    };
-    await runPhaseGradeTakes(buildCtx(engine), {
+      return { verdict: 'correct' as const, confidence: 0.9, reasoning: '' };
+    });
+    await runCyclePhase(runPhaseGradeTakes(buildCtx(engine), {
       judge,
       useEnsemble: true,
       ensembleJudges: [{ modelId: 'a', fn: ensembleFn }, { modelId: 'b', fn: ensembleFn }, { modelId: 'c', fn: ensembleFn }],
-    });
+    }));
     expect(ensembleCalls).toBe(0);
   });
 
   test('useEnsemble=true + single-model < 0.6: ensemble does NOT fire (clearly review-only)', async () => {
     const takes = [buildTake({ id: 1, sinceDate: '2023-01-01' })];
     const { engine } = buildMockEngine({ takes });
-    const judge: JudgeFn = async () => ({ verdict: 'correct', confidence: 0.4, reasoning: 'low' });
+    const judge: JudgeFn = () => Effect.succeed(({ verdict: 'correct', confidence: 0.4, reasoning: 'low' }))
     let ensembleCalls = 0;
-    const ensembleFn: JudgeFn = async () => {
+    const ensembleFn: JudgeFn = () => Effect.sync(() => {
       ensembleCalls++;
-      return { verdict: 'correct', confidence: 0.9, reasoning: '' };
-    };
-    await runPhaseGradeTakes(buildCtx(engine), {
+      return { verdict: 'correct' as const, confidence: 0.9, reasoning: '' };
+    });
+    await runCyclePhase(runPhaseGradeTakes(buildCtx(engine), {
       judge,
       useEnsemble: true,
       ensembleJudges: [{ modelId: 'a', fn: ensembleFn }, { modelId: 'b', fn: ensembleFn }, { modelId: 'c', fn: ensembleFn }],
-    });
+    }));
     expect(ensembleCalls).toBe(0);
   });
 
   test("useEnsemble=true + single-model returns 'unresolvable': ensemble does NOT fire", async () => {
     const takes = [buildTake({ id: 1, sinceDate: '2023-01-01' })];
     const { engine } = buildMockEngine({ takes });
-    const judge: JudgeFn = async () => ({ verdict: 'unresolvable', confidence: 0.8, reasoning: 'no evidence' });
+    const judge: JudgeFn = () => Effect.succeed(({ verdict: 'unresolvable', confidence: 0.8, reasoning: 'no evidence' }))
     let ensembleCalls = 0;
-    const ensembleFn: JudgeFn = async () => {
+    const ensembleFn: JudgeFn = () => Effect.sync(() => {
       ensembleCalls++;
-      return { verdict: 'correct', confidence: 0.9, reasoning: '' };
-    };
-    await runPhaseGradeTakes(buildCtx(engine), {
+      return { verdict: 'correct' as const, confidence: 0.9, reasoning: '' };
+    });
+    await runCyclePhase(runPhaseGradeTakes(buildCtx(engine), {
       judge,
       useEnsemble: true,
       ensembleJudges: [{ modelId: 'a', fn: ensembleFn }, { modelId: 'b', fn: ensembleFn }, { modelId: 'c', fn: ensembleFn }],
-    });
+    }));
     expect(ensembleCalls).toBe(0);
   });
 });
@@ -278,12 +280,12 @@ describe('runPhaseGradeTakes ensemble — auto-apply rules', () => {
   test('3/3 unanimous + min conf >= 0.85 + autoResolve=true → applies', async () => {
     const takes = [buildTake({ id: 1, sinceDate: '2023-01-01' })];
     const { engine, resolves, captured } = buildMockEngine({ takes });
-    const judge: JudgeFn = async () => ({ verdict: 'correct', confidence: 0.7, reasoning: 'borderline' });
-    const eA: JudgeFn = async () => ({ verdict: 'correct', confidence: 0.92, reasoning: '' });
-    const eB: JudgeFn = async () => ({ verdict: 'correct', confidence: 0.87, reasoning: '' });
-    const eC: JudgeFn = async () => ({ verdict: 'correct', confidence: 0.95, reasoning: '' });
+    const judge: JudgeFn = () => Effect.succeed(({ verdict: 'correct', confidence: 0.7, reasoning: 'borderline' }))
+    const eA: JudgeFn = () => Effect.succeed(({ verdict: 'correct', confidence: 0.92, reasoning: '' }))
+    const eB: JudgeFn = () => Effect.succeed(({ verdict: 'correct', confidence: 0.87, reasoning: '' }))
+    const eC: JudgeFn = () => Effect.succeed(({ verdict: 'correct', confidence: 0.95, reasoning: '' }))
 
-    await runPhaseGradeTakes(buildCtx(engine), {
+    await runCyclePhase(runPhaseGradeTakes(buildCtx(engine), {
       judge,
       useEnsemble: true,
       ensembleJudges: [
@@ -293,7 +295,7 @@ describe('runPhaseGradeTakes ensemble — auto-apply rules', () => {
       ],
       autoResolve: true,
       ensembleThreshold: 0.85,
-    });
+    }));
 
     expect(resolves).toHaveLength(1);
     expect(resolves[0]!.resolution.quality).toBe('correct');
@@ -305,12 +307,12 @@ describe('runPhaseGradeTakes ensemble — auto-apply rules', () => {
   test('2/3 majority + autoResolve=true → cache only, NOT applied', async () => {
     const takes = [buildTake({ id: 1, sinceDate: '2023-01-01' })];
     const { engine, resolves, captured } = buildMockEngine({ takes });
-    const judge: JudgeFn = async () => ({ verdict: 'correct', confidence: 0.7, reasoning: 'borderline' });
-    const eA: JudgeFn = async () => ({ verdict: 'correct', confidence: 0.9, reasoning: '' });
-    const eB: JudgeFn = async () => ({ verdict: 'correct', confidence: 0.88, reasoning: '' });
-    const eC: JudgeFn = async () => ({ verdict: 'incorrect', confidence: 0.85, reasoning: '' });
+    const judge: JudgeFn = () => Effect.succeed(({ verdict: 'correct', confidence: 0.7, reasoning: 'borderline' }))
+    const eA: JudgeFn = () => Effect.succeed(({ verdict: 'correct', confidence: 0.9, reasoning: '' }))
+    const eB: JudgeFn = () => Effect.succeed(({ verdict: 'correct', confidence: 0.88, reasoning: '' }))
+    const eC: JudgeFn = () => Effect.succeed(({ verdict: 'incorrect', confidence: 0.85, reasoning: '' }))
 
-    await runPhaseGradeTakes(buildCtx(engine), {
+    await runCyclePhase(runPhaseGradeTakes(buildCtx(engine), {
       judge,
       useEnsemble: true,
       ensembleJudges: [
@@ -320,7 +322,7 @@ describe('runPhaseGradeTakes ensemble — auto-apply rules', () => {
       ],
       autoResolve: true,
       ensembleThreshold: 0.85,
-    });
+    }));
 
     expect(resolves).toHaveLength(0);
     const insert = captured.find(c => c.sql.includes('INSERT INTO take_grade_cache'));
@@ -331,12 +333,12 @@ describe('runPhaseGradeTakes ensemble — auto-apply rules', () => {
   test('3/3 unanimous but min conf BELOW threshold → cache only, NOT applied', async () => {
     const takes = [buildTake({ id: 1, sinceDate: '2023-01-01' })];
     const { engine, resolves } = buildMockEngine({ takes });
-    const judge: JudgeFn = async () => ({ verdict: 'correct', confidence: 0.7, reasoning: 'borderline' });
-    const eA: JudgeFn = async () => ({ verdict: 'correct', confidence: 0.83, reasoning: '' });
-    const eB: JudgeFn = async () => ({ verdict: 'correct', confidence: 0.84, reasoning: '' });
-    const eC: JudgeFn = async () => ({ verdict: 'correct', confidence: 0.82, reasoning: '' });
+    const judge: JudgeFn = () => Effect.succeed(({ verdict: 'correct', confidence: 0.7, reasoning: 'borderline' }))
+    const eA: JudgeFn = () => Effect.succeed(({ verdict: 'correct', confidence: 0.83, reasoning: '' }))
+    const eB: JudgeFn = () => Effect.succeed(({ verdict: 'correct', confidence: 0.84, reasoning: '' }))
+    const eC: JudgeFn = () => Effect.succeed(({ verdict: 'correct', confidence: 0.82, reasoning: '' }))
 
-    await runPhaseGradeTakes(buildCtx(engine), {
+    await runCyclePhase(runPhaseGradeTakes(buildCtx(engine), {
       judge,
       useEnsemble: true,
       ensembleJudges: [
@@ -346,21 +348,19 @@ describe('runPhaseGradeTakes ensemble — auto-apply rules', () => {
       ],
       autoResolve: true,
       ensembleThreshold: 0.85,
-    });
+    }));
     expect(resolves).toHaveLength(0);
   });
 
   test('one ensemble judge throws → that slot is null but rest aggregate (Promise.allSettled)', async () => {
     const takes = [buildTake({ id: 1, sinceDate: '2023-01-01' })];
     const { engine, resolves } = buildMockEngine({ takes });
-    const judge: JudgeFn = async () => ({ verdict: 'correct', confidence: 0.7, reasoning: 'borderline' });
-    const eA: JudgeFn = async () => ({ verdict: 'correct', confidence: 0.9, reasoning: '' });
-    const eB: JudgeFn = async () => {
-      throw new Error('gemini timeout');
-    };
-    const eC: JudgeFn = async () => ({ verdict: 'correct', confidence: 0.92, reasoning: '' });
+    const judge: JudgeFn = () => Effect.succeed(({ verdict: 'correct', confidence: 0.7, reasoning: 'borderline' }))
+    const eA: JudgeFn = () => Effect.succeed(({ verdict: 'correct', confidence: 0.9, reasoning: '' }))
+    const eB: JudgeFn = () => Effect.fail(new Error('gemini timeout'));
+    const eC: JudgeFn = () => Effect.succeed(({ verdict: 'correct', confidence: 0.92, reasoning: '' }))
 
-    await runPhaseGradeTakes(buildCtx(engine), {
+    await runCyclePhase(runPhaseGradeTakes(buildCtx(engine), {
       judge,
       useEnsemble: true,
       ensembleJudges: [
@@ -370,7 +370,7 @@ describe('runPhaseGradeTakes ensemble — auto-apply rules', () => {
       ],
       autoResolve: true,
       ensembleThreshold: 0.85,
-    });
+    }));
     // Only 2/3 survived → not unanimous → cache only, NOT applied.
     expect(resolves).toHaveLength(0);
   });
@@ -378,12 +378,12 @@ describe('runPhaseGradeTakes ensemble — auto-apply rules', () => {
   test('ensembleJudges empty array: ensemble path skipped even when useEnsemble=true', async () => {
     const takes = [buildTake({ id: 1, sinceDate: '2023-01-01' })];
     const { engine, captured } = buildMockEngine({ takes });
-    const judge: JudgeFn = async () => ({ verdict: 'correct', confidence: 0.7, reasoning: 'borderline' });
-    await runPhaseGradeTakes(buildCtx(engine), {
+    const judge: JudgeFn = () => Effect.succeed(({ verdict: 'correct', confidence: 0.7, reasoning: 'borderline' }))
+    await runCyclePhase(runPhaseGradeTakes(buildCtx(engine), {
       judge,
       useEnsemble: true,
       ensembleJudges: [],
-    });
+    }));
     const insert = captured.find(c => c.sql.includes('INSERT INTO take_grade_cache'));
     expect(insert!.params[2]).toBe('claude-sonnet-4-6'); // single-judge model id
   });

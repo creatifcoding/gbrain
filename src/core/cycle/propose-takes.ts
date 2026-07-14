@@ -357,7 +357,7 @@ class ProposeTakesPhase extends BaseCyclePhase {
           maxOutputTokens: 500,
           kind: 'chat',
           label: phase.name,
-        }).pipe(Effect.either);
+        }).pipe(Effect.match({ onFailure: (left) => ({ _tag: 'Left' as const, left }), onSuccess: (right) => ({ _tag: 'Right' as const, right }) }));
         if (budgetAttempt._tag === 'Left') {
           const snapshot = yield* tracker.snapshot();
           result.budget_exhausted = true;
@@ -372,7 +372,7 @@ class ProposeTakesPhase extends BaseCyclePhase {
           pageBody: body,
           existingTakes,
           modelHint: opts.model,
-        }).pipe(Effect.either);
+        }).pipe(Effect.match({ onFailure: (left) => ({ _tag: 'Left' as const, left }), onSuccess: (right) => ({ _tag: 'Right' as const, right }) }));
         if (proposalsResult._tag === 'Left') {
           const message = proposalsResult.left instanceof Error
             ? proposalsResult.left.message
@@ -427,7 +427,7 @@ class ProposeTakesPhase extends BaseCyclePhase {
               `(${result.cache_hits} cached).`,
           }),
           catch: (cause) => cause,
-        }).pipe(Effect.catchAll((cause) => Effect.sync(() => {
+        }).pipe(Effect.catch((cause) => Effect.sync(() => {
           console.error(`[propose_takes] receipt write failed: ${cause instanceof Error ? cause.message : String(cause)}`);
         })));
       }

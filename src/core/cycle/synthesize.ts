@@ -274,7 +274,7 @@ export function runPhaseSynthesize(
       const priorContradictionsBlock = yield* Effect.tryPromise({
         try: () => loadPriorContradictionsBlock(engine),
         catch: () => undefined,
-      }).pipe(Effect.catchAll(() => Effect.succeed('')));
+      }).pipe(Effect.catch(() => Effect.succeed('')));
       const transcripts = opts.inputFile
         ? loadAdHocTranscript(opts.inputFile, config.minChars, config.excludePatterns, opts.bypassDreamGuard)
         : discoverTranscripts({
@@ -310,7 +310,7 @@ export function runPhaseSynthesize(
           });
           continue;
         }
-        const verdict = yield* judgeSignificance(judge, transcript, config.verdictModel).pipe(Effect.either);
+        const verdict = yield* judgeSignificance(judge, transcript, config.verdictModel).pipe(Effect.match({ onFailure: (left) => ({ _tag: 'Left' as const, left }), onSuccess: (right) => ({ _tag: 'Right' as const, right }) }));
         if (verdict._tag === 'Left') {
           verdicts.push({
             filePath: transcript.filePath,
@@ -405,11 +405,11 @@ export function runPhaseSynthesize(
         const outcome = yield* waitForCompletion(queue, jobId, {
           timeoutMs: 35 * 60 * 1000,
           pollMs: 5 * 1000,
-        }).pipe(Effect.either);
+        }).pipe(Effect.match({ onFailure: (left) => ({ _tag: 'Left' as const, left }), onSuccess: (right) => ({ _tag: 'Right' as const, right }) }));
         if (outcome._tag === 'Right') childOutcomes.push({ jobId, status: outcome.right.status });
         else if (outcome.left instanceof MinionWaitError && outcome.left.reason === 'timeout') childOutcomes.push({ jobId, status: 'timeout' });
         else return yield* Effect.fail(outcome.left);
-        if (opts.yieldDuringPhase) yield* opts.yieldDuringPhase().pipe(Effect.catchAll(() => Effect.void));
+        if (opts.yieldDuringPhase) yield* opts.yieldDuringPhase().pipe(Effect.catch(() => Effect.void));
       }
       const writtenRefs = yield* Effect.tryPromise({
         try: () => collectChildPutPageSlugs(engine, childIds, chunkInfo),
@@ -446,7 +446,7 @@ export function runPhaseSynthesize(
         summary_slug: summarySlug,
         verdicts,
       });
-    }).pipe(Effect.catchAll((cause) => Effect.succeed(failed(makeError(
+    }).pipe(Effect.catch((cause) => Effect.succeed(failed(makeError(
       'InternalError',
       'SYNTH_PHASE_FAIL',
       cause instanceof Error ? (cause.message || 'synthesize phase threw') : String(cause),

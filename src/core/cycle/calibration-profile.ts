@@ -275,7 +275,7 @@ class CalibrationProfilePhase extends BaseCyclePhase {
         maxOutputTokens: 500,
         kind: 'chat',
         label: phase.name,
-      }).pipe(Effect.either);
+      }).pipe(Effect.match({ onFailure: (left) => ({ _tag: 'Left' as const, left }), onSuccess: (right) => ({ _tag: 'Right' as const, right }) }));
       if (budgetAttempt._tag === 'Left') {
         result.warnings.push(`budget exhausted before profile generation (cap $${budgetAttempt.left.cap.toFixed(2)})`);
         return {
@@ -304,7 +304,7 @@ class CalibrationProfilePhase extends BaseCyclePhase {
       result.voice_gate_passed = gated.passed;
       result.voice_gate_attempts = gated.attempts;
       result.pattern_statements = gated.text.split('\n').map((line) => line.trim()).filter((line) => line.length > 0);
-      const biasTags = yield* biasTagsGenerator(result.pattern_statements).pipe(Effect.either);
+      const biasTags = yield* biasTagsGenerator(result.pattern_statements).pipe(Effect.match({ onFailure: (left) => ({ _tag: 'Left' as const, left }), onSuccess: (right) => ({ _tag: 'Right' as const, right }) }));
       if (biasTags._tag === 'Right') result.active_bias_tags = biasTags.right;
       else result.warnings.push(`bias_tags_generator failed: ${biasTags.left instanceof Error ? biasTags.left.message : String(biasTags.left)}`);
 
@@ -318,7 +318,7 @@ class CalibrationProfilePhase extends BaseCyclePhase {
             : {};
         },
         catch: (cause) => cause,
-      }).pipe(Effect.catchAll((cause) => Effect.sync(() => {
+      }).pipe(Effect.catch((cause) => Effect.sync(() => {
         result.warnings.push(`domain_scorecards_aggregation_failed: ${cause instanceof Error ? cause.message : String(cause)}`);
         return {} as DomainScorecards;
       })));

@@ -17,6 +17,7 @@
  */
 
 import { describe, test, expect } from 'bun:test';
+import { runCyclePhase } from '../helpers/cycle-effect-runtime.ts'
 import { mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -134,10 +135,10 @@ describe('E2E synthesize chunking — D5 cap hit', () => {
       await seedVerdict(rig.engine, filePath, content);
 
       await withoutAnthropicKey(async () => {
-        const result = await runPhaseSynthesize(rig.engine, {
+        const result = await runCyclePhase(runPhaseSynthesize(rig.engine, {
           brainDir: rig.brainDir,
           dryRun: false,
-        });
+        }));
 
         expect(result.status).toBe('ok');
         const details = result.details as {
@@ -190,10 +191,10 @@ describe('E2E synthesize chunking — D8 legacy single-chunk migration', () => {
       );
 
       await withoutAnthropicKey(async () => {
-        const result = await runPhaseSynthesize(rig.engine, {
+        const result = await runCyclePhase(runPhaseSynthesize(rig.engine, {
           brainDir: rig.brainDir,
           dryRun: false,
-        });
+        }));
         const details = result.details as {
           children_submitted: number;
           skips: Array<{ reason: string }>;
@@ -230,10 +231,10 @@ describe('E2E synthesize chunking — fan-out shape', () => {
 
       await withoutAnthropicKey(async () => {
         await withSubagentAutoCancel(rig.engine, async () => {
-          const result = await runPhaseSynthesize(rig.engine, {
+          const result = await runCyclePhase(runPhaseSynthesize(rig.engine, {
             brainDir: rig.brainDir,
             dryRun: false,
-          });
+          }));
           const details = result.details as { children_submitted: number };
           expect(details.children_submitted).toBe(1);
         });
@@ -270,10 +271,10 @@ describe('E2E synthesize chunking — fan-out shape', () => {
 
       await withoutAnthropicKey(async () => {
         await withSubagentAutoCancel(rig.engine, async () => {
-          const result = await runPhaseSynthesize(rig.engine, {
+          const result = await runCyclePhase(runPhaseSynthesize(rig.engine, {
             brainDir: rig.brainDir,
             dryRun: false,
-          });
+          }));
           const details = result.details as { children_submitted: number };
           expect(details.children_submitted).toBeGreaterThan(1);
         });

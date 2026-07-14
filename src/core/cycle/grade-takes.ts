@@ -458,7 +458,7 @@ class GradeTakesPhase extends BaseCyclePhase {
           maxOutputTokens: 400,
           kind: 'chat',
           label: phase.name,
-        }).pipe(Effect.either);
+        }).pipe(Effect.match({ onFailure: (left) => ({ _tag: 'Left' as const, left }), onSuccess: (right) => ({ _tag: 'Right' as const, right }) }));
         if (budgetAttempt._tag === 'Left') {
           const snapshot = yield* tracker.snapshot();
           result.budget_exhausted = true;
@@ -468,7 +468,7 @@ class GradeTakesPhase extends BaseCyclePhase {
           break;
         }
 
-        const judged = yield* judge({ take, evidence, modelHint: opts.model }).pipe(Effect.either);
+        const judged = yield* judge({ take, evidence, modelHint: opts.model }).pipe(Effect.match({ onFailure: (left) => ({ _tag: 'Left' as const, left }), onSuccess: (right) => ({ _tag: 'Right' as const, right }) }));
         if (judged._tag === 'Left') {
           const message = judged.left instanceof Error ? judged.left.message : String(judged.left);
           result.warnings.push(`judge failed on take ${take.id}: ${message}`);
@@ -486,7 +486,7 @@ class GradeTakesPhase extends BaseCyclePhase {
           result.ensemble_invoked += 1;
           const outcomes = yield* Effect.all(
             opts.ensembleJudges.map((ensembleJudge) =>
-              ensembleJudge.fn({ take, evidence, modelHint: ensembleJudge.modelId }).pipe(Effect.either)),
+              ensembleJudge.fn({ take, evidence, modelHint: ensembleJudge.modelId }).pipe(Effect.match({ onFailure: (left) => ({ _tag: 'Left' as const, left }), onSuccess: (right) => ({ _tag: 'Right' as const, right }) }))),
           );
           const ensemble = aggregateEnsemble(opts.ensembleJudges.map((ensembleJudge, index) => {
             const outcome = outcomes[index]!;
@@ -534,7 +534,7 @@ class GradeTakesPhase extends BaseCyclePhase {
           const applied = yield* Effect.tryPromise({
             try: () => engine.resolveTake(take.page_id, take.row_num, resolution),
             catch: (cause) => cause,
-          }).pipe(Effect.either);
+          }).pipe(Effect.match({ onFailure: (left) => ({ _tag: 'Left' as const, left }), onSuccess: (right) => ({ _tag: 'Right' as const, right }) }));
           if (applied._tag === 'Left') {
             const message = applied.left instanceof Error ? applied.left.message : String(applied.left);
             result.warnings.push(`auto-apply failed on take ${take.id}: ${message}`);
@@ -561,7 +561,7 @@ class GradeTakesPhase extends BaseCyclePhase {
                 enabled: true,
               }),
               catch: (cause) => cause,
-            }).pipe(Effect.either);
+            }).pipe(Effect.match({ onFailure: (left) => ({ _tag: 'Left' as const, left }), onSuccess: (right) => ({ _tag: 'Right' as const, right }) }));
             if (coupling._tag === 'Right' && !coupling.right.written && coupling.right.reason !== 'config_disabled') {
               result.warnings.push(
                 `gstack coupling skipped (take ${take.id}): ${coupling.right.reason}${coupling.right.error ? ` — ${coupling.right.error}` : ''}`,

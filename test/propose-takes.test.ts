@@ -15,6 +15,8 @@
  */
 
 import { describe, test, expect } from 'bun:test';
+import { Effect } from 'effect'
+import { runCyclePhase } from './helpers/cycle-effect-runtime.ts'
 import {
   runPhaseProposeTakes,
   parseExtractorOutput,
@@ -246,10 +248,10 @@ describe('runPhaseProposeTakes — phase integration', () => {
   test('happy path: scans pages, extracts proposals, writes via INSERT', async () => {
     const pages = [buildPage({ slug: 'wiki/concepts/network-effects', body: 'Marketplaces with cold-start liquidity always win.' })];
     const { engine, captured } = buildMockEngine({ pages });
-    const extractor: ProposeTakesExtractor = async () => [
+    const extractor: ProposeTakesExtractor = () => Effect.succeed([
       { claim_text: 'Marketplaces with cold-start liquidity win', kind: 'bet', holder: 'brain', weight: 0.7, domain: 'market' },
-    ];
-    const result = await runPhaseProposeTakes(buildCtx(engine), { extractor });
+    ])
+    const result = await runCyclePhase(runPhaseProposeTakes(buildCtx(engine), { extractor }));
 
     expect(result.status).toBe('ok');
     const details = result.details as Record<string, unknown>;
@@ -272,11 +274,11 @@ describe('runPhaseProposeTakes — phase integration', () => {
     const existing = new Set([`default|wiki/old-page|${ch}|${PROPOSE_TAKES_PROMPT_VERSION}`]);
     const { engine, captured } = buildMockEngine({ pages, existingProposals: existing });
     let extractorCalled = false;
-    const extractor: ProposeTakesExtractor = async () => {
+    const extractor: ProposeTakesExtractor = () => Effect.sync(() => {
       extractorCalled = true;
       return [];
-    };
-    const result = await runPhaseProposeTakes(buildCtx(engine), { extractor });
+    });
+    const result = await runCyclePhase(runPhaseProposeTakes(buildCtx(engine), { extractor }));
 
     expect(extractorCalled).toBe(false);
     const details = result.details as Record<string, unknown>;
@@ -300,11 +302,11 @@ New prose appended here.`;
     const pages = [buildPage({ slug: 'wiki/existing', body })];
     const { engine } = buildMockEngine({ pages });
     let receivedExistingTakes: unknown;
-    const extractor: ProposeTakesExtractor = async ({ existingTakes }) => {
+    const extractor: ProposeTakesExtractor = ({ existingTakes }) => Effect.sync(() => {
       receivedExistingTakes = existingTakes;
       return [];
-    };
-    await runPhaseProposeTakes(buildCtx(engine), { extractor });
+    });
+    await runCyclePhase(runPhaseProposeTakes(buildCtx(engine), { extractor }));
 
     expect(Array.isArray(receivedExistingTakes)).toBe(true);
     expect((receivedExistingTakes as Array<{ claim: string }>)[0]?.claim).toBe('Already captured claim');
@@ -317,12 +319,13 @@ New prose appended here.`;
     ];
     const { engine } = buildMockEngine({ pages });
     let callCount = 0;
-    const extractor: ProposeTakesExtractor = async () => {
+    const extractor: ProposeTakesExtractor = () => Effect.suspend(() => {
       callCount++;
-      if (callCount === 1) throw new Error('LLM timeout');
-      return [{ claim_text: 'second page claim', kind: 'take', holder: 'brain', weight: 0.5 }];
-    };
-    const result = await runPhaseProposeTakes(buildCtx(engine), { extractor });
+      return callCount === 1
+        ? Effect.fail(new Error('LLM timeout'))
+        : Effect.succeed([{ claim_text: 'second page claim', kind: 'take', holder: 'brain', weight: 0.5 }]);
+    });
+    const result = await runCyclePhase(runPhaseProposeTakes(buildCtx(engine), { extractor }));
 
     expect(result.status).toBe('ok');
     const details = result.details as Record<string, unknown>;
@@ -340,11 +343,11 @@ New prose appended here.`;
     ];
     const { engine } = buildMockEngine({ pages });
     let extractorCalls = 0;
-    const extractor: ProposeTakesExtractor = async () => {
+    const extractor: ProposeTakesExtractor = () => Effect.sync(() => {
       extractorCalls++;
       return [];
-    };
-    await runPhaseProposeTakes(buildCtx(engine), { extractor });
+    });
+    await runCyclePhase(runPhaseProposeTakes(buildCtx(engine), { extractor }));
     expect(extractorCalls).toBe(1);
   });
 
@@ -358,11 +361,11 @@ New prose appended here.`;
     ];
     const { engine } = buildMockEngine({ pages });
     let extractorCalls = 0;
-    const extractor: ProposeTakesExtractor = async () => {
+    const extractor: ProposeTakesExtractor = () => Effect.sync(() => {
       extractorCalls++;
       return [];
-    };
-    await runPhaseProposeTakes(buildCtx(engine), { extractor, skipPagesWithFence: true });
+    });
+    await runCyclePhase(runPhaseProposeTakes(buildCtx(engine), { extractor, skipPagesWithFence: true }));
     expect(extractorCalls).toBe(1);
   });
 
@@ -372,10 +375,10 @@ New prose appended here.`;
       buildPage({ slug: 'wiki/b', body: 'page b' }),
     ];
     const { engine, captured } = buildMockEngine({ pages });
-    const extractor: ProposeTakesExtractor = async () => [
+    const extractor: ProposeTakesExtractor = () => Effect.succeed([
       { claim_text: 'x', kind: 'take', holder: 'brain', weight: 0.5 },
-    ];
-    await runPhaseProposeTakes(buildCtx(engine), { extractor });
+    ])
+    await runCyclePhase(runPhaseProposeTakes(buildCtx(engine), { extractor }));
     const inserts = captured.filter(c => c.sql.includes('INSERT INTO take_proposals'));
     expect(inserts).toHaveLength(2);
     const runIdA = inserts[0]!.params[4];

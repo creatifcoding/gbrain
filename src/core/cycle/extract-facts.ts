@@ -143,7 +143,7 @@ export function runExtractFacts(
           opts.signal,
         ),
         catch: (cause) => cause,
-      }).pipe(Effect.catchAll((cause) => Effect.sync(() => {
+      }).pipe(Effect.catch((cause) => Effect.sync(() => {
         const msg = cause instanceof Error ? cause.message : String(cause);
         result.warnings.push(`phantom_redirect_pass_failed: ${msg.slice(0, 200)}`);
         return emptyPhantomPassResult();
@@ -207,7 +207,7 @@ export function runExtractFacts(
           const available = yield* gateway.isAvailable('embedding');
           if (!available) return null;
           return yield* gateway.embed(extracted.map((fact) => fact.fact));
-        }).pipe(Effect.catchAll((cause) => Effect.sync(() => {
+        }).pipe(Effect.catch((cause) => Effect.sync(() => {
           const message = cause instanceof Error ? cause.message : String(cause);
           result.warnings.push(`${slug}: extract_facts batch embed failed: ${message}`);
           return null;
@@ -242,7 +242,7 @@ export function runExtractFacts(
             `across ${result.pagesScanned} scanned pages.`,
         }),
         catch: (cause) => cause,
-      }).pipe(Effect.catchAll((cause) => Effect.sync(() => {
+      }).pipe(Effect.catch((cause) => Effect.sync(() => {
         console.error(`[extract_facts] receipt write failed: ${cause instanceof Error ? cause.message : String(cause)}`);
       })));
     }

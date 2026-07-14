@@ -87,7 +87,7 @@ export function runPhaseSynthesizeConcepts(
             body: row.compiled_truth,
             concept_refs: row.frontmatter!.concepts!,
           }))),
-        Effect.catchAll(() => Effect.succeed([])),
+        Effect.catch(() => Effect.succeed([])),
       );
     }
 
@@ -170,7 +170,7 @@ export function runPhaseSynthesizeConcepts(
             }],
             maxTokens: 500,
           });
-        }).pipe(Effect.either);
+        }).pipe(Effect.match({ onFailure: (left) => ({ _tag: 'Left' as const, left }), onSuccess: (right) => ({ _tag: 'Right' as const, right }) }));
         if (result._tag === 'Right') {
           estimatedSpendUsd +=
             (result.right.usage.input_tokens * 3.0 + result.right.usage.output_tokens * 15.0) / 1_000_000;
@@ -208,7 +208,7 @@ export function runPhaseSynthesizeConcepts(
       if (opts.yieldDuringPhase && Date.now() - lastYieldMs >= 30_000) {
         lastYieldMs = Date.now();
         yield* opts.yieldDuringPhase().pipe(
-          Effect.catchAll((cause) => Effect.sync(() => {
+          Effect.catch((cause) => Effect.sync(() => {
             console.error(`[synthesize_concepts] yieldDuringPhase failed (non-fatal): ${cause instanceof Error ? cause.message : String(cause)}`);
           })),
         );
@@ -232,7 +232,7 @@ export function runPhaseSynthesizeConcepts(
             `from ${atomGroups.length} groups across ${atoms.length} atoms.`,
         }),
         catch: (cause) => cause,
-      }).pipe(Effect.catchAll((cause) => Effect.sync(() => {
+      }).pipe(Effect.catch((cause) => Effect.sync(() => {
         console.error(`[synthesize_concepts] receipt write failed: ${cause instanceof Error ? cause.message : String(cause)}`);
       })));
     }

@@ -12,6 +12,8 @@
 //   - dry-run mode counts but doesn't write
 
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
+import { Effect } from 'effect'
+import { runCyclePhase } from '../helpers/cycle-effect-runtime.ts';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { runPhaseExtractAtoms, parseAtomsResponse } from '../../src/core/cycle/extract-atoms.ts';
 import { runPhaseSynthesizeConcepts } from '../../src/core/cycle/synthesize-concepts.ts';
@@ -39,6 +41,22 @@ function stubChat(text: string, opts: { input_tokens?: number; output_tokens?: n
     text,
     blocks: [{ type: 'text', text }],
     stopReason: 'end',
+    usage: {
+      input_tokens: opts.input_tokens ?? 500,
+      output_tokens: opts.output_tokens ?? 200,
+      cache_read_tokens: 0,
+      cache_creation_tokens: 0,
+    },
+    model: 'anthropic:claude-haiku-4-5',
+    providerId: 'anthropic',
+  });
+}
+
+function stubConceptChat(text: string, opts: { input_tokens?: number; output_tokens?: number } = {}) {
+  return (_o: ChatOpts) => Effect.succeed({
+    text,
+    blocks: [{ type: 'text' as const, text }],
+    stopReason: 'end' as const,
     usage: {
       input_tokens: opts.input_tokens ?? 500,
       output_tokens: opts.output_tokens ?? 200,
@@ -209,7 +227,7 @@ describe('v0.41 T5: runPhaseExtractAtoms via stubbed chat', () => {
 
 describe('v0.41 T6: runPhaseSynthesizeConcepts via stubbed chat', () => {
   test('no-op when no atoms have concept refs', async () => {
-    const result = await runPhaseSynthesizeConcepts(engine, { _atoms: [] });
+    const result = await runCyclePhase(runPhaseSynthesizeConcepts(engine, { _atoms: [] }));
     expect(result.status).toBe('skipped');
     expect(result.details?.reason).toBe('no_atoms');
   });
@@ -241,8 +259,8 @@ describe('v0.41 T6: runPhaseSynthesizeConcepts via stubbed chat', () => {
       });
     }
 
-    const chat = stubChat('AI agents are software factories.');
-    const result = await runPhaseSynthesizeConcepts(engine, { _atoms: atoms, _chat: chat });
+    const chat = stubConceptChat('AI agents are software factories.');
+    const result = await runCyclePhase(runPhaseSynthesizeConcepts(engine, { _atoms: atoms, chat }));
     expect(result.status).toBe('ok');
     expect(result.details?.concepts_written).toBe(3);
     const tiers = result.details?.tier_counts as Record<string, number>;
@@ -256,13 +274,13 @@ describe('v0.41 T6: runPhaseSynthesizeConcepts via stubbed chat', () => {
       { slug: 's1', title: 't1', body: 'b1', concept_refs: [] },
       { slug: 's2', title: 't2', body: 'b2', concept_refs: [] },
     ];
-    const result = await runPhaseSynthesizeConcepts(engine, { _atoms: atoms });
+    const result = await runCyclePhase(runPhaseSynthesizeConcepts(engine, { _atoms: atoms }));
     expect(result.status).toBe('skipped');
   });
 
   test('concept count below T3 threshold (2) is filtered out', async () => {
     const atoms = [{ slug: 's', title: 't', body: 'b', concept_refs: ['only-one-mention'] }];
-    const result = await runPhaseSynthesizeConcepts(engine, { _atoms: atoms });
+    const result = await runCyclePhase(runPhaseSynthesizeConcepts(engine, { _atoms: atoms }));
     expect(result.status).toBe('skipped');
     expect(result.details?.reason).toBe('no_groups_above_threshold');
   });
@@ -273,11 +291,9 @@ describe('v0.41 T6: runPhaseSynthesizeConcepts via stubbed chat', () => {
       { slug: 'a2', title: 'A2', body: 'b2', concept_refs: ['theme'] },
     ];
     let chatCalled = false;
-    const chat = async (_o: ChatOpts) => {
-      chatCalled = true;
-      return stubChat('should not be called')(_o);
-    };
-    await runPhaseSynthesizeConcepts(engine, { _atoms: atoms, _chat: chat as typeof import('../../src/core/ai/gateway.ts').chat });
+    const chat = (_o: ChatOpts) =>
+      Effect.sync(() => { chatCalled = true; }).pipe(Effect.andThen(stubConceptChat('should not be called')(_o)));
+    await runCyclePhase(runPhaseSynthesizeConcepts(engine, { _atoms: atoms, chat }));
     expect(chatCalled).toBe(false);
   });
 
@@ -288,12 +304,12 @@ describe('v0.41 T6: runPhaseSynthesizeConcepts via stubbed chat', () => {
       body: `b${i}`,
       concept_refs: ['theme'],
     }));
-    const chat = stubChat('synthesized narrative');
-    const result = await runPhaseSynthesizeConcepts(engine, {
+    const chat = stubConceptChat('synthesized narrative');
+    const result = await runCyclePhase(runPhaseSynthesizeConcepts(engine, {
       _atoms: atoms,
-      _chat: chat,
+      chat,
       dryRun: true,
-    });
+    }));
     expect(result.details?.concepts_written).toBe(1);
     expect(result.details?.dry_run).toBe(true);
     const rows = await engine.executeRaw<{ count: number }>(
@@ -309,8 +325,8 @@ describe('v0.41 T6: runPhaseSynthesizeConcepts via stubbed chat', () => {
       body: `b${i}`,
       concept_refs: ['theme'],
     }));
-    const chat = stubChat('Custom synthesized narrative from LLM.');
-    await runPhaseSynthesizeConcepts(engine, { _atoms: atoms, _chat: chat });
+    const chat = stubConceptChat('Custom synthesized narrative from LLM.');
+    await runCyclePhase(runPhaseSynthesizeConcepts(engine, { _atoms: atoms, chat }));
     const rows = await engine.executeRaw<{ compiled_truth: string }>(
       `SELECT compiled_truth FROM pages WHERE slug = 'concepts/theme'`,
     );

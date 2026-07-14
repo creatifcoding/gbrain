@@ -19,6 +19,7 @@
  */
 
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
+import { runCyclePhase } from './helpers/cycle-effect-runtime.ts';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, isAbsolute } from 'node:path';
@@ -42,19 +43,19 @@ afterAll(async () => {
 
 describe('runPhaseSynthesize brainDir resolution (regression)', () => {
   test('empty brainDir returns failed(BRAINDIR_EMPTY) instead of silently resolving against cwd', async () => {
-    const result = await runPhaseSynthesize(engine, {
+    const result = await runCyclePhase(runPhaseSynthesize(engine, {
       brainDir: '',
       dryRun: true,
-    });
+    }));
     expect(result.status).toBe('fail');
     expect((result as { error?: { code?: string } }).error?.code).toBe('BRAINDIR_EMPTY');
   });
 
   test('whitespace-only brainDir also fails BRAINDIR_EMPTY', async () => {
-    const result = await runPhaseSynthesize(engine, {
+    const result = await runCyclePhase(runPhaseSynthesize(engine, {
       brainDir: '   ',
       dryRun: true,
-    });
+    }));
     expect(result.status).toBe('fail');
     expect((result as { error?: { code?: string } }).error?.code).toBe('BRAINDIR_EMPTY');
   });
@@ -63,7 +64,7 @@ describe('runPhaseSynthesize brainDir resolution (regression)', () => {
     const opts = { brainDir: '.', dryRun: true };
     // The phase will return early ('not_configured' — no corpus dir set on
     // this fresh engine) but the normalization runs unconditionally at entry.
-    await runPhaseSynthesize(engine, opts);
+    await runCyclePhase(runPhaseSynthesize(engine, opts));
     // After the call, opts.brainDir should be the resolved absolute path,
     // proving the normalization fired.
     expect(isAbsolute(opts.brainDir)).toBe(true);
@@ -72,7 +73,7 @@ describe('runPhaseSynthesize brainDir resolution (regression)', () => {
 
   test('absolute brainDir is preserved unchanged', async () => {
     const opts = { brainDir: tmpDir, dryRun: true };
-    await runPhaseSynthesize(engine, opts);
+    await runCyclePhase(runPhaseSynthesize(engine, opts));
     // Already absolute → no mutation.
     expect(opts.brainDir).toBe(tmpDir);
   });

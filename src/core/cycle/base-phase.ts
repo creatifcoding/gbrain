@@ -141,7 +141,7 @@ export abstract class BaseCyclePhase {
           summary: out.summary,
           details: out.details,
         })),
-        Effect.catchAll((error) => Effect.sync(() => {
+        Effect.catch((error) => Effect.sync(() => {
           const code = phase.mapErrorCode(error);
           const message = error instanceof Error ? error.message : String(error);
           return {

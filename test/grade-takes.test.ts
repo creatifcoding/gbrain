@@ -19,6 +19,8 @@
  */
 
 import { describe, test, expect } from 'bun:test';
+import { Effect } from 'effect'
+import { runCyclePhase } from './helpers/cycle-effect-runtime.ts'
 import {
   runPhaseGradeTakes,
   parseJudgeOutput,
@@ -205,10 +207,10 @@ describe('runPhaseGradeTakes — phase integration', () => {
   test('happy path: judge produces verdict, lands in take_grade_cache (applied=false default)', async () => {
     const takes = [buildTake({ id: 1, sinceDate: '2023-01-01' })];
     const { engine, captured, resolves } = buildMockEngine({ takes });
-    const judge: JudgeFn = async () => ({ verdict: 'correct', confidence: 0.98, reasoning: 'evidence held' });
-    const evidenceRetriever: EvidenceRetrieverFn = async () => 'mock evidence body';
+    const judge: JudgeFn = () => Effect.succeed(({ verdict: 'correct', confidence: 0.98, reasoning: 'evidence held' }))
+    const evidenceRetriever: EvidenceRetrieverFn = () => Effect.succeed('mock evidence body')
 
-    const result = await runPhaseGradeTakes(buildCtx(engine), { judge, evidenceRetriever });
+    const result = await runCyclePhase(runPhaseGradeTakes(buildCtx(engine), { judge, evidenceRetriever }));
 
     expect(result.status).toBe('ok');
     const details = result.details as Record<string, unknown>;
@@ -227,8 +229,8 @@ describe('runPhaseGradeTakes — phase integration', () => {
   test('D17: auto-resolve OFF by default — even high-confidence verdict does NOT mutate takes', async () => {
     const takes = [buildTake({ id: 1, sinceDate: '2023-01-01' })];
     const { engine, resolves } = buildMockEngine({ takes });
-    const judge: JudgeFn = async () => ({ verdict: 'correct', confidence: 1.0, reasoning: 'certain' });
-    const result = await runPhaseGradeTakes(buildCtx(engine), { judge });
+    const judge: JudgeFn = () => Effect.succeed(({ verdict: 'correct', confidence: 1.0, reasoning: 'certain' }))
+    const result = await runCyclePhase(runPhaseGradeTakes(buildCtx(engine), { judge }));
     const details = result.details as Record<string, unknown>;
     expect(details.auto_resolve).toBe(false);
     expect(details.auto_applied).toBe(0);
@@ -238,12 +240,12 @@ describe('runPhaseGradeTakes — phase integration', () => {
   test('D12 conservative threshold: auto-resolve ON, confidence>=0.95 → applies', async () => {
     const takes = [buildTake({ id: 1, sinceDate: '2023-01-01' })];
     const { engine, resolves } = buildMockEngine({ takes });
-    const judge: JudgeFn = async () => ({ verdict: 'incorrect', confidence: 0.96, reasoning: 'contradicted' });
-    const result = await runPhaseGradeTakes(buildCtx(engine), {
+    const judge: JudgeFn = () => Effect.succeed(({ verdict: 'incorrect', confidence: 0.96, reasoning: 'contradicted' }))
+    const result = await runCyclePhase(runPhaseGradeTakes(buildCtx(engine), {
       judge,
       autoResolve: true,
       autoResolveThreshold: 0.95,
-    });
+    }));
     const details = result.details as Record<string, unknown>;
     expect(details.auto_applied).toBe(1);
     expect(resolves).toHaveLength(1);
@@ -254,12 +256,12 @@ describe('runPhaseGradeTakes — phase integration', () => {
   test('auto-resolve ON but confidence below threshold → cached only, NOT applied', async () => {
     const takes = [buildTake({ id: 1, sinceDate: '2023-01-01' })];
     const { engine, captured, resolves } = buildMockEngine({ takes });
-    const judge: JudgeFn = async () => ({ verdict: 'correct', confidence: 0.85, reasoning: 'leaning yes' });
-    const result = await runPhaseGradeTakes(buildCtx(engine), {
+    const judge: JudgeFn = () => Effect.succeed(({ verdict: 'correct', confidence: 0.85, reasoning: 'leaning yes' }))
+    const result = await runCyclePhase(runPhaseGradeTakes(buildCtx(engine), {
       judge,
       autoResolve: true,
       autoResolveThreshold: 0.95,
-    });
+    }));
     const details = result.details as Record<string, unknown>;
     expect(details.auto_applied).toBe(0);
     expect(resolves).toHaveLength(0);
@@ -270,8 +272,8 @@ describe('runPhaseGradeTakes — phase integration', () => {
   test('unresolvable verdict NEVER auto-applies even at confidence=1.0', async () => {
     const takes = [buildTake({ id: 1, sinceDate: '2023-01-01' })];
     const { engine, resolves } = buildMockEngine({ takes });
-    const judge: JudgeFn = async () => ({ verdict: 'unresolvable', confidence: 1.0, reasoning: 'no evidence yet' });
-    await runPhaseGradeTakes(buildCtx(engine), { judge, autoResolve: true, autoResolveThreshold: 0.95 });
+    const judge: JudgeFn = () => Effect.succeed(({ verdict: 'unresolvable', confidence: 1.0, reasoning: 'no evidence yet' }))
+    await runCyclePhase(runPhaseGradeTakes(buildCtx(engine), { judge, autoResolve: true, autoResolveThreshold: 0.95 }));
     expect(resolves).toHaveLength(0);
   });
 
@@ -281,12 +283,12 @@ describe('runPhaseGradeTakes — phase integration', () => {
     const cached = new Set([`1|${GRADE_TAKES_PROMPT_VERSION}|claude-sonnet-4-6|${sig}`]);
     const { engine } = buildMockEngine({ takes, cachedGrades: cached });
     let judgeCalls = 0;
-    const judge: JudgeFn = async () => {
+    const judge: JudgeFn = () => Effect.sync(() => {
       judgeCalls++;
-      return { verdict: 'correct', confidence: 0.9, reasoning: 'x' };
-    };
-    const evidenceRetriever: EvidenceRetrieverFn = async () => 'mock evidence body';
-    const result = await runPhaseGradeTakes(buildCtx(engine), { judge, evidenceRetriever });
+      return { verdict: 'correct' as const, confidence: 0.9, reasoning: 'x' };
+    });
+    const evidenceRetriever: EvidenceRetrieverFn = () => Effect.succeed('mock evidence body')
+    const result = await runCyclePhase(runPhaseGradeTakes(buildCtx(engine), { judge, evidenceRetriever }));
     expect(judgeCalls).toBe(0);
     const details = result.details as Record<string, unknown>;
     expect(details.cache_hits).toBe(1);
@@ -298,11 +300,11 @@ describe('runPhaseGradeTakes — phase integration', () => {
     const takes = [buildTake({ id: 1, sinceDate: recentDate.toISOString().slice(0, 10) })];
     const { engine } = buildMockEngine({ takes });
     let judgeCalls = 0;
-    const judge: JudgeFn = async () => {
+    const judge: JudgeFn = () => Effect.sync(() => {
       judgeCalls++;
-      return { verdict: 'correct', confidence: 1.0, reasoning: 'x' };
-    };
-    const result = await runPhaseGradeTakes(buildCtx(engine), { judge, minAgeMonths: 6 });
+      return { verdict: 'correct' as const, confidence: 1.0, reasoning: 'x' };
+    });
+    const result = await runCyclePhase(runPhaseGradeTakes(buildCtx(engine), { judge, minAgeMonths: 6 }));
     expect(judgeCalls).toBe(0);
     const details = result.details as Record<string, unknown>;
     expect(details.too_recent).toBe(1);
@@ -315,12 +317,13 @@ describe('runPhaseGradeTakes — phase integration', () => {
     ];
     const { engine } = buildMockEngine({ takes });
     let calls = 0;
-    const judge: JudgeFn = async () => {
+    const judge: JudgeFn = () => Effect.suspend(() => {
       calls++;
-      if (calls === 1) throw new Error('judge timeout');
-      return { verdict: 'correct', confidence: 0.9, reasoning: 'second succeeded' };
-    };
-    const result = await runPhaseGradeTakes(buildCtx(engine), { judge });
+      return calls === 1
+        ? Effect.fail(new Error('judge timeout'))
+        : Effect.succeed({ verdict: 'correct' as const, confidence: 0.9, reasoning: 'second succeeded' });
+    });
+    const result = await runCyclePhase(runPhaseGradeTakes(buildCtx(engine), { judge }));
     expect(result.status).toBe('ok');
     const details = result.details as Record<string, unknown>;
     expect(details.verdicts_written).toBe(1);
