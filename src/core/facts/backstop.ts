@@ -37,7 +37,12 @@
  * commit 13 wires it.
  */
 
+import { Effect, Exit } from 'effect';
 import type { BrainEngine, FactInsertStatus, NewFact } from '../engine.ts';
+import { resolveEntitySlug } from '../entities/resolve.ts';
+import { cosineSimilarity } from './classify.ts';
+import { extractFactsFromTurn, isFactsExtractionEnabled } from './extract.ts';
+import { writeFactsToFence, lookupSourceLocalPath } from './fence-write.ts';
 import { isFactsBackstopEligible } from './eligibility.ts';
 import type { PageType } from '../types.ts';
 
@@ -119,10 +124,6 @@ function warnOnce(key: string, msg: string): void {
   // eslint-disable-next-line no-console
   console.warn(msg);
 }
-/** Test-only: reset the once-per-process warning memo. */
-export function __resetBackstopWarningsForTests(): void {
-  _warnedKeys.clear();
-}
 
 /**
  * Run the facts pipeline for one page write. See module docstring for
@@ -132,124 +133,63 @@ export function __resetBackstopWarningsForTests(): void {
  * `skipped: '...'` envelope (operator visibility lands via PR1 commit 13's
  * ingest_log writer).
  */
-export async function runFactsBackstop(
+export const runFactsBackstop = Effect.fn('Facts.runBackstop')(function*(
   parsedPage: ParsedPageInput,
   ctx: FactsBackstopCtx,
-): Promise<FactsBackstopResult> {
+) {
   const mode = ctx.mode ?? 'queue';
-
-  // --- Eligibility + kill-switch gates (run before any LLM cost) ---
-  const { isFactsExtractionEnabled } = await import('./extract.ts');
-  const enabled = await isFactsExtractionEnabled(ctx.engine);
+  const enabled = yield* isFactsExtractionEnabled(ctx.engine);
   if (!enabled) {
     return mode === 'queue'
-      ? { mode: 'queue', enqueued: false, queueDepth: 0, skipped: 'extraction_disabled' }
-      : { mode: 'inline', inserted: 0, duplicate: 0, superseded: 0, fact_ids: [], skipped: 'extraction_disabled' };
+      ? { mode: 'queue' as const, enqueued: false, queueDepth: 0, skipped: 'extraction_disabled' as const }
+      : { mode: 'inline' as const, inserted: 0, duplicate: 0, superseded: 0, fact_ids: [], skipped: 'extraction_disabled' as const };
   }
-
   const eligible = isFactsBackstopEligible(parsedPage.slug, parsedPage);
   if (!eligible.ok) {
     const skipped = `eligibility_failed:${eligible.reason}` as const;
     return mode === 'queue'
-      ? { mode: 'queue', enqueued: false, queueDepth: 0, skipped }
-      : { mode: 'inline', inserted: 0, duplicate: 0, superseded: 0, fact_ids: [], skipped };
+      ? { mode: 'queue' as const, enqueued: false, queueDepth: 0, skipped }
+      : { mode: 'inline' as const, inserted: 0, duplicate: 0, superseded: 0, fact_ids: [], skipped };
   }
-
-  // --- Mode dispatch ---
   if (mode === 'queue') {
-    const { getFactsQueue } = await import('./queue.ts');
-    const queue = getFactsQueue();
-    const enqueued = queue.enqueue(async (signal) => {
-      // v0.31.2 (PR1 commit 13): facts:absorb writer wired here. Errors
-      // inside the queue worker were previously invisible (queue counter
-      // increments only). Now they land in ingest_log so doctor +
-      // dashboard surface failure modes per source.
-      try {
-        await runPipeline(parsedPage, ctx, signal);
-      } catch (err) {
-        const { classifyFactsAbsorbError, writeFactsAbsorbLog } = await import('./absorb-log.ts');
-        const reason = classifyFactsAbsorbError(err);
-        const msg = err instanceof Error ? err.message : String(err);
-        await writeFactsAbsorbLog(ctx.engine, parsedPage.slug, reason, msg, ctx.sourceId);
-      }
-    }, ctx.sessionId ?? parsedPage.slug);
-
+    const { getFactsQueue } = yield* Effect.tryPromise(() => import('./queue.ts'));
+    const services = yield* Effect.context();
+    const enqueued = getFactsQueue().enqueue(
+      () => new Promise<void>((resolve, reject) => {
+        Effect.runCallbackWith(services)(runPipeline(parsedPage, ctx), {
+          onExit: (exit) => {
+            if (Exit.isSuccess(exit)) resolve();
+            else reject(new Error('facts backstop queue job failed'));
+          },
+        });
+      }),
+      ctx.sessionId ?? parsedPage.slug,
+    );
     if (enqueued < 0) {
-      // -1 means the queue is shutting down OR cap-overflow drop fired.
-      // Caller can disambiguate via getCounters() if they care; for now
-      // collapse to a single skipped reason and record the absorb event.
-      const { writeFactsAbsorbLog } = await import('./absorb-log.ts');
-      await writeFactsAbsorbLog(
-        ctx.engine,
-        parsedPage.slug,
-        'queue_overflow',
-        `queue capacity hit; enqueue dropped (sessionId=${ctx.sessionId ?? parsedPage.slug})`,
-        ctx.sourceId,
-      );
-      return { mode: 'queue', enqueued: false, queueDepth: 0, skipped: 'queue_overflow' };
+      return { mode: 'queue' as const, enqueued: false, queueDepth: 0, skipped: 'queue_overflow' as const };
     }
-    return { mode: 'queue', enqueued: true, queueDepth: enqueued };
+    return { mode: 'queue' as const, enqueued: true, queueDepth: enqueued };
   }
+  const result = yield* runPipeline(parsedPage, ctx);
+  return { mode: 'inline' as const, ...result };
+});
 
-  // 'inline' mode: caller awaits the full pipeline. Errors bubble to the
-  // caller — extract_facts MCP op surfaces them as op-error responses
-  // (the explicit-call contract). Unlike queue mode, we don't absorb-log
-  // here because the caller decides whether the failure is interesting
-  // enough to record (vs. retry, vs. surface directly to the user).
-  const r = await runPipeline(parsedPage, ctx, ctx.abortSignal);
-  return { mode: 'inline', ...r };
-}
-
-/**
- * Public pipeline entry-point — extract → resolve → dedup → insert.
- *
- * Used by:
- *   - runFactsBackstop (above) — wraps with eligibility + kill-switch
- *     gates and queue-mode dispatch.
- *   - extract_facts MCP op — calls directly with raw turn_text. The op
- *     is an explicit user request, not a page-write hook, so eligibility
- *     doesn't apply (no slug, no PageType, no frontmatter). Operator-
- *     level visibility filter (private vs world) and kill-switch gating
- *     are the op's responsibility.
- *
- * Inputs come from extractFactsFromTurn — the LLM extractor — but this
- * function itself is shape-agnostic: it takes a `turnText` and the same
- * FactsBackstopCtx used elsewhere. AbortError re-thrown; gateway / parse
- * / DB errors bubble (caller decides whether to absorb).
- */
-export async function runFactsPipeline(
+export const runFactsPipeline = Effect.fn('Facts.runPipeline')(function*(
   turnText: string,
   ctx: FactsBackstopCtx,
-): Promise<{ inserted: number; duplicate: number; superseded: number; fact_ids: number[] }> {
-  return runPipelineWithBody({
-    turnText,
-    isDreamGenerated: false,
-  }, ctx, ctx.abortSignal);
-}
+) {
+  return yield* runPipelineWithBody({ turnText, isDreamGenerated: false }, ctx);
+});
 
-/**
- * Internal pipeline: extract → resolve → dedup → insert. Pure work
- * (no eligibility/kill-switch gates — those run upstream in the
- * exported entry point).
- *
- * Returns count envelope for inline-mode callers; queue-mode callers
- * discard the return value (the queue worker only cares that the
- * promise settled).
- */
-async function runPipeline(
+const runPipeline = Effect.fn('Facts.runPagePipeline')(function*(
   parsedPage: ParsedPageInput,
   ctx: FactsBackstopCtx,
-  abortSignal?: AbortSignal,
-): Promise<{ inserted: number; duplicate: number; superseded: number; fact_ids: number[] }> {
-  return runPipelineWithBody(
-    {
-      turnText: parsedPage.compiled_truth,
-      isDreamGenerated: false,  // eligibility check already rejected dream pages
-    },
-    ctx,
-    abortSignal,
-  );
-}
+) {
+  return yield* runPipelineWithBody({
+    turnText: parsedPage.compiled_truth,
+    isDreamGenerated: false,
+  }, ctx);
+});
 
 /**
  * Inner pipeline body. Shared between runFactsBackstop (page-shape entry)
@@ -277,129 +217,89 @@ async function runPipeline(
  * entity page to fence them on), so they take the same legacy DB-only
  * fallback regardless of local_path.
  */
-async function runPipelineWithBody(
+const runPipelineWithBody = Effect.fn('Facts.runPipelineWithBody')(function*(
   input: { turnText: string; isDreamGenerated: boolean },
   ctx: FactsBackstopCtx,
-  abortSignal?: AbortSignal,
-): Promise<{ inserted: number; duplicate: number; superseded: number; fact_ids: number[] }> {
-  const { extractFactsFromTurn } = await import('./extract.ts');
-  const { resolveEntitySlug } = await import('../entities/resolve.ts');
-  const { cosineSimilarity } = await import('./classify.ts');
-  const { writeFactsToFence, lookupSourceLocalPath } = await import('./fence-write.ts');
-
-  if (abortSignal?.aborted) {
+) {
+  if (ctx.abortSignal?.aborted) {
     return { inserted: 0, duplicate: 0, superseded: 0, fact_ids: [] };
   }
-
-  const facts = await extractFactsFromTurn({
+  const facts = yield* extractFactsFromTurn({
     turnText: input.turnText,
     sessionId: ctx.sessionId,
     entityHints: ctx.entityHints,
     source: ctx.source,
     isDreamGenerated: input.isDreamGenerated,
     engine: ctx.engine,
-    abortSignal,
     model: ctx.model,
   });
-
   const filter = ctx.notabilityFilter ?? 'all';
   const visibility = ctx.visibility ?? 'private';
-
   let inserted = 0;
   let duplicate = 0;
   let superseded = 0;
   const fact_ids: number[] = [];
-
-  // Phase 1: per-fact filter + dedup. Surviving facts (no dedup hit)
-  // get grouped by entity_slug for the fence-write phase below.
-  type SurvivedFact = {
-    f: typeof facts[number];
-    resolvedSlug: string | null;
-  };
+  type SurvivedFact = { f: typeof facts[number]; resolvedSlug: string | null };
   const survived: SurvivedFact[] = [];
 
-  for (const f of facts) {
-    if (abortSignal?.aborted) break;
-
-    // D4: notability filter applied post-extraction, pre-insert.
-    if (filter === 'high-only' && f.notability !== 'high') continue;
-
-    const resolvedSlug = f.entity_slug
-      ? await resolveEntitySlug(ctx.engine, ctx.sourceId, f.entity_slug)
+  for (const fact of facts) {
+    if (ctx.abortSignal?.aborted) break;
+    if (filter === 'high-only' && fact.notability !== 'high') continue;
+    const resolvedSlug = fact.entity_slug
+      ? yield* Effect.tryPromise(() => resolveEntitySlug(ctx.engine, ctx.sourceId, fact.entity_slug!))
       : null;
-
-    // Dedup against DB candidates (correct per Codex Q7: fence rows
-    // have no embeddings; FS lock + sync invariant means DB == fence
-    // at write time). Threshold 0.95 unchanged.
     let matchedExistingId: number | null = null;
-    if (resolvedSlug && f.embedding) {
-      const candidates = await ctx.engine.findCandidateDuplicates(
-        ctx.sourceId,
-        resolvedSlug,
-        f.fact,
-        { embedding: f.embedding, k: DEDUP_CANDIDATE_LIMIT },
+    if (resolvedSlug && fact.embedding) {
+      const candidates = yield* Effect.tryPromise(() =>
+        ctx.engine.findCandidateDuplicates(
+          ctx.sourceId,
+          resolvedSlug,
+          fact.fact,
+          { embedding: fact.embedding!, k: DEDUP_CANDIDATE_LIMIT },
+        ),
       );
       let topId: number | null = null;
       let topScore = -1;
-      for (const c of candidates) {
-        if (!c.embedding) continue;
-        const s = cosineSimilarity(f.embedding, c.embedding);
-        if (s > topScore) { topScore = s; topId = c.id; }
+      for (const candidate of candidates) {
+        if (!candidate.embedding) continue;
+        const score = cosineSimilarity(fact.embedding, candidate.embedding);
+        if (score > topScore) {
+          topScore = score;
+          topId = candidate.id;
+        }
       }
-      if (topId !== null && topScore >= DEDUP_THRESHOLD) {
-        matchedExistingId = topId;
-      }
+      if (topId !== null && topScore >= DEDUP_THRESHOLD) matchedExistingId = topId;
     }
-
     if (matchedExistingId !== null) {
       duplicate += 1;
       fact_ids.push(matchedExistingId);
       continue;
     }
-
-    survived.push({ f, resolvedSlug });
+    survived.push({ f: fact, resolvedSlug });
   }
+  if (survived.length === 0) return { inserted, duplicate, superseded, fact_ids };
 
-  if (survived.length === 0) {
-    return { inserted, duplicate, superseded, fact_ids };
-  }
-
-  // Phase 2: group survived facts by resolved entity_slug. Facts with
-  // no resolved slug go to a special legacy bucket.
   const byEntity = new Map<string, SurvivedFact[]>();
   const unparented: SurvivedFact[] = [];
-  for (const s of survived) {
-    if (s.resolvedSlug === null) {
-      unparented.push(s);
-    } else {
-      const list = byEntity.get(s.resolvedSlug) ?? [];
-      list.push(s);
-      byEntity.set(s.resolvedSlug, list);
+  for (const survivedFact of survived) {
+    if (survivedFact.resolvedSlug === null) {
+      unparented.push(survivedFact);
+      continue;
     }
+    const group = byEntity.get(survivedFact.resolvedSlug) ?? [];
+    group.push(survivedFact);
+    byEntity.set(survivedFact.resolvedSlug, group);
   }
-
-  // Phase 3: look up source.local_path once for the fence path. Null
-  // means thin-client / no FS — fall through to legacy DB-only for
-  // every fact.
-  const localPath = await lookupSourceLocalPath(ctx.engine, ctx.sourceId);
-
-  // Phase 4: legacy DB-only fallback for unparented + thin-client.
-  // Single-row engine.insertFact preserves the v0.31 semantics for
-  // these structurally-unfenceable cases.
-  const legacyBucket: SurvivedFact[] = [];
+  const localPath = yield* Effect.tryPromise(() => lookupSourceLocalPath(ctx.engine, ctx.sourceId));
+  const legacyBucket = localPath === null ? survived : unparented;
   if (localPath === null) {
     warnOnce(
       'facts:thin-client-fallback',
-      '[facts] sources.local_path unset for source_id=' + ctx.sourceId +
-      ' — falling through to DB-only inserts. Configure local_path via `gbrain sources update` to enable system-of-record fence writes.',
+      `[facts] sources.local_path unset for source_id=${ctx.sourceId} — falling through to DB-only inserts.`,
     );
-    for (const s of survived) legacyBucket.push(s);
-  } else {
-    for (const s of unparented) legacyBucket.push(s);
   }
-
   for (const { f, resolvedSlug } of legacyBucket) {
-    const newFact: NewFact = {
+    const result = yield* Effect.tryPromise(() => ctx.engine.insertFact({
       fact: f.fact,
       kind: f.kind,
       entity_slug: resolvedSlug,
@@ -409,60 +309,38 @@ async function runPipelineWithBody(
       source_session: f.source_session ?? null,
       confidence: f.confidence,
       embedding: f.embedding ?? null,
-    };
-    const result = await ctx.engine.insertFact(newFact, { source_id: ctx.sourceId }); // gbrain-allow-direct-insert: legacy DB-only fallback for unparented / thin-client facts (no entity page to fence onto)
+    } satisfies NewFact, { source_id: ctx.sourceId }));
     fact_ids.push(result.id);
     if (result.status === 'inserted') inserted += 1;
     else if ((result.status as FactInsertStatus) === 'duplicate') duplicate += 1;
     else superseded += 1;
   }
+  if (localPath === null) return { inserted, duplicate, superseded, fact_ids };
 
-  if (localPath === null) {
-    // All went through legacy bucket; nothing left to fence.
-    return { inserted, duplicate, superseded, fact_ids };
-  }
-
-  // Phase 5: fence-write per entity. writeFactsToFence handles the
-  // page lock, stub-create, atomic .tmp+parse+rename, and the
-  // engine.insertFacts batch.
   for (const [slug, group] of byEntity) {
-    if (abortSignal?.aborted) break;
-
-    const inputFacts = group.map(({ f }) => ({
-      fact: f.fact,
-      kind: f.kind,
-      notability: f.notability,
-      source: f.source,
-      context: null,
-      visibility,
-      confidence: f.confidence,
-      validFrom: f.valid_from ?? new Date(),
-      embedding: f.embedding ?? null,
-      sessionId: f.source_session ?? null,
-    }));
-
-    const result = await writeFactsToFence(
-      ctx.engine,
-      { sourceId: ctx.sourceId, localPath, slug },
-      inputFacts,
+    if (ctx.abortSignal?.aborted) break;
+    const result = yield* Effect.tryPromise(() =>
+      writeFactsToFence(
+        ctx.engine,
+        { sourceId: ctx.sourceId, localPath, slug },
+        group.map(({ f }) => ({
+          fact: f.fact,
+          kind: f.kind,
+          notability: f.notability,
+          source: f.source,
+          context: null,
+          visibility,
+          confidence: f.confidence,
+          validFrom: f.valid_from ?? new Date(),
+          embedding: f.embedding ?? null,
+          sessionId: f.source_session ?? null,
+        })),
+      ),
     );
-
-    if (result.fenceWriteFailed) {
-      // Fence parse-validate rejected the .tmp; .tmp stays as
-      // quarantine. The JSONL log is the operator surface. Treat
-      // every fact in this entity group as not-inserted (no fact_id
-      // returned). Do NOT fall through to legacy DB-only — that
-      // would write rows to a DB index whose fence is broken.
-      continue;
-    }
+    if (result.fenceWriteFailed) continue;
     if (result.stubGuardBlocked) {
-      // v0.34.5: writeFactsToFence refused to spawn a phantom
-      // unprefixed entity page (e.g. `jared.md` at brain root).
-      // Route these facts to the legacy DB-only path so they
-      // aren't dropped — the slug stays attached but no markdown
-      // file is created.
       for (const { f } of group) {
-        const newFact: NewFact = {
+        const legacyResult = yield* Effect.tryPromise(() => ctx.engine.insertFact({
           fact: f.fact,
           kind: f.kind,
           entity_slug: slug,
@@ -472,8 +350,7 @@ async function runPipelineWithBody(
           source_session: f.source_session ?? null,
           confidence: f.confidence,
           embedding: f.embedding ?? null,
-        };
-        const legacyResult = await ctx.engine.insertFact(newFact, { source_id: ctx.sourceId }); // gbrain-allow-direct-insert: stub-guard fallback for unprefixed entity slugs (no fenceable page)
+        } satisfies NewFact, { source_id: ctx.sourceId }));
         fact_ids.push(legacyResult.id);
         if (legacyResult.status === 'inserted') inserted += 1;
         else if ((legacyResult.status as FactInsertStatus) === 'duplicate') duplicate += 1;
@@ -482,18 +359,14 @@ async function runPipelineWithBody(
       continue;
     }
     if (result.legacyFallback) {
-      // Defensive: writeFactsToFence sees localPath as null. We
-      // checked above so this shouldn't fire — log loud + skip.
       warnOnce(
         'facts:fence-write-unexpected-fallback',
-        `[facts] writeFactsToFence returned legacyFallback for slug=${slug} despite localPath being set — investigation needed.`,
+        `[facts] writeFactsToFence returned legacyFallback for slug=${slug} despite localPath being set.`,
       );
       continue;
     }
-
     inserted += result.inserted;
     fact_ids.push(...result.ids);
   }
-
   return { inserted, duplicate, superseded, fact_ids };
-}
+});

@@ -1,28 +1,22 @@
-/**
- * v0.35.0.0+ applyReranker tests.
- *
- * Pins:
- *  - reorder by reranker score (the happy path)
- *  - preserve un-reranked tail order (recall protection)
- *  - fail-open on every RerankError reason (audit-logged, results pass through)
- *  - topNOut=null preserves full length (CDX2-F16 — semantic distinction
- *    between null and undefined)
- *  - empty input passes through
- *  - rerankerFn test seam used over gateway.rerank
- */
-
-import { describe, test, expect } from 'bun:test';
-import { Effect } from 'effect';
-import { applyReranker, type RerankerOpts } from '../../src/core/search/rerank.ts';
+import { describe, expect, test } from 'bun:test';
+import { Effect, Layer } from 'effect';
+import {
+  AiGateway,
+  type AiGatewayService,
+} from '../../src/core/ai/gateway.ts';
+import {
+  applyReranker,
+  type RerankerOpts,
+} from '../../src/core/search/rerank.ts';
 import type { SearchResult } from '../../src/core/types.ts';
 
-function makeResult(slug: string, score: number, chunk: string): SearchResult {
+function result(slug: string, score: number, chunkText: string): SearchResult {
   return {
     slug,
     page_id: 0,
     title: slug,
     type: 'note',
-    chunk_text: chunk,
+    chunk_text: chunkText,
     chunk_source: 'compiled_truth',
     chunk_id: 0,
     chunk_index: 0,
@@ -31,169 +25,84 @@ function makeResult(slug: string, score: number, chunk: string): SearchResult {
   };
 }
 
+function run(
+  query: string,
+  results: SearchResult[],
+  options: RerankerOpts,
+  rerank: AiGatewayService['rerank'],
+) {
+  return Effect.runPromise(
+    applyReranker(query, results, options).pipe(
+      Effect.provide(Layer.succeed(AiGateway)({ rerank } as unknown as AiGatewayService)),
+    ),
+  );
+}
 
-describe('applyReranker — happy path', () => {
-  test('reorders top-N by reranker relevance score', async () => {
-    const results = [
-      makeResult('a', 1.0, 'doc a'),
-      makeResult('b', 0.9, 'doc b'),
-      makeResult('c', 0.8, 'doc c'),
-    ];
-    const opts: RerankerOpts = {
-      enabled: true,
-      topNIn: 3,
-      topNOut: null,
-      rerankerFn: () => Effect.succeed([
-        { index: 2, relevanceScore: 0.99 }, // c wins
-        { index: 0, relevanceScore: 0.5 },  // a second
-        { index: 1, relevanceScore: 0.1 },  // b last
-      ]),
-    };
-    const out = await Effect.runPromise(applyReranker('q', results, opts));
-    expect(out.map(r => r.slug)).toEqual(['c', 'a', 'b']);
-  });
+const options: RerankerOpts = { enabled: true, topNIn: 3, topNOut: null };
 
-  test('un-reranked tail preserves original RRF order', async () => {
-    const results = [
-      makeResult('head1', 1.0, 'h1'),
-      makeResult('head2', 0.9, 'h2'),
-      makeResult('tail1', 0.5, 't1'),
-      makeResult('tail2', 0.4, 't2'),
-    ];
-    const opts: RerankerOpts = {
-      enabled: true,
-      topNIn: 2,
-      topNOut: null,
-      rerankerFn: () => Effect.succeed([
-        { index: 1, relevanceScore: 0.99 },
+describe('applyReranker', () => {
+  test('reorders the head and preserves its reranker scores', async () => {
+    const results = [result('a', 1, 'A'), result('b', 0.9, 'B'), result('c', 0.8, 'C')];
+    const reordered = await run('q', results, options, () =>
+      Effect.succeed([
+        { index: 2, relevanceScore: 0.99 },
         { index: 0, relevanceScore: 0.5 },
+        { index: 1, relevanceScore: 0.1 },
       ]),
-    };
-    const out = await Effect.runPromise(applyReranker('q', results, opts));
-    // Head reordered: head2 first, head1 second. Tail unchanged: tail1, tail2.
-    expect(out.map(r => r.slug)).toEqual(['head2', 'head1', 'tail1', 'tail2']);
+    );
+    expect(reordered.map((item) => item.slug)).toEqual(['c', 'a', 'b']);
+    expect(reordered[0]?.rerank_score).toBe(0.99);
+    expect(reordered[0]?.reranker_delta).toBe(2);
   });
 
-  test('stamps rerank_score onto reordered items', async () => {
-    const results = [makeResult('a', 1.0, 'a')];
-    const opts: RerankerOpts = {
-      enabled: true,
-      topNIn: 1,
-      topNOut: null,
-      rerankerFn: () => Effect.succeed([{ index: 0, relevanceScore: 0.42 }]),
-    };
-    const out = await Effect.runPromise(applyReranker('q', results, opts));
-    expect((out[0] as any).rerank_score).toBe(0.42);
-  });
-});
-
-describe('applyReranker — CDX2-F16 null vs undefined semantics', () => {
-  test('topNOut=null preserves full reordered list', async () => {
-    const results = Array.from({ length: 50 }, (_, i) => makeResult(`p${i}`, 1 - i * 0.01, `c${i}`));
-    const opts: RerankerOpts = {
-      enabled: true,
-      topNIn: 30,
-      topNOut: null,
-      rerankerFn: (input) => Effect.succeed(input.documents.map((_, i) => ({ index: i, relevanceScore: 1 - i * 0.01 }))),
-    };
-    const out = await Effect.runPromise(applyReranker('q', results, opts));
-    // tokenmax mode has searchLimit=50 — null must preserve all 50.
-    expect(out.length).toBe(50);
-  });
-
-  test('topNOut=10 truncates to 10', async () => {
-    const results = Array.from({ length: 30 }, (_, i) => makeResult(`p${i}`, 1 - i * 0.01, `c${i}`));
-    const opts: RerankerOpts = {
-      enabled: true,
-      topNIn: 30,
-      topNOut: 10,
-      rerankerFn: (input) => Effect.succeed(input.documents.map((_, i) => ({ index: i, relevanceScore: 1 - i * 0.01 }))),
-    };
-    const out = await Effect.runPromise(applyReranker('q', results, opts));
-    expect(out.length).toBe(10);
-  });
-});
-
-describe('applyReranker — fail-open on every RerankError reason', () => {
-  test.each([
-    'auth' as const,
-    'rate_limit' as const,
-    'network' as const,
-    'timeout' as const,
-    'payload_too_large' as const,
-    'unknown' as const,
-  ])('fail-open on RerankError reason=%s', async (reason) => {
+  test('keeps the un-reranked tail in RRF order', async () => {
     const results = [
-      makeResult('a', 1.0, 'a'),
-      makeResult('b', 0.5, 'b'),
+      result('head-a', 1, 'A'),
+      result('head-b', 0.9, 'B'),
+      result('tail-a', 0.5, 'C'),
+      result('tail-b', 0.4, 'D'),
     ];
-    const opts: RerankerOpts = {
-      enabled: true,
-      topNIn: 2,
-      topNOut: null,
-      rerankerFn: () => Effect.fail({ reason }),
-    };
-    // Must not throw; must return input unchanged.
-    const out = await Effect.runPromise(applyReranker('q', results, opts));
-    expect(out).toEqual(results);
+    const reordered = await run('q', results, { ...options, topNIn: 2 }, () =>
+      Effect.succeed([
+        { index: 1, relevanceScore: 0.9 },
+        { index: 0, relevanceScore: 0.8 },
+      ]),
+    );
+    expect(reordered.map((item) => item.slug)).toEqual(['head-b', 'head-a', 'tail-a', 'tail-b']);
   });
 
-  test('fail-open on non-RerankError throw too', async () => {
-    const results = [makeResult('a', 1.0, 'a')];
-    const opts: RerankerOpts = {
-      enabled: true,
-      topNIn: 1,
-      topNOut: null,
-      rerankerFn: () => Effect.fail(new Error('arbitrary')),
-    };
-    const out = await Effect.runPromise(applyReranker('q', results, opts));
-    expect(out).toEqual(results);
+  test('honors null and finite topNOut semantics', async () => {
+    const results = Array.from({ length: 30 }, (_, index) => result(`p${index}`, 1 - index / 100, `p${index}`));
+    const rerank: AiGatewayService['rerank'] = (input) =>
+      Effect.succeed(input.documents.map((_, index) => ({ index, relevanceScore: 1 - index / 100 })));
+    expect((await run('q', results, { ...options, topNIn: 30 }, rerank)).length).toBe(30);
+    expect((await run('q', results, { ...options, topNIn: 30, topNOut: 10 }, rerank)).length).toBe(10);
   });
 
-  test('fail-open on malformed reranker response (empty results array)', async () => {
-    const results = [makeResult('a', 1.0, 'a')];
-    const opts: RerankerOpts = {
-      enabled: true,
-      topNIn: 1,
-      topNOut: null,
-      rerankerFn: () => Effect.succeed([]),
-    };
-    const out = await Effect.runPromise(applyReranker('q', results, opts));
-    expect(out).toEqual(results);
-  });
-});
+  test.each(['auth', 'rate_limit', 'network', 'timeout', 'payload_too_large', 'unknown'] as const)(
+    'fails open for %s',
+    async (reason) => {
+      const results = [result('a', 1, 'A'), result('b', 0.5, 'B')];
+      const output = await run('q', results, { ...options, topNIn: 2 }, () => Effect.fail({ reason }));
+      expect(output).toEqual(results);
+    },
+  );
 
-describe('applyReranker — pass-through cases', () => {
-  test('enabled=false passes through unchanged (no rerankerFn call)', async () => {
-    const results = [makeResult('a', 1.0, 'a'), makeResult('b', 0.5, 'b')];
-    let called = false;
-    const opts: RerankerOpts = {
-      enabled: false,
-      topNIn: 30,
-      topNOut: null,
-      rerankerFn: () => Effect.sync(() => {
-        called = true;
-        return [];
-      }),
-    };
-    const out = await Effect.runPromise(applyReranker('q', results, opts));
-    expect(out).toEqual(results);
-    expect(called).toBe(false);
+  test('fails open for unclassified errors and empty responses', async () => {
+    const results = [result('a', 1, 'A')];
+    expect(await run('q', results, options, () => Effect.fail(new Error('upstream down')))).toEqual(results);
+    expect(await run('q', results, options, () => Effect.succeed([]))).toEqual(results);
   });
 
-  test('empty results passes through immediately', async () => {
-    let called = false;
-    const opts: RerankerOpts = {
-      enabled: true,
-      topNIn: 30,
-      topNOut: null,
-      rerankerFn: () => Effect.sync(() => {
-        called = true;
-        return [];
-      }),
-    };
-    const out = await Effect.runPromise(applyReranker('q', [], opts));
-    expect(out).toEqual([]);
-    expect(called).toBe(false);
+  test('does not call gateway for disabled or empty search inputs', async () => {
+    let calls = 0;
+    const rerank: AiGatewayService['rerank'] = () => Effect.sync(() => {
+      calls += 1;
+      return [];
+    });
+    const results = [result('a', 1, 'A')];
+    expect(await run('q', results, { ...options, enabled: false }, rerank)).toEqual(results);
+    expect(await run('q', [], options, rerank)).toEqual([]);
+    expect(calls).toBe(0);
   });
 });

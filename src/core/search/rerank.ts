@@ -34,11 +34,6 @@ export interface RerankerOpts {
   model?: string;
   /** Per-call timeout in ms (default 5000 — propagates to gateway.rerank). */
   timeoutMs?: number;
-  /**
-   * Test seam — when set, applyReranker calls this instead of gateway.rerank.
-   * Production must NEVER set this.
-   */
-  rerankerFn?: (input: Omit<RerankInput, 'signal'>) => Effect.Effect<ReadonlyArray<RerankResult>, unknown>;
 }
 
 /** SHA-256 prefix (8 chars) of the query text for privacy-preserving audit. */
@@ -80,13 +75,8 @@ export const applyReranker = Effect.fn('Search.applyReranker')(function*(
     timeoutMs: opts.timeoutMs,
     ...(opts.model ? { model: opts.model } : {}),
   };
-  const rerank = opts.rerankerFn
-    ? opts.rerankerFn(input)
-    : Effect.gen(function*() {
-      const gateway = yield* AiGateway;
-      return yield* gateway.rerank(input);
-    });
-  const reranked = yield* rerank.pipe(
+  const gateway = yield* AiGateway;
+  const reranked = yield* gateway.rerank(input).pipe(
     Effect.catch((err) => {
       const candidate = err as { readonly reason?: unknown };
       const reason: RerankFailureReason =

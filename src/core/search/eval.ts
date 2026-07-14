@@ -9,6 +9,7 @@
  * runEval() depends on BrainEngine + embed and is tested via E2E.
  */
 
+import { Effect } from 'effect';
 import type { BrainEngine } from '../engine.ts';
 import { embed } from '../embedding.ts';
 import { hybridSearch } from './hybrid.ts';
@@ -169,25 +170,21 @@ export interface RunEvalOptions {
   onProgress?: (done: number, total: number, query: string) => void;
 }
 
-export async function runEval(
+export const runEval = Effect.fn('Search.runEval')(function*(
   engine: BrainEngine,
-  qrels: EvalQrel[],
+  qrels: ReadonlyArray<EvalQrel>,
   config: EvalConfig,
   k = 5,
   options: RunEvalOptions = {},
-): Promise<EvalReport> {
+) {
   const strategy = config.strategy ?? 'hybrid';
   const limit = config.limit ?? Math.max(k * 2, 10);
-
   const queryResults: QueryResult[] = [];
 
-  let done = 0;
-  for (const qrel of qrels) {
-    const hits = await runQuery(engine, qrel.query, strategy, config, limit);
-
+  for (const [index, qrel] of qrels.entries()) {
+    const hits = yield* runQuery(engine, qrel.query, strategy, config, limit);
     const relevantSet = new Set(qrel.relevant);
     const gradesMap = buildGradesMap(qrel);
-
     queryResults.push({
       query: qrel.query,
       hits,
@@ -196,32 +193,31 @@ export async function runEval(
       mrr: mrr(hits, relevantSet),
       ndcg_at_k: ndcgAtK(hits, gradesMap, k),
     });
-    done++;
-    options.onProgress?.(done, qrels.length, qrel.query);
+    options.onProgress?.(index + 1, qrels.length, qrel.query);
   }
 
   return {
     config,
     k,
     queries: queryResults,
-    mean_precision: mean(queryResults.map(r => r.precision_at_k)),
-    mean_recall: mean(queryResults.map(r => r.recall_at_k)),
-    mean_mrr: mean(queryResults.map(r => r.mrr)),
-    mean_ndcg: mean(queryResults.map(r => r.ndcg_at_k)),
-  };
-}
+    mean_precision: mean(queryResults.map((result) => result.precision_at_k)),
+    mean_recall: mean(queryResults.map((result) => result.recall_at_k)),
+    mean_mrr: mean(queryResults.map((result) => result.mrr)),
+    mean_ndcg: mean(queryResults.map((result) => result.ndcg_at_k)),
+  } satisfies EvalReport;
+});
 
 // ─────────────────────────────────────────────────────────────────
 // Helpers
 // ─────────────────────────────────────────────────────────────────
 
-async function runQuery(
+const runQuery = Effect.fn('Search.runEvalQuery')(function*(
   engine: BrainEngine,
   query: string,
   strategy: 'keyword' | 'vector' | 'hybrid',
   config: EvalConfig,
   limit: number,
-): Promise<string[]> {
+) {
   const dedupOpts = {
     cosineThreshold: config.dedup_cosine_threshold,
     maxTypeRatio: config.dedup_type_ratio,
@@ -229,26 +225,23 @@ async function runQuery(
   };
 
   if (strategy === 'keyword') {
-    const results = await engine.searchKeyword(query, { limit });
-    return results.map(r => r.slug);
+    const results = yield* Effect.tryPromise(() => engine.searchKeyword(query, { limit }));
+    return results.map((result) => result.slug);
   }
-
   if (strategy === 'vector') {
-    const embedding = await embed(query);
-    const results = await engine.searchVector(embedding, { limit });
-    return results.map(r => r.slug);
+    const embedding = yield* embed(query);
+    const results = yield* Effect.tryPromise(() => engine.searchVector(embedding, { limit }));
+    return results.map((result) => result.slug);
   }
-
-  // hybrid
   const hybridOpts: HybridSearchOpts = {
     limit,
     expansion: config.expand ?? false,
     rrfK: config.rrf_k,
     dedupOpts,
   };
-  const results = await hybridSearch(engine, query, hybridOpts);
-  return results.map(r => r.slug);
-}
+  const results = yield* hybridSearch(engine, query, hybridOpts);
+  return results.map((result) => result.slug);
+});
 
 /**
  * Build a grades Map for nDCG. If qrel has explicit grades, use them.

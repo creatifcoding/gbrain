@@ -40,12 +40,11 @@
  */
 
 import { createHash } from 'crypto';
-import * as fs from 'node:fs';
-import { embedBatch } from './embedding.ts';
+import { Effect } from 'effect';
+import { embedBatch, getEmbeddingModelName } from './embedding.ts';
 import { resolveContextualRetrievalMode } from './contextual-retrieval-resolver.ts';
 import {
   buildContextualPrefix,
-  extractFirstTwoSentences,
   modeRequiresHaiku,
   modeRequiresWrapper,
   sanitizeTitle,
@@ -56,10 +55,7 @@ import {
   SYNOPSIS_PROMPT_VERSION,
   type GeneratePerChunkSynopsisResult,
 } from './page-summary.ts';
-import {
-  logSynopsisFailure,
-  type SynopsisFailureKind,
-} from './audit-synopsis.ts';
+import type { SynopsisFailureKind } from './audit-synopsis.ts';
 import type { BrainEngine } from './engine.ts';
 import type { ChunkInput, CRMode, Page } from './types.ts';
 import type { SourceRow } from './sources-ops.ts';
@@ -74,22 +70,9 @@ import type { SourceRow } from './sources-ops.ts';
 export const TITLE_WRAPPER_VERSION = 1;
 
 /**
- * Embedding model placeholder. The actual model name lands here from
- * `gateway.getEmbeddingModelName()` at runtime; for hash composition we
- * just need the SAME string the gateway threads into embedBatch.
+ * The embedding model is supplied by the scoped gateway operation during a
+ * re-embed. Pure callers use the explicit fallback only.
  */
-function getEmbeddingModelTag(): string {
-  // Lazy — keeps the hash composition pure-ish without forcing the
-  // gateway init at module load. Falls back to a sentinel when the
-  // gateway hasn't been configured (test paths).
-  try {
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const { getEmbeddingModelName } = require('./ai/gateway.ts');
-    return String(getEmbeddingModelName() ?? 'unknown');
-  } catch {
-    return 'unknown';
-  }
-}
 
 /**
  * Compose the corpus_generation hash per D27 P1-5. Folds the prompt
@@ -103,6 +86,7 @@ function getEmbeddingModelTag(): string {
 export function computeCorpusGeneration(args: {
   crMode: CRMode;
   haikuModel: string;
+  embeddingModel?: string;
 }): string {
   return createHash('sha256')
     .update(args.crMode)
@@ -113,7 +97,7 @@ export function computeCorpusGeneration(args: {
     .update('|')
     .update(String(TITLE_WRAPPER_VERSION))
     .update('|')
-    .update(getEmbeddingModelTag())
+    .update(args.embeddingModel ?? 'unknown')
     .digest('hex')
     .slice(0, 16);
 }
@@ -189,15 +173,6 @@ export interface ReembedPageArgs {
    * model overrides can choose a different model.
    */
   haikuModel?: string;
-  /** Optional abort signal threaded into gateway.chat + embedBatch. */
-  abortSignal?: AbortSignal;
-  /**
-   * Optional rate-leaser hooks (D26 P0-3). The Minion handler wires
-   * src/core/minions/rate-leases.ts here; inline callers (import-file,
-   * reindex command) pass undefined and rely on gateway-level retry.
-   */
-  acquireSynopsisLease?: () => Promise<void>;
-  releaseSynopsisLease?: () => Promise<void>;
 }
 
 const DEFAULT_HAIKU_MODEL = 'anthropic:claude-haiku-4-5-20251001';
@@ -206,21 +181,16 @@ const DEFAULT_HAIKU_MODEL = 'anthropic:claude-haiku-4-5-20251001';
  * Re-embed one page through the active CR mode. Implements the D26 P0-2
  * two-phase build pattern.
  */
-export async function reembedPageWithContextualRetrieval(
-  args: ReembedPageArgs,
-): Promise<ReembedPageResult> {
-  // ── Load page + source + chunks ────────────────────────────────────
-  const page = await args.engine.getPage(args.pageSlug, { sourceId: args.sourceId });
-  if (!page) {
-    return { kind: 'skipped', reason: 'page_missing' };
-  }
-  if (page.deleted_at != null) {
-    return { kind: 'skipped', reason: 'soft_deleted' };
-  }
+export const reembedPageWithContextualRetrieval = Effect.fn(
+  'ContextualRetrieval.reembedPage',
+)(function*(args: ReembedPageArgs) {
+  const page = yield* Effect.tryPromise(() =>
+    args.engine.getPage(args.pageSlug, { sourceId: args.sourceId }),
+  );
+  if (!page) return { kind: 'skipped', reason: 'page_missing' } as const;
+  if (page.deleted_at != null) return { kind: 'skipped', reason: 'soft_deleted' } as const;
 
-  const source = await loadSourceRow(args.engine, args.sourceId);
-
-  // ── Resolve effective mode (D5+D6+D15+D18) ─────────────────────────
+  const source = yield* loadSourceRow(args.engine, args.sourceId);
   const resolution = resolveContextualRetrievalMode({
     pageFrontmatter: page.frontmatter ?? {},
     source: {
@@ -231,46 +201,35 @@ export async function reembedPageWithContextualRetrieval(
     globalMode: args.globalMode,
     killSwitchDisabled: args.killSwitchDisabled ?? false,
   });
-
-  // 'none' mode skips wrapping entirely. Still stamp the column to record
-  // the page is up-to-date relative to current global state — prevents
-  // the reindex sweep from re-walking pages that are already aligned.
-  if (resolution.mode === 'none') {
-    await args.engine.updatePageContextualRetrievalState(
-      args.pageSlug,
-      args.sourceId,
-      'none',
-      null,
-    );
-    return { kind: 'skipped', reason: 'mode_none' };
-  }
-
-  const chunks = await args.engine.getChunks(args.pageSlug, { sourceId: args.sourceId });
-  if (chunks.length === 0) {
-    // No chunks but page exists (frontmatter-only or empty). Stamp the
-    // column anyway so subsequent reindex sweeps don't keep visiting.
-    await args.engine.updatePageContextualRetrievalState(
-      args.pageSlug,
-      args.sourceId,
-      resolution.mode,
-      computeCorpusGeneration({ crMode: resolution.mode, haikuModel: args.haikuModel ?? DEFAULT_HAIKU_MODEL }),
-    );
-    return { kind: 'skipped', reason: 'no_chunks' };
-  }
-
-  // ── PHASE 1: in-memory build (no DB writes) ────────────────────────
-  // Iterate at most twice — once at the requested tier, once at the
-  // fall-back 'title' tier if a refusal/empty/malformed fires. The
-  // fall-back path is the D14 page-level consistency guarantee: a
-  // single bad chunk demotes the whole page to title-only so all
-  // chunks on the page share the same wrapper shape.
   const haikuModel = args.haikuModel ?? DEFAULT_HAIKU_MODEL;
+  const embeddingModel = yield* getEmbeddingModelName();
+
+  if (resolution.mode === 'none') {
+    yield* Effect.tryPromise(() =>
+      args.engine.updatePageContextualRetrievalState(args.pageSlug, args.sourceId, 'none', null),
+    );
+    return { kind: 'skipped', reason: 'mode_none' } as const;
+  }
+
+  const chunks = yield* Effect.tryPromise(() =>
+    args.engine.getChunks(args.pageSlug, { sourceId: args.sourceId }),
+  );
+  if (chunks.length === 0) {
+    yield* Effect.tryPromise(() =>
+      args.engine.updatePageContextualRetrievalState(
+        args.pageSlug,
+        args.sourceId,
+        resolution.mode,
+        computeCorpusGeneration({ crMode: resolution.mode, haikuModel, embeddingModel }),
+      ),
+    );
+    return { kind: 'skipped', reason: 'no_chunks' } as const;
+  }
+
   let attemptMode: CRMode = resolution.mode;
   let fallbackReason: SynopsisFailureKind | null = null;
-
-  // eslint-disable-next-line no-constant-condition
   while (true) {
-    const phase1 = await tryBuildPhase1({
+    const phase1 = yield* tryBuildPhase1({
       attemptMode,
       page,
       chunks: chunks as ChunkInput[],
@@ -282,11 +241,10 @@ export async function reembedPageWithContextualRetrieval(
       const corpus_generation = computeCorpusGeneration({
         crMode: attemptMode,
         haikuModel,
+        embeddingModel,
       });
-
-      // ── PHASE 2: single DB transaction ───────────────────────────
-      try {
-        await args.engine.transaction(async (tx) => {
+      const transactionFailure = yield* Effect.tryPromise(() =>
+        args.engine.transaction(async (tx) => {
           await tx.upsertChunks(args.pageSlug, phase1.embeddedChunks, {
             sourceId: args.sourceId,
           });
@@ -296,15 +254,23 @@ export async function reembedPageWithContextualRetrieval(
             attemptMode,
             corpus_generation,
           );
-        });
-      } catch (err) {
-        const detail = err instanceof Error ? err.message : String(err);
-        return { kind: 'transient_error', cause: 'db', detail };
-      }
-
-      if (fallbackReason != null) {
+        }),
+      ).pipe(Effect.match({
+        onFailure: (error) => error,
+        onSuccess: () => null,
+      }));
+      if (transactionFailure !== null) {
         return {
-          kind: 'page_fallback',
+          kind: 'transient_error' as const,
+          cause: 'db' as const,
+          detail: transactionFailure instanceof Error
+            ? transactionFailure.message
+            : String(transactionFailure),
+        };
+      }
+      if (fallbackReason !== null) {
+        return {
+          kind: 'page_fallback' as const,
           mode_attempted: resolution.mode,
           mode_applied: attemptMode,
           chunks_embedded: phase1.embeddedChunks.length,
@@ -313,40 +279,32 @@ export async function reembedPageWithContextualRetrieval(
         };
       }
       return {
-        kind: 'success',
+        kind: 'success' as const,
         mode_applied: attemptMode,
         chunks_embedded: phase1.embeddedChunks.length,
         corpus_generation,
       };
     }
 
-    // PHASE 1 failed. Decide whether to fall back or surface.
     if (phase1.kind === 'page_level_fallback_requested') {
       if (attemptMode === 'title') {
-        // Already at the lowest non-none tier; can't fall back further.
-        // Stamp as 'none' and treat as permanent so doctor flags.
         return {
-          kind: 'permanent_error',
+          kind: 'permanent_error' as const,
           cause: phase1.cause,
           detail: 'Even title-only tier failed; pages_summary call surfaced unrecoverable error.',
         };
       }
-      // Restart PHASE 1 at the lower tier. fallbackReason captures the
-      // original failure kind for the result envelope.
       fallbackReason = phase1.cause;
       attemptMode = 'title';
       continue;
     }
-
-    // Transient (rate_limit / timeout / network / provider_5xx) or auth
-    // failure — caller decides retry policy.
     return {
-      kind: phase1.kind === 'transient' ? 'transient_error' : 'permanent_error',
+      kind: phase1.kind === 'transient' ? 'transient_error' as const : 'permanent_error' as const,
       cause: phase1.cause,
       detail: phase1.detail,
     };
   }
-}
+});
 
 // ── Internal helpers ────────────────────────────────────────────────
 
@@ -370,146 +328,109 @@ interface Phase1Permanent {
 }
 type Phase1Result = Phase1Success | Phase1FallbackRequest | Phase1Transient | Phase1Permanent;
 
-async function tryBuildPhase1(opts: {
-  attemptMode: CRMode;
-  page: Page;
-  chunks: ChunkInput[];
-  args: ReembedPageArgs;
-  haikuModel: string;
-}): Promise<Phase1Result> {
+const tryBuildPhase1 = Effect.fn('ContextualRetrieval.tryBuildPhase1')(function*(
+  opts: {
+    attemptMode: CRMode;
+    page: Page;
+    chunks: ChunkInput[];
+    args: ReembedPageArgs;
+    haikuModel: string;
+  },
+) {
   const { attemptMode, page, chunks, args, haikuModel } = opts;
-
-  // Build the wrapper prefix for THIS page. Title-only tier: one prefix
-  // reused across all chunks. per_chunk_synopsis tier: prefix is built
-  // per-chunk with the chunk-specific Haiku synopsis.
   const safeTitle = sanitizeTitle(page.title);
 
   if (attemptMode === 'title' || !modeRequiresHaiku(attemptMode)) {
-    // Title-only path. No Haiku calls; pure string concat.
-    // Use compiled_truth first sentences as a free pseudo-summary when
-    // the title tier wants slightly more context — but per D2 the
-    // balanced default is title-only without summary. Keep it pure for
-    // now; the title block alone is what 'balanced' ships.
     const prefix = buildContextualPrefix(safeTitle, null);
-    const wrappedTexts = chunks.map((c) =>
+    const wrappedTexts = chunks.map((chunk) =>
       modeRequiresWrapper(attemptMode)
-        ? wrapChunkForEmbedding(c.chunk_text, prefix, c.chunk_source)
-        : c.chunk_text,
+        ? wrapChunkForEmbedding(chunk.chunk_text, prefix, chunk.chunk_source)
+        : chunk.chunk_text,
     );
-
-    try {
-      const embeddings = await embedBatch(wrappedTexts, { abortSignal: args.abortSignal });
-      return {
-        kind: 'success',
-        embeddedChunks: chunks.map((c, i) => ({
-          ...c,
-          chunk_text: c.chunk_text, // canonical, NOT the wrapped string (D20-T1)
-          embedding: embeddings[i],
-          token_count: Math.ceil(wrappedTexts[i].length / 4),
-        })),
-      };
-    } catch (err) {
-      const detail = err instanceof Error ? err.message : String(err);
-      return classifyEmbedError(err, detail);
+    const embedded = yield* embedBatch(wrappedTexts).pipe(Effect.match({
+      onFailure: (error) => ({ kind: 'failure' as const, error }),
+      onSuccess: (embeddings) => ({ kind: 'success' as const, embeddings }),
+    }));
+    if (embedded.kind === 'failure') {
+      const detail = embedded.error instanceof Error ? embedded.error.message : String(embedded.error);
+      return classifyEmbedError(embedded.error, detail);
     }
+    return {
+      kind: 'success' as const,
+      embeddedChunks: chunks.map((chunk, index) => ({
+        ...chunk,
+        chunk_text: chunk.chunk_text,
+        embedding: embedded.embeddings[index],
+        token_count: Math.ceil((wrappedTexts[index] ?? '').length / 4),
+      })),
+    };
   }
 
-  // per_chunk_synopsis path. Read source text via fallback chain,
-  // generate synopsis per chunk sequentially within this page (D10),
-  // batch embed at the end (D27 P2-2).
   const sourceText = readSourceTextWithFallback(page, chunks);
   const wrappedTexts: string[] = [];
-
-  for (let i = 0; i < chunks.length; i++) {
-    const c = chunks[i];
-
-    // Code chunks always bypass the wrapper (D20-T4) — pass through.
-    if (c.chunk_source === 'fenced_code') {
-      wrappedTexts.push(c.chunk_text);
+  for (const chunk of chunks) {
+    if (chunk.chunk_source === 'fenced_code') {
+      wrappedTexts.push(chunk.chunk_text);
       continue;
     }
-
-    // Acquire rate-lease per chunk (D26 P0-3). Inline callers pass no
-    // hooks; only the Minion handler wires through rate-leases.ts.
-    if (args.acquireSynopsisLease) {
-      await args.acquireSynopsisLease();
-    }
-
-    let synopsisResult: GeneratePerChunkSynopsisResult;
-    try {
-      synopsisResult = await generatePerChunkSynopsis({
-        documentText: sourceText,
-        chunkText: c.chunk_text,
-        pageTitle: page.title,
-        pageSlug: args.pageSlug,
-        sourceId: args.sourceId,
-        chunkIndex: c.chunk_index,
-        model: haikuModel,
-        abortSignal: args.abortSignal,
-      });
-    } finally {
-      if (args.releaseSynopsisLease) {
-        try {
-          await args.releaseSynopsisLease();
-        } catch {
-          // Lease release failure shouldn't abort the page; surfacing it
-          // would race with the synopsis result. Audit-only.
-        }
-      }
-    }
-
+    const synopsisResult: GeneratePerChunkSynopsisResult = yield* generatePerChunkSynopsis({
+      documentText: sourceText,
+      chunkText: chunk.chunk_text,
+      pageTitle: page.title,
+      pageSlug: args.pageSlug,
+      sourceId: args.sourceId,
+      chunkIndex: chunk.chunk_index,
+      model: haikuModel,
+    });
     if (synopsisResult.kind === 'success') {
-      const prefix = buildContextualPrefix(safeTitle, synopsisResult.synopsis);
       wrappedTexts.push(
-        wrapChunkForEmbedding(c.chunk_text, prefix, c.chunk_source),
+        wrapChunkForEmbedding(
+          chunk.chunk_text,
+          buildContextualPrefix(safeTitle, synopsisResult.synopsis),
+          chunk.chunk_source,
+        ),
       );
       continue;
     }
-
-    // Failure classification per D27 P1-2:
-    //   refusal | empty | malformed → page-level fall-back to title-only
-    //   auth_failure → permanent (won't fix with retry)
-    //   rate_limit | timeout | network | provider_5xx → transient
-    //   source_missing → walked into fallback already; would be 'malformed'
-    //     from generatePerChunkSynopsis if we ever propagated it here
     if (
       synopsisResult.kind === 'refusal' ||
       synopsisResult.kind === 'empty' ||
       synopsisResult.kind === 'malformed'
     ) {
-      return { kind: 'page_level_fallback_requested', cause: synopsisResult.kind };
+      return { kind: 'page_level_fallback_requested' as const, cause: synopsisResult.kind };
     }
     if (synopsisResult.kind === 'auth_failure') {
       return {
-        kind: 'permanent',
+        kind: 'permanent' as const,
         cause: synopsisResult.kind,
         detail: synopsisResult.detail ?? 'auth failure',
       };
     }
     return {
-      kind: 'transient',
+      kind: 'transient' as const,
       cause: synopsisResult.kind,
       detail: synopsisResult.detail ?? 'transient',
     };
   }
 
-  // All chunks synthesized successfully. Single batch embed (D27 P2-2).
-  try {
-    const embeddings = await embedBatch(wrappedTexts, { abortSignal: args.abortSignal });
-    return {
-      kind: 'success',
-      embeddedChunks: chunks.map((c, i) => ({
-        ...c,
-        chunk_text: c.chunk_text, // canonical (D20-T1)
-        embedding: embeddings[i],
-        token_count: Math.ceil(wrappedTexts[i].length / 4),
-      })),
-    };
-  } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err);
-    return classifyEmbedError(err, detail);
+  const embedded = yield* embedBatch(wrappedTexts).pipe(Effect.match({
+    onFailure: (error) => ({ kind: 'failure' as const, error }),
+    onSuccess: (embeddings) => ({ kind: 'success' as const, embeddings }),
+  }));
+  if (embedded.kind === 'failure') {
+    const detail = embedded.error instanceof Error ? embedded.error.message : String(embedded.error);
+    return classifyEmbedError(embedded.error, detail);
   }
-}
+  return {
+    kind: 'success' as const,
+    embeddedChunks: chunks.map((chunk, index) => ({
+      ...chunk,
+      chunk_text: chunk.chunk_text,
+      embedding: embedded.embeddings[index],
+      token_count: Math.ceil((wrappedTexts[index] ?? '').length / 4),
+    })),
+  };
+});
 
 /**
  * Source-text fallback chain per D11:
@@ -537,18 +458,23 @@ function readSourceTextWithFallback(page: Page, chunks: ChunkInput[]): string {
     .join('\n\n');
 }
 
-async function loadSourceRow(engine: BrainEngine, sourceId: string): Promise<SourceRow> {
-  const rows = await engine.executeRaw<SourceRow>(
-    `SELECT id, name, local_path, last_commit, last_sync_at, config, created_at,
-            contextual_retrieval_mode, trust_frontmatter_overrides
-     FROM sources WHERE id = $1`,
-    [sourceId],
+const loadSourceRow = Effect.fn('ContextualRetrieval.loadSourceRow')(function*(
+  engine: BrainEngine,
+  sourceId: string,
+) {
+  const rows = yield* Effect.tryPromise(() =>
+    engine.executeRaw<SourceRow>(
+      `SELECT id, name, local_path, last_commit, last_sync_at, config, created_at,
+              contextual_retrieval_mode, trust_frontmatter_overrides
+       FROM sources WHERE id = $1`,
+      [sourceId],
+    ),
   );
   if (rows.length === 0) {
-    throw new Error(`Source not found: ${sourceId}`);
+    return yield* Effect.die(new Error(`Source not found: ${sourceId}`));
   }
-  return rows[0];
-}
+  return rows[0]!;
+});
 
 function classifyEmbedError(err: unknown, detail: string): Phase1Transient | Phase1Permanent {
   const e = err as { status?: number; code?: string; name?: string };
@@ -589,5 +515,3 @@ export function expectedModeForPageSourceOnly(args: {
   return args.globalMode;
 }
 
-// fs imported above for the future filesystem-read path.
-void fs;
