@@ -16,10 +16,13 @@
  * helper layer; the handler just routes through.
  */
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
+import { Effect, Layer } from 'effect';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { makeEmbedBackfillHandler } from '../src/core/minions/handlers/embed-backfill.ts';
 import { tryAcquireDbLock } from '../src/core/db-lock.ts';
-import type { MinionJobContext } from '../src/core/minions/types.ts';
+import type { EffectMinionJobContext } from '../src/core/minions/types.ts';
+import { AiGateway } from '../src/core/ai/gateway.ts';
+import { BudgetTrackerService, makeBudgetTrackerLayer } from '../src/core/budget/budget-tracker.ts';
 
 let engine: PGLiteEngine;
 
@@ -40,27 +43,34 @@ beforeEach(async () => {
 });
 
 /** Build a minimal MinionJobContext for testing. */
-function fakeJob(data: Record<string, unknown>): MinionJobContext {
-  const controller = new AbortController();
+function fakeJob(data: Record<string, unknown>): EffectMinionJobContext {
   return {
     id: 1,
     name: 'embed-backfill',
     data,
     attempts_made: 0,
-    signal: controller.signal,
-    shutdownSignal: controller.signal,
-    updateProgress: async () => {},
-    updateTokens: async () => {},
-    log: async () => {},
-    isActive: async () => true,
-    readInbox: async () => [],
+    updateProgress: () => Effect.void,
+    updateTokens: () => Effect.void,
+    log: () => Effect.void,
+    isActive: () => Effect.succeed(true),
+    readInbox: () => Effect.succeed([]),
   };
 }
+
+const runHandler = <A>(effect: Effect.Effect<A, unknown, AiGateway | BudgetTrackerService>): Promise<A> =>
+  Effect.runPromise(Effect.scoped(effect.pipe(Effect.provide(
+    Layer.succeed(AiGateway)({
+      getEmbeddingModel: () => Effect.succeed('test-embedding'),
+      getEmbeddingDimensions: () => Effect.succeed(3),
+    } as never).pipe(
+      Layer.provideMerge(makeBudgetTrackerLayer({ label: 'test:embed-backfill' })),
+    ),
+  ))));
 
 describe('embed-backfill handler — happy path', () => {
   test('zero stale chunks → success with embedded=0', async () => {
     const handler = makeEmbedBackfillHandler(engine);
-    const result = await handler(fakeJob({ sourceId: 'default' }));
+    const result = await runHandler(handler(fakeJob({ sourceId: 'default' })));
     expect(result).toMatchObject({
       status: 'success',
       sourceId: 'default',
@@ -72,12 +82,12 @@ describe('embed-backfill handler — happy path', () => {
 
   test('throws when sourceId missing', async () => {
     const handler = makeEmbedBackfillHandler(engine);
-    await expect(handler(fakeJob({}))).rejects.toThrow(/sourceId is required/);
+    await expect(runHandler(handler(fakeJob({})))).rejects.toThrow(/sourceId is required/);
   });
 
   test('throws when sourceId is empty string', async () => {
     const handler = makeEmbedBackfillHandler(engine);
-    await expect(handler(fakeJob({ sourceId: '' }))).rejects.toThrow(/sourceId is required/);
+    await expect(runHandler(handler(fakeJob({ sourceId: '' })))).rejects.toThrow(/sourceId is required/);
   });
 });
 
@@ -89,7 +99,7 @@ describe('embed-backfill handler — D2 lock contract', () => {
 
     try {
       const handler = makeEmbedBackfillHandler(engine);
-      const result = await handler(fakeJob({ sourceId: 'default' }));
+      const result = await runHandler(handler(fakeJob({ sourceId: 'default' })));
       expect(result).toMatchObject({
         status: 'already_in_progress',
         sourceId: 'default',
@@ -110,7 +120,7 @@ describe('embed-backfill handler — D2 lock contract', () => {
     try {
       // 'other-src' should still succeed
       const handler = makeEmbedBackfillHandler(engine);
-      const result = await handler(fakeJob({ sourceId: 'other-src' }));
+      const result = await runHandler(handler(fakeJob({ sourceId: 'other-src' })));
       expect(result.status).toBe('success');
     } finally {
       await lockA?.release();
@@ -119,7 +129,7 @@ describe('embed-backfill handler — D2 lock contract', () => {
 
   test('IRON-RULE: lock is released after handler completes (try/finally)', async () => {
     const handler = makeEmbedBackfillHandler(engine);
-    await handler(fakeJob({ sourceId: 'default' }));
+    await runHandler(handler(fakeJob({ sourceId: 'default' })));
 
     // After handler returns, the lock row should NOT block a fresh acquire.
     const lock = await tryAcquireDbLock(engine, 'gbrain-embed-backfill:default', 60);
@@ -130,7 +140,7 @@ describe('embed-backfill handler — D2 lock contract', () => {
   test('IRON-RULE: lock released on throw (sourceId-missing path)', async () => {
     const handler = makeEmbedBackfillHandler(engine);
     try {
-      await handler(fakeJob({})); // throws before lock is acquired
+      await runHandler(handler(fakeJob({}))); // throws before lock is acquired
     } catch {
       // expected
     }
