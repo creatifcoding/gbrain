@@ -21,8 +21,10 @@
  * actually reaches existing markdown pages.
  */
 
-import { Effect } from 'effect';
 import type { BrainEngine } from '../core/engine.ts';
+import { loadConfig } from '../core/config.ts';
+import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
+import { runWithAiGateway } from './ai-gateway-runtime.ts';
 import { setCliExitVerdict } from '../core/cli-force-exit.ts';
 import { MARKDOWN_CHUNKER_VERSION } from '../core/chunkers/recursive.ts';
 import { importFromContent, importFromFile } from '../core/import-file.ts';
@@ -213,7 +215,7 @@ export async function runReindex(engine: BrainEngine, args: string[]): Promise<R
           if (row.source_path && repoPath) {
             const absPath = resolve(repoPath, row.source_path);
             if (existsSync(absPath)) {
-              await Effect.runPromise(importFromFile(engine, absPath, row.source_path, {
+              await runWithAiGateway(buildGatewayConfig(loadConfig() ?? {}), importFromFile(engine, absPath, row.source_path, {
                 noEmbed: !!opts.noEmbed,
                 sourceId: row.source_id,
                 inferFrontmatter: false,
@@ -240,7 +242,7 @@ export async function runReindex(engine: BrainEngine, args: string[]): Promise<R
             page.timeline ?? '',
             { type: page.type, title: page.title, tags },
           );
-          await Effect.runPromise(importFromContent(engine, row.slug, fullMarkdown, {
+          await runWithAiGateway(buildGatewayConfig(loadConfig() ?? {}), importFromContent(engine, row.slug, fullMarkdown, {
             sourceId: row.source_id,
             noEmbed: !!opts.noEmbed,
             forceRechunk: true,

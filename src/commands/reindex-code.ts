@@ -25,6 +25,9 @@
 
 import { Effect, Layer } from 'effect';
 import type { BrainEngine } from '../core/engine.ts';
+import { loadConfig } from '../core/config.ts';
+import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
+import { runWithAiGateway } from './ai-gateway-runtime.ts';
 import { importCodeFile } from '../core/import-file.ts';
 import { estimateTokens } from '../core/chunkers/code.ts';
 import { getEmbeddingModelName, estimateEmbeddingCostUsd } from '../core/embedding.ts';

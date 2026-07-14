@@ -12,7 +12,6 @@
  * LSD_PROFILE config object.
  */
 
-import { Effect } from 'effect';
 import type { BrainEngine } from '../core/engine.ts';
 import { setCliExitVerdict } from '../core/cli-force-exit.ts';
 import {
@@ -24,6 +23,8 @@ import {
   type BrainstormProfile,
 } from '../core/brainstorm/orchestrator.ts';
 import { loadConfig } from '../core/config.ts';
+import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
+import { runWithAiGateway } from './ai-gateway-runtime.ts';
 import { StructuredAgentError } from '../core/errors.ts';
 import { serializeMarkdown } from '../core/markdown.ts';
 import { importFromContent } from '../core/import-file.ts';
@@ -364,7 +365,7 @@ export async function persistSavedIdea(
   let dbSaved = false;
   let dbError: string | undefined;
   try {
-    await Effect.runPromise(importFromContent(engine, args.slug, args.content, {
+    await runWithAiGateway(buildGatewayConfig(loadConfig() ?? {}), importFromContent(engine, args.slug, args.content, {
       noEmbed: true,
       sourceId,
       sourcePath: `${args.slug}.md`,

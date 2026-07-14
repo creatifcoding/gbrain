@@ -9,8 +9,10 @@
  * still searchable) marks fuzzy markup-heavy / oversize pages. See
  * src/core/quarantine.ts for the marker contract.
  */
-import { Effect } from 'effect';
 import type { BrainEngine } from '../core/engine.ts';
+import { loadConfig } from '../core/config.ts';
+import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
+import { runWithAiGateway } from './ai-gateway-runtime.ts';
 import { isQuarantined, getContentFlag, QUARANTINE_KEY, CONTENT_FLAG_KEY } from '../core/quarantine.ts';
 import { serializePageToMarkdown, serializeMarkdown } from '../core/markdown.ts';
 import { importFromContent } from '../core/import-file.ts';
@@ -131,7 +133,7 @@ async function runClear(engine: BrainEngine, args: string[]): Promise<void> {
   if (force) process.env.GBRAIN_NO_SANITY = '1';
   let result;
   try {
-    result = await Effect.runPromise(importFromContent(engine, slug, markdown, {
+    result = await runWithAiGateway(buildGatewayConfig(loadConfig() ?? {}), importFromContent(engine, slug, markdown, {
       sourceId: page.source_id,
       noEmbed,
       forceRechunk: true,
@@ -229,7 +231,7 @@ async function runScan(engine: BrainEngine, args: string[]): Promise<void> {
     // --apply: re-import so the gate sets markers + (for quarantine) drops chunks.
     const tags = await engine.getTags(ref.slug, { sourceId: ref.source_id });
     const markdown = serializePageToMarkdown(page, tags);
-    const result = await Effect.runPromise(importFromContent(engine, ref.slug, markdown, {
+    const result = await runWithAiGateway(buildGatewayConfig(loadConfig() ?? {}), importFromContent(engine, ref.slug, markdown, {
       sourceId: ref.source_id,
       noEmbed,
       forceRechunk: true,

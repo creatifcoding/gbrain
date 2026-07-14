@@ -16,6 +16,7 @@ import type { ChunkInput, CodeEdgeInput, PageInput, PageType } from './types.ts'
 import { attachAdmittedTimestamp, readAdmittedTimestamp } from './admitted-timestamp.ts';
 import { computeEffectiveDate } from './effective-date.ts';
 import { MARKDOWN_CHUNKER_VERSION } from './chunkers/recursive.ts';
+import { BudgetExhausted } from './budget/budget-tracker.ts';
 import { logSlugFallback } from './audit-slug-fallback.ts';
 import { resolveContextualRetrievalMode } from './contextual-retrieval-resolver.ts';
 import { assessContentSanity, ContentSanityBlockError } from './content-sanity.ts';
@@ -1181,6 +1182,7 @@ const importCodeFileUnsafe = Effect.fn('GbrainImport.importCodeFile')(
         chunks[i]!.token_count = Math.ceil(chunks[i]!.chunk_text.length / 4);
       }
     } catch (e: unknown) {
+      if (e instanceof BudgetExhausted) throw e;
       console.warn(`[gbrain] embedding failed for code file ${slug}: ${e instanceof Error ? e.message : String(e)}`);
     }
   }

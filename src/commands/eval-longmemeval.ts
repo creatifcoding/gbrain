@@ -10,12 +10,14 @@
  */
 
 import { readFileSync, existsSync, openSync, writeSync, closeSync, writeFileSync } from 'fs';
-import { Effect } from 'effect';
 import Anthropic from '@anthropic-ai/sdk';
 import { withBenchmarkBrain, resetTables } from '../eval/longmemeval/harness.ts';
 import { haystackToPages, type LongMemEvalQuestion } from '../eval/longmemeval/adapter.ts';
 import { renderChatBlock, type ChatSessionForPrompt } from '../eval/longmemeval/sanitize.ts';
 import { importFromContent } from '../core/import-file.ts';
+import { loadConfig } from '../core/config.ts';
+import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
+import { runWithAiGateway } from './ai-gateway-runtime.ts';
 import { hybridSearch } from '../core/search/hybrid.ts';
 import { expandQuery } from '../core/search/expansion.ts';
 import { resolveModel } from '../core/model-config.ts';
@@ -639,7 +641,7 @@ async function runOneQuestion(
     const p = adapterPages[i];
     const date = dates[i];
     pageMeta.push({ slug: p.slug, content: p.content, date });
-    await Effect.runPromise(importFromContent(engine, p.slug, p.content, { noEmbed: opts.keywordOnly }));
+    await runWithAiGateway(buildGatewayConfig(loadConfig() ?? {}), importFromContent(engine, p.slug, p.content, { noEmbed: opts.keywordOnly }));
     // v0.40.2.0 — inline Haiku extractor populates the facts table so
     // trajectory routing has data to retrieve. Full-haystack
     // preprocessing — methodology disclosed at the envelope + stderr

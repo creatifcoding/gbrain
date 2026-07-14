@@ -47,6 +47,8 @@ import type { SyncManifest } from '../core/sync.ts';
 import { createProgress } from '../core/progress.ts';
 import { getCliOptions, cliOptsToProgressOptions } from '../core/cli-options.ts';
 import { loadConfig } from '../core/config.ts';
+import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
+import { runWithAiGateway } from './ai-gateway-runtime.ts';
 import {
   autoConcurrency,
   shouldRunParallel,
@@ -1469,6 +1471,7 @@ function buildPartialResult(opts: {
 }
 
 async function performSyncInner(engine: BrainEngine, opts: SyncOpts): Promise<SyncResult> {
+  const gatewayConfig = buildGatewayConfig(loadConfig() ?? {});
   // v0.41.8.0 (D9 / #1342): phase breadcrumbs. The #1342 reporter saw
   // ZERO stderr output before their sync hang, which made the bug
   // impossible to triage. Mirror the existing `[gbrain phase] sync.git_pull`
@@ -2317,7 +2320,7 @@ async function performSyncInner(engine: BrainEngine, opts: SyncOpts): Promise<Sy
       // Reimport at new path (picks up content changes)
       const filePath = join(repoPath, to);
       if (existsSync(filePath)) {
-        const result = await Effect.runPromise(importFile(engine, filePath, to, { noEmbed, sourceId: opts.sourceId, activePack: syncActivePack }));
+        const result = await runWithAiGateway(gatewayConfig, importFile(engine, filePath, to, { noEmbed, sourceId: opts.sourceId, activePack: syncActivePack }));
         if (result.status === 'imported') chunksCreated += result.chunks;
       }
       pagesAffected.push(newSlug);
@@ -2510,7 +2513,7 @@ async function performSyncInner(engine: BrainEngine, opts: SyncOpts): Promise<Sy
         // 'default' was applied even for non-default sources, fabricating
         // duplicate rows that crashed bare-slug subqueries with Postgres 21000.
         const result = await observed(pacer, () =>
-          Effect.runPromise(importFile(eng, filePath, path, { noEmbed, sourceId: opts.sourceId, activePack: syncActivePack })));
+          runWithAiGateway(gatewayConfig, importFile(eng, filePath, path, { noEmbed, sourceId: opts.sourceId, activePack: syncActivePack })));
         if (result.status === 'imported') {
           chunksCreated += result.chunks;
           pagesAffected.push(result.slug);
