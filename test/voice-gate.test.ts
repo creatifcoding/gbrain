@@ -16,6 +16,7 @@
  *  - templates produce stable output for fixed slots
  */
 
+import { Effect } from 'effect';
 import { describe, test, expect } from 'bun:test';
 import {
   gateVoice,
@@ -34,8 +35,8 @@ import {
   type PatternStatementSlots,
 } from '../src/core/calibration/templates.ts';
 
-const passJudge: VoiceGateJudge = async () => ({ verdict: 'conversational', reason: 'reads natural' });
-const rejectJudge: VoiceGateJudge = async () => ({ verdict: 'academic', reason: 'too clinical' });
+const passJudge: VoiceGateJudge = () => Effect.succeed({ verdict: 'conversational', reason: 'reads natural' });
+const rejectJudge: VoiceGateJudge = () => Effect.succeed({ verdict: 'academic', reason: 'too clinical' });
 
 const defaultSlots: PatternStatementSlots = { domain: 'macro tech', nRight: 2, nWrong: 5, direction: 'over-confident' };
 
@@ -83,13 +84,13 @@ describe('parseJudgeOutput', () => {
 
 describe('gateVoice — happy path', () => {
   test('first attempt passes → returns LLM text, attempts=1, passed=true', async () => {
-    const generate: VoiceGateGenerator = async () => 'You got 2 of 7 macro calls right last year — clear pattern.';
-    const result = await gateVoice({
+    const generate: VoiceGateGenerator = () => Effect.succeed('You got 2 of 7 macro calls right last year — clear pattern.');
+    const result = await Effect.runPromise(gateVoice({
       mode: 'pattern_statement',
       generate,
       judge: passJudge,
       templateFallback: { fn: patternStatementTemplate, slots: defaultSlots },
-    });
+    }));
     expect(result.passed).toBe(true);
     expect(result.attempts).toBe(1);
     expect(result.text).toContain('macro calls right');
@@ -97,23 +98,23 @@ describe('gateVoice — happy path', () => {
 
   test('first rejected, second passes → attempts=2, passed=true', async () => {
     let calls = 0;
-    const generate: VoiceGateGenerator = async () => {
+    const generate: VoiceGateGenerator = () => Effect.sync(() => {
       calls++;
       return calls === 1 ? 'Per analysis, results show...' : 'You got 2 of 7 right.';
-    };
+    });
     let judgeCalls = 0;
-    const judge: VoiceGateJudge = async () => {
+    const judge: VoiceGateJudge = () => Effect.sync(() => {
       judgeCalls++;
       return judgeCalls === 1
-        ? { verdict: 'academic', reason: 'starts with "per analysis"' }
-        : { verdict: 'conversational', reason: 'second-person and concrete' };
-    };
-    const result = await gateVoice({
+        ? { verdict: 'academic' as const, reason: 'starts with "per analysis"' }
+        : { verdict: 'conversational' as const, reason: 'second-person and concrete' };
+    });
+    const result = await Effect.runPromise(gateVoice({
       mode: 'pattern_statement',
       generate,
       judge,
       templateFallback: { fn: patternStatementTemplate, slots: defaultSlots },
-    });
+    }));
     expect(result.passed).toBe(true);
     expect(result.attempts).toBe(2);
     expect(result.text).toBe('You got 2 of 7 right.');
@@ -122,19 +123,19 @@ describe('gateVoice — happy path', () => {
   test('feedback from failed attempt 1 reaches generator on attempt 2', async () => {
     let receivedFeedback: string | undefined;
     let calls = 0;
-    const generate: VoiceGateGenerator = async ({ attempt, feedback }) => {
+    const generate: VoiceGateGenerator = ({ attempt, feedback }) => Effect.sync(() => {
       calls++;
       if (attempt === 2) receivedFeedback = feedback;
       return `attempt ${calls}`;
-    };
+    });
     let judgeCalls = 0;
-    const judge: VoiceGateJudge = async () => {
+    const judge: VoiceGateJudge = () => Effect.sync(() => {
       judgeCalls++;
       return judgeCalls === 1
-        ? { verdict: 'academic', reason: 'too short' }
-        : { verdict: 'conversational', reason: '' };
-    };
-    await gateVoice({
+        ? { verdict: 'academic' as const, reason: 'too short' }
+        : { verdict: 'conversational' as const, reason: '' };
+    });
+    await Effect.runPromise(gateVoice({
       mode: 'nudge',
       generate,
       judge,
@@ -148,20 +149,20 @@ describe('gateVoice — happy path', () => {
           hushPattern: 'over-confident-macro',
         },
       },
-    });
+    }));
     expect(receivedFeedback).toBe('too short');
   });
 });
 
 describe('gateVoice — fallback path', () => {
   test('both attempts rejected → template fallback, passed=false, attempts=2', async () => {
-    const generate: VoiceGateGenerator = async () => 'Per our analysis, the data indicates...';
-    const result = await gateVoice({
+    const generate: VoiceGateGenerator = () => Effect.succeed('Per our analysis, the data indicates...');
+    const result = await Effect.runPromise(gateVoice({
       mode: 'pattern_statement',
       generate,
       judge: rejectJudge,
       templateFallback: { fn: patternStatementTemplate, slots: defaultSlots },
-    });
+    }));
     expect(result.passed).toBe(false);
     expect(result.attempts).toBe(2);
     expect(result.text).toContain('macro tech');
@@ -172,65 +173,63 @@ describe('gateVoice — fallback path', () => {
 
   test('generator throws on both attempts → template fallback, NO judge calls', async () => {
     let judgeCalls = 0;
-    const generate: VoiceGateGenerator = async () => {
-      throw new Error('LLM timeout');
-    };
-    const judge: VoiceGateJudge = async () => {
+    const generate: VoiceGateGenerator = () => Effect.fail(new Error('LLM timeout'));
+    const judge: VoiceGateJudge = () => Effect.sync(() => {
       judgeCalls++;
-      return { verdict: 'conversational', reason: '' };
-    };
-    const result = await gateVoice({
+      return { verdict: 'conversational' as const, reason: '' };
+    });
+    const result = await Effect.runPromise(gateVoice({
       mode: 'pattern_statement',
       generate,
       judge,
       templateFallback: { fn: patternStatementTemplate, slots: defaultSlots },
-    });
+    }));
     expect(result.passed).toBe(false);
     expect(judgeCalls).toBe(0);
     expect(result.lastReason).toBe('LLM timeout');
   });
 
   test('empty generation counts as a failed attempt + falls through', async () => {
-    const generate: VoiceGateGenerator = async () => '';
-    const result = await gateVoice({
+    const generate: VoiceGateGenerator = () => Effect.succeed('');
+    const result = await Effect.runPromise(gateVoice({
       mode: 'pattern_statement',
       generate,
       judge: passJudge, // judge would pass but generation is empty
       templateFallback: { fn: patternStatementTemplate, slots: defaultSlots },
-    });
+    }));
     expect(result.passed).toBe(false);
     expect(result.lastReason).toBe('empty_generation');
   });
 
   test('parse_failed judge output is treated as academic → fallback fires', async () => {
-    const generate: VoiceGateGenerator = async () => 'Some candidate.';
+    const generate: VoiceGateGenerator = () => Effect.succeed('Some candidate.');
     // Inject a judge that simulates the parse-failure path: returns the
     // 'academic' / 'parse_failed' verdict the production parser would emit
     // when the Haiku call returns garbage.
-    const judge: VoiceGateJudge = async () => ({ verdict: 'academic', reason: 'parse_failed' });
-    const result = await gateVoice({
+    const judge: VoiceGateJudge = () => Effect.succeed({ verdict: 'academic', reason: 'parse_failed' });
+    const result = await Effect.runPromise(gateVoice({
       mode: 'pattern_statement',
       generate,
       judge,
       templateFallback: { fn: patternStatementTemplate, slots: defaultSlots },
-    });
+    }));
     expect(result.passed).toBe(false);
     expect(result.lastReason).toBe('parse_failed');
   });
 
   test('maxAttempts override changes the retry count', async () => {
     let calls = 0;
-    const generate: VoiceGateGenerator = async () => {
+    const generate: VoiceGateGenerator = () => Effect.sync(() => {
       calls++;
       return `attempt ${calls}`;
-    };
-    await gateVoice({
+    });
+    await Effect.runPromise(gateVoice({
       mode: 'pattern_statement',
       generate,
       judge: rejectJudge,
       maxAttempts: 4,
       templateFallback: { fn: patternStatementTemplate, slots: defaultSlots },
-    });
+    }));
     expect(calls).toBe(4);
   });
 });

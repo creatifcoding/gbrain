@@ -14,6 +14,7 @@
  * The PGLite-engine skip case uses `{kind: 'pglite'}`. R1+R2 compliant.
  */
 
+import { Effect } from 'effect';
 import { describe, test, expect } from 'bun:test';
 import {
   readFactsEmbeddingDim,
@@ -186,13 +187,12 @@ describe('FactsEmbeddingDimMismatchError', () => {
 describe('assertFactsEmbeddingDimMatchesConfig', () => {
   test('PGLite engines silently skip (no probe, no throw)', async () => {
     const eng = makeStubEngine({ kind: 'pglite' });
-    // Should resolve without throwing — PGLite branch short-circuits.
-    await assertFactsEmbeddingDimMatchesConfig(eng);
+    await Effect.runPromise(assertFactsEmbeddingDimMatchesConfig(eng));
   });
 
   test('Postgres without facts column resolves cleanly (pre-v40 path)', async () => {
     const eng = makeStubEngine({ kind: 'postgres', factsExists: false });
-    await assertFactsEmbeddingDimMatchesConfig(eng);
+    await Effect.runPromise(assertFactsEmbeddingDimMatchesConfig(eng));
   });
 });
 

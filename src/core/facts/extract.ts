@@ -21,8 +21,8 @@
  * gateway-down errors are absorbed into NULL-embedding rows.
  */
 
-import { chat, embedOne, isAvailable } from '../ai/gateway.ts';
-import type { ChatResult } from '../ai/gateway.ts';
+import { Effect } from 'effect';
+import { AiGateway } from '../ai/gateway.ts';
 import { INJECTION_PATTERNS } from '../think/sanitize.ts';
 import { resolveModel } from '../model-config.ts';
 import { normalizeModelId } from '../model-id.ts';
@@ -40,32 +40,31 @@ import { normalizeMetricLabel } from './extract-from-fence.ts';
  *
  * Same truthiness conventions as isAutoLinkEnabled / isAutoTimelineEnabled.
  */
-export async function isFactsExtractionEnabled(engine: BrainEngine): Promise<boolean> {
-  const val = await engine.getConfig('facts.extraction_enabled');
+export const isFactsExtractionEnabled = Effect.fn('Facts.isExtractionEnabled')(function*(engine: BrainEngine) {
+  const val = yield* Effect.tryPromise({
+    try: () => engine.getConfig('facts.extraction_enabled'),
+    catch: (error) => error,
+  });
   if (val == null) return true;
-  const normalized = val.trim().toLowerCase();
-  return !['false', '0', 'no', 'off'].includes(normalized);
-}
+  return !['false', '0', 'no', 'off'].includes(val.trim().toLowerCase());
+});
 
 /**
  * Get the configured model for facts extraction. Defaults to Sonnet since
  * notability/salience judgment requires a sophisticated model, not Haiku.
  * Configurable via `gbrain config set facts.extraction_model <model>`.
  */
-export async function getFactsExtractionModel(engine?: BrainEngine): Promise<string> {
-  // v0.31.12: route through resolveModel so models.default + models.tier.reasoning
-  // overrides reach facts extraction. Per-config-key facts.extraction_model still
-  // wins via configKey, preserving the prior behavior for existing users.
-  const resolved = await resolveModel(engine ?? null, {
-    configKey: 'facts.extraction_model',
-    tier: 'reasoning',
-    fallback: 'anthropic:claude-sonnet-4-6',
+export const getFactsExtractionModel = Effect.fn('Facts.getExtractionModel')(function*(engine?: BrainEngine) {
+  const resolved = yield* Effect.tryPromise({
+    try: () => resolveModel(engine ?? null, {
+      configKey: 'facts.extraction_model',
+      tier: 'reasoning',
+      fallback: 'anthropic:claude-sonnet-4-6',
+    }),
+    catch: (error) => error,
   });
-  // resolveModel returns bare model ids when resolving via tier defaults; ensure
-  // the result keeps a provider prefix so gateway.chat() can route it (and slash
-  // form normalizes to colon — #1698).
   return normalizeModelId(resolved);
-}
+});
 
 export const ALL_EXTRACT_KINDS: readonly FactKind[] = [
   'event', 'preference', 'commitment', 'belief', 'fact',
@@ -89,8 +88,6 @@ export interface ExtractInput {
   model?: string;
   /** BrainEngine for reading model config. When provided, reads facts.extraction_model. */
   engine?: BrainEngine;
-  /** Abort signal for shutdown propagation. */
-  abortSignal?: AbortSignal;
   /** Cap on number of facts returned per turn. Defaults to 10. */
   maxFactsPerTurn?: number;
 }
@@ -146,112 +143,65 @@ const EXTRACTOR_SYSTEM = [
 
 const MAX_TURN_TEXT_CHARS = 8000;
 
-export async function extractFactsFromTurn(input: ExtractInput): Promise<ExtractedFact[]> {
-  if (input.isDreamGenerated) return [];
-  if (!input.turnText) return [];
+export const extractFactsFromTurn = Effect.fn('Facts.extractFromTurn')(function*(input: ExtractInput) {
+  if (input.isDreamGenerated || !input.turnText) return [];
 
-  // Anti-loop + sanitization.
   let cleaned = input.turnText.slice(0, MAX_TURN_TEXT_CHARS);
   for (const p of INJECTION_PATTERNS) cleaned = cleaned.replace(p.rx, p.replacement);
   cleaned = cleaned.trim();
   if (!cleaned) return [];
 
-  if (!isAvailable('chat')) {
-    // No chat gateway → no extraction. Caller still inserts facts via direct
-    // `gbrain take add` paths.
-    return [];
-  }
+  const gateway = yield* AiGateway;
+  if (!(yield* gateway.isAvailable('chat', input.model))) return [];
 
   const cap = Math.max(1, Math.min(input.maxFactsPerTurn ?? 10, 25));
-  const defaultModel = await getFactsExtractionModel(input.engine);
-  let result: ChatResult;
-  try {
-    result = await chat({
-      model: input.model ?? defaultModel,
-      system: EXTRACTOR_SYSTEM,
-      messages: [
-        {
-          role: 'user',
-          content: `<turn>\n${cleaned}\n</turn>\n\nExtract up to ${cap} facts.${
-            input.entityHints && input.entityHints.length
-              ? ` Known entity slugs the user already mentioned: ${input.entityHints.slice(0, 5).join(', ')}.`
-              : ''
-          }`,
-        },
-      ],
-      maxTokens: 1500,
-      abortSignal: input.abortSignal,
-    });
-  } catch (err) {
-    // Re-throw aborts; absorb other errors as "no extraction" — caller's
-    // `put_page` backstop will still record the page itself.
-    if (isAbort(err)) throw err;
-    return [];
-  }
-
-  if (result.stopReason === 'refusal' || result.stopReason === 'content_filter') return [];
+  const defaultModel = yield* getFactsExtractionModel(input.engine);
+  const result = yield* gateway.chat({
+    model: input.model ?? defaultModel,
+    system: EXTRACTOR_SYSTEM,
+    messages: [{
+      role: 'user',
+      content: `<turn>\n${cleaned}\n</turn>\n\nExtract up to ${cap} facts.${
+        input.entityHints?.length
+          ? ` Known entity slugs the user already mentioned: ${input.entityHints.slice(0, 5).join(', ')}.`
+          : ''
+      }`,
+    }],
+    maxTokens: 1500,
+  }).pipe(Effect.catch(() => Effect.succeed(null)));
+  if (result === null || result.stopReason === 'refusal' || result.stopReason === 'content_filter') return [];
 
   const parsedRaw = parseExtractorJson(result.text);
   if (!parsedRaw) return [];
 
   const facts: ExtractedFact[] = [];
   for (const candidate of parsedRaw.slice(0, cap)) {
-    if (input.abortSignal?.aborted) {
-      const e = new Error('aborted');
-      e.name = 'AbortError';
-      throw e;
-    }
     let factText = candidate.fact.trim();
     if (!factText) continue;
-    // Sanitize on the way OUT too.
     for (const p of INJECTION_PATTERNS) factText = factText.replace(p.rx, p.replacement);
     if (factText.length > 500) factText = factText.slice(0, 497) + '...';
 
-    const kind = ALL_EXTRACT_KINDS.includes(candidate.kind as FactKind)
-      ? (candidate.kind as FactKind)
-      : 'fact';
-    const confidence = clampConfidence(candidate.confidence);
-    const notability = ['high', 'medium', 'low'].includes(candidate.notability || '')
-      ? (candidate.notability as 'high' | 'medium' | 'low')
-      : 'medium';
-
-    let embedding: Float32Array | null = null;
-    try {
-      embedding = await embedOne(factText);
-    } catch (err) {
-      if (isAbort(err)) throw err;
-      // Gateway-down → NULL embedding; classifier still runs without
-      // fast-path. (eE8 distinction.)
-      embedding = null;
-    }
-
-    // v0.35.4 (D-CDX-2) — typed-claim threading. Normalize the metric label
-    // here so all storage paths see canonical lowercase snake_case names.
-    // Value is already a finite number from parseExtractorJson; unit and
-    // period are stored verbatim.
-    const claimMetric = normalizeMetricLabel(candidate.metric ?? undefined) ?? null;
-    const claimValue  = candidate.value ?? null;
-    const claimUnit   = candidate.unit ?? null;
-    const claimPeriod = candidate.period ?? null;
-
+    const embedding = yield* gateway.embedOne(factText).pipe(Effect.catch(() => Effect.succeed(null)));
+    const kind = ALL_EXTRACT_KINDS.includes(candidate.kind as FactKind) ? candidate.kind as FactKind : 'fact';
     facts.push({
       fact: factText,
       kind,
       entity_slug: candidate.entity ?? null,
       source: input.source,
       source_session: input.sessionId ?? null,
-      confidence,
-      notability,
+      confidence: clampConfidence(candidate.confidence),
+      notability: ['high', 'medium', 'low'].includes(candidate.notability || '')
+        ? candidate.notability as 'high' | 'medium' | 'low'
+        : 'medium',
       embedding,
-      claim_metric: claimMetric,
-      claim_value:  claimValue,
-      claim_unit:   claimUnit,
-      claim_period: claimPeriod,
+      claim_metric: normalizeMetricLabel(candidate.metric ?? undefined) ?? null,
+      claim_value: candidate.value ?? null,
+      claim_unit: candidate.unit ?? null,
+      claim_period: candidate.period ?? null,
     });
   }
-
   return facts;
-}
+});
 
 interface RawExtracted {
   fact: string;
@@ -326,7 +276,3 @@ function clampConfidence(x: number | undefined): number {
   return x;
 }
 
-function isAbort(err: unknown): boolean {
-  if (!(err instanceof Error)) return false;
-  return err.name === 'AbortError' || /aborted|cancell?ed/i.test(err.message);
-}

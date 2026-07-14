@@ -13,6 +13,8 @@
  * `embeddingMismatchMessage`) plus a pointer to `docs/embedding-migrations.md`.
  */
 
+import { Effect } from 'effect';
+import { AiGateway } from './ai/gateway.ts';
 import type { BrainEngine } from './engine.ts';
 import { PGVECTOR_HNSW_VECTOR_MAX_DIMS } from './vector-index.ts';
 import { gbrainPath } from './config.ts';
@@ -652,68 +654,51 @@ export function _resetFactsDimCheckCacheForTest(): void {
  *   - Brains with no `embedding_dimensions` config (fresh installs;
  *     gateway defaults take over and align with migration defaults).
  */
-export async function assertFactsEmbeddingDimMatchesConfig(engine: BrainEngine): Promise<void> {
+export const assertFactsEmbeddingDimMatchesConfig = Effect.fn('EmbeddingDim.assertFactsMatchConfig')(function*(
+  engine: BrainEngine,
+) {
   const cached = _factsDimCheckCache.get(engine);
   if (cached) {
-    if ('err' in cached) throw cached.err;
+    if ('err' in cached) return yield* Effect.fail(cached.err);
     return;
   }
 
-  // PGLite + non-Postgres engines: skip. (PGLite ships a single
-  // pgvector version; the column and config are wired together at
-  // initSchema time, so the bug class doesn't apply.)
   if (engine.kind !== 'postgres') {
     _factsDimCheckCache.set(engine, { ok: true });
     return;
   }
 
-  const col = await readFactsEmbeddingDim(engine);
+  const col = yield* Effect.tryPromise({
+    try: () => readFactsEmbeddingDim(engine),
+    catch: (error) => error,
+  });
   if (!col.exists || col.dims === null || col.columnType === null) {
-    // No facts.embedding column → migration v40 hasn't run yet → no
-    // possible drift. Cache as ok; the migration runner will pick up
-    // the right dims from config when it lands.
     _factsDimCheckCache.set(engine, { ok: true });
     return;
   }
 
-  // Read the configured dims directly from the gateway. This matches
-  // what gateway.embed() will produce — single source of truth.
-  let configuredDims: number;
-  try {
-    // Lazy-import to avoid the gateway pulling in at module-load
-    // time (matters for tests that mock the gateway).
-    const { getEmbeddingDimensions } = await import('./ai/gateway.ts');
-    configuredDims = getEmbeddingDimensions();
-  } catch {
-    // Gateway not configured (rare; usually means the brain hasn't
-    // been initialized yet). Skip the check — the fact-writing path
-    // will fail with a clearer "gateway not configured" error.
-    _factsDimCheckCache.set(engine, { ok: true });
-    return;
-  }
-
+  const configuredDims = yield* (yield* AiGateway).getEmbeddingDimensions();
   if (col.dims === configuredDims) {
     _factsDimCheckCache.set(engine, { ok: true });
     return;
   }
 
   const recipe = buildFactsAlterRecipe(col.dims, configuredDims, col.columnType);
-  const message = [
-    `facts.embedding is ${col.columnType}(${col.dims}) but configured embedding_dimensions is ${configuredDims}.`,
-    `Refusing to attempt fact inserts that would fail with an opaque pgvector error.`,
-    ``,
-    `Paste-ready fix (review carefully — this rewrites the facts table):`,
-    ``,
-    recipe,
-    ``,
-    `Or run \`gbrain doctor --json\` for the full diagnostic + fix surface.`,
-  ].join('\n');
   const err = new FactsEmbeddingDimMismatchError(
-    message,
+    [
+      `facts.embedding is ${col.columnType}(${col.dims}) but configured embedding_dimensions is ${configuredDims}.`,
+      'Refusing to attempt fact inserts that would fail with an opaque pgvector error.',
+      '',
+      'Paste-ready fix (review carefully — this rewrites the facts table):',
+      '',
+      recipe,
+      '',
+      'Or run `gbrain doctor --json` for the full diagnostic + fix surface.',
+    ].join('\n'),
     col.dims,
     configuredDims,
     col.columnType,
   );
   _factsDimCheckCache.set(engine, { err });
-  throw err;
-}
+  return yield* Effect.fail(err);
+});

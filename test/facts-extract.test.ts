@@ -15,37 +15,36 @@
  * etc.) doesn't get dropped the same way.
  */
 
+import { Effect } from 'effect';
 import { describe, test, expect } from 'bun:test';
+import { AiGateway } from '../src/core/ai/gateway.ts';
 import { extractFactsFromTurn, parseExtractorJson } from '../src/core/facts/extract.ts';
 
 describe('extractFactsFromTurn', () => {
   test('empty turn returns no facts', async () => {
-    const r = await extractFactsFromTurn({ turnText: '', source: 'test' });
-    expect(r).toEqual([]);
+    expect(await Effect.runPromise(extractFactsFromTurn({ turnText: '', source: 'test' }))).toEqual([]);
   });
 
   test('whitespace-only after sanitize returns no facts', async () => {
-    const r = await extractFactsFromTurn({ turnText: '   \n  ', source: 'test' });
-    expect(r).toEqual([]);
+    expect(await Effect.runPromise(extractFactsFromTurn({ turnText: '   \n  ', source: 'test' }))).toEqual([]);
   });
 
   test('isDreamGenerated:true short-circuits', async () => {
-    const r = await extractFactsFromTurn({
+    expect(await Effect.runPromise(extractFactsFromTurn({
       turnText: 'this is real content that would normally extract',
       source: 'test',
       isDreamGenerated: true,
-    });
-    expect(r).toEqual([]);
+    }))).toEqual([]);
   });
 
-  test('without chat gateway configured (test env) returns no facts gracefully', async () => {
-    const r = await extractFactsFromTurn({
+  test('an unavailable chat service returns no facts gracefully', async () => {
+    const result = await Effect.runPromise(extractFactsFromTurn({
       turnText: 'I am flying to Tokyo Tuesday for a meeting with sam.',
       source: 'test',
-    });
-    // No ANTHROPIC_API_KEY in test env → isAvailable('chat') is false →
-    // empty array, no throw.
-    expect(Array.isArray(r)).toBe(true);
+    }).pipe(Effect.provideService(AiGateway, {
+      isAvailable: () => Effect.succeed(false),
+    } as never)));
+    expect(result).toEqual([]);
   });
 });
 

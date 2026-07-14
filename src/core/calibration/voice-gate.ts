@@ -25,7 +25,8 @@
  * call wrapped in opts-resolution.
  */
 
-import { chat as gatewayChat } from '../ai/gateway.ts';
+import { Effect } from 'effect';
+import { AiGateway } from '../ai/gateway.ts';
 import type { VoiceGateMode } from './templates.ts';
 
 /**
@@ -37,11 +38,11 @@ export interface VoiceGateJudgeVerdict {
   reason: string;
 }
 
-export type VoiceGateJudge = (input: {
+export type VoiceGateJudge<E = never, R = never> = (input: {
   candidate: string;
   mode: VoiceGateMode;
   rubric: string;
-}) => Promise<VoiceGateJudgeVerdict>;
+}) => Effect.Effect<VoiceGateJudgeVerdict, E, R>;
 
 export interface VoiceGateResult<T = unknown> {
   /** The final text — the LLM output if a generation passed, or the template fallback. */
@@ -62,7 +63,9 @@ export interface VoiceGateResult<T = unknown> {
  * regenerate. Subsequent calls can use `feedback` to nudge regeneration
  * away from the rejected version's failure mode.
  */
-export type VoiceGateGenerator = (input: { attempt: number; feedback?: string }) => Promise<string>;
+export type VoiceGateGenerator<E = never, R = never> = (
+  input: { attempt: number; feedback?: string },
+) => Effect.Effect<string, E, R>;
 
 /**
  * Template fallback function — pure. Caller passes slots; template
@@ -71,17 +74,17 @@ export type VoiceGateGenerator = (input: { attempt: number; feedback?: string })
  */
 export type VoiceGateTemplate<S> = (slots: S) => string;
 
-export interface VoiceGateOpts<S> {
+export interface VoiceGateOpts<S, EGenerate = never, RGenerate = never, EJudge = never, RJudge = never> {
   /** UX surface — drives the rubric tuning. */
   mode: VoiceGateMode;
   /** Generator that produces an LLM candidate per attempt. */
-  generate: VoiceGateGenerator;
+  generate: VoiceGateGenerator<EGenerate, RGenerate>;
   /** Template fallback used when both regens fail. */
   templateFallback: { fn: VoiceGateTemplate<S>; slots: S };
   /** Max generation attempts before falling back. Default 2 (D11). */
   maxAttempts?: number;
   /** Inject the judge (tests). Production uses Haiku. */
-  judge?: VoiceGateJudge;
+  judge?: VoiceGateJudge<EJudge, RJudge>;
   /** Override the rubric per mode (rarely needed). */
   rubric?: string;
 }
@@ -149,21 +152,21 @@ CANDIDATE:
  * Default judge — Haiku-based rubric verdict. Production path; tests
  * inject a stub.
  */
-export async function defaultJudge(input: {
+export const defaultJudge = Effect.fn('Calibration.defaultVoiceJudge')(function*(input: {
   candidate: string;
   mode: VoiceGateMode;
   rubric: string;
-}): Promise<VoiceGateJudgeVerdict> {
+}) {
   const prompt = HAIKU_GATE_PROMPT
     .replace('{RUBRIC}', input.rubric)
     .replace('{CANDIDATE}', input.candidate);
-  const result = await gatewayChat({
+  const result = yield* (yield* AiGateway).chat({
     messages: [{ role: 'user', content: prompt }],
     model: 'claude-haiku-4-5',
     maxTokens: 100,
   });
   return parseJudgeOutput(result.text);
-}
+});
 
 /**
  * Parse the Haiku judge's JSON output. Robust to fence wrapping +
@@ -199,40 +202,37 @@ export function parseJudgeOutput(raw: string): VoiceGateJudgeVerdict {
  * Gate a single piece of LLM-generated voice. Returns the final text +
  * audit info (pass/fail + attempts).
  */
-export async function gateVoice<S>(opts: VoiceGateOpts<S>): Promise<VoiceGateResult<S>> {
+export const gateVoice = Effect.fn('Calibration.gateVoice')(function*<S, EGenerate, RGenerate, EJudge, RJudge>(
+  opts: VoiceGateOpts<S, EGenerate, RGenerate, EJudge, RJudge>,
+) {
   const judge = opts.judge ?? defaultJudge;
   const rubric = opts.rubric ?? DEFAULT_RUBRICS[opts.mode];
   const maxAttempts = opts.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
 
   let lastReason: string | undefined;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    let candidate: string;
-    try {
-      candidate = await opts.generate({ attempt, feedback: lastReason });
-    } catch (err) {
-      // Generator threw — treat as a failed attempt but continue. If both
-      // attempts throw we fall through to the template (D11 fallback).
-      lastReason = err instanceof Error ? err.message : 'generator_threw';
-      continue;
-    }
+    const candidate = yield* opts.generate({ attempt, feedback: lastReason }).pipe(
+      Effect.catch((err) => {
+        lastReason = err instanceof Error ? err.message : 'generator_threw';
+        return Effect.succeed(null);
+      }),
+    );
     if (!candidate || candidate.trim().length === 0) {
-      lastReason = 'empty_generation';
+      lastReason = candidate === null ? lastReason : 'empty_generation';
       continue;
     }
-    const verdict = await judge({ candidate, mode: opts.mode, rubric });
+    const verdict = yield* judge({ candidate, mode: opts.mode, rubric });
     if (verdict.verdict === 'conversational') {
       return { text: candidate, passed: true, attempts: attempt, lastReason: verdict.reason };
     }
     lastReason = verdict.reason;
   }
 
-  // Both attempts failed (or threw) — template fallback.
-  const fallback = opts.templateFallback.fn(opts.templateFallback.slots);
   return {
-    text: fallback,
+    text: opts.templateFallback.fn(opts.templateFallback.slots),
     passed: false,
     attempts: maxAttempts,
     ...(lastReason !== undefined ? { lastReason } : {}),
     templateSlots: opts.templateFallback.slots,
   };
-}
+});

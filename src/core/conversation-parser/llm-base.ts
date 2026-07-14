@@ -30,18 +30,18 @@
  */
 
 import { createHash } from 'node:crypto';
-import { chat as gatewayChat, type ChatOpts, type ChatResult } from '../ai/gateway.ts';
+import { Effect } from 'effect';
+import { AiGateway, type AiGatewayService } from '../ai/gateway.ts';
+import type { ChatOpts, ChatResult } from '../ai/gateway-contract.ts';
 import { resolveRecipe } from '../ai/model-resolver.ts';
 import { AIConfigError } from '../ai/errors.ts';
 import { normalizeModelId } from '../model-id.ts';
-import { hasAnthropicKey } from '../ai/anthropic-key.ts';
 import type { BrainEngine } from '../engine.ts';
 
 /**
- * Test-seam transport. Real callers pass undefined → `gatewayChat`.
- * Tests pass an in-memory stub.
+ * Test-seam transport. It has the same Effect contract as AiGateway.chat.
  */
-export type ChatTransport = (opts: ChatOpts) => Promise<ChatResult>;
+export type ChatTransport = AiGatewayService['chat'];
 
 export type CallShape = 'polish' | 'fallback';
 
@@ -104,7 +104,7 @@ export function probeLlmAvailability(modelStr: string): string | null {
     if (e instanceof AIConfigError) return null;
     throw e;
   }
-  if (providerId === 'anthropic' && !hasAnthropicKey()) return null;
+  if (providerId === 'anthropic' && !process.env.ANTHROPIC_API_KEY?.trim()) return null;
   return normalized;
 }
 
@@ -139,9 +139,6 @@ export interface RunLlmCallOpts<TOutput> {
    */
   content: string;
   /** System prompt for the LLM. */
-  system: string;
-  /** Per-call abort signal (optional). */
-  signal?: AbortSignal;
   /** Max output tokens. Default 4000. */
   maxTokens?: number;
   /** Parse the LLM's text output into the typed shape. */
@@ -152,60 +149,38 @@ export interface RunLlmCallOpts<TOutput> {
   chatTransport?: ChatTransport;
 }
 
-export async function runLlmCall<TOutput>(
+export const runLlmCall = Effect.fn('ConversationParser.runLlmCall')(function*<TOutput>(
   opts: RunLlmCallOpts<TOutput>,
-): Promise<TOutput | null> {
-  const modelStr = probeLlmAvailability(opts.modelStr);
-  if (modelStr === null) {
-    // Once-per-process warn: future calls in this process won't pay
-    // the probe cost again because each call's probe is cheap, but
-    // the warn is annoying. We don't gate it here; the wrapper
-    // callers may emit their own warn.
-    return null;
-  }
+) {
+  const modelStr = normalizeModelId(opts.modelStr);
+  const gateway = opts.chatTransport ? undefined : yield* AiGateway;
+  if (gateway && !(yield* gateway.isAvailable('chat', modelStr))) return null;
 
   const key = cacheKey(opts.shape, modelStr, opts.content);
-
-  // Layer 1: in-process cache.
   if (llmCache.has(key)) {
     cacheHits++;
     return llmCache.get(key) as TOutput;
   }
 
-  // Layer 2: DB cache.
   if (opts.engine) {
-    try {
-      const dbHit = await readDbCache<TOutput>(opts.engine, key);
-      if (dbHit !== null) {
-        cacheHits++;
-        llmCache.set(key, dbHit);
-        return dbHit;
-      }
-    } catch {
-      // DB cache failures are silently fall-through; in-process work
-      // still happens.
+    const dbHit = yield* readDbCache<TOutput>(opts.engine, key).pipe(Effect.catch(() => Effect.succeed(null)));
+    if (dbHit !== null) {
+      cacheHits++;
+      llmCache.set(key, dbHit);
+      return dbHit;
     }
   }
 
   cacheMisses++;
+  const chat = opts.chatTransport ?? gateway!.chat;
+  const result = yield* chat({
+    model: modelStr,
+    system: opts.system,
+    messages: [{ role: 'user', content: opts.content }],
+    maxTokens: opts.maxTokens ?? 4000,
+  }).pipe(Effect.catch(() => Effect.succeed(null)));
+  if (result === null) return null;
 
-  // Make the call.
-  const transport = opts.chatTransport ?? gatewayChat;
-  let result: ChatResult;
-  try {
-    result = await transport({
-      model: modelStr,
-      system: opts.system,
-      messages: [{ role: 'user', content: opts.content }],
-      maxTokens: opts.maxTokens ?? 4000,
-      abortSignal: opts.signal,
-    });
-  } catch {
-    // Transport failure: fail-open.
-    return null;
-  }
-
-  // Parse output.
   let parsed: TOutput | null = null;
   try {
     parsed = opts.parse(result.text);
@@ -214,39 +189,31 @@ export async function runLlmCall<TOutput>(
   }
   if (parsed === null) return null;
 
-  // Cache success in both layers.
   llmCache.set(key, parsed);
   if (opts.engine) {
-    try {
-      await writeDbCache(opts.engine, key, opts.shape, modelStr, parsed);
-    } catch {
-      // Best-effort.
-    }
+    yield* writeDbCache(opts.engine, key, opts.shape, modelStr, parsed).pipe(Effect.catch(() => Effect.void));
   }
-
   return parsed;
-}
+});
 
 // ----------------------------------------------------------------
 // DB cache (best-effort, table created in migration v97).
 // ----------------------------------------------------------------
 
-async function readDbCache<T>(engine: BrainEngine, key: string): Promise<T | null> {
-  // Key is `${shape}:${model}:${content_sha}`; decompose for the
-  // table's composite primary key.
+const readDbCache = Effect.fn('ConversationParser.readLlmCache')(function*<T>(engine: BrainEngine, key: string) {
   const [shape, model, contentSha] = splitCacheKey(key);
   if (!shape || !model || !contentSha) return null;
-  const rows = await engine.executeRaw(
-    `SELECT value_json FROM conversation_parser_llm_cache
-       WHERE content_sha256 = $1 AND model_id = $2 AND call_shape = $3
-       LIMIT 1`,
-    [contentSha, model, shape],
-  );
+  const rows = yield* Effect.tryPromise({
+    try: () => engine.executeRaw(
+      `SELECT value_json FROM conversation_parser_llm_cache
+         WHERE content_sha256 = $1 AND model_id = $2 AND call_shape = $3
+         LIMIT 1`,
+      [contentSha, model, shape],
+    ),
+    catch: (error) => error,
+  });
   if (!Array.isArray(rows) || rows.length === 0) return null;
   const row = rows[0] as { value_json: unknown };
-  // Postgres returns JSONB as parsed object; PGLite returns same.
-  // Defensively handle string-shaped rows from older DB writes (the
-  // v0.12.0 double-encode bug class).
   if (typeof row.value_json === 'string') {
     try {
       return JSON.parse(row.value_json) as T;
@@ -255,28 +222,29 @@ async function readDbCache<T>(engine: BrainEngine, key: string): Promise<T | nul
     }
   }
   return row.value_json as T;
-}
+});
 
-async function writeDbCache<T>(
+const writeDbCache = Effect.fn('ConversationParser.writeLlmCache')(function*<T>(
   engine: BrainEngine,
   key: string,
   shape: CallShape,
   modelStr: string,
   value: T,
-): Promise<void> {
+) {
   const [, , contentSha] = splitCacheKey(key);
   if (!contentSha) return;
-  // #2339 class: this binds JSON.stringify(value) (a STRING) positionally, so it
-  // must cast through $4::text::jsonb — a bare $4::jsonb double-encodes under
-  // postgres.js .unsafe() (PGLite hides it). Pass a raw object to use $N::jsonb.
-  await engine.executeRaw(
-    `INSERT INTO conversation_parser_llm_cache
-       (content_sha256, model_id, call_shape, value_json)
-     VALUES ($1, $2, $3, $4::text::jsonb)
-     ON CONFLICT (content_sha256, model_id, call_shape) DO NOTHING`,
-    [contentSha, modelStr, shape, JSON.stringify(value)],
-  );
-}
+  yield* Effect.tryPromise({
+    try: () => engine.executeRaw(
+      `INSERT INTO conversation_parser_llm_cache
+         (content_sha256, model_id, call_shape, value_json)
+       VALUES ($1, $2, $3, $4::text::jsonb)
+       ON CONFLICT (content_sha256, model_id, call_shape) DO NOTHING`,
+      [contentSha, modelStr, shape, JSON.stringify(value)],
+    ),
+    catch: (error) => error,
+  });
+});
+
 
 function splitCacheKey(key: string): [string?, string?, string?] {
   // shape:model:sha — model can contain `:` (e.g. anthropic:claude-haiku),

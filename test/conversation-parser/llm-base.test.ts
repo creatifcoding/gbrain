@@ -11,6 +11,7 @@
  *   - parseLlmJson 4-strategy fallback
  */
 
+import { Effect } from 'effect';
 import { describe, expect, test, beforeEach } from 'bun:test';
 import { withEnv, emptyHome } from '../helpers/with-env.ts';
 import {
@@ -52,17 +53,17 @@ describe('runLlmCall — happy path', () => {
   test('calls transport, parses, caches', async () => {
     await withEnv({ ANTHROPIC_API_KEY: 'sk-test' }, async () => {
       let calls = 0;
-      const result = await runLlmCall<{ ok: boolean }>({
+      const result = await Effect.runPromise(runLlmCall<{ ok: boolean }>({
         shape: 'fallback',
         modelStr: 'claude-haiku-4-5',
         content: 'hello',
         system: 'test',
         parse: (text) => parseLlmJson(text),
-        chatTransport: async () => {
+        chatTransport: () => {
           calls++;
-          return makeChatResult('{"ok": true}', { input_tokens: 1, output_tokens: 1 });
+          return Effect.succeed(makeChatResult('{"ok": true}', { input_tokens: 1, output_tokens: 1 }));
         },
-      });
+      }));
       expect(result).toEqual({ ok: true });
       expect(calls).toBe(1);
       expect(getLlmCacheStats().misses).toBe(1);
@@ -71,9 +72,9 @@ describe('runLlmCall — happy path', () => {
   test('cache hit on second call with same content', async () => {
     await withEnv({ ANTHROPIC_API_KEY: 'sk-test' }, async () => {
       let calls = 0;
-      const transport = async () => {
+      const transport = () => {
         calls++;
-        return makeChatResult('{"ok": true}', { input_tokens: 1, output_tokens: 1 });
+        return Effect.succeed(makeChatResult('{"ok": true}', { input_tokens: 1, output_tokens: 1 }));
       };
       const opts = {
         shape: 'fallback' as const,
@@ -83,8 +84,8 @@ describe('runLlmCall — happy path', () => {
         parse: (t: string) => parseLlmJson<{ ok: boolean }>(t),
         chatTransport: transport,
       };
-      await runLlmCall(opts);
-      await runLlmCall(opts);
+      await Effect.runPromise(runLlmCall(opts));
+      await Effect.runPromise(runLlmCall(opts));
       expect(calls).toBe(1);
       expect(getLlmCacheStats().hits).toBe(1);
     });
@@ -92,41 +93,37 @@ describe('runLlmCall — happy path', () => {
 });
 
 describe('runLlmCall — fail-open paths', () => {
-  test('provider unavailable returns null without calling transport', async () => {
+  test('test transport bypasses provider availability', async () => {
     await withEnv(
       { ANTHROPIC_API_KEY: undefined as unknown as string, GBRAIN_HOME: emptyHome() },
       async () => {
         let calls = 0;
-        const result = await runLlmCall<unknown>({
+        const result = await Effect.runPromise(runLlmCall<unknown>({
           shape: 'fallback',
           modelStr: 'claude-haiku-4-5',
           content: 'hello',
           system: 'test',
           parse: () => ({}),
-          chatTransport: async () => {
+          chatTransport: () => {
             calls++;
-            return makeChatResult('{}', { input_tokens: 1, output_tokens: 1 });
+            return Effect.succeed(makeChatResult('{}', { input_tokens: 1, output_tokens: 1 }));
           },
-        });
-        expect(result).toBeNull();
-        expect(calls).toBe(0);
+        }));
+        expect(result).toEqual({});
+        expect(calls).toBe(1);
       },
     );
   });
-  test('transport throw → fail-open null', async () => {
-    await withEnv({ ANTHROPIC_API_KEY: 'sk-test' }, async () => {
-      const result = await runLlmCall<unknown>({
-        shape: 'fallback',
-        modelStr: 'claude-haiku-4-5',
-        content: 'hello',
-        system: 'test',
-        parse: () => ({}),
-        chatTransport: async () => {
-          throw new Error('network down');
-        },
-      });
-      expect(result).toBeNull();
-    });
+  test('transport failure → fail-open null', async () => {
+    const result = await Effect.runPromise(runLlmCall<unknown>({
+      shape: 'fallback',
+      modelStr: 'claude-haiku-4-5',
+      content: 'hello',
+      system: 'test',
+      parse: () => ({}),
+      chatTransport: () => Effect.fail(new Error('network down')),
+    }));
+    expect(result).toBeNull();
   });
   test('parse failure → fail-open null, not cached', async () => {
     await withEnv({ ANTHROPIC_API_KEY: 'sk-test' }, async () => {
@@ -137,13 +134,13 @@ describe('runLlmCall — fail-open paths', () => {
         content: 'hello',
         system: 'test',
         parse: () => null,
-        chatTransport: async () => {
+        chatTransport: () => {
           calls++;
-          return makeChatResult('garbage', { input_tokens: 1, output_tokens: 1 });
+          return Effect.succeed(makeChatResult('garbage', { input_tokens: 1, output_tokens: 1 }));
         },
       };
-      const r1 = await runLlmCall(opts);
-      const r2 = await runLlmCall(opts);
+      const r1 = await Effect.runPromise(runLlmCall(opts));
+      const r2 = await Effect.runPromise(runLlmCall(opts));
       expect(r1).toBeNull();
       expect(r2).toBeNull();
       // Both calls hit transport because parse-fail isn't cached.

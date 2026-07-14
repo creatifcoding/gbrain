@@ -30,7 +30,9 @@
  * loop and handles page-level fall-back.
  */
 
-import { chat, type ChatOpts, type ChatResult } from './ai/gateway.ts';
+import { Effect } from 'effect';
+import { AiGateway } from './ai/gateway.ts';
+import type { ChatOpts } from './ai/gateway-contract.ts';
 import { logSynopsisFailure, type SynopsisFailureKind } from './audit-synopsis.ts';
 import { sanitizeSynopsis } from './embedding-context.ts';
 
@@ -81,10 +83,8 @@ export interface GeneratePerChunkSynopsisArgs {
   sourceId: string;
   /** Chunk index (0-based) for audit logging on failure. */
   chunkIndex: number;
-  /** Optional model override (resolves through gateway recipes). */
+  /** Optional model override. */
   model?: string;
-  /** Optional abort signal threaded through gateway.chat. */
-  abortSignal?: AbortSignal;
 }
 
 /**
@@ -114,74 +114,65 @@ export type GeneratePerChunkSynopsisResult =
  *     service after deciding whether refusal triggered the D14 page-wide
  *     fall-back to title-only).
  */
-export async function generatePerChunkSynopsis(
+export const generatePerChunkSynopsis = Effect.fn('PageSummary.generatePerChunkSynopsis')(function*(
   args: GeneratePerChunkSynopsisArgs,
-): Promise<GeneratePerChunkSynopsisResult> {
+) {
   const userPrompt = buildUserPrompt(args.pageTitle, args.documentText, args.chunkText);
-
   const chatOpts: ChatOpts = {
     model: args.model ?? DEFAULT_SYNOPSIS_MODEL,
     system: SYSTEM_PROMPT,
     messages: [{ role: 'user', content: userPrompt }],
     maxTokens: HAIKU_MAX_TOKENS,
-    abortSignal: args.abortSignal,
     cacheSystem: true,
   };
 
-  let result: ChatResult;
-  try {
-    result = await chat(chatOpts);
-  } catch (err) {
-    const classified = classifyChatError(err);
+  const outcome = yield* (yield* AiGateway).chat(chatOpts).pipe(
+    Effect.map((result) => ({ kind: 'result' as const, result })),
+    Effect.mapError(classifyChatError),
+    Effect.catch((classified) => Effect.succeed({ kind: 'failure' as const, classified })),
+  );
+  if (outcome.kind === 'failure') {
+    const { classified } = outcome;
     logSynopsisFailure({
       pageSlug: args.pageSlug,
       sourceId: args.sourceId,
       chunkIndex: args.chunkIndex,
       kind: classified.kind,
       detail: classified.detail,
-      // Whether this triggers page-level fall-back depends on the
-      // refusal/empty/malformed vs transient distinction — service decides
-      // after seeing the result. Audit reflects the service-known state at
-      // log time; here we conservatively record what we know.
       pageLevelFallback: classified.kind === 'refusal' || classified.kind === 'empty' || classified.kind === 'malformed',
     });
     return { kind: classified.kind, detail: classified.detail };
   }
+  const { result } = outcome;
 
-  // Refusal-class signals from the chat result. Gateway maps provider-
-  // specific stop reasons to the union in `ChatResult.stopReason`.
   if (result.stopReason === 'refusal' || result.stopReason === 'content_filter') {
+    const detail = `stop_reason=${result.stopReason}`;
     logSynopsisFailure({
       pageSlug: args.pageSlug,
       sourceId: args.sourceId,
       chunkIndex: args.chunkIndex,
       kind: 'refusal',
-      detail: `stop_reason=${result.stopReason}`,
+      detail,
       pageLevelFallback: true,
     });
-    return { kind: 'refusal', detail: `stop_reason=${result.stopReason}` };
+    return { kind: 'refusal', detail } as const;
   }
 
   const synopsis = sanitizeSynopsis(result.text);
   if (!synopsis) {
+    const detail = `length=${result.text.length}`;
     logSynopsisFailure({
       pageSlug: args.pageSlug,
       sourceId: args.sourceId,
       chunkIndex: args.chunkIndex,
       kind: 'empty',
-      detail: `length=${result.text.length}`,
+      detail,
       pageLevelFallback: true,
     });
-    return { kind: 'empty', detail: `length=${result.text.length}` };
+    return { kind: 'empty', detail } as const;
   }
-
-  // No malformed detection in v0.40.3.0: synopses are plain text by
-  // prompt contract. Future extension could parse a JSON-shaped
-  // response with `{synopsis, confidence}` for richer signals; for now
-  // any non-empty text after sanitization counts as success.
-
-  return { kind: 'success', synopsis };
-}
+  return { kind: 'success', synopsis } as const;
+});
 
 function buildUserPrompt(
   pageTitle: string,

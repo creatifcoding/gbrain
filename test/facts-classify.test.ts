@@ -9,11 +9,13 @@
  *   - 4-strategy parse fallback for malformed JSON
  */
 
+import { Effect } from 'effect';
 import { describe, test, expect } from 'bun:test';
 import {
   cosineSimilarity,
   classifyAgainstCandidates,
 } from '../src/core/facts/classify.ts';
+import { AiGateway } from '../src/core/ai/gateway.ts';
 import type { FactRow } from '../src/core/engine.ts';
 
 function makeFact(overrides: Partial<FactRow> & { id: number }): FactRow {
@@ -60,10 +62,10 @@ describe('cosineSimilarity', () => {
 
 describe('classifyAgainstCandidates', () => {
   test('empty candidates → independent', async () => {
-    const result = await classifyAgainstCandidates(
+    const result = await Effect.runPromise(classifyAgainstCandidates(
       { fact: 'new', kind: 'fact', embedding: vec(1) },
       [],
-    );
+    ));
     expect(result.decision).toBe('independent');
     expect((result as { reason: string }).reason).toBe('no_candidates');
   });
@@ -71,10 +73,10 @@ describe('classifyAgainstCandidates', () => {
   test('cheap fast-path: cosine >= 0.95 → duplicate, classifier never called', async () => {
     // Same vector → cosine 1.0 → fast-path triggers.
     const candidates = [makeFact({ id: 42, embedding: vec(1) })];
-    const result = await classifyAgainstCandidates(
+    const result = await Effect.runPromise(classifyAgainstCandidates(
       { fact: 'new', kind: 'fact', embedding: vec(1) },
       candidates,
-    );
+    ));
     expect(result.decision).toBe('duplicate');
     expect((result as { matched_id: number }).matched_id).toBe(42);
     expect((result as { reason: string }).reason).toBe('cheap_fast_path');
@@ -90,10 +92,12 @@ describe('classifyAgainstCandidates', () => {
     expect(cos).toBeGreaterThan(0.92);
     expect(cos).toBeLessThan(0.95);
     const candidates = [makeFact({ id: 7, embedding: b })];
-    const result = await classifyAgainstCandidates(
+    const result = await Effect.runPromise(classifyAgainstCandidates(
       { fact: 'new', kind: 'fact', embedding: a },
       candidates,
-    );
+    ).pipe(Effect.provideService(AiGateway, {
+      isAvailable: () => Effect.succeed(false),
+    } as never)));
     // Without API key in test env, isAvailable('chat') is false → straight to
     // cosine fallback. cos ≈ 0.93 ≥ 0.92 → duplicate.
     expect(result.decision).toBe('duplicate');
@@ -102,10 +106,12 @@ describe('classifyAgainstCandidates', () => {
 
   test('no embedding on new fact → falls through to classifier path or cosine fallback', async () => {
     const candidates = [makeFact({ id: 7, embedding: vec(1) })];
-    const result = await classifyAgainstCandidates(
+    const result = await Effect.runPromise(classifyAgainstCandidates(
       { fact: 'new', kind: 'fact', embedding: null },
       candidates,
-    );
+    ).pipe(Effect.provideService(AiGateway, {
+      isAvailable: () => Effect.succeed(false),
+    } as never)));
     // Without API key in test env, isAvailable('chat') is false → cosine fallback path.
     // newFact has no embedding so cosine fallback can't compute → independent.
     expect(result.decision).toBe('independent');

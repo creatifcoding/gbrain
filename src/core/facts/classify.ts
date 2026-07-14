@@ -16,8 +16,8 @@
  * The LLM uses Haiku via the AI gateway (cheap; the per-turn hot path).
  */
 
-import { chat, isAvailable } from '../ai/gateway.ts';
-import type { ChatResult } from '../ai/gateway.ts';
+import { Effect } from 'effect';
+import { AiGateway } from '../ai/gateway.ts';
 import type { FactRow, FactKind } from '../engine.ts';
 
 /** Classifier output. id is the matching candidate's id when not 'independent'. */
@@ -31,10 +31,8 @@ export interface ClassifyOpts {
   cheapThreshold?: number;
   /** Cosine threshold for the failure fallback. Default 0.92. */
   fallbackThreshold?: number;
-  /** Override the chat model; default uses gateway's expansion model (Haiku). */
+  /** Override the chat model; default uses the Haiku classifier model. */
   model?: string;
-  /** Abort signal for shutdown. */
-  abortSignal?: AbortSignal;
 }
 
 /**
@@ -65,13 +63,13 @@ export function cosineSimilarity(a: Float32Array, b: Float32Array): number {
  * fast-path is skipped and the classifier-failure fallback degrades to
  * INSERT.
  */
-export async function classifyAgainstCandidates(
+export const classifyAgainstCandidates = Effect.fn('Facts.classifyAgainstCandidates')(function*(
   newFact: { fact: string; kind: FactKind; embedding: Float32Array | null },
   candidates: FactRow[],
   opts: ClassifyOpts = {},
-): Promise<ClassifyResult> {
+) {
   if (candidates.length === 0) {
-    return { decision: 'independent', reason: 'no_candidates' };
+    return { decision: 'independent', reason: 'no_candidates' } as const;
   }
 
   const cheap = opts.cheapThreshold ?? 0.95;
@@ -90,58 +88,34 @@ export async function classifyAgainstCandidates(
       }
     }
     if (topId !== null && topScore >= cheap) {
-      return { decision: 'duplicate', matched_id: topId, reason: 'cheap_fast_path' };
+      return { decision: 'duplicate', matched_id: topId, reason: 'cheap_fast_path' } as const;
     }
   }
 
-  // Try the classifier. On failure, fall back to cosine ≥ 0.92 → DUPLICATE.
-  if (!isAvailable('chat')) {
-    if (topId !== null && topScore >= fallback) {
-      return { decision: 'duplicate', matched_id: topId, reason: 'cosine_fallback' };
-    }
-    return { decision: 'independent', reason: 'cosine_fallback' };
+  const fallbackResult = (): ClassifyResult =>
+    topId !== null && topScore >= fallback
+      ? { decision: 'duplicate', matched_id: topId, reason: 'cosine_fallback' }
+      : { decision: 'independent', reason: 'cosine_fallback' };
+
+  const gateway = yield* AiGateway;
+  if (!(yield* gateway.isAvailable('chat', opts.model))) {
+    return fallbackResult();
   }
 
-  let classifierResult: ChatResult | null = null;
-  try {
-    classifierResult = await chat({
-      model: opts.model ?? 'anthropic:claude-haiku-4-5-20251001',
-      system: CLASSIFIER_SYSTEM,
-      messages: [
-        {
-          role: 'user',
-          content: buildClassifierPrompt(newFact, candidates),
-        },
-      ],
-      maxTokens: 200,
-      abortSignal: opts.abortSignal,
-    });
-  } catch (err) {
-    // Classifier dropped (timeout, rate limit, refusal mapped to throw).
-    // Fall back to cosine.
-    if (topId !== null && topScore >= fallback) {
-      return { decision: 'duplicate', matched_id: topId, reason: 'cosine_fallback' };
-    }
-    return { decision: 'independent', reason: 'cosine_fallback' };
+  const classifierResult = yield* gateway.chat({
+    model: opts.model ?? 'anthropic:claude-haiku-4-5-20251001',
+    system: CLASSIFIER_SYSTEM,
+    messages: [{ role: 'user', content: buildClassifierPrompt(newFact, candidates) }],
+    maxTokens: 200,
+  }).pipe(Effect.catch(() => Effect.succeed(null)));
+
+  if (classifierResult === null || classifierResult.stopReason === 'refusal') {
+    return fallbackResult();
   }
 
-  if (classifierResult.stopReason === 'refusal') {
-    if (topId !== null && topScore >= fallback) {
-      return { decision: 'duplicate', matched_id: topId, reason: 'cosine_fallback' };
-    }
-    return { decision: 'independent', reason: 'cosine_fallback' };
-  }
-
-  // Parse the classifier's output. Strict JSON expected.
   const parsed = parseClassifierJson(classifierResult.text, candidates);
-  if (parsed) return { ...parsed, reason: 'classifier' as const };
-
-  // Malformed output → cosine fallback.
-  if (topId !== null && topScore >= fallback) {
-    return { decision: 'duplicate', matched_id: topId, reason: 'cosine_fallback' };
-  }
-  return { decision: 'independent', reason: 'cosine_fallback' };
-}
+  return parsed ? { ...parsed, reason: 'classifier' as const } : fallbackResult();
+});
 
 const CLASSIFIER_SYSTEM = [
   'You decide whether a NEW personal-knowledge fact about a topic is a duplicate, supersedes,',

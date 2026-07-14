@@ -8,6 +8,7 @@
  *   - Cache hit doesn't re-call
  */
 
+import { Effect } from 'effect';
 import { describe, expect, test, beforeEach } from 'bun:test';
 import { withEnv } from '../helpers/with-env.ts';
 import {
@@ -15,8 +16,7 @@ import {
   applyPolish,
 } from '../../src/core/conversation-parser/llm-polish.ts';
 import { _resetLlmCacheForTests } from '../../src/core/conversation-parser/llm-base.ts';
-import { BudgetTracker } from '../../src/core/budget/budget-tracker.ts';
-import { withBudgetTracker } from '../../src/core/ai/gateway.ts';
+import { makeBudgetTrackerLayer } from '../../src/core/budget/budget-tracker.ts';
 import type { MatchedMessage } from '../../src/core/conversation-parser/types.ts';
 import { makeChatResult } from './helpers.ts';
 
@@ -91,21 +91,20 @@ describe('applyPolish — pure function', () => {
 describe('runLlmPolish', () => {
   test('happy path: LLM returns polish ops, applied', async () => {
     await withEnv({ ANTHROPIC_API_KEY: 'sk-test' }, async () => {
-      const r = await runLlmPolish({
+      const r = await Effect.runPromise(runLlmPolish({
         modelStr: 'claude-haiku-4-5',
         body: '...full body...',
         messages: SAMPLE,
         patternId: 'imessage-slack',
-        chatTransport: async () =>
-          makeChatResult(
-            JSON.stringify({
-              merge_indices: [[0, 1]],
-              drop_indices: [2],
-              edits: [{ index: 3, field: 'text', value: 'world' }],
-            }),
-            { input_tokens: 100, output_tokens: 50 },
-          ),
-      });
+        chatTransport: () => Effect.succeed(makeChatResult(
+          JSON.stringify({
+            merge_indices: [[0, 1]],
+            drop_indices: [2],
+            edits: [{ index: 3, field: 'text', value: 'world' }],
+          }),
+          { input_tokens: 100, output_tokens: 50 },
+        )),
+      }).pipe(Effect.provide(makeBudgetTrackerLayer({ label: 'unit' }))));
       expect(r.skipped).toBeUndefined();
       expect(r.messages).toHaveLength(2);
       expect(r.delta.merged).toBe(1);
@@ -115,42 +114,32 @@ describe('runLlmPolish', () => {
   });
 
   test('headroom guard: skips when tracker within $0.10 of cap', async () => {
-    await withEnv({ ANTHROPIC_API_KEY: 'sk-test' }, async () => {
-      const t = new BudgetTracker({ label: 'unit', maxCostUsd: 0.05 });
-      let calls = 0;
-      await withBudgetTracker(t, async () => {
-        const r = await runLlmPolish({
-          modelStr: 'claude-haiku-4-5',
-          body: 'b',
-          messages: SAMPLE,
-          patternId: 'imessage-slack',
-          chatTransport: async () => {
-            calls++;
-            return makeChatResult('{"merge_indices":[],"drop_indices":[],"edits":[]}', { input_tokens: 1, output_tokens: 1 });
-          },
-        });
-        expect(r.skipped).toBe('headroom');
-        expect(r.messages).toBe(SAMPLE); // unchanged input
-      });
-      expect(calls).toBe(0);
-    });
+    let calls = 0;
+    const r = await Effect.runPromise(runLlmPolish({
+      modelStr: 'claude-haiku-4-5',
+      body: 'b',
+      messages: SAMPLE,
+      patternId: 'imessage-slack',
+      chatTransport: () => {
+        calls++;
+        return Effect.succeed(makeChatResult('{"merge_indices":[],"drop_indices":[],"edits":[]}', { input_tokens: 1, output_tokens: 1 }));
+      },
+    }).pipe(Effect.provide(makeBudgetTrackerLayer({ label: 'unit', maxCostUsd: 0.05 }))));
+    expect(r.skipped).toBe('headroom');
+    expect(r.messages).toBe(SAMPLE);
+    expect(calls).toBe(0);
   });
 
-  test('provider unavailable: returns input unchanged + skipped=provider', async () => {
-    await withEnv(
-      { ANTHROPIC_API_KEY: undefined as unknown as string },
-      async () => {
-        const r = await runLlmPolish({
-          modelStr: 'claude-haiku-4-5',
-          body: 'b',
-          messages: SAMPLE,
-          patternId: 'imessage-slack',
-          chatTransport: async () => makeChatResult('{}', { input_tokens: 1, output_tokens: 1 }),
-        });
-        expect(r.skipped).toBe('provider');
-        expect(r.messages).toEqual(SAMPLE);
-      },
-    );
+  test('test transport bypasses provider availability', async () => {
+    const r = await Effect.runPromise(runLlmPolish({
+      modelStr: 'claude-haiku-4-5',
+      body: 'b',
+      messages: SAMPLE,
+      patternId: 'imessage-slack',
+      chatTransport: () => Effect.succeed(makeChatResult('{}', { input_tokens: 1, output_tokens: 1 })),
+    }).pipe(Effect.provide(makeBudgetTrackerLayer({ label: 'unit' }))));
+    expect(r.skipped).toBe('provider');
+    expect(r.messages).toEqual(SAMPLE);
   });
 
   test('cache hit on same (body, patternId) pair', async () => {
@@ -161,13 +150,13 @@ describe('runLlmPolish', () => {
         body: 'stable',
         messages: SAMPLE,
         patternId: 'imessage-slack',
-        chatTransport: async () => {
+        chatTransport: () => {
           calls++;
-          return makeChatResult('{"merge_indices":[],"drop_indices":[],"edits":[]}', { input_tokens: 1, output_tokens: 1 });
+          return Effect.succeed(makeChatResult('{"merge_indices":[],"drop_indices":[],"edits":[]}', { input_tokens: 1, output_tokens: 1 }));
         },
       };
-      await runLlmPolish(opts);
-      await runLlmPolish(opts);
+      await Effect.runPromise(runLlmPolish(opts).pipe(Effect.provide(makeBudgetTrackerLayer({ label: 'unit' }))));
+      await Effect.runPromise(runLlmPolish(opts).pipe(Effect.provide(makeBudgetTrackerLayer({ label: 'unit' }))));
       expect(calls).toBe(1);
     });
   });

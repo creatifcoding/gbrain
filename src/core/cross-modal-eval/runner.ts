@@ -1,11 +1,10 @@
 /**
  * cross-modal-eval/runner — orchestrate one or more eval cycles.
  *
- * Each cycle: 3 different-provider models score the OUTPUT against the TASK
- * on a fixed dimension list. `Promise.allSettled` so a single-provider 5xx
- * doesn't kill the cycle (T4=A — bare allSettled, no rate-leases for the
- * CLI path; future minion-integration TODO recovers cross-process
- * concurrency control).
+ * Each cycle runs three different-provider models concurrently against a
+ * fixed dimension list. A single-provider 5xx becomes a failed slot rather
+ * than terminating the cycle (T4=A; future minion integration can layer
+ * cross-process concurrency control).
  *
  * Pass / FAIL / INCONCLUSIVE verdict per `aggregate()`. The receipt schema
  * (schema_version: 1) is stable: timestamps, model strings, raw scores, and
@@ -15,8 +14,9 @@
 
 import { join } from 'path';
 
-import { chat as gwChat } from '../ai/gateway.ts';
-import type { ChatMessage } from '../ai/gateway.ts';
+import { Effect } from 'effect';
+import { AiGateway } from '../ai/gateway.ts';
+import type { ChatMessage } from '../ai/gateway-contract.ts';
 import { aggregate } from './aggregate.ts';
 import type { AggregateResult, SlotResult } from './aggregate.ts';
 import { parseModelJSON } from './json-repair.ts';
@@ -70,8 +70,6 @@ export interface RunEvalOpts {
   receiptDir: string;
   /** Per-call max output tokens (default 4000). */
   maxTokens?: number;
-  /** Optional abort signal threaded into gateway calls. */
-  abortSignal?: AbortSignal;
   /** Stderr progress callback (cycle 1/3, slot A done, etc.). */
   onProgress?: (event: ProgressEvent) => void;
 }
@@ -114,8 +112,7 @@ export interface RunEvalResult {
   finalReceiptPath: string;
 }
 
-/** Run up to `cycles` cycles. Stops early on PASS. */
-export async function runEval(opts: RunEvalOpts): Promise<RunEvalResult> {
+export const runEval = Effect.fn('CrossModalEval.run')(function*(opts: RunEvalOpts) {
   const dimensions = opts.dimensions ?? DEFAULT_DIMENSIONS;
   const slots = opts.slots ?? DEFAULT_SLOTS;
   const cycles = clampCycles(opts.cycles);
@@ -127,28 +124,20 @@ export async function runEval(opts: RunEvalOpts): Promise<RunEvalResult> {
 
   for (let cycle = 1; cycle <= cycles; cycle++) {
     opts.onProgress?.({ kind: 'cycle_start', cycle, total: cycles });
-
-    const slotResults = await runOneCycle({
+    const slotResults = yield* runOneCycle({
       task: opts.task,
       output: opts.output,
       dimensions,
       slots,
       maxTokens: opts.maxTokens ?? 4000,
-      abortSignal: opts.abortSignal,
       cycle,
       onProgress: opts.onProgress,
     });
-
     const agg = aggregate({ slots: slotResults });
     finalAggregate = agg;
 
-    // Receipt filename: <slug>-<sha8 of output>.json on cycle 1; subsequent
-    // cycles append `.cycle<N>` so we don't clobber.
     const baseName = receiptName(slug, opts.output);
-    const receiptFile =
-      cycle === 1 ? baseName : baseName.replace(/\.json$/, `.cycle${cycle}.json`);
-    const receiptPath = join(opts.receiptDir, receiptFile);
-
+    const receiptPath = join(opts.receiptDir, cycle === 1 ? baseName : baseName.replace(/\.json$/, `.cycle${cycle}.json`));
     const receipt: CycleReceipt = {
       schema_version: RECEIPT_SCHEMA_VERSION,
       cycle,
@@ -162,28 +151,24 @@ export async function runEval(opts: RunEvalOpts): Promise<RunEvalResult> {
         model: s.modelId,
         ok: s.ok,
         error: s.ok ? undefined : s.error,
-        raw: s.ok ? undefined : undefined, // raw is large; skip from receipt by default
+        raw: undefined,
         parsed: s.ok ? s.parsed : undefined,
       })),
       aggregate: agg,
       receipt_path: receiptPath,
     };
-
-    writeReceipt(receiptPath, receipt);
+    yield* Effect.sync(() => writeReceipt(receiptPath, receipt));
     cycleReceipts.push(receipt);
     finalReceiptPath = receiptPath;
-
     opts.onProgress?.({ kind: 'cycle_end', cycle, verdict: agg.verdict });
-
     if (agg.verdict === 'pass' || agg.verdict === 'inconclusive') break;
   }
 
   if (!finalAggregate) {
-    throw new Error('runEval: no cycles ran');
+    return yield* Effect.die('runEval: no cycles ran');
   }
-
   return { finalAggregate, cycles: cycleReceipts, finalReceiptPath };
-}
+});
 
 interface OneCycleOpts {
   task: string;
@@ -191,69 +176,43 @@ interface OneCycleOpts {
   dimensions: string[];
   slots: SlotConfig[];
   maxTokens: number;
-  abortSignal?: AbortSignal;
   cycle: number;
   onProgress?: (event: ProgressEvent) => void;
 }
 
-async function runOneCycle(opts: OneCycleOpts): Promise<SlotResult[]> {
+const runOneCycle = Effect.fn('CrossModalEval.runOneCycle')(function*(opts: OneCycleOpts) {
   const prompt = buildPrompt(opts.task, opts.dimensions, opts.output);
+  return yield* Effect.forEach(opts.slots, (slot) => callSlot(slot, prompt, opts), { concurrency: 'unbounded' });
+});
 
-  const tasks = opts.slots.map(slot => callSlot(slot, prompt, opts));
-  const settled = await Promise.allSettled(tasks);
-
-  const slotResults: SlotResult[] = settled.map((s, idx) => {
-    const slot = opts.slots[idx]!;
-    if (s.status === 'fulfilled') return s.value;
-    return { ok: false, modelId: slot.model, error: errorMessage(s.reason) };
-  });
-
-  return slotResults;
-}
-
-async function callSlot(
-  slot: SlotConfig,
-  prompt: string,
-  opts: OneCycleOpts,
-): Promise<SlotResult> {
+const callSlot = Effect.fn('CrossModalEval.callSlot')(function*(slot: SlotConfig, prompt: string, opts: OneCycleOpts) {
   const start = Date.now();
-  try {
-    const messages: ChatMessage[] = [
-      { role: 'user', content: prompt },
-    ];
-    const result = await gwChat({
-      model: slot.model,
-      system: SYSTEM_PROMPT,
-      messages,
-      maxTokens: opts.maxTokens,
-      abortSignal: opts.abortSignal,
-    });
+  const outcome = yield* (yield* AiGateway).chat({
+    model: slot.model,
+    system: SYSTEM_PROMPT,
+    messages: [{ role: 'user', content: prompt }] satisfies ChatMessage[],
+    maxTokens: opts.maxTokens,
+  }).pipe(
+    Effect.map((result) => ({ kind: 'success' as const, result })),
+    Effect.catch((error) => Effect.succeed({ kind: 'failure' as const, error })),
+  );
 
-    const parsed = parseModelJSON(result.text ?? '');
-    const ms = Date.now() - start;
-    opts.onProgress?.({
-      kind: 'slot_done',
-      cycle: opts.cycle,
-      slotId: slot.id,
-      modelId: slot.model,
-      ok: true,
-      ms,
-    });
-    return { ok: true, modelId: slot.model, parsed };
-  } catch (err) {
-    const ms = Date.now() - start;
-    const msg = errorMessage(err);
-    opts.onProgress?.({
-      kind: 'slot_done',
-      cycle: opts.cycle,
-      slotId: slot.id,
-      modelId: slot.model,
-      ok: false,
-      ms,
-    });
-    return { ok: false, modelId: slot.model, error: msg };
+  const ms = Date.now() - start;
+  if (outcome.kind === 'failure') {
+    const slotResult: SlotResult = { ok: false, modelId: slot.model, error: errorMessage(outcome.error) };
+    opts.onProgress?.({ kind: 'slot_done', cycle: opts.cycle, slotId: slot.id, modelId: slot.model, ok: false, ms });
+    return slotResult;
   }
-}
+  try {
+    const slotResult: SlotResult = { ok: true, modelId: slot.model, parsed: parseModelJSON(outcome.result.text) };
+    opts.onProgress?.({ kind: 'slot_done', cycle: opts.cycle, slotId: slot.id, modelId: slot.model, ok: true, ms });
+    return slotResult;
+  } catch (error) {
+    const slotResult: SlotResult = { ok: false, modelId: slot.model, error: errorMessage(error) };
+    opts.onProgress?.({ kind: 'slot_done', cycle: opts.cycle, slotId: slot.id, modelId: slot.model, ok: false, ms });
+    return slotResult;
+  }
+});
 
 function buildPrompt(task: string, dimensions: string[], output: string): string {
   const dimList = dimensions.map((d, i) => `${i + 1}. ${d}`).join('\n');

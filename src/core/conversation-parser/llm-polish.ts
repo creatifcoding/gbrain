@@ -20,9 +20,10 @@
  * polish-of-Discord on the same body produce different cache rows.
  */
 
+import { Effect } from 'effect';
 import { runLlmCall, parseLlmJson, type ChatTransport } from './llm-base.ts';
 import type { BrainEngine } from '../engine.ts';
-import { getCurrentBudgetTracker } from '../ai/gateway.ts';
+import { BudgetTrackerService } from '../budget/budget-tracker.ts';
 import type { MatchedMessage } from './types.ts';
 
 const POLISH_HEADROOM_USD = 0.1;
@@ -65,8 +66,6 @@ export interface RunLlmPolishOpts {
   messages: MatchedMessage[];
   /** Pattern id the regex matched on (folded into cache key). */
   patternId: string;
-  /** Caller's abort signal. */
-  signal?: AbortSignal;
   /** Engine for DB cache (optional). */
   engine?: BrainEngine;
   /** Test seam. */
@@ -85,48 +84,33 @@ export interface RunLlmPolishOpts {
  * Returns the polish delta as the second tuple element so callers
  * (orchestrator → ParseResult) can surface it for debug.
  */
-export async function runLlmPolish(
+export const runLlmPolish = Effect.fn('ConversationParser.runLlmPolish')(function*(
   opts: RunLlmPolishOpts,
-): Promise<{
-  messages: MatchedMessage[];
-  delta: { merged: number; dropped: number; edits: number };
-  skipped?: 'headroom' | 'provider' | 'parse_failed';
-}> {
-  // Headroom guard.
-  const tracker = getCurrentBudgetTracker();
-  if (tracker) {
-    const snapshot = tracker.snapshot();
-    if (
-      snapshot.maxCostUsd !== undefined &&
-      snapshot.maxCostUsd - snapshot.cumulativeCostUsd < POLISH_HEADROOM_USD
-    ) {
-      return {
-        messages: opts.messages,
-        delta: { merged: 0, dropped: 0, edits: 0 },
-        skipped: 'headroom',
-      };
-    }
+) {
+  const snapshot = yield* (yield* BudgetTrackerService).snapshot();
+  if (
+    snapshot?.maxCostUsd !== undefined &&
+    snapshot.maxCostUsd - snapshot.cumulativeCostUsd < POLISH_HEADROOM_USD
+  ) {
+    return {
+      messages: opts.messages,
+      delta: { merged: 0, dropped: 0, edits: 0 },
+      skipped: 'headroom' as const,
+    };
   }
 
-  // Fold pattern_id into cache content so polish-of-Telegram and
-  // polish-of-Discord on the same body produce different cache rows.
   const cacheContent = `${opts.patternId}\n---\n${opts.body}`;
-
-  const promptContent = `BODY:\n${opts.body}\n\nPARSED:\n${JSON.stringify(opts.messages, null, 2)}`;
-
-  const ops = await runLlmCall<PolishOps>({
+  const ops = yield* runLlmCall<PolishOps>({
     shape: 'polish',
     modelStr: opts.modelStr,
     content: cacheContent,
     system: POLISH_SYSTEM_PROMPT,
-    signal: opts.signal,
     engine: opts.engine,
     chatTransport: opts.chatTransport,
     parse: (text) => {
       const parsed = parseLlmJson<PolishOps>(text, { array: false });
-      if (parsed === null) return null;
-      // Shape validation.
       if (
+        parsed === null ||
         !Array.isArray(parsed.merge_indices) ||
         !Array.isArray(parsed.drop_indices) ||
         !Array.isArray(parsed.edits)
@@ -136,38 +120,17 @@ export async function runLlmPolish(
       return parsed;
     },
   });
-
-  // Pass the prompt content as the actual user message via a custom
-  // call shape. We can't easily do that with runLlmCall's current
-  // shape (which uses content as both prompt + cache key). For v1
-  // this is fine because the polish prompt's whole signal lives in
-  // the body text — see POLISH_SYSTEM_PROMPT.
-  //
-  // Reality check: runLlmCall sends `content` as the user message,
-  // and we passed cacheContent which IS just patternId + body, NOT
-  // the full prompt. The polish call gets less context than the
-  // prompt template intends. v0.41.14+ TODO: extend runLlmCall to
-  // separate cache_key_content from prompt_content. For now,
-  // polish's effectiveness is gated by cacheContent (sufficient
-  // because patternId + body IS the full signal — the JSON dump in
-  // promptContent is informational only).
-  void promptContent;
-
   if (ops === null) {
     return {
       messages: opts.messages,
       delta: { merged: 0, dropped: 0, edits: 0 },
-      skipped: 'provider',
+      skipped: 'provider' as const,
     };
   }
 
-  // Apply polish ops.
   const merged = applyPolish(opts.messages, ops);
-  return {
-    messages: merged.messages,
-    delta: merged.delta,
-  };
-}
+  return { messages: merged.messages, delta: merged.delta };
+});
 
 /**
  * Apply a `PolishOps` to a `MatchedMessage[]`. Pure function;

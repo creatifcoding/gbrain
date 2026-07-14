@@ -13,9 +13,9 @@
 // 100+-case eval suite. v0.42 ships the classifier + CLI; autopilot stays
 // blocked until eval coverage catches up.
 
-import type { BrainEngine } from './engine.ts';
-import type { TakeBatchInput, TakeKind } from './engine.ts';
-import { chat, isAvailable } from './ai/gateway.ts';
+import { Effect } from 'effect';
+import { AiGateway } from './ai/gateway.ts';
+import type { BrainEngine, TakeBatchInput, TakeKind } from './engine.ts';
 
 export const ALLOWED_PAGE_TYPES = [
   'concept', 'atom', 'lore', 'briefing', 'writing', 'originals',
@@ -100,106 +100,73 @@ export function parseClaimsJson(raw: string): Array<{ claim: string; kind: TakeK
   }
 }
 
-export async function extractTakesFromPages(
+export const extractTakesFromPages = Effect.fn('Takes.extractFromPages')(function*(
   engine: BrainEngine,
   opts: ExtractTakesFromPagesOpts,
-): Promise<ExtractTakesFromPagesResult> {
-  // A12 consent gate: refuse without bootstrap_enabled even on manual call.
+) {
   if (!opts.bootstrapEnabled) {
-    return {
-      pages_scanned: 0,
-      claims_extracted: 0,
-      consent_gate_blocked: true,
-      llm_unavailable: false,
-    };
+    return { pages_scanned: 0, claims_extracted: 0, consent_gate_blocked: true, llm_unavailable: false };
   }
 
-  if (!isAvailable('chat')) {
-    return {
-      pages_scanned: 0,
-      claims_extracted: 0,
-      consent_gate_blocked: false,
-      llm_unavailable: true,
-    };
+  const gateway = yield* AiGateway;
+  if (!(yield* gateway.isAvailable('chat', opts.model))) {
+    return { pages_scanned: 0, claims_extracted: 0, consent_gate_blocked: false, llm_unavailable: true };
   }
 
   const dryRun = opts.dryRun ?? false;
   const maxPages = opts.maxPages ?? 50;
   const holder = opts.holder ?? 'system';
-  const sourceFilter = opts.sourceIdFilter ? `AND source_id = $1` : '';
+  const sourceFilter = opts.sourceIdFilter ? 'AND source_id = $1' : '';
   const params = opts.sourceIdFilter ? [opts.sourceIdFilter] : [];
-
-  // Fetch eligible pages. Order by updated_at DESC so recently-edited
-  // pages get bootstrapped first.
   const typesList = ALLOWED_PAGE_TYPES.map((t) => `'${t}'`).join(', ');
-  const pages = await engine.executeRaw<PageRow>(
-    `SELECT id, slug, source_id, type, compiled_truth, updated_at
-       FROM pages
-      WHERE type IN (${typesList})
-        AND deleted_at IS NULL
-        AND length(COALESCE(compiled_truth, '')) > 200
-        ${sourceFilter}
-      ORDER BY updated_at DESC
-      LIMIT ${maxPages}`,
-    params,
-  );
+  const pages = yield* Effect.tryPromise({
+    try: () => engine.executeRaw<PageRow>(
+      `SELECT id, slug, source_id, type, compiled_truth, updated_at
+         FROM pages
+        WHERE type IN (${typesList})
+          AND deleted_at IS NULL
+          AND length(COALESCE(compiled_truth, '')) > 200
+          ${sourceFilter}
+        ORDER BY updated_at DESC
+        LIMIT ${maxPages}`,
+      params,
+    ),
+    catch: (error) => error,
+  });
 
   let pagesScanned = 0;
   let claimsExtracted = 0;
   const batch: TakeBatchInput[] = [];
-
-  async function flush() {
+  const flush = Effect.fn('Takes.flushPageBatch')(function*() {
     if (batch.length === 0) return;
-    if (!dryRun) {
-      try {
-        claimsExtracted += await engine.addTakesBatch(batch);
-      } catch {
-        // batch error — drop and continue with subsequent pages
-      }
-    } else {
+    if (dryRun) {
       claimsExtracted += batch.length;
+    } else {
+      const added = yield* Effect.tryPromise({
+        try: () => engine.addTakesBatch(batch),
+        catch: () => null,
+      });
+      if (added !== null) claimsExtracted += added;
     }
     batch.length = 0;
-  }
+  });
 
   for (const page of pages) {
     pagesScanned++;
     opts.onProgress?.(pagesScanned, pages.length, claimsExtracted);
-
     if (!page.compiled_truth || page.compiled_truth.length < 200) continue;
 
-    // Truncate to keep per-page cost bounded (~20K chars → ~5K input tokens).
-    const text = page.compiled_truth.slice(0, 20_000);
-
-    let response: { text: string };
-    try {
-      response = await chat({
-        model: opts.model ?? 'anthropic:claude-haiku-4-5',
-        system: CLASSIFIER_SYSTEM,
-        messages: [
-          {
-            role: 'user',
-            content: `<page slug="${page.slug}" type="${page.type}">\n${text}\n</page>`,
-          },
-        ],
-        maxTokens: 2000,
-      });
-    } catch {
-      // Skip pages whose chat call fails (rate limit, content filter,
-      // transient error). Per-page progress continues.
-      continue;
-    }
+    const response = yield* gateway.chat({
+      model: opts.model ?? 'anthropic:claude-haiku-4-5',
+      system: CLASSIFIER_SYSTEM,
+      messages: [{ role: 'user', content: `<page slug="${page.slug}" type="${page.type}">\n${page.compiled_truth.slice(0, 20_000)}\n</page>` }],
+      maxTokens: 2000,
+    }).pipe(Effect.catch(() => Effect.succeed(null)));
+    if (response === null) continue;
 
     const claims = parseClaimsJson(response.text);
-    if (claims.length === 0) continue;
-
-    // Assign row_num starting from 1 per page. We don't query existing
-    // takes for the page — collisions on (page_id, row_num) are an existing
-    // bug class addresses by extract-conversation-facts; takes-bootstrap
-    // inherits the same posture: writes start at row_num=1 and the engine's
-    // unique constraint surfaces duplicates as failures (caller re-runs).
     for (let i = 0; i < claims.length; i++) {
-      const c = claims[i];
+      const c = claims[i]!;
       batch.push({
         page_id: page.id,
         row_num: i + 1,
@@ -210,14 +177,14 @@ export async function extractTakesFromPages(
         source: 'cli:takes-bootstrap-from-pages',
       });
     }
-    if (batch.length >= 200) await flush();
+    if (batch.length >= 200) yield* flush();
   }
 
-  await flush();
+  yield* flush();
   return {
     pages_scanned: pagesScanned,
     claims_extracted: claimsExtracted,
     consent_gate_blocked: false,
     llm_unavailable: false,
   };
-}
+});
