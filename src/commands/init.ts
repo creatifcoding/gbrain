@@ -11,6 +11,8 @@ import { Effect } from "effect"
 import { createEngineEffect } from '../core/engine-factory.ts'
 import { discoverOAuth, mintClientCredentialsToken, smokeTestMcp } from '../core/remote-mcp-probe.ts';
 import { runInitEmbedCheck } from '../core/init-embed-check.ts';
+import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
+import { runWithAiGateway } from './ai-gateway-runtime.ts';
 
 export async function runInit(args: string[]) {
   // Help guard: cli.ts only routes --help to printOpHelp() for shared-op
@@ -805,15 +807,24 @@ async function initPGLite(opts: {
   // catches a missing key; a best-effort live test-embed catches an
   // invalid/expired key. Loud warning to stderr, init still succeeds.
   // Skipped by --no-embedding / --skip-embed-check / GBRAIN_INIT_SKIP_EMBED_CHECK=1.
-  const embedCheck = await runInitEmbedCheck({
-    resolvedModel,
-    resolvedDim,
-    expansionModel: opts.aiOpts?.expansion_model,
-    chatModel: opts.aiOpts?.chat_model,
-    apiKey: opts.apiKey ?? undefined,
-    noEmbedding: opts.aiOpts?.noEmbedding,
-    skipFlag: opts.skipEmbedCheck,
-  });
+  const embedCheck = await runWithAiGateway(
+    buildGatewayConfig({
+      ...(loadConfig() ?? {}),
+      embedding_model: resolvedModel,
+      embedding_dimensions: resolvedDim,
+      expansion_model: opts.aiOpts?.expansion_model,
+      chat_model: opts.aiOpts?.chat_model,
+    } as GBrainConfig),
+    runInitEmbedCheck({
+      resolvedModel,
+      resolvedDim,
+      expansionModel: opts.aiOpts?.expansion_model,
+      chatModel: opts.aiOpts?.chat_model,
+      apiKey: opts.apiKey ?? undefined,
+      noEmbedding: opts.aiOpts?.noEmbedding,
+      skipFlag: opts.skipEmbedCheck,
+    }),
+  );
 
   const engine = await Effect.runPromise(createEngineEffect({ engine: 'pglite' }));
   try {
@@ -1012,15 +1023,24 @@ async function initPostgres(opts: {
   // (generalizes the prior ZeroEntropy-only warning). Same contract as the
   // PGLite path: loud warning to stderr, init still succeeds; skipped by
   // --no-embedding / --skip-embed-check / GBRAIN_INIT_SKIP_EMBED_CHECK=1.
-  const embedCheck = await runInitEmbedCheck({
-    resolvedModel,
-    resolvedDim,
-    expansionModel: opts.aiOpts?.expansion_model,
-    chatModel: opts.aiOpts?.chat_model,
-    apiKey: opts.apiKey ?? undefined,
-    noEmbedding: opts.aiOpts?.noEmbedding,
-    skipFlag: opts.skipEmbedCheck,
-  });
+  const embedCheck = await runWithAiGateway(
+    buildGatewayConfig({
+      ...(loadConfig() ?? {}),
+      embedding_model: resolvedModel,
+      embedding_dimensions: resolvedDim,
+      expansion_model: opts.aiOpts?.expansion_model,
+      chat_model: opts.aiOpts?.chat_model,
+    } as GBrainConfig),
+    runInitEmbedCheck({
+      resolvedModel,
+      resolvedDim,
+      expansionModel: opts.aiOpts?.expansion_model,
+      chatModel: opts.aiOpts?.chat_model,
+      apiKey: opts.apiKey ?? undefined,
+      noEmbedding: opts.aiOpts?.noEmbedding,
+      skipFlag: opts.skipEmbedCheck,
+    }),
+  );
 
   // Detect Supabase direct connection URLs and warn about IPv6
   if (databaseUrl.match(/db\.[a-z]+\.supabase\.co/) || databaseUrl.includes('.supabase.co:5432')) {

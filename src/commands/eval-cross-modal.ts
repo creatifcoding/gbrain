@@ -383,7 +383,7 @@ export async function runEvalCrossModal(args: string[], opts: RunCrossModalOpts 
   const runEvalFn = opts.runEval ?? runEval;
   let result: RunEvalResult;
   try {
-    result = await runEvalFn({
+    result = await runWithAiGateway(gatewayConfig, runEvalFn({
       task: parsed.task,
       output: outputContent,
       slug,
@@ -393,7 +393,7 @@ export async function runEvalCrossModal(args: string[], opts: RunCrossModalOpts 
       receiptDir,
       maxTokens,
       onProgress,
-    });
+    }));
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     process.stderr.write(`[eval cross-modal] runtime error: ${msg}\n`);
@@ -677,7 +677,7 @@ async function runBatchMode(parsed: ParsedArgs, opts: RunCrossModalOpts): Promis
       limit: concurrent,
       fn: async (row, idx) => {
         process.stderr.write(`[eval cross-modal batch] ${idx + 1}/${rows.length} ${row.question_id} starting...\n`);
-        return await runEvalFn({
+        return runWithAiGateway(gatewayConfig, runEvalFn({
           task: row.question,
           output: row.hypothesis,
           slug: row.question_id,
@@ -686,7 +686,7 @@ async function runBatchMode(parsed: ParsedArgs, opts: RunCrossModalOpts): Promis
           cycles,
           receiptDir: batchTempDir,
           maxTokens,
-        });
+        }));
       },
     });
 
