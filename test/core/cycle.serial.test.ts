@@ -199,7 +199,7 @@ describe('runCycle — dryRun propagates to every phase', () => {
     expect(extractCalls.length).toBe(0);
     const extractPhase = report.phases.find(p => p.phase === 'extract');
     expect(extractPhase?.status).toBe('skipped');
-    expect(extractPhase?.details.reason).toBe('no_dry_run_support');
+    expect(extractPhase?.details).toMatchObject({ reason: 'no_dry_run_support' });
   });
 });
 
@@ -317,7 +317,7 @@ describe('runCycle — engine = null (filesystem-only mode)', () => {
     // DB phases skipped with reason:no_database.
     const syncPhase = report.phases.find(p => p.phase === 'sync');
     expect(syncPhase?.status).toBe('skipped');
-    expect(syncPhase?.details.reason).toBe('no_database');
+    expect(syncPhase?.details).toMatchObject({ reason: 'no_database' });
     const embedPhase = report.phases.find(p => p.phase === 'embed');
     expect(embedPhase?.status).toBe('skipped');
     // syncCalls + embedCalls are empty because DB-required phases skipped.
