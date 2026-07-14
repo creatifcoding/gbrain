@@ -26,6 +26,7 @@ import type { AIGatewayConfig } from './core/ai/types.ts';
 import { buildGatewayConfig } from './core/ai/build-gateway-config.ts';
 import { runWithAiGateway } from './commands/ai-gateway-runtime.ts';
 import type { BrainEngine } from './core/engine.ts';
+import { EmbeddingCredentialError, validateEmbeddingCreds } from './core/embed-preflight.ts';
 import { operations, OperationError } from './core/operations.ts';
 import { formatVolunteeredPage } from './core/context/volunteer.ts';
 import type { Operation, OperationContext } from './core/operations.ts';
@@ -1528,6 +1529,29 @@ async function handleCliOnly(command: string, args: string[]) {
     }
     return;
   }
+  // Preflight sync credentials before opening the engine. A malformed or
+  // minimal PGlite connection setting must not mask the actionable missing-key
+  // diagnosis for an operation that would embed inline.
+  const syncHasNoEmbeddingPhase =
+    args[0] === 'trigger' ||
+    args.includes('--no-embed') ||
+    args.includes('--dry-run') ||
+    args.includes('--break-lock') ||
+    args.includes('--force-break-lock');
+  if (command === 'sync' && !syncHasNoEmbeddingPhase) {
+    try {
+      validateEmbeddingCreds(buildGatewayConfig(loadConfig() ?? ({ engine: 'pglite' } as GBrainConfig)));
+    } catch (error) {
+      if (error instanceof EmbeddingCredentialError) {
+        console.error('');
+        console.error(error.userMessage);
+        console.error('');
+        process.exit(1);
+      }
+      throw error;
+    }
+  }
+
 
   // #1633: out-of-band hard-deadline watchdog for `gbrain sync`. Installed
   // BEFORE connectEngine so a connect-phase hang (the reported zombie class) is
