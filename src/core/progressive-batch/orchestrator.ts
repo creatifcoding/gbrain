@@ -13,12 +13,11 @@
  *      describe *how to measure success*, not *when to wait for
  *      Ctrl-C*.
  *
- *   2. Fail-CLOSED budget gate (D3). Reads
- *      `getCurrentBudgetTracker()` ahead of Policy.maxCostUsd. When
- *      BOTH are null, the primitive aborts at stage 0 with
- *      `abort_cost_cap reason='no_budget_safety_net'`. Caller must
- *      explicitly opt out via `Policy.requireBudgetSafetyNet: false`
- *      (documented in the retrofit's commit message).
+ *   2. Fail-CLOSED budget gate (D3). Admission receives an Effect-read budget
+ *      snapshot ahead of Policy.maxCostUsd. When both are absent, the primitive
+ *      aborts at stage 0 with `abort_cost_cap reason='no_budget_safety_net'`.
+ *      The caller must explicitly opt out via `Policy.requireBudgetSafetyNet:
+ *      false`.
  *
  *   3. Discriminated-union verifier (D20). Output-count + idempotent-
  *      mutation + noop shapes all fit. No round-peg-square-hole.
@@ -40,7 +39,7 @@
  *     stage list.
  */
 
-import type { BudgetTracker } from '../budget/budget-tracker.ts';
+import type { BudgetSnapshot } from '../budget/budget-tracker.ts';
 import { logProgressiveBatchEvent } from './audit.ts';
 import { defaultStageReport } from './stage-report.ts';
 import type {
@@ -116,15 +115,15 @@ export function resolveStages(policy: Policy): number[] {
  *     as-is. May be Infinity (uncapped) or a number. Caller opted
  *     out of safety; their problem.
  *
- *   - Otherwise: the LOWER of `Policy.maxCostUsd` and the active
- *     BudgetTracker's remaining headroom. If BOTH are absent → return
- *     null to signal D3 abort condition.
+ *   - Otherwise: the LOWER of `Policy.maxCostUsd` and the supplied budget
+ *     snapshot's remaining headroom. If BOTH are absent → return null to
+ *     signal D3 abort condition.
  *
  * Exported for unit tests.
  */
 export function resolveCostCap(
   policy: Policy,
-  tracker: BudgetTracker | null,
+  tracker: BudgetSnapshot | null,
 ): { capUsd: number; source: 'policy' | 'tracker' | 'min' | 'uncapped' } | null {
   // Opt-out: caller takes responsibility.
   if (policy.requireBudgetSafetyNet === false) {
@@ -156,8 +155,7 @@ export function resolveCostCap(
  * Tracker headroom = max cap - already-spent. Returns null if the
  * tracker has no cap configured.
  */
-function trackerHeadroom(tracker: BudgetTracker): number | null {
-  const snapshot = tracker.snapshot();
+function trackerHeadroom(snapshot: BudgetSnapshot): number | null {
   if (snapshot.maxCostUsd === undefined) return null;
   return Math.max(0, snapshot.maxCostUsd - snapshot.cumulativeCostUsd);
 }
@@ -408,7 +406,7 @@ export async function runProgressiveBatch<T>(
     );
   }
 
-  const tracker = policy.budgetTracker ?? null;
+  const tracker = policy.budgetSnapshot ?? null;
   const capResult = resolveCostCap(policy, tracker);
 
   // D3 fail-closed safety net.

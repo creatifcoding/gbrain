@@ -1,4 +1,4 @@
-import type { BudgetTracker } from '../budget/budget-tracker.ts';
+import type { BudgetSnapshot } from '../budget/budget-tracker.ts';
 
 /**
  * v0.41.16.0 — Progressive-batch primitive type surface.
@@ -12,10 +12,9 @@ import type { BudgetTracker } from '../budget/budget-tracker.ts';
  *   - D2: extracted as a first-class primitive after rule-of-three
  *     satisfied across 12+ ad-hoc batch sites in gbrain.
  *
- *   - D3: budget gate is fail-CLOSED. Primitive reads
- *     `getCurrentBudgetTracker()` from `src/core/ai/gateway.ts` ahead
- *     of `Policy.maxCostUsd`. When BOTH are null, the primitive
- *     aborts with `reason: 'no_budget_safety_net'` rather than
+ *   - D3: budget admission is fail-CLOSED. The caller supplies an Effect-read
+ *     budget snapshot or `Policy.maxCostUsd`. When both are absent, the
+ *     primitive aborts with `reason: 'no_budget_safety_net'` rather than
  *     silently running unbounded.
  *
  *   - D4: primitive uses `Stage` (corpus-rollout axis). Parser uses
@@ -211,19 +210,17 @@ export interface Policy {
   /** Max observed error rate before abort. Default: 0.02 (2%). */
   maxErrorRate?: number;
   /**
-   * Effective USD cap. When set, the primitive applies it as the
-   * upper bound regardless of any active BudgetTracker (the lower of
-   * the two wins — caller can never EXCEED the tracker's cap, but
-   * can voluntarily cap themselves tighter).
+   * upper bound regardless of a supplied budget snapshot (the lower of the
+   * two wins — caller can voluntarily cap themselves tighter).
    *
-   * When unset AND no active BudgetTracker, the primitive ABORTS at
-   * stage 0 with `abort_cost_cap reason='no_budget_safety_net'`
+   * When unset and no budget snapshot is supplied, the primitive ABORTS at
+   * stage 0 with `abort_cost_cap reason='no_budget_safety_net'`.
    * (D3 fail-closed). Caller must explicitly opt out of safety with
    * `requireBudgetSafetyNet: false`.
    */
   maxCostUsd?: number;
-  /** Explicit tracker propagation from an Effect-native caller. */
-  budgetTracker?: BudgetTracker;
+  /** Budget snapshot supplied by the surrounding Effect program at admission. */
+  budgetSnapshot?: BudgetSnapshot;
   /**
    * Caller opt-out of the D3 safety net. Sites that legitimately
    * don't need cost gating (cheap deterministic ops) set this true.

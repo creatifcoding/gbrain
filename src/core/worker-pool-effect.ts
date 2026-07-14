@@ -19,16 +19,13 @@ export interface EffectSlidingPoolOpts<T, E, R> {
   readonly failureLabel?: (item: T) => string;
 }
 
-class PoolAbort {
-  readonly _tag = 'MinionPoolAbort';
-}
 
 /**
  * Runs bounded work in structured concurrency. `Effect.forEach` owns child
  * fibers: a must-abort failure interrupts outstanding work instead of leaving
  * detached Promise rejections behind.
  */
-export const runSlidingPoolEffect = <T, E, R>(
+export const runSlidingPoolEffect = Effect.fn('WorkerPool.runSliding')(<T, E, R>(
   opts: EffectSlidingPoolOpts<T, E, R>,
 ): Effect.Effect<SlidingPoolResult, E, R> =>
   Effect.suspend(() => {
@@ -46,38 +43,41 @@ export const runSlidingPoolEffect = <T, E, R>(
     const policy = opts.onError ?? 'continue';
     const decision = (error: E, item: T, idx: number): 'continue' | 'abort' =>
       typeof policy === 'function' ? policy(error, item, idx) : policy;
+    let stop = false;
 
     return Semaphore.make(workerCount).pipe(
       Effect.flatMap((semaphore) => Effect.forEach(
         opts.items,
         (item, idx) => semaphore.withPermit(
-          opts.onItem(item, idx, idx % workerCount).pipe(
-            Effect.tap(() => Effect.sync(() => {
-              result.processed += 1;
-              opts.onProgress?.(result.processed, total);
-            })),
-            Effect.catch((error) => {
-              result.errored += 1;
-              result.failures.push({ idx, label: label(item), error });
-              if (isMustAbortError(error)) {
-                result.aborted = true;
-                return Effect.fail(error);
-              }
-              if (decision(error, item, idx) === 'abort') {
-                result.aborted = true;
-                return Effect.fail(new PoolAbort());
-              }
-              return Effect.void;
-            }),
-          ),
+          Effect.suspend(() => {
+            if (stop) return Effect.void;
+            return opts.onItem(item, idx, idx % workerCount).pipe(
+              Effect.tap(() => Effect.sync(() => {
+                result.processed += 1;
+                opts.onProgress?.(result.processed, total);
+              })),
+              Effect.catch((error: E) => {
+                result.errored += 1;
+                result.failures.push({ idx, label: label(item), error });
+                if (isMustAbortError(error)) {
+                  result.aborted = true;
+                  return Effect.fail(error);
+                }
+                if (decision(error, item, idx) === 'abort') {
+                  result.aborted = true;
+                  stop = true;
+                }
+                return Effect.void;
+              }),
+            );
+          }),
         ),
         { concurrency: 'unbounded', discard: true },
       )),
-      Effect.catch((error) =>
-        error instanceof PoolAbort ? Effect.void : Effect.fail(error)),
       Effect.as(result),
     );
-  });
+  }),
+);
 
 export interface EffectRunWithLimitOpts<TIn, TOut, E, R> {
   readonly items: ReadonlyArray<TIn>;

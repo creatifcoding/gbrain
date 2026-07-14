@@ -135,9 +135,6 @@ function formatInitEmbedWarning(d: Exclude<EmbeddingDiagnosis, { ok: true }>): s
     case 'no_model_configured':
       lines.push('  No embedding model is configured.');
       break;
-    case 'no_gateway_config':
-      lines.push('  Embedding gateway is not configured (startup-order bug — please file an issue).');
-      break;
   }
   lines.push('  Without it, `gbrain sync` imports pages but embeds 0 (search + code graph stay empty).');
   lines.push('  Fixes:');
@@ -173,7 +170,8 @@ export const runInitEmbedCheck = Effect.fn('InitEmbedCheck.run')(
     if (process.env.GBRAIN_INIT_SKIP_EMBED_CHECK === '1') return { ok: true, skipped: 'env' } satisfies InitEmbedCheckResult;
     // No model resolved means resolveAIOptions already fail-loud'd (or deferred);
     // nothing to validate here.
-    if (!opts.resolvedModel) return { ok: true, skipped: 'no_model' } satisfies InitEmbedCheckResult;
+    const resolvedModel = opts.resolvedModel;
+    if (!resolvedModel) return { ok: true, skipped: 'no_model' } satisfies InitEmbedCheckResult;
 
     // Build the effective gateway config the SAME way runtime does so the check
     // sees the same keys AND provider base URLs (D1A + D7A).
@@ -181,7 +179,7 @@ export const runInitEmbedCheck = Effect.fn('InitEmbedCheck.run')(
     const fileCfg = loadFile() ?? ({} as GBrainConfig);
     const effective: GBrainConfig = {
       ...fileCfg,
-      embedding_model: opts.resolvedModel,
+      embedding_model: resolvedModel,
       embedding_dimensions: opts.resolvedDim,
       expansion_model: opts.expansionModel ?? fileCfg.expansion_model,
       chat_model: opts.chatModel ?? fileCfg.chat_model,
@@ -198,7 +196,7 @@ export const runInitEmbedCheck = Effect.fn('InitEmbedCheck.run')(
 
     const probe = yield* liveTestEmbed({ timeoutMs: opts.liveTimeoutMs });
     if (!probe.ok) {
-      yield* Effect.sync(() => warn(formatLiveProbeWarning(probe, opts.resolvedModel)));
+      yield* Effect.sync(() => warn(formatLiveProbeWarning(probe, resolvedModel)));
       return { ok: true, live_ok: false, live_reason: probe.reason } satisfies InitEmbedCheckResult;
     }
     return { ok: true, live_ok: true } satisfies InitEmbedCheckResult;

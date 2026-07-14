@@ -22,6 +22,7 @@ import {
   makeAiGatewayLayer,
   type AiProviderAdapterService,
 } from '../src/core/ai/gateway.ts';
+import { makeBudgetTrackerLayer } from '../src/core/budget/budget-tracker.ts';
 import { runInitEmbedCheck } from '../src/core/init-embed-check.ts';
 
 const OPENAI = 'openai:text-embedding-3-large';
@@ -55,7 +56,10 @@ function run(opts: Parameters<typeof runInitEmbedCheck>[0], adapter = provider()
   const layer = makeAiGatewayLayer({
     embedding_model: OPENAI,
     credentials: Redacted.make({ OPENAI_API_KEY: 'sk-test' }),
-  }).pipe(Layer.provide(Layer.succeed(AiProviderAdapter)(adapter)));
+  }).pipe(
+    Layer.provide(Layer.succeed(AiProviderAdapter)(adapter)),
+    Layer.provide(makeBudgetTrackerLayer({ label: 'init-embed-check-test' })),
+  );
   return Effect.runPromise(runInitEmbedCheck(opts).pipe(Effect.provide(layer)));
 }
 

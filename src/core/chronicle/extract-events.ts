@@ -11,6 +11,7 @@
 import { Effect } from 'effect';
 import { AiGateway } from '../ai/gateway.ts';
 import type { BrainEngine } from '../engine.ts';
+import { computeContentHash } from '../ingestion/types.ts';
 
 export interface ChronicleEventProposal {
   when: string;            // ISO datetime or YYYY-MM-DD
@@ -41,6 +42,11 @@ const KIND_VOCAB = new Set([
   'meeting', 'call', 'meal', 'solo', 'travel', 'work',
   'commitment', 'decision', 'intro', 'conflict', 'milestone', 'event',
 ]);
+
+const JUDGE_SYSTEM = `Extract concrete life events from the supplied source.
+Return a JSON object with an "events" array. Each event needs when, who, what,
+and kind. Only emit facts grounded in the source; use an empty array when none
+are present.`;
 
 function normalizeKind(k: string): string {
   const n = (k || '').trim().toLowerCase();
