@@ -1922,6 +1922,7 @@ const think: Operation = {
     until: { type: 'string', description: 'End of temporal window' },
   },
   mutating: true,
+  requiresAiGateway: true,
   handler: (ctx, p) => Effect.gen(function* () {
     const { engine } = yield* BrainEngineResource;
     const remote = ctx.remote ?? true;
@@ -1934,8 +1935,8 @@ const think: Operation = {
     // forwards to findTrajectory. CLI callers don't go through this op
     // and get default scope + remote=false from runThink's CLI path.
     const scope = sourceScopeOpts(ctx);
-    const { runThink, persistSynthesis } = yield* legacyPromise(() => import('./think/index.ts'));
-    const result = yield* legacyPromise(() => runThink(engine, {
+    const { runThink, persistSynthesis } = (yield* legacyPromise(() => import('./think/index.ts'))) as typeof import('./think/index.ts');
+    const result = yield* runThink(engine, {
       question: String(p.question),
       anchor: p.anchor ? String(p.anchor) : undefined,
       rounds: typeof p.rounds === 'number' ? (p.rounds as number) : undefined,
@@ -1953,13 +1954,23 @@ const think: Operation = {
       ...(scope.sourceId !== undefined ? { sourceId: scope.sourceId } : {}),
       ...(scope.sourceIds !== undefined ? { allowedSources: scope.sourceIds } : {}),
       remote: ctx.remote === true,
-    }));
+    }).pipe(
+      Effect.mapError((error) => new OperationError(
+        'storage_error',
+        `Think synthesis failed: ${error instanceof Error ? error.message : String(error)}`,
+      )),
+    );
 
     // Persist if --save was passed locally
     let savedSlug: string | undefined;
     let evidenceInserted = 0;
     if (safeSave) {
-      const persisted = yield* legacyPromise(() => persistSynthesis(engine, result));
+      const persisted = yield* persistSynthesis(engine, result).pipe(
+        Effect.mapError((error) => new OperationError(
+          'storage_error',
+          `Think persistence failed: ${error instanceof Error ? error.message : String(error)}`,
+        )),
+      );
       savedSlug = persisted.slug;
       evidenceInserted = persisted.evidenceInserted;
       for (const w of persisted.warnings) result.warnings.push(w);

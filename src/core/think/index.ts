@@ -249,11 +249,11 @@ export const runThink = Effect.fn('Think.runThink')(function*(engine: BrainEngin
 
   let questionEmbedding: Float32Array | undefined;
   if (opts.embedQuestion) {
-    const embedded = yield* opts.embedQuestion(opts.question).pipe(Effect.either);
-    if (embedded._tag === 'Right' && embedded.right) {
-      questionEmbedding = embedded.right;
-    } else if (embedded._tag === 'Left') {
-      warnings.push(`QUESTION_EMBED_FAILED: ${errorMessage(embedded.left)}`);
+    const embedded = yield* opts.embedQuestion(opts.question).pipe(Effect.result);
+    if (embedded._tag === 'Success' && embedded.value) {
+      questionEmbedding = embedded.value;
+    } else if (embedded._tag === 'Failure') {
+      warnings.push(`QUESTION_EMBED_FAILED: ${errorMessage(embedded.error)}`);
     }
   }
 
@@ -304,15 +304,15 @@ export const runThink = Effect.fn('Think.runThink')(function*(engine: BrainEngin
       max_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
       system: systemPrompt,
       messages: [{ role: 'user', content: userMessage }],
-    }).pipe(Effect.either);
+    }).pipe(Effect.result);
 
-    if (result._tag === 'Left') {
-      if (opts.modelExplicit) return yield* Effect.fail(result.left);
+    if (result._tag === 'Failure') {
+      if (opts.modelExplicit) return yield* Effect.fail(result.error);
       warnings.push('NO_ANTHROPIC_API_KEY');
       return thinkUnavailable(opts.question, gather, modelUsed, warnings);
     }
 
-    const block = result.right.content.find((entry) => entry.type === 'text');
+    const block = result.value.content.find((entry) => entry.type === 'text');
     const text = block && 'text' in block ? block.text : '';
     const parsed = tryParseJSON(text);
     if (!parsed || typeof parsed !== 'object') {
