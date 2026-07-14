@@ -2,11 +2,11 @@ import { Effect } from 'effect';
 import { describe, expect, test } from 'bun:test';
 
 import { AiGateway, AiGatewayCallbackError } from '../../src/core/ai/gateway.ts';
-import { makeGatewayTestLayer } from '../helpers/ai-gateway.ts';
+import { makeGatewayTestLayer, type GatewayTestLayerOptions } from '../helpers/ai-gateway.ts';
 
 const emptyUsage = { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_creation_tokens: 0 };
 
-function runToolLoop(provider: Parameters<typeof makeGatewayTestLayer>[0]['provider']) {
+function runToolLoop(provider: GatewayTestLayerOptions['provider']) {
   return Effect.runPromise(Effect.gen(function*() {
     return yield* (yield* AiGateway).toolLoop({ initialMessages: [], tools: [], toolHandlers: new Map() });
   }).pipe(Effect.provide(makeGatewayTestLayer({ provider }))));

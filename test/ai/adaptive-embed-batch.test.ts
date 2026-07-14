@@ -2,11 +2,11 @@ import { Effect } from 'effect';
 import { describe, expect, test } from 'bun:test';
 
 import { AiGateway } from '../../src/core/ai/gateway.ts';
-import { makeGatewayTestLayer } from '../helpers/ai-gateway.ts';
+import { makeGatewayTestLayer, type GatewayTestLayerOptions } from '../helpers/ai-gateway.ts';
 
 function runEmbed(
   texts: readonly string[],
-  provider: Parameters<typeof makeGatewayTestLayer>[0]['provider'],
+  provider: GatewayTestLayerOptions['provider'],
 ) {
   return Effect.runPromise(Effect.gen(function*() {
     return yield* (yield* AiGateway).embed(texts);

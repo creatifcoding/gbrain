@@ -6,7 +6,11 @@ import {
   makeAiGatewayLayer,
   type AiProviderAdapterService,
 } from '../../src/core/ai/gateway.ts';
-import { BudgetTrackerService, makeBudgetTrackerLayer, type BudgetTrackerOpts } from '../../src/core/budget/budget-tracker.ts';
+import {
+  BudgetTrackerService,
+  makeBudgetTrackerLayer,
+  type BudgetTrackerOpts,
+} from '../../src/core/budget/budget-tracker.ts';
 import type { AIGatewayConfig } from '../../src/core/ai/types.ts';
 
 /**
@@ -63,6 +67,16 @@ export function makeGatewayTestAdapter(
   };
 }
 
+/** Supplies the deterministic provider and its matching per-test budget state. */
+export function makeGatewayTestDependencies(
+  options: GatewayTestLayerOptions = {},
+): Layer.Layer<AiProviderAdapter | BudgetTrackerService> {
+  return Layer.merge(
+    Layer.succeed(AiProviderAdapter)(makeGatewayTestAdapter(options.provider)),
+    makeBudgetTrackerLayer({ label: 'gateway-test', ...options.budget }),
+  );
+}
+
 /**
  * The canonical isolated test layer. It supplies the Promise provider boundary
  * and its per-layer budget state, leaving an `AiGateway` service that tests run
@@ -71,14 +85,20 @@ export function makeGatewayTestAdapter(
 export function makeGatewayTestLayer(
   options: GatewayTestLayerOptions = {},
 ): Layer.Layer<AiGateway> {
-  const adapter = makeGatewayTestAdapter(options.provider);
-  const dependencies = Layer.merge(
-    Layer.succeed(AiProviderAdapter)(adapter),
-    makeBudgetTrackerLayer({ label: 'gateway-test', ...options.budget }),
-  );
-
   return makeAiGatewayLayer(makeGatewayTestConfig(options.config)).pipe(
-    Layer.provide(dependencies),
+    Layer.provide(makeGatewayTestDependencies(options)),
+  );
+}
+
+/**
+ * Retains the gateway, adapter, and one shared budget service. Use this when
+ * the operation under test requires both `AiGateway` and `BudgetTrackerService`.
+ */
+export function makeGatewayTestRuntimeLayer(
+  options: GatewayTestLayerOptions = {},
+): Layer.Layer<AiGateway | AiProviderAdapter | BudgetTrackerService> {
+  return makeAiGatewayLayer(makeGatewayTestConfig(options.config)).pipe(
+    Layer.provideMerge(makeGatewayTestDependencies(options)),
   );
 }
 

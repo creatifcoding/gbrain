@@ -3,9 +3,9 @@
  *
  * Mirrors the test/voyage-response-cap.test.ts pattern: the shim is a
  * closed-over helper inside the embedding instantiation path and isn't
- * exported. Behavioral coverage of ZE flows happens in the gateway/embed
- * tests (with __setEmbedTransportForTests stubbing); these structural
- * pins guard the SHAPE of the shim so a silent revert fails loudly.
+ * exported. Behavioral coverage of ZE flows happens through explicit provider
+ * adapters; these structural pins guard the shim's shape so a silent revert
+ * fails loudly.
  *
  * Pins:
  *  - URL path rewrite `/embeddings` → `/models/embed`.
@@ -23,12 +23,12 @@
 
 import { describe, test, expect } from 'bun:test';
 
-const GATEWAY_PATH = new URL('../../src/core/ai/gateway.ts', import.meta.url);
+const PROVIDER_ADAPTER_PATH = new URL('../../src/core/ai/provider-adapter.ts', import.meta.url);
 
 describe('zeroEntropyCompatFetch — shim structural shape', () => {
   test('declared at module scope alongside voyageCompatFetch', async () => {
-    const src = await Bun.file(GATEWAY_PATH).text();
-    expect(src).toMatch(/const zeroEntropyCompatFetch\s*=\s*\(async \(input: RequestInfo \| URL/);
+    const src = await Bun.file(PROVIDER_ADAPTER_PATH).text();
+    expect(src).toMatch(/function zeroEntropyCompatFetch\(inputType: 'query' \| 'document' \| undefined\): typeof fetch/);
   });
 
   test('cast through unknown to typeof fetch (Bun preconnect compat)', async () => {
@@ -37,12 +37,12 @@ describe('zeroEntropyCompatFetch — shim structural shape', () => {
     // signature. Pinning here prevents a future refactor from removing
     // the cast and re-introducing the tsc TS2741 failure documented in
     // gateway.ts:556 comments.
-    const src = await Bun.file(GATEWAY_PATH).text();
+    const src = await Bun.file(PROVIDER_ADAPTER_PATH).text();
     expect(src).toMatch(/\}\)\s*as unknown as typeof fetch;[\s\S]{0,200}async function resolveEmbeddingProvider/);
   });
 
   test('URL rewrite: /embeddings → /models/embed (CDX1-F2)', async () => {
-    const src = await Bun.file(GATEWAY_PATH).text();
+    const src = await Bun.file(PROVIDER_ADAPTER_PATH).text();
     // The rewrite logic must:
     //  - normalize input via toString() so URL/string/Request all work
     //  - replace exact suffix `/embeddings` with `/models/embed`
@@ -54,18 +54,15 @@ describe('zeroEntropyCompatFetch — shim structural shape', () => {
   });
 
   test('body recovers threaded input_type, defaulting to "document"', async () => {
-    const src = await Bun.file(GATEWAY_PATH).text();
-    // The wrapper recovers the SDK-stripped input_type from
-    // __embedInputTypeStore (#1400) and still defaults to 'document' when
-    // no caller threaded one (document-side correctness for sync / import /
-    // embed CLI paths). Wire-level behavioral coverage lives in
-    // test/embed-input-type-wire.test.ts.
+    const src = await Bun.file(PROVIDER_ADAPTER_PATH).text();
+    // The threaded input_type comes from the layer-local adapter call and
+    // defaults to 'document' when callers do not provide one.
     expect(src).toMatch(/parsed\.input_type\s*===\s*undefined/);
-    expect(src).toMatch(/parsed\.input_type\s*=\s*__embedInputTypeStore\.getStore\(\)\s*\?\?\s*['"]document['"]/);
+    expect(src).toMatch(/parsed\.input_type\s*=\s*inputType\s*\?\?\s*['"]document['"]/);
   });
 
   test('body forces encoding_format=float (CDX2-F2)', async () => {
-    const src = await Bun.file(GATEWAY_PATH).text();
+    const src = await Bun.file(PROVIDER_ADAPTER_PATH).text();
     // Don't trust SDK default; refuse base64 to keep response rewriter
     // simple (no base64 decode path needed).
     expect(src).toMatch(/parsed\.encoding_format\s*!==\s*['"]float['"]/);
@@ -73,7 +70,7 @@ describe('zeroEntropyCompatFetch — shim structural shape', () => {
   });
 
   test('response shape rewrite: results → data with index stamped', async () => {
-    const src = await Bun.file(GATEWAY_PATH).text();
+    const src = await Bun.file(PROVIDER_ADAPTER_PATH).text();
     // The wrapper converts ZE's {results: [{embedding}]} to
     // {data: [{embedding, index}]} for the SDK's openai-compat parser.
     expect(src).toMatch(/json\.data\s*=\s*json\.results\.map\(/);
@@ -83,7 +80,7 @@ describe('zeroEntropyCompatFetch — shim structural shape', () => {
   });
 
   test('usage.prompt_tokens injected from total_tokens (CDX2-F1)', async () => {
-    const src = await Bun.file(GATEWAY_PATH).text();
+    const src = await Bun.file(PROVIDER_ADAPTER_PATH).text();
     // AI SDK schema requires prompt_tokens when usage is present. Voyage's
     // shim had the same fix at gateway.ts:655.
     expect(src).toMatch(/json\.usage\.prompt_tokens\s*===\s*undefined/);
@@ -93,16 +90,16 @@ describe('zeroEntropyCompatFetch — shim structural shape', () => {
 
 describe('zeroEntropyCompatFetch — OOM caps', () => {
   test('MAX_ZEROENTROPY_RESPONSE_BYTES declared at 256 MB (matches Voyage sizing)', async () => {
-    const src = await Bun.file(GATEWAY_PATH).text();
+    const src = await Bun.file(PROVIDER_ADAPTER_PATH).text();
     expect(src).toContain('MAX_ZEROENTROPY_RESPONSE_BYTES');
     expect(src).toMatch(/MAX_ZEROENTROPY_RESPONSE_BYTES\s*=\s*256\s*\*\s*1024\s*\*\s*1024/);
   });
 
   test('Layer 1: Content-Length pre-check before resp.clone().json()', async () => {
-    const src = await Bun.file(GATEWAY_PATH).text();
+    const src = await Bun.file(PROVIDER_ADAPTER_PATH).text();
     // Find the zeroEntropyCompatFetch block bounds, then assert ordering
     // within it (mirroring the voyage cap test pattern).
-    const zeFetchStart = src.indexOf('const zeroEntropyCompatFetch');
+    const zeFetchStart = src.indexOf('function zeroEntropyCompatFetch');
     expect(zeFetchStart).toBeGreaterThan(0);
     const block = src.slice(zeFetchStart, zeFetchStart + 8000);
 
@@ -117,12 +114,12 @@ describe('zeroEntropyCompatFetch — OOM caps', () => {
   });
 
   test('Layer 1 throws ZeroEntropyResponseTooLargeError (not silent return)', async () => {
-    const src = await Bun.file(GATEWAY_PATH).text();
+    const src = await Bun.file(PROVIDER_ADAPTER_PATH).text();
     expect(src).toMatch(/throw new ZeroEntropyResponseTooLargeError\([\s\S]{0,200}Content-Length/);
   });
 
   test('Layer 2: per-embedding size cap inside results iteration', async () => {
-    const src = await Bun.file(GATEWAY_PATH).text();
+    const src = await Bun.file(PROVIDER_ADAPTER_PATH).text();
     // ZE returns float[] arrays (not base64 like Voyage). The cap counts
     // elements × 4 bytes (Float32 width).
     expect(src).toMatch(/item\.embedding\.length\s*\*\s*4/);
@@ -130,7 +127,7 @@ describe('zeroEntropyCompatFetch — OOM caps', () => {
   });
 
   test('inbound try/catch rethrows ZeroEntropyResponseTooLargeError', async () => {
-    const src = await Bun.file(GATEWAY_PATH).text();
+    const src = await Bun.file(PROVIDER_ADAPTER_PATH).text();
     // Same rethrow pattern as Voyage's catch-block: instanceof check
     // ensures OOM-cap throws aren't silently swallowed by the parse-error
     // fallback.
@@ -141,14 +138,13 @@ describe('zeroEntropyCompatFetch — OOM caps', () => {
 
 describe('instantiateEmbedding wiring', () => {
   test('recipe.id === "zeroentropyai" branch installs zeroEntropyCompatFetch', async () => {
-    const src = await Bun.file(GATEWAY_PATH).text();
-    // Pinned: the ternary at gateway.ts that picks the right fetch wrapper
-    // for openai-compat recipes. Without this branch, the shim is dead code.
+    const src = await Bun.file(PROVIDER_ADAPTER_PATH).text();
+    // Pinned: the openai-compatible factory picks the ZE fetch wrapper.
     expect(src).toMatch(/recipe\.id\s*===\s*['"]zeroentropyai['"]\s*\?[\s]*zeroEntropyCompatFetch/);
   });
 
   test('branch lives in the openai-compatible case of instantiateEmbedding', async () => {
-    const src = await Bun.file(GATEWAY_PATH).text();
+    const src = await Bun.file(PROVIDER_ADAPTER_PATH).text();
     const fnIdx = src.indexOf('function instantiateEmbedding(');
     const ocIdx = src.indexOf("case 'openai-compatible':", fnIdx);
     const branchIdx = src.indexOf('zeroEntropyCompatFetch', ocIdx);

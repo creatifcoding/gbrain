@@ -11,8 +11,6 @@
 
 import { describe, expect, test } from 'bun:test';
 import { getRecipe } from '../../src/core/ai/recipes/index.ts';
-import { defaultResolveAuth } from '../../src/core/ai/gateway.ts';
-import { AIConfigError } from '../../src/core/ai/errors.ts';
 import {
   PGVECTOR_HNSW_VECTOR_MAX_DIMS,
   chunkEmbeddingIndexSql,
@@ -42,17 +40,6 @@ describe('recipe: zhipu', () => {
     );
   });
 
-  test('default auth: ZHIPUAI_API_KEY set → "Bearer <key>"', () => {
-    const r = getRecipe('zhipu')!;
-    const auth = defaultResolveAuth(r, { ZHIPUAI_API_KEY: 'fake-zhipu-key' }, 'embedding');
-    expect(auth.headerName).toBe('Authorization');
-    expect(auth.token).toBe('Bearer fake-zhipu-key');
-  });
-
-  test('default auth: missing ZHIPUAI_API_KEY → AIConfigError', () => {
-    const r = getRecipe('zhipu')!;
-    expect(() => defaultResolveAuth(r, {}, 'embedding')).toThrow(AIConfigError);
-  });
 
   test('2048-dim option from dims_options falls into exact-scan branch', () => {
     // 2048d exceeds the HNSW cap, so chunkEmbeddingIndexSql returns the

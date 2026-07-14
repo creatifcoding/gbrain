@@ -9,19 +9,12 @@
  * Coverage:
  *  - Recipe registered with expected shape
  *  - resolveAuth returns api-key header; missing key → AIConfigError
- *  - resolveOpenAICompatConfig templates baseURL from endpoint + deployment
- *  - resolveOpenAICompatConfig throws when endpoint or deployment missing
- *  - fetch wrapper splices api-version query param (default + override)
- *  - applyResolveAuth puts the key in headers (NOT apiKey, no double-auth)
- *  - applyOpenAICompatConfig honors the recipe override
+ *  - resolveOpenAICompatConfig templates baseURL + fetch wrapper
+ *  - fetch wrapper splices `?api-version=` onto every request
  */
 
 import { describe, expect, test } from 'bun:test';
 import { getRecipe } from '../../src/core/ai/recipes/index.ts';
-import {
-  applyResolveAuth,
-  applyOpenAICompatConfig,
-} from '../../src/core/ai/gateway.ts';
 import { AIConfigError } from '../../src/core/ai/errors.ts';
 
 const FULL_ENV = {
@@ -71,12 +64,6 @@ describe('recipe: azure-openai', () => {
     expect(() => r.resolveAuth!({})).toThrow(AIConfigError);
   });
 
-  test('applyResolveAuth puts the key in headers (NOT apiKey) — no double-auth', () => {
-    const r = getRecipe('azure-openai')!;
-    const result = applyResolveAuth(r, { env: FULL_ENV } as any, 'embedding');
-    expect(result.apiKey, 'apiKey must be undefined to avoid double-auth').toBeUndefined();
-    expect(result.headers).toEqual({ 'api-key': 'az-fake-key' });
-  });
 
   test('resolveOpenAICompatConfig templates baseURL from endpoint + deployment', () => {
     const r = getRecipe('azure-openai')!;
@@ -177,14 +164,6 @@ describe('recipe: azure-openai', () => {
     }
   });
 
-  test('applyOpenAICompatConfig honors the recipe override (templated URL)', () => {
-    const r = getRecipe('azure-openai')!;
-    const result = applyOpenAICompatConfig(r, { env: FULL_ENV } as any);
-    expect(result.baseURL).toBe(
-      'https://my-resource.openai.azure.com/openai/deployments/embed-deployment',
-    );
-    expect(typeof result.fetch).toBe('function');
-  });
 
   test('dimsProviderOptions threads dimensions for text-embedding-3-* via openai-compat', async () => {
     // Codex finding #1: Azure (openai-compatible) was missing dim

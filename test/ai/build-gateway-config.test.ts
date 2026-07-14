@@ -18,6 +18,8 @@
  * canonical pattern (enforced by scripts/check-test-isolation.sh).
  */
 
+
+import { Redacted } from 'effect';
 import { describe, expect, test } from 'bun:test';
 import { buildGatewayConfig } from '../../src/cli.ts';
 import type { GBrainConfig } from '../../src/core/config.ts';
@@ -93,7 +95,7 @@ describe('buildGatewayConfig env empty-string clobber guard (#1249)', () => {
       const cfg = buildGatewayConfig({
         anthropic_api_key: 'sk-config-plane',
       } as unknown as GBrainConfig);
-      expect(cfg.env.ANTHROPIC_API_KEY).toBe('sk-config-plane');
+      expect(Redacted.value(cfg.credentials).ANTHROPIC_API_KEY).toBe('sk-config-plane');
     });
   });
 
@@ -102,7 +104,7 @@ describe('buildGatewayConfig env empty-string clobber guard (#1249)', () => {
       const cfg = buildGatewayConfig({
         anthropic_api_key: 'sk-config-plane',
       } as unknown as GBrainConfig);
-      expect(cfg.env.ANTHROPIC_API_KEY).toBe('sk-env-plane');
+      expect(Redacted.value(cfg.credentials).ANTHROPIC_API_KEY).toBe('sk-env-plane');
     });
   });
 
@@ -111,8 +113,9 @@ describe('buildGatewayConfig env empty-string clobber guard (#1249)', () => {
       { GBRAIN_TEST_ZERO_VAL: '0', GBRAIN_TEST_FALSE_VAL: 'false' },
       async () => {
         const cfg = buildGatewayConfig(baseConfig);
-        expect(cfg.env.GBRAIN_TEST_ZERO_VAL).toBe('0');
-        expect(cfg.env.GBRAIN_TEST_FALSE_VAL).toBe('false');
+        const credentials = Redacted.value(cfg.credentials);
+        expect(credentials.GBRAIN_TEST_ZERO_VAL).toBe('0');
+        expect(credentials.GBRAIN_TEST_FALSE_VAL).toBe('false');
       },
     );
   });

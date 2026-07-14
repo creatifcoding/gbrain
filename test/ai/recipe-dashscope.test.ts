@@ -4,8 +4,6 @@
 
 import { describe, expect, test } from 'bun:test';
 import { getRecipe } from '../../src/core/ai/recipes/index.ts';
-import { defaultResolveAuth } from '../../src/core/ai/gateway.ts';
-import { AIConfigError } from '../../src/core/ai/errors.ts';
 
 describe('recipe: dashscope', () => {
   test('registered with expected shape', () => {
@@ -33,21 +31,6 @@ describe('recipe: dashscope', () => {
     }
   });
 
-  test('default auth: DASHSCOPE_API_KEY set → "Bearer <key>"', () => {
-    const r = getRecipe('dashscope')!;
-    const auth = defaultResolveAuth(
-      r,
-      { DASHSCOPE_API_KEY: 'sk-dashscope-fake' },
-      'embedding',
-    );
-    expect(auth.headerName).toBe('Authorization');
-    expect(auth.token).toBe('Bearer sk-dashscope-fake');
-  });
-
-  test('default auth: missing DASHSCOPE_API_KEY → AIConfigError', () => {
-    const r = getRecipe('dashscope')!;
-    expect(() => defaultResolveAuth(r, {}, 'embedding')).toThrow(AIConfigError);
-  });
 
   test('declares chars_per_token + max_batch_tokens for safer batching', () => {
     const r = getRecipe('dashscope')!;

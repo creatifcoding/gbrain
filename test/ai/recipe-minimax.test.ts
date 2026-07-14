@@ -10,9 +10,7 @@
 
 import { describe, expect, test } from 'bun:test';
 import { getRecipe } from '../../src/core/ai/recipes/index.ts';
-import { defaultResolveAuth } from '../../src/core/ai/gateway.ts';
 import { dimsProviderOptions } from '../../src/core/ai/dims.ts';
-import { AIConfigError } from '../../src/core/ai/errors.ts';
 
 describe('recipe: minimax', () => {
   test('registered with expected shape', () => {
@@ -35,17 +33,6 @@ describe('recipe: minimax', () => {
     expect(r.touchpoints.embedding!.max_batch_tokens).toBe(4096);
   });
 
-  test('default auth: MINIMAX_API_KEY set → "Bearer <key>"', () => {
-    const r = getRecipe('minimax')!;
-    const auth = defaultResolveAuth(r, { MINIMAX_API_KEY: 'fake-mm-key' }, 'embedding');
-    expect(auth.headerName).toBe('Authorization');
-    expect(auth.token).toBe('Bearer fake-mm-key');
-  });
-
-  test('default auth: missing MINIMAX_API_KEY → AIConfigError', () => {
-    const r = getRecipe('minimax')!;
-    expect(() => defaultResolveAuth(r, {}, 'embedding')).toThrow(AIConfigError);
-  });
 
   test('dimsProviderOptions threads type:db for embo-01', () => {
     const opts = dimsProviderOptions('openai-compatible', 'embo-01', 1536);

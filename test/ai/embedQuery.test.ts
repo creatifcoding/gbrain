@@ -2,12 +2,12 @@ import { Effect } from 'effect';
 import { describe, expect, test } from 'bun:test';
 
 import { AiGateway } from '../../src/core/ai/gateway.ts';
-import { makeGatewayTestLayer } from '../helpers/ai-gateway.ts';
+import { makeGatewayTestLayer, type GatewayTestLayerOptions } from '../helpers/ai-gateway.ts';
 
 function runQuery(
   text: string,
-  config: Parameters<typeof makeGatewayTestLayer>[0]['config'],
-  embed: NonNullable<Parameters<typeof makeGatewayTestLayer>[0]['provider']>['embed'],
+  config: GatewayTestLayerOptions['config'],
+  embed: NonNullable<GatewayTestLayerOptions['provider']>['embed'],
   options?: { readonly embeddingModel?: string; readonly dimensions?: number; readonly inputType?: 'query' | 'document' },
 ) {
   return Effect.runPromise(Effect.gen(function*() {

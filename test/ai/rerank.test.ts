@@ -2,11 +2,12 @@ import { Effect } from 'effect';
 import { describe, expect, test } from 'bun:test';
 
 import { AiGateway } from '../../src/core/ai/gateway.ts';
-import { makeGatewayTestLayer } from '../helpers/ai-gateway.ts';
+import { makeGatewayTestLayer, type GatewayTestLayerOptions } from '../helpers/ai-gateway.ts';
+import type { RerankInput } from '../../src/core/ai/gateway-contract.ts';
 
 function runRerank(
-  provider: Parameters<typeof makeGatewayTestLayer>[0]['provider'],
-  input = { query: 'q', documents: ['a', 'b', 'c'] },
+  provider: GatewayTestLayerOptions['provider'],
+  input: RerankInput = { query: 'q', documents: ['a', 'b', 'c'] },
 ) {
   return Effect.runPromise(Effect.gen(function*() {
     return yield* (yield* AiGateway).rerank(input);

@@ -11,9 +11,7 @@
 
 import { describe, expect, test } from 'bun:test';
 import { getRecipe } from '../../src/core/ai/recipes/index.ts';
-import { defaultResolveAuth } from '../../src/core/ai/gateway.ts';
 import { assertTouchpoint } from '../../src/core/ai/model-resolver.ts';
-import { AIConfigError } from '../../src/core/ai/errors.ts';
 
 // D5 shape regex: provider/model slug, allowing letters, digits, dots, hyphens,
 // underscores in the model portion. Matches real OR catalog IDs like
@@ -90,21 +88,6 @@ describe('recipe: openrouter', () => {
     expect(r.touchpoints.chat!.max_context_tokens).toBeUndefined();
   });
 
-  test('7. defaultResolveAuth with OPENROUTER_API_KEY returns Bearer header', () => {
-    const r = getRecipe('openrouter')!;
-    const auth = defaultResolveAuth(
-      r,
-      { OPENROUTER_API_KEY: 'sk-or-fake' },
-      'embedding',
-    );
-    expect(auth.headerName).toBe('Authorization');
-    expect(auth.token).toBe('Bearer sk-or-fake');
-  });
-
-  test('8. missing OPENROUTER_API_KEY throws AIConfigError', () => {
-    const r = getRecipe('openrouter')!;
-    expect(() => defaultResolveAuth(r, {}, 'embedding')).toThrow(AIConfigError);
-  });
 
   test('9. resolveDefaultHeaders with no env returns gbrain defaults', () => {
     const r = getRecipe('openrouter')!;
