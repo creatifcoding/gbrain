@@ -31,6 +31,9 @@ import type { PageType } from '../core/types.ts';
 import { makeAiGatewayLiveLayer } from '../core/ai/provider-adapter-live.ts';
 import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
 import { makeBudgetTrackerLayer } from '../core/budget/budget-tracker.ts';
+import { performSync, runSync, SyncLockBusyError } from './sync.ts';
+import { isFederatedV2Enabled } from '../core/feature-flags.ts';
+import { submitEmbedBackfill } from '../core/embed-backfill-submit.ts';
 import { parseNiceValue, applyNiceness, getEffectiveNiceness, formatNice } from '../core/minions/niceness.ts';
 import { runChronicleExtract, makeChronicleStore } from '../core/chronicle/extract-events.ts';
 import { chronicleTz } from '../core/chronicle/config.ts';
@@ -1339,112 +1342,67 @@ export const registerBuiltinHandlers = (
   // terminal with "shell handler registered…" lines. The real `jobs work` path
   // omits opts and prints as before.
   const quiet = opts?.quiet === true;
-  register('sync', (job) => Effect.tryPromise({
-      try: async () => {
-    const { performSync } = await import('./sync.ts');
+  register('sync', (job) => Effect.gen(function*() {
     const repoPath = typeof job.data.repoPath === 'string' ? job.data.repoPath : undefined;
     const noPull = !!job.data.noPull;
-    // noEmbed defaults to true (embed is a separate job — submit `embed --stale`
-    // after sync, OR run via the autopilot cycle which has its own embed phase).
-    // Caller can opt in by passing { noEmbed: false } in job params.
     const noEmbed = job.data.noEmbed !== false;
-    // v0.22.13 (PR #490 CODEX-1): resolve sourceId from job param OR by looking
-    // up the sources row for repoPath. Mirrors cycle.ts:480 — without this, a
-    // multi-source brain reads the global config.sync.last_commit anchor
-    // instead of sources.last_commit, which on a regularly-GC'd repo can drop
-    // out of git history and trigger 30-min full reimports every cycle.
-    let sourceId: string | undefined =
-      typeof job.data.sourceId === 'string' ? job.data.sourceId : undefined;
-    if (!sourceId && repoPath) {
-      try {
-        const rows = await engine.executeRaw<{ id: string }>(
-          `SELECT id FROM sources WHERE local_path = $1 LIMIT 1`,
-          [repoPath],
-        );
-        sourceId = rows[0]?.id;
-      } catch {
-        // sources table may not exist on very old brains — fall through to
-        // global config.sync.* anchor in performSync.
-      }
-    }
-    // v0.22.13 (PR #490 CODEX-4): route concurrency through the shared
-    // autoConcurrency helper instead of hardcoded 4. PGLite engines stay
-    // serial (forced 1); explicit job param wins; auto path defaults are
-    // applied inside performSync against the resolved file count.
-    const concurrencyOverride = typeof job.data.concurrency === 'number'
-      ? job.data.concurrency
-      : undefined;
-    // v0.36+ codex #5 fix: standalone `sync` handler now passes
-    // noExtract:true so doctor's remediation plan [sync, extract] doesn't
-    // double-extract (performSync inline-extract + standalone extract job).
-    // Pre-fix, runPhaseSync in cycle.ts passed noExtract:true but the
-    // standalone handler dropped it. Callers that want inline extract can
-    // pass { noExtract: false } in job params explicitly.
     const noExtract = job.data.noExtract !== false;
-    let result;
-    try {
-      result = await Effect.runPromise(performSync(engine, {
-        repoPath, sourceId, noPull, noEmbed, noExtract,
-        concurrency: concurrencyOverride,
-      }));
-    } catch (err) {
-      // v0.42.x (#1794, Part B): single-flight backpressure. A concurrent
-      // sync (manual run, sibling autopilot tick) holds the per-source lock.
-      // SKIP cleanly — mark the job done, NOT failed — so the holder finishes
-      // without this tick polluting the failed-jobs count + supervisor crash
-      // metrics. The next scheduled tick resumes against the (by then
-      // advanced) anchor.
-      const { SyncLockBusyError } = await import('./sync.ts');
-      if (err instanceof SyncLockBusyError) {
-        console.error(
-          `[sync] skipped: sync already in progress for ${sourceId ?? 'default'} ` +
-          `(lock ${err.lockKey} held).`,
-        );
-        return { skipped: true, reason: 'sync_in_progress', source_id: sourceId ?? 'default' };
-      }
-      throw err;
+    let sourceId = typeof job.data.sourceId === 'string' ? job.data.sourceId : undefined;
+    if (!sourceId && repoPath) {
+      sourceId = yield* Effect.tryPromise({
+        try: async () => {
+          try {
+            const rows = await engine.executeRaw<{ id: string }>(
+              'SELECT id FROM sources WHERE local_path = $1 LIMIT 1',
+              [repoPath],
+            );
+            return rows[0]?.id;
+          } catch {
+            return undefined;
+          }
+        },
+        catch: () => new MinionError({ reason: 'sql_failure', operation: 'sync.resolve-source', retryable: true }),
+      });
     }
+    const concurrency = typeof job.data.concurrency === 'number' ? job.data.concurrency : undefined;
+    const result = yield* performSync(engine, {
+      repoPath, sourceId, noPull, noEmbed, noExtract, concurrency,
+    }).pipe(Effect.catch((error) => {
+      if (error instanceof SyncLockBusyError) {
+        return Effect.succeed({
+          skipped: true,
+          reason: 'sync_in_progress',
+          source_id: sourceId ?? 'default',
+        });
+      }
+      return Effect.fail(error);
+    }));
 
-    // v0.40 D22: auto_embed_backfill defaults TRUE when sourceId is set AND
-    // the feature flag is enabled. Submits a child embed-backfill job
-    // (fire-and-forget — D15.1) so stale chunks get embedded async without
-    // the sync handler waiting on the embed pipeline.
-    const autoEmbed = job.data.auto_embed_backfill !== false;
     let embedJobId: number | null = null;
     let embedSkipReason: string | null = null;
-    if (autoEmbed && sourceId && result.status !== 'up_to_date' && result.status !== 'dry_run') {
-      try {
-        const { isFederatedV2Enabled } = await import('../core/feature-flags.ts');
-        if (await isFederatedV2Enabled(engine)) {
-          const { submitEmbedBackfill } = await import('../core/embed-backfill-submit.ts');
-          const submission = await submitEmbedBackfill(engine, sourceId, {
-            reason: typeof job.data.embed_reason === 'string'
-              ? (job.data.embed_reason as string)
-              : 'sync_handler',
+    const shouldSubmit = job.data.auto_embed_backfill !== false
+      && sourceId
+      && result.status !== 'up_to_date'
+      && result.status !== 'dry_run';
+    if (shouldSubmit) {
+      const submission = yield* Effect.tryPromise({
+        try: async () => {
+          if (!await isFederatedV2Enabled(engine)) return { status: 'feature_flag_disabled' } as const;
+          return submitEmbedBackfill(engine, sourceId!, {
+            reason: typeof job.data.embed_reason === 'string' ? job.data.embed_reason : 'sync_handler',
           });
-          if (submission.status === 'submitted') {
-            embedJobId = submission.jobId ?? null;
-          } else {
-            embedSkipReason = submission.status;
-          }
-        } else {
-          embedSkipReason = 'feature_flag_disabled';
-        }
-      } catch (err) {
-        // Embed-backfill submission failure must NOT fail the sync job.
-        embedSkipReason = `submit_error:${err instanceof Error ? err.message : String(err)}`;
-      }
+        },
+        catch: (cause) => ({ status: `submit_error:${cause instanceof Error ? cause.message : String(cause)}` }),
+      });
+      if (submission.status === 'submitted') embedJobId = submission.jobId ?? null;
+      else embedSkipReason = submission.status;
     } else if (!sourceId) {
       embedSkipReason = 'no_source_id';
-    } else if (!autoEmbed) {
+    } else if (job.data.auto_embed_backfill === false) {
       embedSkipReason = 'auto_embed_disabled';
     }
-
     return { ...result, embed_job_id: embedJobId, embed_skip_reason: embedSkipReason };
-
-      },
-      catch: () => new MinionError({ reason: 'sql_failure', operation: 'minion_handler', retryable: false }),
-    }));
+  }));
 
   register('embed', (job) => Effect.tryPromise({
       try: async () => {
@@ -1614,15 +1572,14 @@ export const registerBuiltinHandlers = (
       catch: () => new MinionError({ reason: 'sql_failure', operation: 'minion_handler', retryable: false }),
     }));
 
-  register('sync-retry-failed', () => Effect.tryPromise({
-      try: async () => {
-    const { runSync } = await import('./sync.ts');
-    await Effect.runPromise(runSync(engine, ['--retry-failed']));
-    return { ok: true };
-
-      },
-      catch: () => new MinionError({ reason: 'sql_failure', operation: 'minion_handler', retryable: false }),
-    }));
+  register('sync-retry-failed', () => runSync(engine, ['--retry-failed']).pipe(
+    Effect.as({ ok: true }),
+    Effect.mapError(() => new MinionError({
+      reason: 'sql_failure',
+      operation: 'sync-retry-failed',
+      retryable: true,
+    })),
+  ));
 
   register('import', (job) => Effect.tryPromise({
       try: async () => {
@@ -1981,10 +1938,8 @@ export const registerBuiltinHandlers = (
       catch: () => new MinionError({ reason: 'sql_failure', operation: 'minion_handler', retryable: false }),
     }));
 
-  // v0.40 Federated Sync v2 — embed-backfill: per-source decoupled embed.
-  // Cost-bounded via D6 ($10/job BudgetTracker) + D19 (source-level cooldown
-  // + 24h rolling cap, gated at submit time). NOT in PROTECTED_JOB_NAMES —
-  // embedding-only spend, no API-by-the-minute risk like subagent.
+  // Per-source decoupled embedding. Cost accounting is supplied once by the
+  // worker's BudgetTrackerService layer, not by a handler-local tracker.
   register('embed-backfill', makeEmbedBackfillHandler(engine));
 
   // v0.41.18.0 (A10, T7): extract-ner handler for the gbrain onboard
