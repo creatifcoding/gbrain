@@ -3,7 +3,7 @@
  * Thin wrapper around MinionQueue and MinionWorker.
  */
 
-import { Effect } from 'effect';
+import { Effect, Layer } from 'effect';
 import { MinionError } from '../core/effect/errors.ts';
 import type { BrainEngine } from '../core/engine.ts';
 import { makeMinionQueueService } from '../core/minions/effect-services.ts';
@@ -22,6 +22,13 @@ import { shellHandler } from '../core/minions/handlers/shell.ts';
 import { makeSubagentHandler } from '../core/minions/handlers/subagent.ts';
 import { subagentAggregatorHandler } from '../core/minions/handlers/subagent-aggregator.ts';
 import { makeIngestCaptureHandler } from '../core/minions/handlers/ingest-capture.ts';
+import { runExtractConversationFactsCore } from './extract-conversation-facts.ts';
+import { runEnrichCore } from './enrich.ts';
+import { runSkillOpt } from '../core/skillopt/orchestrator.ts';
+import type { PageType } from '../core/types.ts';
+import { makeAiGatewayLiveLayer } from '../core/ai/provider-adapter-live.ts';
+import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
+import { makeBudgetTrackerLayer } from '../core/budget/budget-tracker.ts';
 import { parseNiceValue, applyNiceness, getEffectiveNiceness, formatNice } from '../core/minions/niceness.ts';
 
 function parseFlag(args: string[], flag: string): string | undefined {
@@ -402,7 +409,10 @@ HANDLER TYPES (built in)
           if (!names.includes(name)) {
             return yield* Effect.fail(new Error(`Unknown job type '${name}'. Available types: ${names.join(', ')}`));
           }
-          yield* Effect.forkScoped(worker.run);
+          yield* Effect.forkScoped(worker.run.pipe(Effect.provide(Layer.merge(
+            makeAiGatewayLiveLayer(buildGatewayConfig(loadConfig() ?? {})),
+            makeBudgetTrackerLayer({ label: `minion:${name}` }),
+          ))));
           const poll = (): Effect.Effect<MinionJob | null, never> => queue.getJob(job.id).pipe(
             Effect.catch(() => Effect.succeed(null)),
             Effect.flatMap((current) => current && ['completed', 'failed', 'dead', 'cancelled'].includes(current.status)
@@ -715,7 +725,10 @@ HANDLER TYPES (built in)
           healthCheckInterval: 0,
         });
         yield* worker.register('noop', () => Effect.sync(() => ({ ok: true, at: new Date().toISOString() })));
-        yield* Effect.forkScoped(worker.run);
+        yield* Effect.forkScoped(worker.run.pipe(Effect.provide(Layer.merge(
+          makeAiGatewayLiveLayer(buildGatewayConfig(loadConfig() ?? {})),
+          makeBudgetTrackerLayer({ label: 'minion:smoke' }),
+        ))));
         const wait = (): Effect.Effect<MinionJob | null, never> => queue.getJob(job.id).pipe(
           Effect.catch(() => Effect.succeed(null)),
           Effect.flatMap((current) => current && ['completed', 'failed', 'dead', 'cancelled'].includes(current.status)
@@ -956,7 +969,10 @@ HANDLER TYPES (built in)
       process.on('exit', () => unregisterWorker());
 
       try {
-        await Effect.runPromise(Effect.scoped(worker.run));
+        await Effect.runPromise(Effect.scoped(worker.run.pipe(Effect.provide(Layer.merge(
+          makeAiGatewayLiveLayer(buildGatewayConfig(loadConfig() ?? {})),
+          makeBudgetTrackerLayer({ label: `minion:${queueName}` }),
+        )))));
       } finally {
         unregisterWorker();
         // Release the DB connection pool immediately on shutdown so
@@ -1478,24 +1494,23 @@ export const registerBuiltinHandlers = (
   // BudgetTracker inside its own process. BudgetExhausted is caught at
   // the core level and returned as `result.budget_exhausted: true` (NOT
   // a job failure) so the user can resume with a higher cap.
-  register('extract-conversation-facts', (job) => Effect.tryPromise({
-      try: async () => {
-    const { runExtractConversationFactsCore } = await import('./extract-conversation-facts.ts');
+  register('extract-conversation-facts', (job) => Effect.gen(function*() {
     const sourceId = typeof job.data.sourceId === 'string' ? job.data.sourceId : undefined;
     if (!sourceId) {
-      // Multi-source iteration not supported in the Minion-handler path;
-      // the CLI wrapper does multi-source loops. A background submission
-      // SHOULD pin to one source per call (job_id is per-call).
-      throw new Error('extract-conversation-facts Minion job requires data.sourceId');
+      return yield* Effect.fail(new MinionError({
+        reason: 'job_not_found',
+        operation: 'extract_conversation_facts',
+        retryable: false,
+      }));
     }
     const types = Array.isArray(job.data.types)
-      ? (job.data.types as string[]).filter((t) =>
-          ['conversation', 'meeting', 'slack', 'email'].includes(t),
-        )
+      ? (job.data.types as string[]).filter((type) =>
+          ['conversation', 'meeting', 'slack', 'email'].includes(type),
+        ) as Array<'conversation' | 'meeting' | 'slack' | 'email'>
       : undefined;
-    const result = await runExtractConversationFactsCore(engine, {
+    return yield* runExtractConversationFactsCore(engine, {
       sourceId,
-      types: types as ('conversation' | 'meeting' | 'slack' | 'email')[] | undefined,
+      types,
       slug: typeof job.data.slug === 'string' ? job.data.slug : undefined,
       dryRun: !!job.data.dryRun,
       limit: typeof job.data.limit === 'number' ? job.data.limit : undefined,
@@ -1503,18 +1518,10 @@ export const registerBuiltinHandlers = (
       force: !!job.data.force,
       sleepMs: typeof job.data.sleepMs === 'number' ? job.data.sleepMs : undefined,
       segmentLimit: typeof job.data.segmentLimit === 'number' ? job.data.segmentLimit : undefined,
-      maxCostUsd: typeof job.data.maxCostUsd === 'number' ? job.data.maxCostUsd : undefined,
       overrideDisabled: !!job.data.overrideDisabled,
-      // v0.41.15.0 (D9): round-trip --workers via job.data.workers so
-      // `gbrain extract-conversation-facts --background --workers 20`
-      // works end-to-end.
       workers: typeof job.data.workers === 'number' ? job.data.workers : undefined,
     });
-    return result;
-
-      },
-      catch: () => new MinionError({ reason: 'sql_failure', operation: 'minion_handler', retryable: false }),
-    }));
+  }));
 
   // v0.42.x (#2390) — Life Chronicle event extraction. NOT protected (bounded
   // LLM spend per page; no shell). Enqueued by the put_page chronicle backstop
@@ -1545,21 +1552,21 @@ export const registerBuiltinHandlers = (
   // at the core level and returned as result.budget_exhausted (NOT a failure).
   // Strict per-source: the CLI fans out one job per source when --source is
   // omitted, so a job ALWAYS carries data.sourceId.
-  register('enrich', (job) => Effect.tryPromise({
-      try: async () => {
-    const { runEnrichCore } = await import('./enrich.ts');
+  register('enrich', (job) => Effect.gen(function*() {
     const sourceId = typeof job.data.sourceId === 'string' ? job.data.sourceId : undefined;
     if (!sourceId) {
-      throw new Error('enrich Minion job requires data.sourceId (CLI fans out one job per source)');
+      return yield* Effect.fail(new MinionError({
+        reason: 'job_not_found',
+        operation: 'enrich',
+        retryable: false,
+      }));
     }
-    const types = Array.isArray(job.data.types)
-      ? (job.data.types as string[])
-      : undefined;
+    const types = Array.isArray(job.data.types) ? job.data.types as PageType[] : undefined;
     const order = typeof job.data.order === 'string' ? job.data.order : undefined;
-    const result = await runEnrichCore(engine, {
+    return yield* runEnrichCore(engine, {
       sourceId,
-      types: types as import('../core/types.ts').PageType[] | undefined,
-      order: order as ('inbound-links' | 'salience' | 'updated') | undefined,
+      types,
+      order: order as 'inbound-links' | 'salience' | 'updated' | undefined,
       limit: typeof job.data.limit === 'number' ? job.data.limit : undefined,
       workers: typeof job.data.workers === 'number' ? job.data.workers : undefined,
       model: typeof job.data.model === 'string' ? job.data.model : undefined,
@@ -1570,11 +1577,7 @@ export const registerBuiltinHandlers = (
       dryRun: !!job.data.dryRun,
       force: !!job.data.force,
     });
-    return result;
-
-      },
-      catch: () => new MinionError({ reason: 'sql_failure', operation: 'minion_handler', retryable: false }),
-    }));
+  }));
 
   // v0.40.3.0 T8b: RemediationStep consumer handlers. Thin wrappers
   // around already-shipping CLI commands so doctor --remediate can
@@ -2168,17 +2171,19 @@ export const registerBuiltinHandlers = (
   // v0.42.0.0 SkillOpt Minion handler — for --background CLI invocations.
   // PROTECTED by name so MCP submission rejects (only trusted CLI can
   // submit). Threaded SkillOptOpts JSON in job.data.
-  register('skillopt', (job) => Effect.tryPromise({
-      try: async () => {
-    const { runSkillOpt } = await import('../core/skillopt/orchestrator.ts');
-    const data = (job.data ?? {}) as Record<string, unknown>;
+  register('skillopt', (job) => Effect.gen(function*() {
+    const data = job.data as Record<string, unknown>;
     const skillsDir = String(data.skills_dir ?? '');
     const skillName = String(data.skill_name ?? '');
     const benchmarkPath = String(data.benchmark_path ?? '');
     if (!skillsDir || !skillName || !benchmarkPath) {
-      throw new Error(`skillopt handler: missing required job.data fields (skills_dir, skill_name, benchmark_path)`);
+      return yield* Effect.fail(new MinionError({
+        reason: 'job_not_found',
+        operation: 'skillopt',
+        retryable: false,
+      }));
     }
-    const result = await runSkillOpt({
+    const result = yield* runSkillOpt({
       engine,
       skillName,
       skillsDir,
@@ -2208,10 +2213,7 @@ export const registerBuiltinHandlers = (
       mutated_skill_file: result.mutatedSkillFile,
       proposed_path: result.proposedPath,
     };
-
-      },
-      catch: () => new MinionError({ reason: 'sql_failure', operation: 'minion_handler', retryable: false }),
-    }));
+  }));
 
   process.stderr.write('[minion worker] brain-health-100 handlers registered (12 ops, 4 protected) + embed-backfill (v0.40) + embed-catch-up (v0.42) + unify-types (v0.42) + skillopt (v0.42.0.0, protected)\n');
 
