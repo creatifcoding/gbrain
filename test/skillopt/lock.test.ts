@@ -9,6 +9,7 @@
  */
 
 import { describe, expect, test, beforeAll, afterAll, beforeEach } from 'bun:test';
+import { Effect } from 'effect';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { resetPgliteState } from '../helpers/reset-pglite.ts';
 import { StructuredAgentError } from '../../src/core/errors.ts';
@@ -36,38 +37,38 @@ describe('SkillOpt lock', () => {
   });
 
   test('tryAcquireSkilloptLock acquires + second attempt returns null', async () => {
-    const h1 = await tryAcquireSkilloptLock(engine, 'foo', 1);
+    const h1 = await Effect.runPromise(tryAcquireSkilloptLock(engine, 'foo', 1));
     expect(h1).not.toBeNull();
-    const h2 = await tryAcquireSkilloptLock(engine, 'foo', 1);
+    const h2 = await Effect.runPromise(tryAcquireSkilloptLock(engine, 'foo', 1));
     expect(h2).toBeNull();
     await h1!.release();
     // After release, can re-acquire.
-    const h3 = await tryAcquireSkilloptLock(engine, 'foo', 1);
+    const h3 = await Effect.runPromise(tryAcquireSkilloptLock(engine, 'foo', 1));
     expect(h3).not.toBeNull();
     await h3!.release();
   });
 
   test('withSkilloptLock runs fn under lock and releases on success', async () => {
     let ran = false;
-    await withSkilloptLock(engine, 'bar', async () => {
+    await Effect.runPromise(withSkilloptLock(engine, 'bar', () => Effect.gen(function*() {
       ran = true;
       // While the lock is held, another acquire should return null.
-      const inner = await tryAcquireSkilloptLock(engine, 'bar', 1);
+      const inner = yield* tryAcquireSkilloptLock(engine, 'bar', 1);
       expect(inner).toBeNull();
-    }, 1, /* fast refresh */ 30_000);
+    }), 1, /* fast refresh */ 30_000));
     expect(ran).toBe(true);
     // After fn completes, lock is released.
-    const after = await tryAcquireSkilloptLock(engine, 'bar', 1);
+    const after = await Effect.runPromise(tryAcquireSkilloptLock(engine, 'bar', 1));
     expect(after).not.toBeNull();
     await after!.release();
   });
 
   test('withSkilloptLock throws LockBusy when a holder exists', async () => {
-    const held = await tryAcquireSkilloptLock(engine, 'baz', 1);
+    const held = await Effect.runPromise(tryAcquireSkilloptLock(engine, 'baz', 1));
     expect(held).not.toBeNull();
     let caught: unknown = null;
     try {
-      await withSkilloptLock(engine, 'baz', async () => { /* unreached */ }, 1, 30_000);
+      await Effect.runPromise(withSkilloptLock(engine, 'baz', () => Effect.void, 1, 30_000));
     } catch (err) {
       caught = err;
     }
@@ -79,15 +80,13 @@ describe('SkillOpt lock', () => {
   test('withSkilloptLock releases on throw inside fn', async () => {
     let caught: unknown = null;
     try {
-      await withSkilloptLock(engine, 'qux', async () => {
-        throw new Error('inner failure');
-      }, 1, 30_000);
+      await Effect.runPromise(withSkilloptLock(engine, 'qux', () => Effect.fail(new Error('inner failure')), 1, 30_000));
     } catch (err) {
       caught = err;
     }
     expect((caught as Error).message).toBe('inner failure');
     // Lock is released; we can re-acquire.
-    const after = await tryAcquireSkilloptLock(engine, 'qux', 1);
+    const after = await Effect.runPromise(tryAcquireSkilloptLock(engine, 'qux', 1));
     expect(after).not.toBeNull();
     await after!.release();
   });

@@ -15,7 +15,7 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { Effect } from 'effect';
+import { Effect, Result } from 'effect';
 import type { BrainEngine } from '../engine.ts';
 import { runSkillOpt } from './orchestrator.ts';
 import type { RunReceipt, SkillOptOpts } from './types.ts';
@@ -76,7 +76,7 @@ export const runBatchAll = Effect.fn('Skillopt.runBatchAll')(function*(opts: Bat
       continue;
     }
     const cap = Math.min(opts.perSkillMaxCostUsd, opts.brainWideMaxCostUsd - out.cumulative_cost_usd);
-    const result = yield* runSkillOpt({
+    const result = yield* Effect.result(runSkillOpt({
       engine: opts.engine, skillName, skillsDir: opts.skillsDir,
       benchmarkPath: path.join(opts.skillsDir, skillName, 'skillopt-benchmark.jsonl'),
       epochs: opts.epochs, batchSize: opts.batchSize, lr: opts.lr, lrSchedule: opts.lrSchedule,
@@ -84,20 +84,20 @@ export const runBatchAll = Effect.fn('Skillopt.runBatchAll')(function*(opts: Bat
       judgeModel: opts.judgeModel, mode: 'patch', dryRun: opts.dryRun, noMutate: opts.noMutate,
       allowMutateBundled: opts.allowMutateBundled, bootstrapReviewed: false, json: true,
       maxCostUsd: cap, maxRuntimeMin: 30, force: opts.force,
-    }).pipe(Effect.either);
-    if (result._tag === 'Left') {
+    }));
+    if (Result.isFailure(result)) {
       out.errored += 1;
-      out.per_skill.push({ skill: skillName, outcome: 'errored', cost_usd: 0, reason: String(result.left) });
+      out.per_skill.push({ skill: skillName, outcome: 'errored', cost_usd: 0, reason: String(result.failure) });
       continue;
     }
-    const spent = result.right.receipt.final_cost_usd ?? 0;
+    const spent = result.success.receipt.final_cost_usd ?? 0;
     out.cumulative_cost_usd += spent;
     out.skills_run += 1;
-    if (result.right.outcome === 'accepted') out.accepted += 1;
-    else if (result.right.outcome === 'no_improvement') out.no_improvement += 1;
-    else if (result.right.outcome === 'errored') out.errored += 1;
+    if (result.success.outcome === 'accepted') out.accepted += 1;
+    else if (result.success.outcome === 'no_improvement') out.no_improvement += 1;
+    else if (result.success.outcome === 'errored') out.errored += 1;
     out.per_skill.push({
-      skill: skillName, outcome: result.right.outcome, cost_usd: spent, receipt: result.right.receipt,
+      skill: skillName, outcome: result.success.outcome, cost_usd: spent, receipt: result.success.receipt,
     });
   }
   return out;
@@ -157,7 +157,7 @@ export interface FleetResult {
  */
 export const runFleet = Effect.fn('Skillopt.runFleet')(function*(opts: FleetOpts) {
   if (opts.targetModels.length === 0) throw new Error('runFleet: targetModels must be non-empty');
-  const settled = yield* Effect.forEach(opts.targetModels, (targetModel) => Effect.gen(function*() {
+  const settled = yield* Effect.forEach(opts.targetModels, (targetModel) => Effect.result(Effect.gen(function*() {
     const slug = slugifyModel(targetModel);
     const fleetDir = path.join(opts.skillsDir, opts.skillName, 'skillopt', 'fleet', slug);
     fs.mkdirSync(fleetDir, { recursive: true });
@@ -183,9 +183,9 @@ export const runFleet = Effect.fn('Skillopt.runFleet')(function*(opts: FleetOpts
       final_cost_usd: result.receipt.final_cost_usd ?? 0,
       receipt: result.receipt,
     };
-  }).pipe(Effect.either), { concurrency: 'unbounded' });
-  const per_model = settled.map((result, index) => result._tag === 'Right'
-    ? result.right
+  })), { concurrency: 'unbounded' });
+  const per_model = settled.map((result, index) => Result.isSuccess(result)
+    ? result.success
     : {
       target_model: opts.targetModels[index]!, outcome: 'errored' as const,
       best_sel_score: 0, final_cost_usd: 0, receipt: {} as RunReceipt,

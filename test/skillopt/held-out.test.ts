@@ -5,6 +5,7 @@
  */
 
 import { describe, expect, test, beforeEach, afterEach } from 'bun:test';
+import { Effect } from 'effect';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -98,14 +99,14 @@ describe('F11 loadHeldOut', () => {
 describe('F11 runHeldOutGate vacuous case', () => {
   test('empty held-out tasks passes vacuously with warn', async () => {
     // We don't need a real engine for the empty-case branch.
-    const result = await runHeldOutGate({
+    const result = await Effect.runPromise(runHeldOutGate({
       engine: {} as never,
       candidateSkillText: 'x',
       baselineSkillText: 'x',
       heldOutTasks: [],
       targetModel: 'm',
       judgeModel: 'm',
-    });
+    }));
     expect(result.passed).toBe(true);
     expect(result.baselineScore).toBe(0);
     expect(result.candidateScore).toBe(0);

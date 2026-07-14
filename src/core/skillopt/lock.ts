@@ -80,12 +80,11 @@ export const withSkilloptLock = Effect.fn('Skillopt.withLock')(function*<T, E, R
 
   return yield* fn(handle).pipe(Effect.ensuring(
     Effect.sync(() => clearInterval(refresher)).pipe(
-      Effect.zipRight(Effect.tryPromise(() => handle.release()).pipe(
-        Effect.catchAll((error) => Effect.sync(() => {
-          const message = error instanceof Error ? error.message : String(error);
-          process.stderr.write(`[skillopt-lock] release failed for '${skillName}': ${message}\n`);
-        })),
-      )),
+      Effect.andThen(Effect.tryPromise(() => handle.release())),
+      Effect.catch((error) => Effect.sync(() => {
+        const message = error instanceof Error ? error.message : String(error);
+        process.stderr.write(`[skillopt-lock] release failed for '${skillName}': ${message}\n`);
+      })),
     ),
   ));
 });

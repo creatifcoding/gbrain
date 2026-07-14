@@ -20,9 +20,9 @@
  * which is cached (D11), so the effective cost ~1.3x not 3x.
  */
 
-import { Effect } from 'effect';
+import { Effect, Result } from 'effect';
 import { isMustAbortError } from '../worker-pool.ts';
-import { runRollout, type RolloutOpts } from './rollout.ts';
+import { runRollout } from './rollout.ts';
 import { scoreTrajectory } from './score.ts';
 import type { BenchmarkTask, GateInput, GateResult, ScoredRollout } from './types.ts';
 import { VALIDATION_EPSILON, VALIDATION_RUNS_PER_TASK } from './types.ts';
@@ -69,7 +69,7 @@ export const runValidationGate = Effect.fn('Skillopt.runValidationGate')(functio
 
   const settled = yield* Effect.forEach(
     opts.selSet,
-    (task) => Effect.gen(function*() {
+    (task) => Effect.result(Effect.gen(function*() {
       const runs: number[] = [];
       const rollouts: ScoredRollout[] = [];
       for (let index = 0; index < runsPerTask; index++) {
@@ -85,20 +85,20 @@ export const runValidationGate = Effect.fn('Skillopt.runValidationGate')(functio
         rollouts.push(scored);
       }
       return { task_id: task.task_id, median: median(runs), runs, rollouts } satisfies PerTask;
-    }).pipe(Effect.either),
+    })),
     { concurrency },
   );
 
   // Budget/pricing failures are semantic aborts, never pessimistic scoring noise.
-  const aborter = settled.find((result) => result._tag === 'Left' && isMustAbortError(result.left));
-  if (aborter && aborter._tag === 'Left') return yield* Effect.fail(aborter.left);
+  const aborter = settled.find((result) => Result.isFailure(result) && isMustAbortError(result.failure));
+  if (aborter && Result.isFailure(aborter)) return yield* Effect.fail(aborter.failure);
 
   const perTaskMedians = settled.map((result, index) =>
-    result._tag === 'Right'
-      ? { task_id: result.right.task_id, median: result.right.median, runs: result.right.runs }
+    Result.isSuccess(result)
+      ? { task_id: result.success.task_id, median: result.success.median, runs: result.success.runs }
       : { task_id: opts.selSet[index]!.task_id, median: 0, runs: [] },
   );
-  const scoredRollouts = settled.flatMap((result) => result._tag === 'Right' ? result.right.rollouts : []);
+  const scoredRollouts = settled.flatMap((result) => Result.isSuccess(result) ? result.success.rollouts : []);
   const selScore = perTaskMedians.length === 0
     ? 0
     : perTaskMedians.reduce((acc, row) => acc + row.median, 0) / perTaskMedians.length;

@@ -15,8 +15,9 @@
  * nDCG@k (more discriminating than P@k for the optimization signal).
  */
 
-import { Effect } from 'effect';
-import { AiGateway, type AiGatewayService } from '../ai/gateway.ts';
+import { Effect, Result } from 'effect';
+import { AiGateway } from '../ai/gateway.ts';
+import type { AiGatewayService } from '../ai/gateway.ts';
 import { ndcgAtK } from '../search/eval.ts';
 import type { Judge, RuleCheck, ScoredRollout, Trajectory } from './types.ts';
 
@@ -164,17 +165,17 @@ const scoreLlm = Effect.fn('Skillopt.scoreLlm')(function*(
   const gateway = opts.chatFn ? undefined : yield* AiGateway;
   const chat = opts.chatFn ?? gateway!.chat;
   const userMsg = `RUBRIC: ${rubric}\n\nAGENT OUTPUT:\n${trajectory.final_text}\n\nScore the output against the rubric. Reply with the JSON object only.`;
-  const result = yield* chat({
+  const result = yield* Effect.result(chat({
     model: judgeModel,
     system: LLM_JUDGE_SYSTEM,
     messages: [{ role: 'user', content: userMsg }],
     maxTokens: 200,
     cacheSystem: true, // D11: judge system prompt is stable across calls.
-  }).pipe(Effect.either);
-  if (result._tag === 'Left') {
-    return { trajectory, score: 0, judge_error: `llm_call_failed: ${result.left.message}` };
+  }));
+  if (Result.isFailure(result)) {
+    return { trajectory, score: 0, judge_error: `llm_call_failed: ${String(result.failure)}` };
   }
-  const parsed = parseJudgeJson(result.right.text);
+  const parsed = parseJudgeJson(result.success.text);
   if (!parsed) return { trajectory, score: 0, judge_error: 'llm_parse_failed' };
   if (!('score' in parsed)) return { trajectory, score: 0, judge_error: 'llm_parse_no_score_field' };
   const raw = parsed.score;

@@ -27,7 +27,7 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { Effect } from 'effect';
+import { Effect, Result } from 'effect';
 import type { BrainEngine } from '../engine.ts';
 import { loadBenchmark } from './benchmark.ts';
 import { D_SEL_MIN_SIZE } from './types.ts';
@@ -55,14 +55,10 @@ export function capturePath(skillName: string, runId: string): string {
 }
 
 /** Read the opt-in flag. Default false. */
-export async function isCaptureEnabled(engine: BrainEngine): Promise<boolean> {
-  try {
-    const v = await engine.getConfig(CAPTURE_CONFIG_KEY);
-    return v === 'true';
-  } catch {
-    return false;
-  }
-}
+export const isCaptureEnabled = Effect.fn('Skillopt.isCaptureEnabled')(function*(engine: BrainEngine) {
+  const result = yield* Effect.result(Effect.tryPromise(() => engine.getConfig(CAPTURE_CONFIG_KEY)));
+  return Result.isSuccess(result) && result.success === 'true';
+});
 
 export interface CapturedRollout {
   ts: string;

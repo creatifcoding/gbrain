@@ -21,8 +21,9 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { Effect } from 'effect';
-import { AiGateway, type AiGatewayService } from '../ai/gateway.ts';
+import { Effect, Result } from 'effect';
+import { AiGateway } from '../ai/gateway.ts';
+import type { AiGatewayService } from '../ai/gateway.ts';
 import { errorFor } from '../errors.ts';
 import { atomicWrite } from './apply-edits.ts';
 import { BOOTSTRAP_PENDING_REVIEW, type RuleCheck } from './types.ts';
@@ -111,19 +112,19 @@ export const runBootstrap = Effect.fn('Skillopt.runBootstrap')(function*(opts: B
     const row = routingRows[index]!;
     if (row.expected_skill !== skillName) continue;
     const userMsg = `SKILL BODY:\n${skillBody.slice(0, 4000)}\n\nUSER INTENT:\n${row.intent}\n\nGenerate 2-4 rule checks the agent's response should pass.`;
-    const result = yield* chat({
+    const result = yield* Effect.result(chat({
       model: optimizerModel,
       system: BOOTSTRAP_SYSTEM,
       messages: [{ role: 'user', content: userMsg }],
       maxTokens: 500,
       cacheSystem: true,
-    }).pipe(Effect.either);
-    if (result._tag === 'Left') {
+    }));
+    if (Result.isFailure(result)) {
       skipped += 1;
-      process.stderr.write(`[skillopt] bootstrap row ${index + 1} failed: ${result.left.message}\n`);
+      process.stderr.write(`[skillopt] bootstrap row ${index + 1} failed: ${String(result.failure)}\n`);
       continue;
     }
-    const checks = parseChecksResponse(result.right.text);
+    const checks = parseChecksResponse(result.success.text);
     if (checks.length === 0) {
       skipped += 1;
       continue;

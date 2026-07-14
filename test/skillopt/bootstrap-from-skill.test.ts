@@ -14,11 +14,13 @@
  */
 
 import { describe, expect, test, beforeEach, afterEach } from 'bun:test';
+import { Effect } from 'effect';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { StructuredAgentError } from '../../src/core/errors.ts';
 import { runBootstrapFromSkill } from '../../src/core/skillopt/bootstrap-benchmark.ts';
+import type { ChatOpts } from '../../src/core/ai/gateway-contract.ts';
 import { loadBenchmark, splitBench } from '../../src/core/skillopt/benchmark.ts';
 import { BOOTSTRAP_PENDING_REVIEW } from '../../src/core/skillopt/types.ts';
 import { parseFlags } from '../../src/commands/skillopt.ts';
@@ -43,20 +45,20 @@ function writeSkill(name: string, body = '# Widget Example\n\nProduces a structu
   return tmpDir;
 }
 
-/** Stub chatFn that returns `text` and records the opts it was called with. */
+/** Effect-native chat seam that records each request and yields a fixed response. */
 function makeStub(text: string) {
-  const calls: any[] = [];
-  const chatFn = (async (opts: any) => {
+  const calls: ChatOpts[] = [];
+  const chatFn = (opts: ChatOpts) => Effect.sync(() => {
     calls.push(opts);
     return {
       text,
       blocks: [],
-      stopReason: 'end',
+      stopReason: 'end' as const,
       usage: { input_tokens: 1, output_tokens: 1, cache_read_tokens: 0, cache_creation_tokens: 0 },
       model: 'test:model',
       providerId: 'test',
     };
-  }) as any;
+  });
   return { chatFn, calls };
 }
 
@@ -72,10 +74,11 @@ function jsonlTasks(n: number, checksPerTask = 2): string[] {
 }
 
 async function captureStderr(fn: () => Promise<void>): Promise<string> {
-  const orig = process.stderr.write;
+  const stderr = process.stderr as unknown as { write: (chunk: string) => boolean };
+  const orig = stderr.write;
   let buf = '';
-  (process.stderr as any).write = (s: any) => { buf += String(s); return true; };
-  try { await fn(); } finally { (process.stderr as any).write = orig; }
+  stderr.write = (chunk) => { buf += chunk; return true; };
+  try { await fn(); } finally { stderr.write = orig; }
   return buf;
 }
 
@@ -87,7 +90,7 @@ describe('runBootstrapFromSkill — happy path', () => {
   test('writes 15 rows + sentinel with deterministic contiguous task_ids', async () => {
     const skillsDir = writeSkill(SKILL);
     const { chatFn } = makeStub(jsonlTasks(15).join('\n'));
-    const res = await runBootstrapFromSkill({ skillsDir, skillName: SKILL, optimizerModel: 'test:m', chatFn });
+    const res = await Effect.runPromise(runBootstrapFromSkill({ skillsDir, skillName: SKILL, optimizerModel: 'test:m', chatFn }));
 
     expect(res.rowsGenerated).toBe(15);
     expect(res.rowsSkipped).toBe(0);
@@ -107,7 +110,7 @@ describe('runBootstrapFromSkill — happy path', () => {
   test('every written row has a rule judge with the generated checks', async () => {
     const skillsDir = writeSkill(SKILL);
     const { chatFn } = makeStub(jsonlTasks(15).join('\n'));
-    await runBootstrapFromSkill({ skillsDir, skillName: SKILL, optimizerModel: 'test:m', chatFn });
+    await Effect.runPromise(runBootstrapFromSkill({ skillsDir, skillName: SKILL, optimizerModel: 'test:m', chatFn }));
     const first = JSON.parse(fs.readFileSync(outputPath(skillsDir, SKILL), 'utf8').split('\n')[0]!);
     expect(first.judge.kind).toBe('rule');
     expect(first.judge.checks.length).toBeGreaterThanOrEqual(2);
@@ -118,7 +121,7 @@ describe('runBootstrapFromSkill — round-trip into the consumer (D4)', () => {
   test('generated file loads + splits 1:1:1 with sel >= 5', async () => {
     const skillsDir = writeSkill(SKILL);
     const { chatFn } = makeStub(jsonlTasks(15).join('\n'));
-    const res = await runBootstrapFromSkill({ skillsDir, skillName: SKILL, optimizerModel: 'test:m', chatFn });
+    const res = await Effect.runPromise(runBootstrapFromSkill({ skillsDir, skillName: SKILL, optimizerModel: 'test:m', chatFn }));
 
     // Simulate the real flow: user reviews + deletes the sentinel line.
     const raw = fs.readFileSync(res.outputPath, 'utf8');
@@ -138,7 +141,7 @@ describe('runBootstrapFromSkill — JSONL salvage (D5)', () => {
     const skillsDir = writeSkill(SKILL);
     const text = [...jsonlTasks(15), '{"task":"oops","checks":[{"op":"contains",'].join('\n'); // truncated
     const { chatFn } = makeStub(text);
-    const res = await runBootstrapFromSkill({ skillsDir, skillName: SKILL, optimizerModel: 'test:m', chatFn });
+    const res = await Effect.runPromise(runBootstrapFromSkill({ skillsDir, skillName: SKILL, optimizerModel: 'test:m', chatFn }));
     expect(res.rowsGenerated).toBe(15);
     expect(res.rowsSkipped).toBe(1);
   });
@@ -147,7 +150,7 @@ describe('runBootstrapFromSkill — JSONL salvage (D5)', () => {
     const skillsDir = writeSkill(SKILL);
     const text = '```json\n' + jsonlTasks(15).join('\n') + '\n```';
     const { chatFn } = makeStub(text);
-    const res = await runBootstrapFromSkill({ skillsDir, skillName: SKILL, optimizerModel: 'test:m', chatFn });
+    const res = await Effect.runPromise(runBootstrapFromSkill({ skillsDir, skillName: SKILL, optimizerModel: 'test:m', chatFn }));
     expect(res.rowsGenerated).toBe(15);
   });
 });
@@ -158,7 +161,7 @@ describe('runBootstrapFromSkill — min-2-checks drop (D6) + validateChecks', ()
     const lines = jsonlTasks(15); // 15 valid
     lines.push(JSON.stringify({ task: 'thin', checks: [{ op: 'contains', arg: 'only-one' }] })); // 1 check -> dropped
     const { chatFn } = makeStub(lines.join('\n'));
-    const res = await runBootstrapFromSkill({ skillsDir, skillName: SKILL, optimizerModel: 'test:m', chatFn });
+    const res = await Effect.runPromise(runBootstrapFromSkill({ skillsDir, skillName: SKILL, optimizerModel: 'test:m', chatFn }));
     expect(res.rowsGenerated).toBe(15);
     expect(res.rowsSkipped).toBe(1);
   });
@@ -171,7 +174,7 @@ describe('runBootstrapFromSkill — min-2-checks drop (D6) + validateChecks', ()
     // 1 bad op + 2 good = 2 valid surviving -> task kept.
     lines.push(JSON.stringify({ task: 'survivor', checks: [{ op: 'bogus', arg: 'x' }, { op: 'contains', arg: 'a' }, { op: 'max_chars', arg: 100 }] }));
     const { chatFn } = makeStub(lines.join('\n'));
-    const res = await runBootstrapFromSkill({ skillsDir, skillName: SKILL, optimizerModel: 'test:m', chatFn });
+    const res = await Effect.runPromise(runBootstrapFromSkill({ skillsDir, skillName: SKILL, optimizerModel: 'test:m', chatFn }));
     expect(res.rowsGenerated).toBe(16); // 15 + survivor
     expect(res.rowsSkipped).toBe(1);    // mixed dropped
     // The survivor's surviving checks are exactly the 2 valid ones.
@@ -185,9 +188,9 @@ describe('runBootstrapFromSkill — error semantics', () => {
   test('provider/transport error PROPAGATES, not collapsed to bootstrap_empty (codex)', async () => {
     const skillsDir = writeSkill(SKILL);
     const boom = new Error('provider down: 503');
-    const chatFn = (async () => { throw boom; }) as any;
+    const chatFn = () => Effect.fail(boom);
     await expect(
-      runBootstrapFromSkill({ skillsDir, skillName: SKILL, optimizerModel: 'test:m', chatFn }),
+      Effect.runPromise(runBootstrapFromSkill({ skillsDir, skillName: SKILL, optimizerModel: 'test:m', chatFn })),
     ).rejects.toThrow('provider down: 503');
     // No file written.
     expect(fs.existsSync(outputPath(skillsDir, SKILL))).toBe(false);
@@ -197,7 +200,7 @@ describe('runBootstrapFromSkill — error semantics', () => {
     const skillsDir = writeSkill(SKILL);
     const { chatFn } = makeStub('here are some thoughts but no json at all');
     try {
-      await runBootstrapFromSkill({ skillsDir, skillName: SKILL, optimizerModel: 'test:m', chatFn });
+      await Effect.runPromise(runBootstrapFromSkill({ skillsDir, skillName: SKILL, optimizerModel: 'test:m', chatFn }));
       throw new Error('expected throw');
     } catch (err) {
       expect(err).toBeInstanceOf(StructuredAgentError);
@@ -210,12 +213,12 @@ describe('runBootstrapFromSkill — error semantics', () => {
     fs.writeFileSync(outputPath(skillsDir, SKILL), 'preexisting\n', 'utf8');
     const { chatFn } = makeStub(jsonlTasks(15).join('\n'));
     try {
-      await runBootstrapFromSkill({ skillsDir, skillName: SKILL, optimizerModel: 'test:m', chatFn });
+      await Effect.runPromise(runBootstrapFromSkill({ skillsDir, skillName: SKILL, optimizerModel: 'test:m', chatFn }));
       throw new Error('expected throw');
     } catch (err) {
       expect((err as StructuredAgentError).envelope.code).toBe('benchmark_exists');
     }
-    const res = await runBootstrapFromSkill({ skillsDir, skillName: SKILL, optimizerModel: 'test:m', chatFn, force: true });
+    const res = await Effect.runPromise(runBootstrapFromSkill({ skillsDir, skillName: SKILL, optimizerModel: 'test:m', chatFn, force: true }));
     expect(res.rowsGenerated).toBe(15);
   });
 
@@ -224,7 +227,7 @@ describe('runBootstrapFromSkill — error semantics', () => {
     fs.mkdirSync(path.join(skillsDir, SKILL), { recursive: true });
     const { chatFn } = makeStub(jsonlTasks(15).join('\n'));
     try {
-      await runBootstrapFromSkill({ skillsDir, skillName: SKILL, optimizerModel: 'test:m', chatFn });
+      await Effect.runPromise(runBootstrapFromSkill({ skillsDir, skillName: SKILL, optimizerModel: 'test:m', chatFn }));
       throw new Error('expected throw');
     } catch (err) {
       expect((err as StructuredAgentError).envelope.code).toBe('no_skill_md');
@@ -236,7 +239,7 @@ describe('runBootstrapFromSkill — prompt shape + maxTokens scaling', () => {
   test('system prompt names JSONL + the declared-tools-only rule; body is passed', async () => {
     const skillsDir = writeSkill(SKILL, '# Widget\n\ntools:\n  - search\n\nProduces stuff.\n');
     const { chatFn, calls } = makeStub(jsonlTasks(15).join('\n'));
-    await runBootstrapFromSkill({ skillsDir, skillName: SKILL, optimizerModel: 'test:m', chatFn });
+    await Effect.runPromise(runBootstrapFromSkill({ skillsDir, skillName: SKILL, optimizerModel: 'test:m', chatFn }));
     expect(calls.length).toBe(1);
     expect(calls[0].system).toContain('JSONL');
     expect(calls[0].system).toContain('frontmatter');
@@ -247,12 +250,12 @@ describe('runBootstrapFromSkill — prompt shape + maxTokens scaling', () => {
   test('maxTokens = 4000 at default count, 8000 at the 50 cap', async () => {
     const dirA = writeSkill('alpha-example');
     const stubA = makeStub(jsonlTasks(15).join('\n'));
-    await runBootstrapFromSkill({ skillsDir: dirA, skillName: 'alpha-example', optimizerModel: 'test:m', chatFn: stubA.chatFn });
+    await Effect.runPromise(runBootstrapFromSkill({ skillsDir: dirA, skillName: 'alpha-example', optimizerModel: 'test:m', chatFn: stubA.chatFn }));
     expect(stubA.calls[0].maxTokens).toBe(4000); // 15*220=3300 -> max(4000,..)=4000
 
     const dirB = writeSkill('beta-example');
     const stubB = makeStub(jsonlTasks(15).join('\n'));
-    await runBootstrapFromSkill({ skillsDir: dirB, skillName: 'beta-example', optimizerModel: 'test:m', taskCount: 50, chatFn: stubB.chatFn });
+    await Effect.runPromise(runBootstrapFromSkill({ skillsDir: dirB, skillName: 'beta-example', optimizerModel: 'test:m', taskCount: 50, chatFn: stubB.chatFn }));
     expect(stubB.calls[0].maxTokens).toBe(8000); // 50*220=11000 -> min(8000,..)=8000
   });
 });
@@ -262,7 +265,7 @@ describe('runBootstrapFromSkill — stderr guidance', () => {
     const skillsDir = writeSkill(SKILL);
     const { chatFn } = makeStub(jsonlTasks(15).join('\n'));
     const err = await captureStderr(async () => {
-      await runBootstrapFromSkill({ skillsDir, skillName: SKILL, optimizerModel: 'test:m', chatFn });
+      await Effect.runPromise(runBootstrapFromSkill({ skillsDir, skillName: SKILL, optimizerModel: 'test:m', chatFn }));
     });
     expect(err).toContain(`gbrain skillopt ${SKILL} --bootstrap-reviewed --split 1:1:1`);
     expect(err).toContain('STRENGTHEN');
@@ -272,7 +275,7 @@ describe('runBootstrapFromSkill — stderr guidance', () => {
     const skillsDir = writeSkill(SKILL);
     const { chatFn } = makeStub(jsonlTasks(8).join('\n'));
     const err = await captureStderr(async () => {
-      const res = await runBootstrapFromSkill({ skillsDir, skillName: SKILL, optimizerModel: 'test:m', chatFn });
+      const res = await Effect.runPromise(runBootstrapFromSkill({ skillsDir, skillName: SKILL, optimizerModel: 'test:m', chatFn }));
       expect(res.rowsGenerated).toBe(8);
     });
     expect(err).toContain('only 8 task');

@@ -16,12 +16,14 @@
  * caller (orchestrator) feeds the trajectory to the judge for scoring.
  */
 
-import { Effect } from 'effect';
-import { AiGateway, type AiGatewayService } from '../ai/gateway.ts';
+import { Effect, Result } from 'effect';
+import { AiGateway } from '../ai/gateway.ts';
+import type { AiGatewayService } from '../ai/gateway.ts';
 import type { ChatMessage, ChatToolDef, ToolHandler } from '../ai/gateway-contract.ts';
 import { BRAIN_TOOL_ALLOWLIST } from '../minions/tools/brain-allowlist.ts';
 import { paramDefToSchema } from '../../mcp/tool-defs.ts';
-import { operations, type OperationContext } from '../operations.ts';
+import { operations } from '../operations.ts';
+import type { OperationContext } from '../operations.ts';
 import { loadConfig } from '../config.ts';
 import type { BrainEngine } from '../engine.ts';
 import { buildWriteCaptureRegistry } from './write-capture.ts';
@@ -127,16 +129,16 @@ function captureToolCalls(
     {
       idempotent: handler.idempotent,
       execute: (input: unknown) => Effect.gen(function*() {
-        const call = { name: stripBrainPrefix(toolName), input };
+        const call: Trajectory['tool_calls'][number] = { name: stripBrainPrefix(toolName), input };
         toolCalls.push(call);
-        const result = yield* handler.execute(input).pipe(Effect.either);
-        if (result._tag === 'Left') {
+        const result = yield* Effect.result(handler.execute(input));
+        if (Result.isFailure(result)) {
           call.failed = true;
-          call.output = { error: result.left instanceof Error ? result.left.message : String(result.left) };
-          return yield* Effect.fail(result.left);
+          call.output = { error: String(result.failure) };
+          return yield* Effect.fail(result.failure);
         }
-        call.output = result.right;
-        return result.right;
+        call.output = result.success;
+        return result.success;
       }),
     },
   ]));

@@ -18,7 +18,7 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { Effect } from 'effect';
+import { Effect, Result } from 'effect';
 import type { BrainEngine } from '../engine.ts';
 import { autoDetectSkillsDirReadOnly } from '../repo-root.ts';
 import { resolveModel } from '../model-config.ts';
@@ -56,10 +56,10 @@ const DEFAULT_STALE_DAYS = 7;
 export const runPhaseSkillopt = Effect.fn('Skillopt.runCyclePhase')(function*(opts: SkilloptPhaseOpts) {
   const { engine } = opts;
   const start = Date.now();
-  const enabled = yield* Effect.tryPromise(() => engine.getConfig('cycle.skillopt.enabled')).pipe(
-    Effect.map((value) => value === 'true'),
-    Effect.catchAll(() => Effect.succeed(false)),
+  const enabledResult = yield* Effect.result(
+    Effect.tryPromise(() => engine.getConfig('cycle.skillopt.enabled')),
   );
+  const enabled = Result.isSuccess(enabledResult) && enabledResult.success === 'true';
   if (!enabled) {
     return {
       phase: 'skillopt' as const, status: 'skipped' as const, duration_ms: Date.now() - start,
@@ -98,22 +98,22 @@ export const runPhaseSkillopt = Effect.fn('Skillopt.runCyclePhase')(function*(op
       results.push({ skill: candidate.name, outcome: 'skipped', cost_usd: 0, reason: 'brain_wide_cap_reached' });
       continue;
     }
-    const result = yield* runSkillOpt({
+    const result = yield* Effect.result(runSkillOpt({
       engine, skillName: candidate.name, skillsDir, benchmarkPath: candidate.benchmarkPath,
       epochs: 1, batchSize: 4, lr: 4, lrSchedule: 'cosine', split: parseSplit('4:1:5'),
       optimizerModel, targetModel, judgeModel, mode: 'patch', dryRun: opts.dryRun ?? false,
       noMutate: true, allowMutateBundled: false, bootstrapReviewed: false, json: true,
       maxCostUsd: Math.min(perSkillCap, brainWideCap - cumulativeCostUsd), maxRuntimeMin: 10, force: false,
-    }).pipe(Effect.either);
-    if (result._tag === 'Left') {
-      results.push({ skill: candidate.name, outcome: 'errored', cost_usd: 0, reason: String(result.left) });
+    }));
+    if (Result.isFailure(result)) {
+      results.push({ skill: candidate.name, outcome: 'errored', cost_usd: 0, reason: String(result.failure) });
       continue;
     }
-    const spent = result.right.receipt.final_cost_usd ?? 0;
+    const spent = result.success.receipt.final_cost_usd ?? 0;
     cumulativeCostUsd += spent;
-    results.push({ skill: candidate.name, outcome: result.right.outcome, cost_usd: spent });
-    yield* Effect.tryPromise(() => engine.setConfig(`cycle.skillopt.last_run.${candidate.name}`, String(Date.now()))).pipe(
-      Effect.catchAll(() => Effect.void),
+    results.push({ skill: candidate.name, outcome: result.success.outcome, cost_usd: spent });
+    yield* Effect.result(
+      Effect.tryPromise(() => engine.setConfig(`cycle.skillopt.last_run.${candidate.name}`, String(Date.now()))),
     );
   }
   const accepted = results.filter((result) => result.outcome === 'accepted').length;
@@ -148,10 +148,12 @@ const collectCandidates = Effect.fn('Skillopt.collectCycleCandidates')(function*
     if (!fs.statSync(skillDir).isDirectory()) continue;
     const benchmarkPath = path.join(skillDir, 'skillopt-benchmark.jsonl');
     if (!fs.existsSync(benchmarkPath)) continue;
-    const lastRunAt = yield* Effect.tryPromise(() => engine.getConfig(`cycle.skillopt.last_run.${entry}`)).pipe(
-      Effect.map((value) => value ? Number(value) : null),
-      Effect.catchAll(() => Effect.succeed(null)),
+    const lastRunResult = yield* Effect.result(
+      Effect.tryPromise(() => engine.getConfig(`cycle.skillopt.last_run.${entry}`)),
     );
+    const lastRunAt = Result.isSuccess(lastRunResult) && lastRunResult.success
+      ? Number(lastRunResult.success)
+      : null;
     if (lastRunAt !== null && lastRunAt >= cutoffMs) continue;
     out.push({ name: entry, benchmarkPath, lastRunAt });
   }
@@ -163,9 +165,8 @@ const readNumericConfig = Effect.fn('Skillopt.readCycleNumber')(function*(
   key: string,
   defaultValue: number,
 ) {
-  const raw = yield* Effect.tryPromise(() => engine.getConfig(key)).pipe(
-    Effect.catchAll(() => Effect.succeed(null)),
-  );
+  const configResult = yield* Effect.result(Effect.tryPromise(() => engine.getConfig(key)));
+  const raw = Result.isSuccess(configResult) ? configResult.success : null;
   const value = raw ? Number(raw) : Number.NaN;
   return Number.isFinite(value) && value > 0 ? value : defaultValue;
 });

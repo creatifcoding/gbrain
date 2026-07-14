@@ -80,7 +80,8 @@
 import { Effect } from 'effect';
 import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
-import { BudgetTracker } from '../budget/budget-tracker.ts';
+import { BudgetTrackerService } from '../budget/budget-tracker.ts';
+import type { BudgetTrackerServiceShape } from '../budget/budget-tracker.ts';
 import { AiGateway } from '../ai/gateway.ts';
 import { errorFor } from '../errors.ts';
 import { applyEditBatch, getWorkingTreeStatusForFile, splitFrontmatter } from './apply-edits.ts';
@@ -123,8 +124,9 @@ interface SkillMutationDecision {
   readonly reason?: string;
 }
 
-export const runSkillOpt: (opts: SkillOptOpts) => Effect.Effect<RunSkillOptResult, unknown, AiGateway> = Effect.fn('Skillopt.run')(function*(opts: SkillOptOpts) {
+export const runSkillOpt: (opts: SkillOptOpts) => Effect.Effect<RunSkillOptResult, unknown, AiGateway | BudgetTrackerService> = Effect.fn('Skillopt.run')(function*(opts: SkillOptOpts) {
   yield* AiGateway;
+  const tracker = yield* BudgetTrackerService;
   const { engine, skillName, skillsDir } = opts;
   const skillFile = skillPath(skillsDir, skillName);
   if (!fs.existsSync(skillFile)) {
@@ -222,8 +224,8 @@ export const runSkillOpt: (opts: SkillOptOpts) => Effect.Effect<RunSkillOptResul
       mutatedSkillFile: false,
     };
   }
-  return yield* withSkilloptLock<RunSkillOptResult, unknown, AiGateway>(engine, skillName, () =>
-    runOptimizationLoop(opts, bench, split, bundledCtx, mutateDecision, heldOutTasks),
+  return yield* withSkilloptLock(engine, skillName, () =>
+    runOptimizationLoop(opts, bench, split, bundledCtx, mutateDecision, heldOutTasks, tracker),
   );
 });
 
@@ -234,6 +236,7 @@ const runOptimizationLoop = Effect.fn('Skillopt.runOptimizationLoop')(function*(
   bundledCtx: BundledSkillContext,
   mutateDecision: SkillMutationDecision,
   heldOutTasks: BenchmarkTask[],
+  tracker: BudgetTrackerServiceShape,
 ) {
 
   const { skillName, skillsDir } = opts;
@@ -304,12 +307,8 @@ const runOptimizationLoop = Effect.fn('Skillopt.runOptimizationLoop')(function*(
     held_out_size: heldOutTasks.length,
   } as never);
 
-  // Budget tracker for the whole run. BudgetExhausted propagates as
-  // MUST_ABORT through every gateway.chat call.
-  const tracker = new BudgetTracker({
-    maxCostUsd: opts.maxCostUsd,
-    label: `skillopt:${skillName}`,
-  });
+  // BudgetTrackerService is supplied by the command/worker composition. Every
+  // gateway call in this run shares this scoped accounting capability.
 
   const scheduleFn = resolveLrSchedule(opts.lrSchedule);
   const totalSteps = opts.epochs * Math.max(1, Math.floor(split.train.length / opts.batchSize));
@@ -488,7 +487,7 @@ const runOptimizationLoop = Effect.fn('Skillopt.runOptimizationLoop')(function*(
               edits_applied: 0,
               delta: 0,
               reason: 'no_edits_applied',
-              cumulative_cost_usd: tracker.snapshot().cumulativeCostUsd,
+              cumulative_cost_usd: (yield* tracker.snapshot()).cumulativeCostUsd,
             } as never);
             continue;
           }
@@ -544,7 +543,7 @@ const runOptimizationLoop = Effect.fn('Skillopt.runOptimizationLoop')(function*(
                   reason: 'held_out_regression',
                   held_out_baseline: ho.baselineScore,
                   held_out_candidate: ho.candidateScore,
-                  cumulative_cost_usd: tracker.snapshot().cumulativeCostUsd,
+                  cumulative_cost_usd: (yield* tracker.snapshot()).cumulativeCostUsd,
                 } as never);
                 continue; // do NOT promote
               }
@@ -572,7 +571,7 @@ const runOptimizationLoop = Effect.fn('Skillopt.runOptimizationLoop')(function*(
             checkpoint!.best_skill_text = applied.newText;
             checkpoint!.last_completed_epoch = epoch;
             checkpoint!.last_completed_step = step;
-            checkpoint!.cumulative_cost_usd = tracker.snapshot().cumulativeCostUsd;
+            checkpoint!.cumulative_cost_usd = (yield* tracker.snapshot()).cumulativeCostUsd;
             saveCheckpoint(skillsDir, skillName, checkpoint!);
 
             logEvent({
@@ -587,7 +586,7 @@ const runOptimizationLoop = Effect.fn('Skillopt.runOptimizationLoop')(function*(
               edits_attempted: fresh.length,
               edits_applied: applied.results.filter((r) => r.outcome === 'applied').length,
               delta,
-              cumulative_cost_usd: tracker.snapshot().cumulativeCostUsd,
+              cumulative_cost_usd: (yield* tracker.snapshot()).cumulativeCostUsd,
             } as never);
             outcome = 'accepted';
             finalText = applied.newText;
@@ -610,7 +609,7 @@ const runOptimizationLoop = Effect.fn('Skillopt.runOptimizationLoop')(function*(
               edits_applied: applied.results.filter((r) => r.outcome === 'applied').length,
               delta: gate.selScore - checkpoint!.best_sel_score,
               reason: gate.reason ?? 'rejected',
-              cumulative_cost_usd: tracker.snapshot().cumulativeCostUsd,
+              cumulative_cost_usd: (yield* tracker.snapshot()).cumulativeCostUsd,
             } as never);
           }
         }
@@ -719,7 +718,7 @@ const runOptimizationLoop = Effect.fn('Skillopt.runOptimizationLoop')(function*(
     best_sel_score: checkpoint.best_sel_score,
     ...(testScore !== undefined ? { test_score: testScore } : {}),
     ...(baselineTestScore !== undefined ? { baseline_test_score: baselineTestScore } : {}),
-    final_cost_usd: tracker.snapshot().cumulativeCostUsd,
+    final_cost_usd: (yield* tracker.snapshot()).cumulativeCostUsd,
     total_steps: totalStepsRun,
     epochs_completed: checkpoint.last_completed_epoch,
     // Ablation provenance (cat31 replayability) — only when a non-default knob set.
@@ -736,7 +735,7 @@ const runOptimizationLoop = Effect.fn('Skillopt.runOptimizationLoop')(function*(
     epochs_completed: checkpoint.last_completed_epoch,
     total_steps: totalStepsRun,
     best_sel_score: checkpoint.best_sel_score,
-    final_cost_usd: tracker.snapshot().cumulativeCostUsd,
+    final_cost_usd: (yield* tracker.snapshot()).cumulativeCostUsd,
   } as never);
 
   // Clean checkpoint on success (resume not needed).

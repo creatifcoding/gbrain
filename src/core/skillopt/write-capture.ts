@@ -71,6 +71,7 @@ export function buildWriteCaptureRegistry(engine: BrainEngine): WriteCaptureRegi
 
   const ctx = buildOpContext(engine);
   const services = operationServicesFor(engine);
+  const baseDefs: ChatToolDef[] = [];
   const baseHandlers = new Map<string, ToolHandler<unknown>>();
 
   // Build the read-only base (same shape as rollout.ts uses).

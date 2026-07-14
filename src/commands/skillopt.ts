@@ -6,6 +6,11 @@
  */
 
 import { Effect } from 'effect';
+import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
+import { makeBudgetTrackerLayer } from '../core/budget/budget-tracker.ts';
+import { loadConfig } from '../core/config.ts';
+import type { GBrainConfig } from '../core/config.ts';
+import { runWithAiGateway } from './ai-gateway-runtime.ts';
 import * as path from 'node:path';
 import { resolveModel } from '../core/model-config.ts';
 import { autoDetectSkillsDirReadOnly } from '../core/repo-root.ts';
@@ -94,16 +99,17 @@ export async function runSkillOptCommand(engine: BrainEngine | null, args: strin
     ?? await resolveModel(engine, { tier: 'subagent', fallback: 'anthropic:claude-sonnet-4-6' });
   const judgeModel = parsed.judgeModel
     ?? await resolveModel(engine, { tier: 'reasoning', fallback: 'anthropic:claude-sonnet-4-6' });
+  const gatewayConfig = buildGatewayConfig((loadConfig() ?? {}) as GBrainConfig);
 
   // ── Bootstrap mode (short-circuits before the optimization loop) ────────
   if (parsed.bootstrapFromRouting) {
     try {
-      const result = await runBootstrap({
+      const result = await runWithAiGateway(gatewayConfig, runBootstrap({
         skillsDir,
         skillName: parsed.skillName,
         optimizerModel,
         force: parsed.force,
-      });
+      }));
       if (parsed.json) {
         process.stdout.write(JSON.stringify({ ok: true, ...result }) + '\n');
       }
@@ -119,13 +125,13 @@ export async function runSkillOptCommand(engine: BrainEngine | null, args: strin
   // sees the real failure instead of "0 tasks".
   if (parsed.bootstrapFromSkill) {
     try {
-      const result = await runBootstrapFromSkill({
+      const result = await runWithAiGateway(gatewayConfig, runBootstrapFromSkill({
         skillsDir,
         skillName: parsed.skillName,
         optimizerModel,
         taskCount: parsed.bootstrapTasks ?? 15,
         force: parsed.force,
-      });
+      }));
       if (parsed.json) {
         process.stdout.write(JSON.stringify({ ok: true, ...result }) + '\n');
       }
@@ -139,24 +145,31 @@ export async function runSkillOptCommand(engine: BrainEngine | null, args: strin
   if (parsed.all) {
     try {
       const { runBatchAll } = await import('../core/skillopt/batch.ts');
-      const result = await runBatchAll({
-        engine,
-        skillsDir,
-        perSkillMaxCostUsd: parsed.maxCostUsd,
-        brainWideMaxCostUsd: parsed.brainWideMaxCostUsd ?? 10.0,
-        optimizerModel,
-        targetModel,
-        judgeModel,
-        epochs: parsed.epochs,
-        batchSize: parsed.batchSize,
-        lr: parsed.lr,
-        lrSchedule: parsed.lrSchedule,
-        split: parsed.split,
-        dryRun: parsed.dryRun,
-        noMutate: parsed.noMutate,
-        allowMutateBundled: parsed.allowMutateBundled,
-        force: parsed.force,
-      });
+      const result = await runWithAiGateway(
+        gatewayConfig,
+        runBatchAll({
+          engine,
+          skillsDir,
+          perSkillMaxCostUsd: parsed.maxCostUsd,
+          brainWideMaxCostUsd: parsed.brainWideMaxCostUsd ?? 10.0,
+          optimizerModel,
+          targetModel,
+          judgeModel,
+          epochs: parsed.epochs,
+          batchSize: parsed.batchSize,
+          lr: parsed.lr,
+          lrSchedule: parsed.lrSchedule,
+          split: parsed.split,
+          dryRun: parsed.dryRun,
+          noMutate: parsed.noMutate,
+          allowMutateBundled: parsed.allowMutateBundled,
+          force: parsed.force,
+        }).pipe(Effect.provide(makeBudgetTrackerLayer({
+          maxCostUsd: parsed.maxCostUsd,
+          maxRuntimeMs: parsed.maxRuntimeMin * 60_000,
+          label: 'skillopt:batch',
+        }))),
+      );
       if (parsed.json) {
         process.stdout.write(JSON.stringify({ schema_version: 1, ...result }) + '\n');
       } else {
@@ -180,28 +193,35 @@ export async function runSkillOptCommand(engine: BrainEngine | null, args: strin
       const benchmarkPath = parsed.benchmarkPath ??
         path.join(skillsDir, parsed.skillName, 'skillopt-benchmark.jsonl');
       const { runFleet } = await import('../core/skillopt/batch.ts');
-      const result = await runFleet({
-        engine,
-        skillName: parsed.skillName,
-        skillsDir,
-        benchmarkPath,
-        targetModels: parsed.targetModelsFleet,
-        optimizerModel,
-        judgeModel,
-        epochs: parsed.epochs,
-        batchSize: parsed.batchSize,
-        lr: parsed.lr,
-        lrSchedule: parsed.lrSchedule,
-        split: parsed.split,
-        dryRun: parsed.dryRun,
-        noMutate: parsed.noMutate,
-        allowMutateBundled: parsed.allowMutateBundled,
-        bootstrapReviewed: parsed.bootstrapReviewed,
-        ...(parsed.heldOutPath ? { heldOutPath: parsed.heldOutPath } : {}),
-        maxCostUsd: parsed.maxCostUsd,
-        maxRuntimeMin: parsed.maxRuntimeMin,
-        force: parsed.force,
-      });
+      const result = await runWithAiGateway(
+        gatewayConfig,
+        runFleet({
+          engine,
+          skillName: parsed.skillName,
+          skillsDir,
+          benchmarkPath,
+          targetModels: parsed.targetModelsFleet,
+          optimizerModel,
+          judgeModel,
+          epochs: parsed.epochs,
+          batchSize: parsed.batchSize,
+          lr: parsed.lr,
+          lrSchedule: parsed.lrSchedule,
+          split: parsed.split,
+          dryRun: parsed.dryRun,
+          noMutate: parsed.noMutate,
+          allowMutateBundled: parsed.allowMutateBundled,
+          bootstrapReviewed: parsed.bootstrapReviewed,
+          ...(parsed.heldOutPath ? { heldOutPath: parsed.heldOutPath } : {}),
+          maxCostUsd: parsed.maxCostUsd,
+          maxRuntimeMin: parsed.maxRuntimeMin,
+          force: parsed.force,
+        }).pipe(Effect.provide(makeBudgetTrackerLayer({
+          maxCostUsd: parsed.maxCostUsd,
+          maxRuntimeMs: parsed.maxRuntimeMin * 60_000,
+          label: `skillopt:fleet:${parsed.skillName}`,
+        }))),
+      );
       if (parsed.json) {
         process.stdout.write(JSON.stringify({ schema_version: 1, ...result }) + '\n');
       } else {
@@ -304,7 +324,14 @@ export async function runSkillOptCommand(engine: BrainEngine | null, args: strin
   };
 
   try {
-    const result = await runSkillOpt(opts);
+    const result = await runWithAiGateway(
+      gatewayConfig,
+      runSkillOpt(opts).pipe(Effect.provide(makeBudgetTrackerLayer({
+        maxCostUsd: parsed.maxCostUsd,
+        maxRuntimeMs: parsed.maxRuntimeMin * 60_000,
+        label: `skillopt:${parsed.skillName}`,
+      }))),
+    );
     if (parsed.json) {
       process.stdout.write(JSON.stringify({
         schema_version: 1,

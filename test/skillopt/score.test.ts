@@ -5,6 +5,7 @@
  */
 
 import { describe, expect, test } from 'bun:test';
+import { Effect } from 'effect';
 import {
   countCitations,
   extractRetrievedSlugs,
@@ -182,7 +183,7 @@ describe('extractRetrievedSlugs', () => {
 describe('scoreTrajectory (llm judge via DI)', () => {
   test('returns parsed score from chat result', async () => {
     const t = makeTrajectory({ final_text: 'good output' });
-    const stub = async () => ({
+    const stub = () => Effect.succeed({
       text: '{"score": 0.85, "rationale": "good"}',
       blocks: [],
       stopReason: 'end' as const,
@@ -190,14 +191,14 @@ describe('scoreTrajectory (llm judge via DI)', () => {
       model: 'test',
       providerId: 'test',
     });
-    const r = await scoreTrajectory(t, { kind: 'llm', rubric: 'is it good?' }, { chatFn: stub as never });
+    const r = await Effect.runPromise(scoreTrajectory(t, { kind: 'llm', rubric: 'is it good?' }, { chatFn: stub }));
     expect(r.score).toBeCloseTo(0.85, 2);
     expect(r.rationale).toBe('good');
   });
 
   test('returns score=0 on parse failure (pessimistic fallback)', async () => {
     const t = makeTrajectory();
-    const stub = async () => ({
+    const stub = () => Effect.succeed({
       text: 'this is not JSON',
       blocks: [],
       stopReason: 'end' as const,
@@ -205,14 +206,14 @@ describe('scoreTrajectory (llm judge via DI)', () => {
       model: 'test',
       providerId: 'test',
     });
-    const r = await scoreTrajectory(t, { kind: 'llm', rubric: 'r' }, { chatFn: stub as never });
+    const r = await Effect.runPromise(scoreTrajectory(t, { kind: 'llm', rubric: 'r' }, { chatFn: stub }));
     expect(r.score).toBe(0);
     expect(r.judge_error).toBeDefined();
   });
 
   test('clamps out-of-range scores to [0,1]', async () => {
     const t = makeTrajectory();
-    const stub = async () => ({
+    const stub = () => Effect.succeed({
       text: '{"score": 1.7}',
       blocks: [],
       stopReason: 'end' as const,
@@ -220,14 +221,14 @@ describe('scoreTrajectory (llm judge via DI)', () => {
       model: 'test',
       providerId: 'test',
     });
-    const r = await scoreTrajectory(t, { kind: 'llm', rubric: 'r' }, { chatFn: stub as never });
+    const r = await Effect.runPromise(scoreTrajectory(t, { kind: 'llm', rubric: 'r' }, { chatFn: stub }));
     expect(r.score).toBe(1);
   });
 
   test('returns score=0 + judge_error when chat throws', async () => {
     const t = makeTrajectory();
-    const stub = async () => { throw new Error('network down'); };
-    const r = await scoreTrajectory(t, { kind: 'llm', rubric: 'r' }, { chatFn: stub as never });
+    const stub = () => Effect.fail(new Error('network down'));
+    const r = await Effect.runPromise(scoreTrajectory(t, { kind: 'llm', rubric: 'r' }, { chatFn: stub }));
     expect(r.score).toBe(0);
     expect(r.judge_error).toMatch(/llm_call_failed.*network down/);
   });
