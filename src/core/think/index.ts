@@ -20,6 +20,7 @@
 import type Anthropic from '@anthropic-ai/sdk';
 import { Effect } from 'effect';
 import type { BrainEngine, SynthesisEvidenceInput } from '../engine.ts';
+import type { SearchResult } from '../types.ts';
 import { runGather, renderPagesBlock, takesHitToTakeForPrompt, type ThinkGatherResult } from './gather.ts';
 import { renderTakesBlock } from './sanitize.ts';
 import { buildThinkSystemPrompt, buildThinkUserMessage } from './prompt.ts';
@@ -270,7 +271,7 @@ export const runThink = Effect.fn('Think.runThink')(function*(engine: BrainEngin
     ? `<anchor>${opts.anchor}</anchor>\nReachable: ${gather.graphSlugs.slice(0, 30).join(', ')}`
     : undefined;
 
-  const optional = yield* Effect.tryPromise(() => loadThinkOptionalContext(engine, opts, gather.pages.map((page) => page.slug)));
+  const optional = yield* Effect.tryPromise(() => loadThinkOptionalContext(engine, opts, gather.pages.map((page: SearchResult) => page.slug)));
   warnings.push(...optional.warnings);
   if (optional.trajectoryPointsCount > 0) {
     warnings.push(`TRAJECTORY_INJECTED_${optional.trajectoryPointsCount}_POINTS`);
