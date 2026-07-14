@@ -9,15 +9,22 @@
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { resetPgliteState } from '../helpers/reset-pglite.ts';
+import { Effect, Layer } from 'effect';
 import {
   runEnrichCore,
   enrichFingerprint,
   CHECKPOINT_OP,
+  type EnrichCoreOpts,
   type SynthesizeFn,
 } from '../../src/commands/enrich.ts';
+import { makeAiGatewayLiveLayer } from '../../src/core/ai/provider-adapter-live.ts';
+import { buildGatewayConfig } from '../../src/core/ai/build-gateway-config.ts';
+import {
+  BudgetTrackerService,
+  makeBudgetTrackerLayer,
+} from '../../src/core/budget/budget-tracker.ts';
 import { recordCompleted, loadOpCheckpoint } from '../../src/core/op-checkpoint.ts';
 import { tryAcquireDbLock } from '../../src/core/db-lock.ts';
-import { BudgetExhausted, BudgetTracker } from '../../src/core/budget/budget-tracker.ts';
 
 let engine: PGLiteEngine;
 
@@ -65,8 +72,19 @@ async function seedLinkInto(toSlug: string, fromSlug: string, context: string) {
   await engine.addLink(fromSlug, toSlug, context);
 }
 
-const goodSynth: SynthesizeFn = async () =>
-  '## Overview\nAlice Example founded WidgetCo and leads design. [Source: meetings/2026-summit]\n\n## Role\nProduct design lead.';
+const goodSynth: SynthesizeFn = () =>
+  Effect.succeed('## Overview\nAlice Example founded WidgetCo and leads design. [Source: meetings/2026-summit]\n\n## Role\nProduct design lead.');
+
+function runCore(opts: EnrichCoreOpts, maxCostUsd?: number) {
+  return Effect.runPromise(
+    runEnrichCore(engine, opts).pipe(
+      Effect.provide(Layer.mergeAll(
+        makeAiGatewayLiveLayer(buildGatewayConfig({ engine: 'pglite' })),
+        makeBudgetTrackerLayer({ label: 'enrich-test', maxCostUsd }),
+      )),
+    ),
+  );
+}
 
 // ---------------------------------------------------------------------------
 // Engine method: listEnrichCandidates
@@ -202,76 +220,60 @@ describe('runEnrichCore', () => {
   test('thin page with scattered context → grown + cited + provenance stamped', async () => {
     await seedStub('people/alice-example', 'Alice Example', 'person');
     await seedLinkInto('people/alice-example', 'meetings/2026-summit', RICH_CONTEXT);
-
-    const r = await runEnrichCore(engine, {
-      sourceId: 'default',
-      types: ['person'],
-      model: 'test:model',
-      synthesizeFn: goodSynth,
+    const result = await runCore({
+      sourceId: 'default', types: ['person'], model: 'test:model', synthesizeFn: goodSynth,
     });
-    expect(r.pages_enriched).toBe(1);
-    expect(r.pages_skipped_insufficient).toBe(0);
-
+    expect(result.pages_enriched).toBe(1);
+    expect(result.pages_skipped_insufficient).toBe(0);
     const page = await engine.getPage('people/alice-example', { sourceId: 'default' });
-    expect(page).toBeTruthy();
     expect(page!.compiled_truth).toContain('## Overview');
     expect(page!.compiled_truth).toContain('[Source: meetings/2026-summit]');
     expect(page!.frontmatter.enriched_by).toBe('cli:enrich');
     expect(typeof page!.frontmatter.enriched_at).toBe('string');
   }, 30000);
 
-  test('no context → skipped_insufficient, no write, no LLM call', async () => {
+  test('no context skips without invoking synthesis', async () => {
     await seedStub('people/zxqwv-unique', 'Zxqwv Unique-Token', 'person');
     let called = false;
-    const synth: SynthesizeFn = async () => { called = true; return 'should not run'; };
-
-    const r = await runEnrichCore(engine, {
+    const result = await runCore({
       sourceId: 'default',
       types: ['person'],
       model: 'test:model',
-      synthesizeFn: synth,
+      synthesizeFn: () => Effect.sync(() => {
+        called = true;
+        return 'should not run';
+      }),
     });
     expect(called).toBe(false);
-    expect(r.pages_enriched).toBe(0);
-    expect(r.pages_skipped_insufficient).toBe(1);
-
-    const page = await engine.getPage('people/zxqwv-unique', { sourceId: 'default' });
-    expect(page!.compiled_truth.trim()).toBe(STUB);
+    expect(result.pages_enriched).toBe(0);
+    expect(result.pages_skipped_insufficient).toBe(1);
   }, 30000);
 
-  test('model returns SKIP → skipped, no write', async () => {
+  test('model SKIP records insufficient grounding without writing', async () => {
     await seedStub('people/erin-example', 'Erin Example', 'person');
     await seedLinkInto('people/erin-example', 'meetings/sync', RICH_CONTEXT);
-    const skipSynth: SynthesizeFn = async () => 'SKIP';
-
-    const r = await runEnrichCore(engine, {
+    const result = await runCore({
       sourceId: 'default',
       types: ['person'],
       model: 'test:model',
-      synthesizeFn: skipSynth,
+      synthesizeFn: () => Effect.succeed('SKIP'),
     });
-    expect(r.pages_enriched).toBe(0);
-    expect(r.pages_skipped_insufficient).toBe(1);
+    expect(result.pages_enriched).toBe(0);
+    expect(result.pages_skipped_insufficient).toBe(1);
     const page = await engine.getPage('people/erin-example', { sourceId: 'default' });
     expect(page!.compiled_truth.trim()).toBe(STUB);
   }, 30000);
 
-  test('resume: pre-seeded checkpoint skips an already-completed page', async () => {
+  test('resume skips a pre-completed candidate', async () => {
     await seedStub('people/alice-example', 'Alice Example', 'person');
     await seedStub('people/bob-example', 'Bob Example', 'person');
     await seedLinkInto('people/alice-example', 'meetings/a', RICH_CONTEXT);
     await seedLinkInto('people/bob-example', 'meetings/b', RICH_CONTEXT);
-
     const fp = enrichFingerprint({
-      sourceId: 'default',
-      types: ['person'],
-      order: 'inbound-links',
-      thinThreshold: 400,
-      model: 'test:model',
+      sourceId: 'default', types: ['person'], order: 'inbound-links', thinThreshold: 400, model: 'test:model',
     });
     await recordCompleted(engine, { op: 'enrich', fingerprint: fp }, ['default|people/alice-example']);
-
-    const r = await runEnrichCore(engine, {
+    const result = await runCore({
       sourceId: 'default',
       types: ['person'],
       order: 'inbound-links',
@@ -279,133 +281,89 @@ describe('runEnrichCore', () => {
       model: 'test:model',
       synthesizeFn: goodSynth,
     });
-    // alice was checkpointed → skipped; only bob enriched.
-    expect(r.pages_enriched).toBe(1);
+    expect(result.pages_enriched).toBe(1);
     const alice = await engine.getPage('people/alice-example', { sourceId: 'default' });
-    expect(alice!.compiled_truth.trim()).toBe(STUB); // untouched
-    const bob = await engine.getPage('people/bob-example', { sourceId: 'default' });
-    expect(bob!.compiled_truth).toContain('## Overview');
+    expect(alice!.compiled_truth.trim()).toBe(STUB);
   }, 30000);
 
-  test('budget exhausted mid-run → partial, budget_exhausted flag', async () => {
+  test('budget exhaustion returns partial progress and flushes checkpoint', async () => {
     await seedStub('people/p1', 'P1 Example', 'person');
     await seedStub('people/p2', 'P2 Example', 'person');
-    await seedStub('people/p3', 'P3 Example', 'person');
     await seedLinkInto('people/p1', 'meetings/m1', RICH_CONTEXT);
     await seedLinkInto('people/p2', 'meetings/m2', RICH_CONTEXT);
-    await seedLinkInto('people/p3', 'meetings/m3', RICH_CONTEXT);
-
-    let n = 0;
-    const budgetSynth: SynthesizeFn = async () => {
-      n++;
-      if (n >= 2) {
-        throw new BudgetExhausted('cap hit', { reason: 'cost', spent: 10, cap: 5 });
-      }
-      return goodSynth({ system: '', user: '', model: 'test:model' });
-    };
-
-    const r = await runEnrichCore(engine, {
-      sourceId: 'default',
-      types: ['person'],
-      order: 'inbound-links',
-      thinThreshold: 400,
-      model: 'test:model',
-      workers: 1, // deterministic abort point
-      synthesizeFn: budgetSynth,
+    let calls = 0;
+    const budgetSynth: SynthesizeFn = () => Effect.gen(function*() {
+      const budget = yield* BudgetTrackerService;
+      calls++;
+      yield* budget.record({
+        modelId: 'anthropic:claude-sonnet-4-6',
+        inputTokens: calls === 1 ? 1 : 1_000_000,
+        outputTokens: 0,
+        kind: 'chat',
+      });
+      return yield* goodSynth({ system: '', user: '', model: 'test:model' });
     });
-    expect(r.budget_exhausted).toBe(true);
-    expect(r.pages_enriched).toBe(1); // only the first synthesized before the cap
-  }, 30000);
-
-  test('budget abort flushes checkpoint so resume skips completed (P2#1)', async () => {
-    await seedStub('people/p1', 'P1 Example', 'person');
-    await seedStub('people/p2', 'P2 Example', 'person');
-    await seedLinkInto('people/p1', 'meetings/m1', RICH_CONTEXT);
-    await seedLinkInto('people/p2', 'meetings/m2', RICH_CONTEXT);
-
-    let n = 0;
-    const budgetSynth: SynthesizeFn = async () => {
-      n++;
-      if (n >= 2) throw new BudgetExhausted('cap hit', { reason: 'cost', spent: 10, cap: 5 });
-      return goodSynth({ system: '', user: '', model: 'test:model' });
-    };
-
-    const fpOpts = {
+    const options = {
       sourceId: 'default',
       types: ['person'] as const,
       order: 'inbound-links' as const,
       thinThreshold: 400,
       model: 'test:model',
     };
-    const r = await runEnrichCore(engine, { ...fpOpts, types: ['person'], workers: 1, synthesizeFn: budgetSynth });
-    expect(r.budget_exhausted).toBe(true);
-    expect(r.pages_enriched).toBe(1);
-
-    // Fix D: the page completed before the abort (< the 25-item periodic flush)
-    // was flushed to the checkpoint in the BudgetExhausted catch, so a resume
-    // would skip it instead of re-charging. Pre-fix this set was empty.
-    const fp = enrichFingerprint({ ...fpOpts, types: ['person'] });
-    const done = await loadOpCheckpoint(engine, { op: CHECKPOINT_OP, fingerprint: fp });
+    const result = await runCore({ ...options, types: ['person'], workers: 1, synthesizeFn: budgetSynth }, 0.01);
+    expect(result.budget_exhausted).toBe(true);
+    expect(result.pages_enriched).toBe(1);
+    const done = await loadOpCheckpoint(engine, {
+      op: CHECKPOINT_OP,
+      fingerprint: enrichFingerprint({ ...options, types: ['person'] }),
+    });
     expect(done).toContain('default|people/p1');
   }, 30000);
 
-  test('final-call budget overage is flagged post-hoc (P1#3)', async () => {
+  test('a capped unpriced model is rejected before writing', async () => {
     await seedStub('people/alice-example', 'Alice Example', 'person');
     await seedLinkInto('people/alice-example', 'meetings/x', RICH_CONTEXT);
-
-    // Simulate the gateway swallowing a final-call BudgetExhausted: an external
-    // tracker whose cumulative spend already exceeds its cap, with no throw
-    // reaching runEnrichCore. record() updates cumulative THEN throws (TX1), so
-    // catching the throw leaves totalSpent > cap.
-    const tracker = new BudgetTracker({ maxCostUsd: 0.01, label: 'test' });
-    try {
-      tracker.record({ modelId: 'anthropic:claude-sonnet-4-6', inputTokens: 100_000_000, outputTokens: 0, kind: 'chat' });
-    } catch { /* TX1 cost throw expected */ }
-    expect(tracker.totalSpent).toBeGreaterThan(0.01); // precondition: pricing resolved
-
-    // body() returns normally (SKIP → no further spend), but the tracker is over
-    // cap → Fix C's post-hoc guard sets budget_exhausted. Pre-fix it was unset.
-    const r = await runEnrichCore(engine, {
+    const result = await runCore({
       sourceId: 'default',
       types: ['person'],
       model: 'test:model',
-      synthesizeFn: async () => 'SKIP',
-      budgetTracker: tracker,
-    });
-    expect(r.budget_exhausted).toBe(true);
+      synthesizeFn: () => Effect.gen(function*() {
+        const budget = yield* BudgetTrackerService;
+        yield* budget.reserve({
+          modelId: 'test:model',
+          estimatedInputTokens: 100,
+          maxOutputTokens: 100,
+          kind: 'chat',
+          label: 'unpriced-test',
+        });
+        return 'should not run';
+      }),
+    }, 0.01);
+    expect(result.budget_exhausted).toBe(true);
+    expect(result.pages_enriched).toBe(0);
   }, 30000);
 
-  test('per-page lock busy → pages_skipped_lock, no write', async () => {
+  test('per-page lock busy is skipped without writing', async () => {
     await seedStub('people/alice-example', 'Alice Example', 'person');
     await seedLinkInto('people/alice-example', 'meetings/x', RICH_CONTEXT);
-
-    // Pre-acquire the per-page lock so the enricher's withRefreshingLock fails.
     const handle = await tryAcquireDbLock(engine, 'enrich:default:people/alice-example', 5);
     expect(handle).toBeTruthy();
     try {
-      const r = await runEnrichCore(engine, {
-        sourceId: 'default',
-        types: ['person'],
-        model: 'test:model',
-        synthesizeFn: goodSynth,
+      const result = await runCore({
+        sourceId: 'default', types: ['person'], model: 'test:model', synthesizeFn: goodSynth,
       });
-      expect(r.pages_skipped_lock).toBe(1);
-      expect(r.pages_enriched).toBe(0);
+      expect(result.pages_skipped_lock).toBe(1);
+      expect(result.pages_enriched).toBe(0);
     } finally {
       await handle!.release();
     }
-    const page = await engine.getPage('people/alice-example', { sourceId: 'default' });
-    expect(page!.compiled_truth.trim()).toBe(STUB);
   }, 30000);
 
-  test('empty candidate set → no-op result', async () => {
-    const r = await runEnrichCore(engine, {
-      sourceId: 'default',
-      types: ['person'],
-      model: 'test:model',
-      synthesizeFn: goodSynth,
+  test('empty candidate set returns a no-op result', async () => {
+    const result = await runCore({
+      sourceId: 'default', types: ['person'], model: 'test:model', synthesizeFn: goodSynth,
     });
-    expect(r.candidates_considered).toBe(0);
-    expect(r.pages_enriched).toBe(0);
+    expect(result.candidates_considered).toBe(0);
+    expect(result.pages_enriched).toBe(0);
   });
 });

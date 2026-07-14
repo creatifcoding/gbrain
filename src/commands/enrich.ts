@@ -23,25 +23,28 @@
  * --workers 1 for an exact ceiling), per-page advisory-locked (no double-spend
  * across parallel workers / processes), and parallel (--workers K).
  *
- * Architecture mirrors `extract-conversation-facts.ts` (the closest precedent):
- * strict per-source core, optional externally-managed BudgetTracker, string-
- * encoded op-checkpoint resume state, and a `--background` Minion path that
- * fans out one job per source when --source is omitted.
+ * Architecture mirrors `extract-conversation-facts.ts`: strict per-source
+ * Effect core, scoped gateway/budget services at the command edge, string-
+ * encoded op-checkpoint resume state, and a `--background` Minion fan-out.
  */
 
-import { Effect } from 'effect';
+import { Effect, Layer } from 'effect';
 import type { BrainEngine } from '../core/engine.ts';
 import { makeMinionQueueService } from '../core/minions/effect-services.ts';
 import type { EnrichCandidate, PageType } from '../core/types.ts';
 import { operations } from '../core/operations.ts';
 import type { OperationContext } from '../core/operations.ts';
 import { operationServicesFor, runHandler } from '../core/effect/operation-runtime.ts';
-import { AiGateway } from '../core/ai/gateway.ts';
+import { AiGateway, makeAiGatewayLayer } from '../core/ai/gateway.ts';
+import { makeAiProviderAdapterLive } from '../core/ai/provider-adapter-live.ts';
 import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
-import { runWithAiGateway } from './ai-gateway-runtime.ts';
-import { BudgetExhausted } from '../core/budget/budget-tracker.ts';
-import { hybridSearch } from '../core/search/hybrid.ts';
+import {
+  BudgetExhausted,
+  BudgetTrackerService,
+  makeBudgetTrackerLayer,
+} from '../core/budget/budget-tracker.ts';
 import { serializeMarkdown } from '../core/markdown.ts';
+import { hybridSearch } from '../core/search/hybrid.ts';
 import { listSources } from '../core/sources-ops.ts';
 import {
   loadOpCheckpoint,
@@ -52,10 +55,9 @@ import {
 } from '../core/op-checkpoint.ts';
 import { createProgress } from '../core/progress.ts';
 import { getCliOptions, cliOptsToProgressOptions, maybeBackground } from '../core/cli-options.ts';
-import { loadConfig } from '../core/config.ts';
-import { runSlidingPool } from '../core/worker-pool.ts';
+import { loadConfig, type GBrainConfig } from '../core/config.ts';
 import { parseWorkers, resolveWorkersWithClamp } from '../core/sync-concurrency.ts';
-import { withRefreshingLock, LockUnavailableError } from '../core/db-lock.ts';
+import { tryAcquireDbLock } from '../core/db-lock.ts';
 import {
   DEFAULT_THIN_THRESHOLD,
   MIN_CONTEXT_CHARS,
@@ -76,7 +78,7 @@ export const DEFAULT_TYPES: PageType[] = ['person', 'company'];
 export const DEFAULT_MAX_COST_USD = 5.0;
 /** Default re-enrich window: skip pages enriched within the last 30 days. */
 export const DEFAULT_REENRICH_DAYS = 30;
-/** Per-page advisory lock TTL. withRefreshingLock refreshes at 1/6 the TTL. */
+/** Per-page advisory lock TTL. */
 export const PER_PAGE_LOCK_TTL_MINUTES = 2;
 export const CHECKPOINT_OP = 'enrich';
 /** Frontmatter provenance marker. Survives put_page write-through (which only
@@ -108,7 +110,7 @@ export type SynthesizeFn = (input: {
   user: string;
   model: string;
   abortSignal?: AbortSignal;
-}) => Promise<string>;
+}) => Effect.Effect<string, unknown, AiGateway | BudgetTrackerService>;
 
 /** Strict per-source core opts. Multi-source iteration is the caller's job. */
 export interface EnrichCoreOpts {
@@ -127,7 +129,6 @@ export interface EnrichCoreOpts {
   minContextChars?: number;
   /** Skip pages enriched within this many ms. Default DEFAULT_REENRICH_DAYS. */
   reenrichAfterMs?: number;
-  /** Cost cap (USD). The command's scoped budget layer enforces it. */
   /** Preview only: count candidates + grounding decisions; no LLM, no write. */
   dryRun?: boolean;
   /** Clear this source's resume checkpoint before processing. */
@@ -188,93 +189,97 @@ function completedKey(sourceId: string, slug: string): string {
 // Default synthesis via the gateway.
 // ---------------------------------------------------------------------------
 
-const defaultSynthesize: SynthesizeFn = async ({ system, user, model }) => {
-  const config = loadConfig();
-  const res = await runWithAiGateway(
-    buildGatewayConfig(config ?? ({} as Parameters<typeof buildGatewayConfig>[0])),
-    Effect.gen(function*() {
-      const gateway = yield* AiGateway;
-      return yield* gateway.chat({
-        model,
-        system,
-        messages: [{ role: 'user', content: user }],
-        maxTokens: 2048,
-        cacheSystem: true,
-      });
-    }),
-  );
-  return res.text;
-};
+const defaultSynthesize: SynthesizeFn = Effect.fn('GbrainEnrich.synthesize')(
+  function*({ system, user, model }) {
+    const gateway = yield* AiGateway;
+    const budget = yield* BudgetTrackerService;
+    const estimatedInputTokens = Math.ceil((system.length + user.length) / 4);
+    yield* budget.reserve({
+      modelId: model,
+      estimatedInputTokens,
+      maxOutputTokens: 2048,
+      kind: 'chat',
+      label: 'enrich',
+    });
+    const response = yield* gateway.chat({
+      model,
+      system,
+      messages: [{ role: 'user', content: user }],
+      maxTokens: 2048,
+      cacheSystem: true,
+    });
+    yield* budget.record({
+      modelId: response.model,
+      inputTokens: response.usage.input_tokens,
+      outputTokens: response.usage.output_tokens,
+      kind: 'chat',
+      label: 'enrich',
+    });
+    return response.text;
+  },
+);
 
 // ---------------------------------------------------------------------------
 // Retrieval — deterministic, brain-internal. No LLM.
 // ---------------------------------------------------------------------------
 
-async function retrieveEvidence(
-  engine: BrainEngine,
-  sourceId: string,
-  slug: string,
-  title: string,
-): Promise<EnrichEvidence[]> {
-  const evidence: EnrichEvidence[] = [];
-  const seen = new Set<string>();
+const retrieveEvidence = Effect.fn('GbrainEnrich.retrieveEvidence')(
+  function*(engine: BrainEngine, sourceId: string, slug: string, title: string) {
+    const evidence: EnrichEvidence[] = [];
+    const seen = new Set<string>();
 
-  // 1. Hybrid search on the entity name — pages that mention it.
-  try {
-    const hits = await hybridSearch(engine, title || slug, {
-      limit: HYBRID_SEARCH_LIMIT,
-      sourceId,
-    });
-    for (const h of hits) {
-      if (h.slug === slug) continue; // don't feed the stub its own body twice
-      const dedup = `${h.slug}:${h.chunk_text.slice(0, 40)}`;
+    const hits = yield* Effect.tryPromise({
+      try: () => hybridSearch(engine, title || slug, {
+        limit: HYBRID_SEARCH_LIMIT,
+        sourceId,
+      }),
+      catch: (error) => error,
+    }).pipe(Effect.catch(() => Effect.succeed(null)));
+    for (const hit of hits ?? []) {
+      if (hit.slug === slug) continue;
+      const dedup = `${hit.slug}:${hit.chunk_text.slice(0, 40)}`;
       if (seen.has(dedup)) continue;
       seen.add(dedup);
-      if (h.chunk_text && h.chunk_text.trim()) {
-        evidence.push({ source_slug: h.slug, text: h.chunk_text });
+      if (hit.chunk_text && hit.chunk_text.trim()) {
+        evidence.push({ source_slug: hit.slug, text: hit.chunk_text });
       }
     }
-  } catch {
-    // Search unavailable (no embeddings) → fall through to other signals.
-  }
 
-  // 2. Inbound-link context — how OTHER pages describe this entity.
-  try {
-    const backlinks = await engine.getBacklinks(slug, { sourceId });
-    let n = 0;
-    for (const l of backlinks) {
-      if (n >= BACKLINK_LIMIT) break;
-      const ctx = (l.context ?? '').trim();
-      if (!ctx) continue;
-      const dedup = `${l.from_slug}:${ctx.slice(0, 40)}`;
+    const backlinks = yield* Effect.tryPromise({
+      try: () => engine.getBacklinks(slug, { sourceId }),
+      catch: (error) => error,
+    }).pipe(Effect.catch(() => Effect.succeed(null)));
+    let count = 0;
+    for (const link of backlinks ?? []) {
+      if (count >= BACKLINK_LIMIT) break;
+      const context = (link.context ?? '').trim();
+      if (!context) continue;
+      const dedup = `${link.from_slug}:${context.slice(0, 40)}`;
       if (seen.has(dedup)) continue;
       seen.add(dedup);
-      evidence.push({ source_slug: l.from_slug, text: ctx });
-      n++;
+      evidence.push({ source_slug: link.from_slug, text: context });
+      count++;
     }
-  } catch {
-    // ignore
-  }
 
-  // 3. Facts the brain has extracted about this entity.
-  try {
-    const rows = await engine.executeRaw<{ fact: string; context: string | null }>(
-      `SELECT fact, context FROM facts
-        WHERE source_id = $1 AND entity_slug = $2 AND expired_at IS NULL
-        ORDER BY confidence DESC, id DESC
-        LIMIT $3`,
-      [sourceId, slug, FACT_LIMIT],
-    );
-    for (const r of rows) {
-      const text = r.context ? `${r.fact} (${r.context})` : r.fact;
-      evidence.push({ source_slug: slug, text });
+    const facts = yield* Effect.tryPromise({
+      try: () => engine.executeRaw<{ fact: string; context: string | null }>(
+        `SELECT fact, context FROM facts
+          WHERE source_id = $1 AND entity_slug = $2 AND expired_at IS NULL
+          ORDER BY confidence DESC, id DESC
+          LIMIT $3`,
+        [sourceId, slug, FACT_LIMIT],
+      ),
+      catch: (error) => error,
+    }).pipe(Effect.catch(() => Effect.succeed(null)));
+    for (const fact of facts ?? []) {
+      evidence.push({
+        source_slug: slug,
+        text: fact.context ? `${fact.fact} (${fact.context})` : fact.fact,
+      });
     }
-  } catch {
-    // Pre-facts brains / column drift → no facts evidence.
-  }
-
-  return evidence;
-}
+    return evidence;
+  },
+);
 
 // ---------------------------------------------------------------------------
 // Per-page enrich (runs inside the worker pool, under a per-page lock).
@@ -290,241 +295,249 @@ interface EnrichOneCtx {
   result: EnrichResult;
   done: Set<string>;
   signal?: AbortSignal;
-  config: ReturnType<typeof loadConfig>;
+  config: GBrainConfig | null;
 }
 
-async function enrichOne(ctx: EnrichOneCtx, candidate: EnrichCandidate): Promise<void> {
-  const { engine, sourceId } = ctx;
-  const slug = candidate.slug;
-  const lockId = `enrich:${sourceId}:${slug}`;
-
-  try {
-    await withRefreshingLock(
-      engine,
-      lockId,
-      () => enrichOneLocked(ctx, candidate),
-      { ttlMinutes: PER_PAGE_LOCK_TTL_MINUTES },
-    );
-  } catch (err) {
-    if (err instanceof LockUnavailableError) {
-      ctx.result.pages_skipped_lock++;
-      return; // page stays in backlog; next run retries
+const enrichOneLocked = Effect.fn('GbrainEnrich.enrichOneLocked')(
+  function*(ctx: EnrichOneCtx, candidate: EnrichCandidate) {
+    const { engine, sourceId } = ctx;
+    const slug = candidate.slug;
+    const page = yield* Effect.tryPromise({
+      try: () => engine.getPage(slug, { sourceId }),
+      catch: (error) => error,
+    });
+    if (!page) {
+      ctx.result.pages_skipped_disappeared++;
+      return;
     }
-    throw err; // BudgetExhausted (aborts pool) + real errors → pool failures[]
-  }
-}
 
-async function enrichOneLocked(ctx: EnrichOneCtx, candidate: EnrichCandidate): Promise<void> {
-  const { engine, sourceId } = ctx;
-  const slug = candidate.slug;
+    const evidence = yield* retrieveEvidence(engine, sourceId, slug, page.title || slug);
+    const grounding = assessGrounding(renderEvidence(evidence), ctx.minContextChars);
+    if (!grounding.grounded) {
+      ctx.result.pages_skipped_insufficient++;
+      if (!ctx.dryRun) ctx.done.add(completedKey(sourceId, slug));
+      return;
+    }
+    if (ctx.dryRun) {
+      ctx.result.would_enrich = (ctx.result.would_enrich ?? 0) + 1;
+      return;
+    }
 
-  const page = await engine.getPage(slug, { sourceId });
-  if (!page) {
-    ctx.result.pages_skipped_disappeared++;
-    return;
-  }
+    const { system, user } = buildEnrichPrompt({
+      slug,
+      title: page.title || slug,
+      kind: inferEnrichKind(page.type, slug),
+      currentBody: page.compiled_truth ?? '',
+      evidence,
+    });
+    const raw = yield* ctx.synthesizeFn({
+      system,
+      user,
+      model: ctx.model,
+      abortSignal: ctx.signal,
+    });
+    const parsed = parseSynthesis(raw);
+    if (parsed.skip || !parsed.body.trim()) {
+      ctx.result.pages_skipped_insufficient++;
+      ctx.done.add(completedKey(sourceId, slug));
+      return;
+    }
 
-  const kind = inferEnrichKind(page.type, slug);
-  const evidence = await retrieveEvidence(engine, sourceId, slug, page.title || slug);
-  const rendered = renderEvidence(evidence);
-  const grounding = assessGrounding(rendered, ctx.minContextChars);
-
-  if (!grounding.grounded) {
-    ctx.result.pages_skipped_insufficient++;
-    if (!ctx.dryRun) ctx.done.add(completedKey(sourceId, slug));
-    return;
-  }
-
-  if (ctx.dryRun) {
-    ctx.result.would_enrich = (ctx.result.would_enrich ?? 0) + 1;
-    return; // no LLM, no write, no checkpoint advance
-  }
-
-  const { system, user } = buildEnrichPrompt({
-    slug,
-    title: page.title || slug,
-    kind,
-    currentBody: page.compiled_truth ?? '',
-    evidence,
-  });
-
-  // `ctx.signal` is the CALLER's abort signal (shutdown / cancel). It is NOT the
-  // sliding pool's internal budget-abort signal: runSlidingPool aborts its own
-  // controller on BUDGET_EXHAUSTED but does not thread it into onItem, so an
-  // already-running synth here is NOT cancelled when a sibling worker hits the
-  // cap. That is the documented best-effort posture (overshoot ~1 call/worker
-  // under --workers > 1; pin --workers 1 for a hard ceiling). A true in-flight
-  // cancel would require a shared runSlidingPool API change (used by embed/eval).
-  const raw = await ctx.synthesizeFn({ system, user, model: ctx.model, abortSignal: ctx.signal });
-  const parsed = parseSynthesis(raw);
-  if (parsed.skip || !parsed.body.trim()) {
-    ctx.result.pages_skipped_insufficient++;
+    const tags = yield* Effect.tryPromise({
+      try: () => engine.getTags(slug, { sourceId }),
+      catch: (error) => error,
+    }).pipe(Effect.catch(() => Effect.succeed([] as string[])));
+    const content = serializeMarkdown(
+      {
+        ...page.frontmatter,
+        enriched_at: new Date().toISOString(),
+        enriched_by: ENRICHED_BY,
+      },
+      parsed.body,
+      page.timeline ?? '',
+      { type: page.type, title: page.title, tags },
+    );
+    const putPageOp = operations.find((operation) => operation.name === 'put_page');
+    if (!putPageOp) {
+      return yield* Effect.fail(new Error('put_page operation missing (gbrain build issue)'));
+    }
+    const opCtx: OperationContext = {
+      engine,
+      config: ctx.config ?? { engine: 'pglite' },
+      logger: {
+        info: () => {},
+        warn: (message: string) => process.stderr.write(`[enrich] WARN: ${message}\n`),
+        error: (message: string) => process.stderr.write(`[enrich] ERROR: ${message}\n`),
+      },
+      dryRun: false,
+      remote: false,
+      sourceId,
+    };
+    yield* Effect.tryPromise({
+      try: () => runHandler(operationServicesFor(engine), putPageOp, opCtx, { slug, content }),
+      catch: (error) => error,
+    });
+    ctx.result.pages_enriched++;
     ctx.done.add(completedKey(sourceId, slug));
-    return;
-  }
+  },
+);
 
-  // Write via the put_page op handler (trusted local: remote=false) so
-  // auto-link + disk write-through fire, exactly like `gbrain capture`. The
-  // retrieved context was sanitized in buildEnrichPrompt; the synthesized body
-  // is the model's grounded output.
-  const tags = await engine.getTags(slug, { sourceId }).catch(() => [] as string[]);
-  const newFrontmatter: Record<string, unknown> = {
-    ...page.frontmatter,
-    // Provenance survives write-through (it only overrides ingested_via /
-    // ingested_at / source_kind). enriched_at also drives the recency guard.
-    enriched_at: new Date().toISOString(),
-    enriched_by: ENRICHED_BY,
-  };
-  const content = serializeMarkdown(newFrontmatter, parsed.body, page.timeline ?? '', {
-    type: page.type,
-    title: page.title,
-    tags,
-  });
-
-  const putPageOp = operations.find((o) => o.name === 'put_page');
-  if (!putPageOp) throw new Error('put_page operation missing (gbrain build issue)');
-  const opCtx: OperationContext = {
-    engine,
-    config: ctx.config ?? { engine: 'pglite' as const },
-    logger: {
-      info: () => {},
-      warn: (msg: string) => process.stderr.write(`[enrich] WARN: ${msg}\n`),
-      error: (msg: string) => process.stderr.write(`[enrich] ERROR: ${msg}\n`),
-    },
-    dryRun: false,
-    remote: false,
-    sourceId,
-  };
-  await runHandler(operationServicesFor(engine), putPageOp, opCtx, { slug, content });
-
-  ctx.result.pages_enriched++;
-  ctx.done.add(completedKey(sourceId, slug));
-}
+const enrichOne = Effect.fn('GbrainEnrich.enrichOne')(
+  function*(ctx: EnrichOneCtx, candidate: EnrichCandidate) {
+    const lockId = `enrich:${ctx.sourceId}:${candidate.slug}`;
+    const handle = yield* Effect.tryPromise({
+      try: () => tryAcquireDbLock(ctx.engine, lockId, PER_PAGE_LOCK_TTL_MINUTES),
+      catch: (error) => error,
+    });
+    if (!handle) {
+      ctx.result.pages_skipped_lock++;
+      return;
+    }
+    yield* Effect.acquireUseRelease(
+      Effect.succeed(handle),
+      () => enrichOneLocked(ctx, candidate),
+      (lock) => Effect.tryPromise({
+        try: () => lock.release(),
+        catch: () => undefined,
+      }).pipe(Effect.catch(() => Effect.void)),
+    );
+  },
+);
 
 // ---------------------------------------------------------------------------
 // Core (single source).
 // ---------------------------------------------------------------------------
 
-export async function runEnrichCore(
-  engine: BrainEngine,
-  opts: EnrichCoreOpts,
-  signal?: AbortSignal,
-): Promise<EnrichResult> {
-  if (!opts.sourceId) throw new Error('runEnrichCore: opts.sourceId is required');
+export const runEnrichCore = Effect.fn('GbrainEnrich.core')(
+  function*(engine: BrainEngine, opts: EnrichCoreOpts, signal?: AbortSignal) {
+    if (!opts.sourceId) {
+      return yield* Effect.fail(new Error('runEnrichCore: opts.sourceId is required'));
+    }
+    const budget = yield* BudgetTrackerService;
+    const result: EnrichResult = {
+      candidates_considered: 0,
+      pages_enriched: 0,
+      pages_skipped_insufficient: 0,
+      pages_skipped_lock: 0,
+      pages_skipped_disappeared: 0,
+      pages_failed: 0,
+    };
+    const sourceId = opts.sourceId;
+    const types = opts.types && opts.types.length > 0 ? opts.types : DEFAULT_TYPES;
+    const order: EnrichOrder = ENRICH_ORDERS.includes(opts.order as EnrichOrder)
+      ? (opts.order as EnrichOrder)
+      : 'inbound-links';
+    const limit = opts.limit && opts.limit > 0 ? opts.limit : DEFAULT_LIMIT;
+    const thinThreshold = opts.thinThreshold ?? DEFAULT_THIN_THRESHOLD;
+    const minContextChars = opts.minContextChars ?? MIN_CONTEXT_CHARS;
+    const model = opts.model || loadConfig()?.chat_model || 'anthropic:claude-sonnet-4-6';
+    const dryRun = !!opts.dryRun;
+    const config = loadConfig();
+    const workers = resolveWorkersWithClamp(engine, opts.workers, 'enrich', 0).workers;
+    const candidates = yield* Effect.tryPromise({
+      try: () => engine.listEnrichCandidates({
+        types,
+        sourceId,
+        thinThreshold,
+        order,
+        limit,
+        reenrichAfterMs: opts.reenrichAfterMs,
+      }),
+      catch: (error) => error,
+    });
+    result.candidates_considered = candidates.length;
+    if (candidates.length === 0) {
+      result.spent_usd = (yield* budget.snapshot()).cumulativeCostUsd;
+      return result;
+    }
 
-  const result: EnrichResult = {
-    candidates_considered: 0,
-    pages_enriched: 0,
-    pages_skipped_insufficient: 0,
-    pages_skipped_lock: 0,
-    pages_skipped_disappeared: 0,
-    pages_failed: 0,
-  };
-
-  const sourceId = opts.sourceId;
-  const types = opts.types && opts.types.length > 0 ? opts.types : DEFAULT_TYPES;
-  const order: EnrichOrder = ENRICH_ORDERS.includes(opts.order as EnrichOrder)
-    ? (opts.order as EnrichOrder)
-    : 'inbound-links';
-  const limit = opts.limit && opts.limit > 0 ? opts.limit : DEFAULT_LIMIT;
-  const thinThreshold = opts.thinThreshold ?? DEFAULT_THIN_THRESHOLD;
-  const minContextChars = opts.minContextChars ?? MIN_CONTEXT_CHARS;
-  const model = opts.model || loadConfig()?.chat_model || 'anthropic:claude-sonnet-4-6';
-  const dryRun = !!opts.dryRun;
-  const synthesizeFn = opts.synthesizeFn ?? defaultSynthesize;
-  const config = loadConfig();
-
-  const workersResolved = resolveWorkersWithClamp(engine, opts.workers, 'enrich', 0);
-  const workers = workersResolved.workers;
-
-  // Candidate enumeration — ONE source-aware, memory-bounded SQL query.
-  const candidates = await engine.listEnrichCandidates({
-    types,
-    sourceId,
-    thinThreshold,
-    order,
-    limit,
-    reenrichAfterMs,
-  });
-  result.candidates_considered = candidates.length;
-  if (candidates.length === 0) return result;
-
-  const fp = enrichFingerprint({ sourceId, types, order, thinThreshold, model });
-  const cpKey = checkpointKey(fp);
-
-  const body = async () => {
-    if (opts.force) await clearOpCheckpoint(engine, cpKey);
-    const done = new Set<string>(opts.force ? [] : await loadOpCheckpoint(engine, cpKey));
-
-    // Filter out already-completed candidates (resume).
-    const pending = candidates.filter((c) => !done.has(completedKey(sourceId, c.slug)));
-
+    const cpKey = checkpointKey(enrichFingerprint({ sourceId, types, order, thinThreshold, model }));
+    const done = new Set<string>(opts.force
+      ? []
+      : yield* Effect.tryPromise({
+        try: () => loadOpCheckpoint(engine, cpKey),
+        catch: (error) => error,
+      }));
+    if (opts.force) {
+      yield* Effect.tryPromise({
+        try: () => clearOpCheckpoint(engine, cpKey),
+        catch: (error) => error,
+      });
+    }
+    const pending = candidates.filter((candidate) => !done.has(completedKey(sourceId, candidate.slug)));
     const oneCtx: EnrichOneCtx = {
       engine,
       sourceId,
       model,
       minContextChars,
       dryRun,
-      synthesizeFn,
+      synthesizeFn: opts.synthesizeFn ?? defaultSynthesize,
       result,
       done,
       signal,
       config,
     };
-
     let lastFlush = 0;
-    let pool;
-    try {
-      pool = await runSlidingPool<EnrichCandidate>({
-      items: pending,
-      workers,
-      signal,
-      failureLabel: (c) => c.slug,
-      onItem: async (c) => {
-        await enrichOne(oneCtx, c);
-        // Periodic checkpoint flush so a crash mid-run doesn't lose progress.
-        if (!dryRun && done.size - lastFlush >= CHECKPOINT_FLUSH_EVERY) {
-          lastFlush = done.size;
-          await recordCompleted(engine, cpKey, [...done]);
-        }
-      },
-      });
-    } catch (err) {
-      // P2#1 (codex): BudgetExhausted aborts the pool and propagates. Flush the
-      // pages completed since the last 25-item flush BEFORE it bubbles to
-      // runEnrichCore's catch, else resume re-charges them (and SKIP pages stay
-      // thin). `done` is in scope here; it isn't in the outer catch.
-      if (err instanceof BudgetExhausted && !dryRun) {
-        await recordCompleted(engine, cpKey, [...done]);
-      }
-      throw err;
-    }
+    const flushCheckpoint = () => dryRun
+      ? Effect.void
+      : Effect.tryPromise({
+        try: () => recordCompleted(engine, cpKey, [...done]),
+        catch: (error) => error,
+      }).pipe(Effect.asVoid);
+    let exhausted = false;
 
-    result.pages_failed = pool.errored;
+    yield* Effect.scoped(Effect.gen(function*() {
+      if (!dryRun) {
+        yield* budget.onExhausted(flushCheckpoint().pipe(Effect.catch(() => Effect.void)));
+      }
+      yield* Effect.forEach(
+        pending,
+        (candidate) => Effect.suspend(() => {
+          if (signal?.aborted) return Effect.fail(new Error('enrich aborted'));
+          return enrichOne(oneCtx, candidate).pipe(
+            Effect.andThen(Effect.suspend(() => {
+              if (!dryRun && done.size - lastFlush >= CHECKPOINT_FLUSH_EVERY) {
+                lastFlush = done.size;
+                return flushCheckpoint();
+              }
+              return Effect.void;
+            })),
+            Effect.catch((error) => {
+              if (error instanceof BudgetExhausted) return Effect.fail(error);
+              return Effect.sync(() => {
+                result.pages_failed++;
+                process.stderr.write(`[enrich] ${candidate.slug} failed: ${error instanceof Error ? error.message : String(error)}\n`);
+              });
+            }),
+          );
+        }),
+        { concurrency: workers, discard: true },
+      ).pipe(Effect.catch((error) => {
+        if (error instanceof BudgetExhausted) {
+          exhausted = true;
+          return Effect.void;
+        }
+        return Effect.fail(error);
+      }));
+    }));
 
     if (!dryRun) {
-      await recordCompleted(engine, cpKey, [...done]);
-      // Clear the checkpoint only on a clean, complete run so an immediate
-      // re-run starts fresh (enriched pages drop out of the thin set anyway).
-      if (!pool.aborted && !signal?.aborted) {
-        await clearOpCheckpoint(engine, cpKey);
+      yield* flushCheckpoint();
+      if (!exhausted && !signal?.aborted) {
+        yield* Effect.tryPromise({
+          try: () => clearOpCheckpoint(engine, cpKey),
+          catch: (error) => error,
+        });
       }
     }
-  };
-
-  try {
-    await body();
-  } catch (err) {
-    if (err instanceof BudgetExhausted) {
-      result.budget_exhausted = true;
-      return result;
-    }
-    throw err;
-  }
-
-  return result;
-}
-
+    const snapshot = yield* budget.snapshot();
+    result.spent_usd = snapshot.cumulativeCostUsd;
+    result.budget_exhausted = exhausted || (
+      snapshot.maxCostUsd !== undefined && snapshot.cumulativeCostUsd > snapshot.maxCostUsd
+    );
+    return result;
+  },
+);
 // ---------------------------------------------------------------------------
 // CLI parsing + handler.
 // ---------------------------------------------------------------------------
@@ -608,8 +621,8 @@ export function parseArgs(args: string[]): ParsedArgs {
     }
     if (a === '--max-usd' || a === '--max-cost-usd') {
       const raw = args[++i] ?? '';
-      // v0.42.42.0 (#2139): off/unlimited/none → run uncapped (Infinity sentinel;
-      // mapped to "no BudgetTracker ceiling" in runEnrichCore). Spend still ledgered.
+      // `off`/`unlimited`/`none` map to Infinity, which becomes an uncapped
+      // command-scoped budget service while preserving spend accounting.
       if (['off', 'unlimited', 'none'].includes(raw.trim().toLowerCase())) {
         out.maxCostUsd = Infinity;
       } else {
@@ -735,167 +748,165 @@ function addInto(agg: EnrichResult, r: EnrichResult): void {
   agg.would_enrich = (agg.would_enrich ?? 0) + (r.would_enrich ?? 0);
 }
 
-export async function runEnrich(engine: BrainEngine, args: string[]): Promise<void> {
-  if (args.includes('--help') || args.includes('-h')) {
-    console.log(HELP);
-    return;
-  }
-
-  // --background: fan out one Minion job per source (D4). With --source, one job.
-  // PGLite has no worker daemon → fall through to inline (note emitted below).
-  if (args.includes('--background') && engine.kind !== 'pglite') {
-    const parsed = parseArgs(args);
-    if (parsed.error) { console.error(parsed.error); process.exit(1); }
-    const sourceIds = parsed.sourceId
-      ? [parsed.sourceId]
-      : (await listSources(engine)).map((s) => s.id);
-    if (sourceIds.length <= 1) {
-      // Single source (or only one source exists) → one job via maybeBackground.
-      const backgrounded = await maybeBackground({
-        engine,
-        args: parsed.sourceId ? args : [...args, '--source', sourceIds[0] ?? 'default'],
-        jobName: 'enrich',
-        paramBuilder: buildJobParams,
-      });
-      if (backgrounded) return;
-    } else {
-      // Multi-source fan-out: one job per source.
-      const queue = makeMinionQueueService(engine);
-      const ids: number[] = [];
-      for (const sid of sourceIds) {
-        const job = await Effect.runPromise(queue.add(
-          'enrich',
-          { ...buildJobParams(args), sourceId: sid },
-          { idempotency_key: backgroundIdempotencyKey(sid, args) },
-        ));
-        ids.push(job.id);
-      }
-      console.log(`Submitted ${ids.length} enrich job(s) (one per source): ${ids.map((i) => `job_id=${i}`).join(' ')}`);
-      console.log('Follow with: gbrain jobs follow <id>');
+export const runEnrich = Effect.fn('GbrainEnrich.run')(
+  function*(engine: BrainEngine, args: string[]) {
+    if (args.includes('--help') || args.includes('-h')) {
+      console.log(HELP);
       return;
     }
-  } else if (args.includes('--background')) {
-    // PGLite + --background: no worker daemon; degrade to inline.
-    process.stderr.write('[--background] PGLite has no worker daemon; running enrich inline.\n');
-  }
 
-  const parsed = parseArgs(args);
-  if (parsed.error) {
-    console.error(parsed.error);
-    console.error(HELP);
-    process.exit(1);
-  }
+    if (args.includes('--background') && engine.kind !== 'pglite') {
+      const parsed = parseArgs(args);
+      if (parsed.error) {
+        console.error(parsed.error);
+        process.exit(1);
+      }
+      const sourceIds = parsed.sourceId
+        ? [parsed.sourceId]
+        : (yield* Effect.tryPromise({
+          try: () => listSources(engine),
+          catch: (error) => error,
+        })).map((source) => source.id);
+      if (sourceIds.length <= 1) {
+        const backgrounded = yield* Effect.tryPromise({
+          try: () => maybeBackground({
+            engine,
+            args: parsed.sourceId ? args : [...args, '--source', sourceIds[0] ?? 'default'],
+            jobName: 'enrich',
+            paramBuilder: buildJobParams,
+          }),
+          catch: (error) => error,
+        });
+        if (backgrounded) return;
+      } else {
+        const queue = makeMinionQueueService(engine);
+        const jobs = yield* Effect.forEach(
+          sourceIds,
+          (sourceId) => queue.add(
+            'enrich',
+            { ...buildJobParams(args), sourceId },
+            { idempotency_key: backgroundIdempotencyKey(sourceId, args) },
+          ),
+          { concurrency: 1 },
+        );
+        console.log(`Submitted ${jobs.length} enrich job(s) (one per source): ${jobs.map((job) => `job_id=${job.id}`).join(' ')}`);
+        console.log('Follow with: gbrain jobs follow <id>');
+        return;
+      }
+    } else if (args.includes('--background')) {
+      process.stderr.write('[--background] PGLite has no worker daemon; running enrich inline.\n');
+    }
 
-  // Chat gateway required for non-dry-run.
-  // Chat is checked through the command-scoped gateway, never global state.
-  if (!parsed.dryRun) {
-    const available = await runWithAiGateway(
-      buildGatewayConfig(loadConfig() ?? ({} as Parameters<typeof buildGatewayConfig>[0])),
-      Effect.gen(function*() {
-        const gateway = yield* AiGateway;
-        return yield* gateway.isAvailable('chat');
-      }),
-    );
-    if (!available) {
-      console.error('Chat gateway unavailable. Configure a chat model (e.g. `gbrain config set chat_model anthropic:claude-haiku-4-5`), or pass --dry-run to preview candidates.');
+    const parsed = parseArgs(args);
+    if (parsed.error) {
+      console.error(parsed.error);
+      console.error(HELP);
       process.exit(1);
     }
-  }
-  // v0.42.42.0 (#2139, D15A): enrich runs UNCAPPED when the operator says cost
-  // isn't the constraint — either explicit `--max-usd off` (parsed to Infinity)
-  // or `spend.posture=tokenmax` with no per-call cap. Uncapped → the missing-cap
-  // refusals lift AND runEnrichCore passes no ceiling to the BudgetTracker (spend
-  // still ledgered; posture removes the ceiling, not the accounting). An explicit
-  // finite --max-usd always wins (precedence: per-call > posture).
-  const explicitOff = parsed.maxCostUsd === Infinity;
-  const { resolveSpendPosture } = await import('../core/spend-posture.ts');
-  const posture = parsed.dryRun ? 'gated' : await resolveSpendPosture(engine);
-  const uncapped =
-    !parsed.dryRun && (explicitOff || (parsed.maxCostUsd === undefined && posture === 'tokenmax'));
-  if (uncapped) {
-    console.error(`${explicitOff ? '--max-usd off' : 'spend.posture=tokenmax'}: running uncapped, spend ledgered. docs: docs/operations/spend-controls.md`);
-  }
-
-  // Non-TTY execute without --max-usd or --yes is refused (cost guardrail).
-  if (!parsed.dryRun && parsed.maxCostUsd === undefined && !parsed.yes && !process.stdout.isTTY && !uncapped) {
-    console.error('Refusing to spend without a cap in a non-interactive context. Pass --max-usd <FLOAT> (or `off`), --yes, or set spend.posture=tokenmax.');
-    process.exit(1);
-  }
-
-  const sourceIds: string[] = parsed.sourceId
-    ? [parsed.sourceId]
-    : (await listSources(engine)).map((s) => s.id);
-
-  // Dry-run cost preview (TTY) before spending.
-  if (!parsed.dryRun && process.stdout.isTTY && !parsed.yes && parsed.maxCostUsd === undefined && !uncapped) {
-    const limit = parsed.limit ?? DEFAULT_LIMIT;
-    const est = (limit * sourceIds.length * COST_ESTIMATE_PER_PAGE_USD).toFixed(2);
-    console.error(`About to enrich up to ${limit} page(s) per source across ${sourceIds.length} source(s), est. ~$${est}. Re-run with --max-usd or --yes to confirm.`);
-    process.exit(2);
-  }
-
-  const aggregate = emptyAgg();
-  let totalSpent = 0;
-  let anyBudgetExhausted = false;
-  const progress = createProgress(cliOptsToProgressOptions(getCliOptions()));
-  progress.start('enrich', sourceIds.length);
-
-  try {
-    for (const sourceId of sourceIds) {
-      const r = await runEnrichCore(engine, {
-        sourceId,
-        types: parsed.types,
-        order: parsed.order,
-        limit: parsed.limit,
-        workers: parsed.workers,
-        model: parsed.model,
-        // uncapped (off / tokenmax) → Infinity sentinel; runEnrichCore maps it
-        // to "no BudgetTracker ceiling".
-        maxCostUsd: uncapped ? Infinity : parsed.maxCostUsd,
-        minContextChars: parsed.minContextChars,
-        thinThreshold: parsed.thinThreshold,
-        reenrichAfterMs: parsed.reenrichAfterMs,
-        dryRun: parsed.dryRun,
-        force: parsed.force,
-      });
-      addInto(aggregate, r);
-      if (r.spent_usd) totalSpent += r.spent_usd;
-      if (r.budget_exhausted) anyBudgetExhausted = true;
-      progress.tick(1, `${sourceId}: ${r.pages_enriched} enriched`);
+    const explicitOff = parsed.maxCostUsd === Infinity;
+    const uncapped = explicitOff;
+    if (!parsed.dryRun && parsed.maxCostUsd === undefined && !parsed.yes && !process.stdout.isTTY && !uncapped) {
+      console.error('Refusing to spend without a cap in a non-interactive context. Pass --max-usd <FLOAT> (or `off`) or --yes.');
+      process.exit(1);
     }
-  } finally {
-    progress.finish();
-  }
-
-  if (parsed.json) {
-    console.log(JSON.stringify({
-      schema_version: 1,
-      ...aggregate,
-      spent_usd: totalSpent,
-      budget_exhausted: anyBudgetExhausted,
-      sources: sourceIds.length,
-      dry_run: !!parsed.dryRun,
-    }, null, 2));
-  } else if (parsed.dryRun) {
-    console.log(
-      `\n(dry run) ${aggregate.candidates_considered} thin candidate(s) across ${sourceIds.length} source(s); ` +
-      `${aggregate.would_enrich ?? 0} have enough context to enrich, ` +
-      `${aggregate.pages_skipped_insufficient} lack context. ` +
-      `Est. ~$${(aggregate.candidates_considered * COST_ESTIMATE_PER_PAGE_USD).toFixed(2)} to run.`,
-    );
-  } else {
-    console.log(
-      `\nDone: enriched ${aggregate.pages_enriched} page(s) ` +
-      `(${aggregate.pages_skipped_insufficient} skipped insufficient, ` +
-      `${aggregate.pages_skipped_lock} lock-busy, ${aggregate.pages_failed} failed) ` +
-      `across ${sourceIds.length} source(s). Spent ~$${totalSpent.toFixed(4)}.`,
-    );
-    if (anyBudgetExhausted) {
-      console.log('  Budget cap reached. Re-run with a higher --max-usd to continue.');
+    const sourceIds = parsed.sourceId
+      ? [parsed.sourceId]
+      : (yield* Effect.tryPromise({
+        try: () => listSources(engine),
+        catch: (error) => error,
+      })).map((source) => source.id);
+    if (!parsed.dryRun && process.stdout.isTTY && !parsed.yes && parsed.maxCostUsd === undefined && !uncapped) {
+      const estimate = ((parsed.limit ?? DEFAULT_LIMIT) * sourceIds.length * COST_ESTIMATE_PER_PAGE_USD).toFixed(2);
+      console.error(`About to enrich up to ${parsed.limit ?? DEFAULT_LIMIT} page(s) per source across ${sourceIds.length} source(s), est. ~$${estimate}. Re-run with --max-usd or --yes to confirm.`);
+      process.exit(2);
     }
-  }
+    if (uncapped) {
+      console.error('--max-usd off: running uncapped, spend ledgered.');
+    }
 
-  if (aggregate.pages_failed > 0 && aggregate.pages_enriched === 0 && !parsed.dryRun) {
-    process.exit(1);
-  }
-}
+    const config = loadConfig() ?? { engine: 'pglite' };
+    const gatewayConfig = buildGatewayConfig(config);
+    const layer = Layer.mergeAll(
+      makeAiGatewayLayer(gatewayConfig).pipe(
+        Layer.provide(makeAiProviderAdapterLive(gatewayConfig)),
+      ),
+      makeBudgetTrackerLayer({
+        label: 'enrich',
+        maxCostUsd: uncapped ? undefined : parsed.maxCostUsd ?? DEFAULT_MAX_COST_USD,
+      }),
+    );
+    const aggregate = emptyAgg();
+    let totalSpent = 0;
+    let anyBudgetExhausted = false;
+    const progress = createProgress(cliOptsToProgressOptions(getCliOptions()));
+    const command = Effect.gen(function*() {
+      if (!parsed.dryRun) {
+        const gateway = yield* AiGateway;
+        const available = yield* gateway.isAvailable('chat');
+        if (!available) {
+          return yield* Effect.fail(new Error(
+            'Chat gateway unavailable. Configure a chat model, or pass --dry-run to preview candidates.',
+          ));
+        }
+      }
+      progress.start('enrich', sourceIds.length);
+      yield* Effect.ensuring(
+        Effect.forEach(
+          sourceIds,
+          (sourceId) => runEnrichCore(engine, {
+            sourceId,
+            types: parsed.types,
+            order: parsed.order,
+            limit: parsed.limit,
+            workers: parsed.workers,
+            model: parsed.model,
+            minContextChars: parsed.minContextChars,
+            thinThreshold: parsed.thinThreshold,
+            reenrichAfterMs: parsed.reenrichAfterMs,
+            dryRun: parsed.dryRun,
+            force: parsed.force,
+          }).pipe(Effect.tap((result) => Effect.sync(() => {
+            addInto(aggregate, result);
+            totalSpent = result.spent_usd ?? totalSpent;
+            anyBudgetExhausted ||= result.budget_exhausted === true;
+            progress.tick(1, `${sourceId}: ${result.pages_enriched} enriched`);
+          }))),
+          { concurrency: 1, discard: true },
+        ),
+        Effect.sync(() => progress.finish()),
+      );
+    });
+    yield* command.pipe(Effect.provide(layer));
+
+    if (parsed.json) {
+      console.log(JSON.stringify({
+        schema_version: 1,
+        ...aggregate,
+        spent_usd: totalSpent,
+        budget_exhausted: anyBudgetExhausted,
+        sources: sourceIds.length,
+        dry_run: !!parsed.dryRun,
+      }, null, 2));
+    } else if (parsed.dryRun) {
+      console.log(
+        `\n(dry run) ${aggregate.candidates_considered} thin candidate(s) across ${sourceIds.length} source(s); ` +
+        `${aggregate.would_enrich ?? 0} have enough context to enrich, ` +
+        `${aggregate.pages_skipped_insufficient} lack context. ` +
+        `Est. ~$${(aggregate.candidates_considered * COST_ESTIMATE_PER_PAGE_USD).toFixed(2)} to run.`,
+      );
+    } else {
+      console.log(
+        `\nDone: enriched ${aggregate.pages_enriched} page(s) ` +
+        `(${aggregate.pages_skipped_insufficient} skipped insufficient, ` +
+        `${aggregate.pages_skipped_lock} lock-busy, ${aggregate.pages_failed} failed) ` +
+        `across ${sourceIds.length} source(s). Spent ~$${totalSpent.toFixed(4)}.`,
+      );
+      if (anyBudgetExhausted) {
+        console.log('  Budget cap reached. Re-run with a higher --max-usd to continue.');
+      }
+    }
+    if (aggregate.pages_failed > 0 && aggregate.pages_enriched === 0 && !parsed.dryRun) {
+      process.exit(1);
+    }
+  },
+);
