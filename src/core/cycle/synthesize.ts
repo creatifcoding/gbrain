@@ -32,7 +32,6 @@ import { AiGateway } from '../ai/gateway.ts';
 import type { ChatMessage } from '../ai/gateway-contract.ts';
 import { resolveRecipe } from '../ai/model-resolver.ts';
 import { normalizeModelId } from '../model-id.ts';
-import { hasAnthropicKey } from '../ai/anthropic-key.ts';
 import { resolveModel } from '../model-config.ts';
 import { join, dirname, isAbsolute, resolve } from 'node:path';
 import type { BrainEngine } from '../engine.ts';
@@ -617,9 +616,9 @@ export function makeJudgeClient(
   } catch {
     return Effect.succeed(null);
   }
-  if (providerId === 'anthropic' && !hasAnthropicKey()) return Effect.succeed(null);
   return Effect.gen(function* () {
     const gateway = yield* AiGateway;
+    if (providerId === 'anthropic' && !(yield* gateway.isAvailable())) return null;
     return {
       create: (params) => gateway.chat({
         model,

@@ -336,7 +336,7 @@ export function defaultJudge(input: {
       maxTokens: 600,
     });
     return parseJudgeOutput(result.text) ?? {
-      verdict: 'unresolvable',
+      verdict: 'unresolvable' as const,
       confidence: 0.0,
       reasoning: 'judge_output_parse_failed',
     };
@@ -391,7 +391,7 @@ class GradeTakesPhase extends BaseCyclePhase {
     _ctx: OperationContext,
     opts: GradeTakesOpts,
     tracker: BudgetTrackerServiceShape,
-  ): Effect.Effect<{ summary: string; details: Record<string, unknown>; status?: PhaseStatus }, unknown, AiGateway> {
+  ): Effect.Effect<{ summary: string; details: Record<string, unknown>; status?: PhaseStatus }, unknown, AiGateway | BudgetTrackerServiceShape> {
     const phase = this;
     return Effect.fn('GradeTakesPhase.process')(function* () {
       const judge = opts.judge ?? defaultJudge;
@@ -497,7 +497,7 @@ class GradeTakesPhase extends BaseCyclePhase {
           }));
           recordedJudgeModelId = `ensemble:${opts.ensembleJudges.map((ensembleJudge) => ensembleJudge.modelId).join('+')}`;
           recordedVerdict = {
-            verdict: ensemble.verdict,
+            verdict: ensemble.verdict as JudgeVerdict['verdict'],
             confidence: ensemble.minConfidence,
             reasoning: `ensemble agreement ${ensemble.agreement}/3; per-model: ${
               ensemble.modelVerdicts.map((model) => `${model.modelId}=${model.verdict}@${model.confidence.toFixed(2)}${model.failed ? '(failed)' : ''}`).join(', ')
@@ -553,7 +553,7 @@ class GradeTakesPhase extends BaseCyclePhase {
                   rowNum: take.row_num,
                   holder: take.holder,
                   claim: take.claim,
-                  quality: recordedVerdict.verdict,
+                  quality: recordedVerdict.verdict as 'incorrect' | 'partial',
                   weight: take.weight,
                   confidence: recordedVerdict.confidence,
                   reasoning: recordedVerdict.reasoning,
@@ -583,7 +583,7 @@ class GradeTakesPhase extends BaseCyclePhase {
           auto_resolve: autoResolve,
           auto_resolve_threshold: autoResolveThreshold,
         },
-        status: result.budget_exhausted ? 'warn' : 'ok',
+        status: result.budget_exhausted ? 'warn' as const : 'ok' as const,
       };
     })();
   }
@@ -592,7 +592,7 @@ class GradeTakesPhase extends BaseCyclePhase {
 export function runPhaseGradeTakes(
   ctx: OperationContext,
   opts: GradeTakesOpts = {},
-): Effect.Effect<PhaseResult, never, AiGateway> {
+): Effect.Effect<PhaseResult, never, AiGateway | BudgetTrackerServiceShape> {
   return new GradeTakesPhase().run(ctx, opts);
 }
 

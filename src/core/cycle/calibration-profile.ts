@@ -237,7 +237,7 @@ class CalibrationProfilePhase extends BaseCyclePhase {
     _ctx: OperationContext,
     opts: CalibrationProfileOpts,
     tracker: BudgetTrackerServiceShape,
-  ): Effect.Effect<{ summary: string; details: Record<string, unknown>; status?: PhaseStatus }, unknown, AiGateway> {
+  ): Effect.Effect<{ summary: string; details: Record<string, unknown>; status?: PhaseStatus }, unknown, AiGateway | BudgetTrackerServiceShape> {
     const phase = this;
     return Effect.fn('CalibrationProfilePhase.process')(function* () {
       const holder = opts.holder ?? 'garry';
@@ -266,7 +266,7 @@ class CalibrationProfilePhase extends BaseCyclePhase {
         return {
           summary: `calibration_profile: holder=${holder} has only ${scorecard.resolved} resolved takes (need >=5 for a profile)`,
           details: { ...result, skipped: 'insufficient_data' },
-          status: 'ok',
+          status: 'ok' as const,
         };
       }
       const budgetAttempt = yield* phase.checkBudget(tracker, {
@@ -281,7 +281,7 @@ class CalibrationProfilePhase extends BaseCyclePhase {
         return {
           summary: 'calibration_profile: skipped — budget exhausted',
           details: { ...result, budget_exhausted: true },
-          status: 'warn',
+          status: 'warn' as const,
         };
       }
       const generate: VoiceGateGenerator = ({ attempt, feedback }) =>
@@ -291,16 +291,15 @@ class CalibrationProfilePhase extends BaseCyclePhase {
           attempt,
           ...(feedback !== undefined ? { feedback } : {}),
         }).pipe(Effect.map((lines) => lines.join('\n')));
-      const gateInput: Parameters<typeof gateVoice<PatternStatementSlots>>[0] = {
-        mode: 'pattern_statement',
+      const gated = yield* gateVoice({
+        mode: 'pattern_statement' as const,
         generate,
         templateFallback: {
           fn: patternStatementTemplate,
           slots: pickFallbackSlots(scorecard),
         },
-      };
-      if (opts.voiceGateJudge) gateInput.judge = opts.voiceGateJudge;
-      const gated = yield* gateVoice<PatternStatementSlots>(gateInput);
+        ...(opts.voiceGateJudge ? { judge: opts.voiceGateJudge } : {}),
+      });
       result.voice_gate_passed = gated.passed;
       result.voice_gate_attempts = gated.attempts;
       result.pattern_statements = gated.text.split('\n').map((line) => line.trim()).filter((line) => line.length > 0);
@@ -360,7 +359,7 @@ class CalibrationProfilePhase extends BaseCyclePhase {
           `(${scorecard.resolved} resolved, ${result.pattern_statements.length} patterns, ` +
           `${result.active_bias_tags.length} bias tags, gate ${gated.passed ? 'passed' : 'fell back to template'})`,
         details: { ...result, prompt_version: promptVersion },
-        status: 'ok',
+        status: 'ok' as const,
       };
     })();
   }
@@ -369,7 +368,7 @@ class CalibrationProfilePhase extends BaseCyclePhase {
 export function runPhaseCalibrationProfile(
   ctx: OperationContext,
   opts: CalibrationProfileOpts = {},
-): Effect.Effect<PhaseResult, never, AiGateway> {
+): Effect.Effect<PhaseResult, never, AiGateway | BudgetTrackerServiceShape> {
   return new CalibrationProfilePhase().run(ctx, opts);
 }
 

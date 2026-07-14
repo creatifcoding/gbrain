@@ -41,6 +41,7 @@ export interface SynthesizeConceptsOpts {
    * Test seam: alternate Effect-native chat operation.
    */
   chat?: (options: Omit<ChatOpts, 'abortSignal'>) => Effect.Effect<ChatResult, unknown>;
+  progress?: ProgressReporter;
   _atoms?: Array<{ slug: string; concept_refs: string[]; body: string; title: string }>;
 }
 

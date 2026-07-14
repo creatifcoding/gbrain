@@ -48,6 +48,7 @@ import { GBrainError } from '../types.ts';
 import type { Page, PageFilters } from '../types.ts';
 import type { OperationContext } from '../operations.ts';
 import type { PhaseResult, PhaseStatus, CyclePhase } from '../cycle.ts';
+import type { BrainEngine } from '../engine.ts';
 
 /**
  * Bump when the extractor prompt or the JSON output shape changes. Old
@@ -304,7 +305,7 @@ class ProposeTakesPhase extends BaseCyclePhase {
     _ctx: OperationContext,
     opts: ProposeTakesOpts,
     tracker: BudgetTrackerServiceShape,
-  ): Effect.Effect<{ summary: string; details: Record<string, unknown>; status?: PhaseStatus }, unknown, AiGateway> {
+  ): Effect.Effect<{ summary: string; details: Record<string, unknown>; status?: PhaseStatus }, unknown, AiGateway | BudgetTrackerServiceShape> {
     const phase = this;
     return Effect.fn('ProposeTakesPhase.process')(function* () {
       const extractor = opts.extractor ?? defaultExtractor;
@@ -443,7 +444,7 @@ class ProposeTakesPhase extends BaseCyclePhase {
       return {
         summary: `propose_takes: scanned ${result.pages_scanned} pages, ${result.cache_hits} cached, ${result.proposals_inserted} new proposals (run ${proposalRunId})`,
         details: { ...result, proposal_run_id: proposalRunId, prompt_version: promptVersion },
-        status: result.budget_exhausted ? 'warn' : 'ok',
+        status: result.budget_exhausted ? 'warn' as const : 'ok' as const,
       };
     })();
   }
@@ -456,7 +457,7 @@ class ProposeTakesPhase extends BaseCyclePhase {
 export function runPhaseProposeTakes(
   ctx: OperationContext,
   opts: ProposeTakesOpts = {},
-): Effect.Effect<PhaseResult, never, AiGateway> {
+): Effect.Effect<PhaseResult, never, AiGateway | BudgetTrackerServiceShape> {
   return new ProposeTakesPhase().run(ctx, opts);
 }
 
