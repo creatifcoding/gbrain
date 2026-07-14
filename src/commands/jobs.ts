@@ -1504,13 +1504,13 @@ export const registerBuiltinHandlers = (
       }));
     }
     const sourceId = typeof job.data.sourceId === 'string' ? job.data.sourceId : undefined;
-    const { runChronicleExtract } = await import('../core/chronicle/extract-events.ts');
-    const { chronicleTz } = await import('../core/chronicle/config.ts');
-    const tz = await chronicleTz(engine);
-    return await runChronicleExtract(engine, {
-      slug,
-      sourceId,
-      tz,
+    const tz = yield* Effect.tryPromise({
+      try: () => chronicleTz(engine),
+      catch: () => new MinionError({
+        reason: 'sql_failure',
+        operation: 'chronicle_extract.timezone',
+        retryable: true,
+      }),
     });
     return yield* runChronicleExtract({ slug, sourceId, tz }).pipe(
       Effect.provide(makeChronicleStore(engine)),
