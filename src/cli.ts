@@ -1339,7 +1339,10 @@ async function handleCliOnly(command: string, args: string[]) {
       );
     }
     try {
-      await runDream(eng, args);
+      await runWithAiGateway(
+        buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }),
+        runDream(eng, args),
+      );
     } finally {
       // #1471 invariant tripwire (the dream-cycle owner): `eng` created the
       // module singleton (first module connector) and is torn down LAST,

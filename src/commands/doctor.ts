@@ -1967,30 +1967,36 @@ export async function checkBrainstormHealth(engine: BrainEngine): Promise<Check>
  * `gbrain doctor` run to spend tokens. Surfaces a paste-ready fix when the
  * key is missing.
  */
-async function checkZeEmbeddingHealthImpl(engine: BrainEngine): Promise<Check> {
+async function checkZeEmbeddingHealthImpl(model: string): Promise<Check> {
   try {
     // v0.37 fix wave (Lane E.3 + CDX2-10): read from gateway, not DB.
     // The file plane is canonical post-v0.37; the DB config table is
     // schema-applied metadata. Reading DB here would skip the warning
     // when the user has a fresh install with no DB config row yet.
-    const { loadConfigFileOnly } = await import('../core/config.ts');
-    const model = loadConfig()?.embedding_model ?? 'zeroentropyai:zembed-1';
-    if (!model.startsWith('zeroentropyai:')) {
+    if (!model) {
       return {
         name: 'ze_embedding_health',
         status: 'ok',
-        message: `Configured embedding model "${model || 'default'}" is not ZeroEntropy — skip.`,
+        message: 'AI gateway is not configured for embeddings — skip.',
+      };
+    }
+    const modelName = model;
+    if (!modelName.startsWith('zeroentropyai:')) {
+      return {
+        name: 'ze_embedding_health',
+        status: 'ok',
+        message: `Configured embedding model "${modelName}" is not ZeroEntropy — skip.`,
       };
     }
     const envKey = process.env.ZEROENTROPY_API_KEY;
     // File plane: zeroentropy_api_key on GBrainConfig (added by C.3).
-    const fileKey = loadConfigFileOnly()?.zeroentropy_api_key;
+    const fileKey = loadConfig()?.zeroentropy_api_key;
     if (!envKey && !fileKey) {
       return {
         name: 'ze_embedding_health',
         status: 'warn',
         message:
-          `embedding_model="${model}" but ZEROENTROPY_API_KEY is not set. ` +
+          `embedding_model="${modelName}" but ZEROENTROPY_API_KEY is not set. ` +
           `Fix: get a key at https://dashboard.zeroentropy.dev and either ` +
           `\`export ZEROENTROPY_API_KEY=...\` or edit ~/.gbrain/config.json ` +
           `to add "zeroentropy_api_key": "...". (gbrain config set writes the DB plane, which the embed pipeline ignores.)`,
@@ -1999,7 +2005,7 @@ async function checkZeEmbeddingHealthImpl(engine: BrainEngine): Promise<Check> {
     return {
       name: 'ze_embedding_health',
       status: 'ok',
-      message: `embedding_model="${model}" with key configured`,
+      message: `embedding_model="${modelName}" with key configured`,
     };
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
@@ -2012,10 +2018,11 @@ async function checkZeEmbeddingHealthImpl(engine: BrainEngine): Promise<Check> {
 }
 
 export const checkZeEmbeddingHealth = Effect.fn('Doctor.checkZeEmbeddingHealth')(
-  function*(engine: BrainEngine) {
-    yield* AiGateway;
+  function*() {
+    const gateway = yield* AiGateway;
+    const model = yield* gateway.getEmbeddingModel().pipe(Effect.catch(() => Effect.succeed('')));
     return yield* Effect.tryPromise({
-      try: () => checkZeEmbeddingHealthImpl(engine),
+      try: () => checkZeEmbeddingHealthImpl(model),
       catch: (cause) => cause,
     });
   },
@@ -2030,15 +2037,13 @@ export const checkZeEmbeddingHealth = Effect.fn('Doctor.checkZeEmbeddingHealth')
  * crashed, or vice versa). Surfaces a paste-ready `gbrain ze-switch
  * --resume` hint.
  */
-async function checkEmbeddingWidthConsistencyImpl(engine: BrainEngine): Promise<Check> {
+async function checkEmbeddingWidthConsistencyImpl(engine: BrainEngine, configDim: number, resolvedModel: string): Promise<Check> {
   try {
     // v0.37 fix wave (Lane E.1 + CDX-8): read from gateway, not DB. The
     // file plane is canonical post-v0.37; the DB config table is
     // schema-applied metadata. Reading DB here silently skipped the
     // check on fresh installs whose DB config row hadn't been written
     // yet.
-    const configDim = loadConfig()?.embedding_dimensions ?? 1280;
-    const resolvedModel = loadConfig()?.embedding_model ?? 'zeroentropyai:zembed-1';
     if (!Number.isFinite(configDim) || configDim <= 0) {
       return {
         name: 'embedding_width_consistency',
@@ -2103,9 +2108,11 @@ async function checkEmbeddingWidthConsistencyImpl(engine: BrainEngine): Promise<
 
 export const checkEmbeddingWidthConsistency = Effect.fn('Doctor.checkEmbeddingWidthConsistency')(
   function*(engine: BrainEngine) {
-    yield* AiGateway;
+    const gateway = yield* AiGateway;
+    const configDim = yield* gateway.getEmbeddingDimensions();
+    const resolvedModel = yield* gateway.getEmbeddingModel();
     return yield* Effect.tryPromise({
-      try: () => checkEmbeddingWidthConsistencyImpl(engine),
+      try: () => checkEmbeddingWidthConsistencyImpl(engine, configDim, resolvedModel),
       catch: (cause) => cause,
     });
   },
@@ -7299,7 +7306,7 @@ export async function buildChecks(
     progress.heartbeat('ze_embedding_health');
     checks.push(await runWithAiGateway(
       buildGatewayConfig(loadConfig() ?? { engine: engine.kind }),
-      checkZeEmbeddingHealth(engine),
+      checkZeEmbeddingHealth(),
     ));
     progress.heartbeat('embedding_width_consistency');
     checks.push(await runWithAiGateway(

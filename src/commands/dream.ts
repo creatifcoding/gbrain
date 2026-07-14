@@ -24,6 +24,7 @@
  */
 
 import { Effect } from 'effect';
+import { AiGateway } from '../core/ai/gateway.ts';
 import type { BrainEngine } from '../core/engine.ts';
 import {
   runCycle,
@@ -510,7 +511,7 @@ async function runDrain(
   if (result.remaining === null || result.remaining > 0) process.exit(EXIT_DRAIN_INCOMPLETE);
 }
 
-export async function runDream(engine: BrainEngine | null, args: string[]): Promise<CycleReport | void> {
+async function runDreamImpl(engine: BrainEngine | null, args: string[]): Promise<CycleReport | void> {
   const opts = parseArgs(args);
 
   // ─── IRON RULE: --help short-circuits BEFORE any engine-bearing work ─
@@ -618,3 +619,13 @@ export async function runDream(engine: BrainEngine | null, args: string[]): Prom
 
   return report;
 }
+
+export const runDream = Effect.fn('Dream.run')(
+  function*(engine: BrainEngine | null, args: string[]) {
+    yield* AiGateway;
+    return yield* Effect.tryPromise({
+      try: () => runDreamImpl(engine, args),
+      catch: (cause) => cause,
+    });
+  },
+);
