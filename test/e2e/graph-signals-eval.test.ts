@@ -38,6 +38,7 @@ import { haystackToPages, type LongMemEvalQuestion } from '../../src/eval/longme
 import { importFromContent } from '../../src/core/import-file.ts';
 import { hybridSearch } from '../../src/core/search/hybrid.ts';
 import type { PGLiteEngine } from '../../src/core/pglite-engine.ts';
+import { runGatewayTest } from '../helpers/ai-gateway.ts';
 
 const FIXTURE_PATH = join(import.meta.dir, '..', 'fixtures', 'longmemeval-mini.jsonl');
 const TOP_K = 5;
@@ -45,9 +46,9 @@ const TOP_K = 5;
 let engine: PGLiteEngine;
 
 beforeAll(async () => {
-  if (!existsSync(FIXTURE_PATH)) return;  // skipped at describe level
-  engine = await createBenchmarkBrain();
-});
+  if (!existsSync(FIXTURE_PATH)) return;
+  engine = await runGatewayTest(createBenchmarkBrain());
+}, 60_000);
 
 afterAll(async () => {
   if (engine) await engine.disconnect();
@@ -68,20 +69,20 @@ async function runQuestion(
   q: LongMemEvalQuestion,
   graphSignalsOn: boolean,
 ): Promise<QuestionResult> {
-  await resetTables(engine);
+  await runGatewayTest(resetTables(engine));
   const pages = haystackToPages(q);
   for (const p of pages) {
-    await importFromContent(engine, p.slug, p.content, { noEmbed: true });
+    await runGatewayTest(importFromContent(engine, p.slug, p.content, { noEmbed: true }));
   }
   // Keyword-only path is most stable on tiny fixtures with no embedder.
   // Use hybridSearch which honors per-call graph_signals override
   // (v0.40.4 — typed field on SearchOpts, threaded into perCall in
   // hybrid.ts via resolveSearchMode chain).
-  const results = await hybridSearch(engine, q.question, {
+  const results = await runGatewayTest(hybridSearch(engine, q.question, {
     limit: TOP_K,
     expansion: false,
     graph_signals: graphSignalsOn,
-  });
+  }), { config: { credentials: {} } });
   const sessionIds = uniqSessionIds(results);
   const gt = new Set(q.answer_session_ids ?? []);
   const hit = sessionIds.some(s => gt.has(s));

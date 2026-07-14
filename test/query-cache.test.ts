@@ -18,15 +18,13 @@
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { SemanticQueryCache, cacheRowId } from '../src/core/search/query-cache.ts';
-import { configureGateway, resetGateway } from '../src/core/ai/gateway.ts';
+import { DEFAULT_EMBEDDING_DIMENSIONS } from '../src/core/ai/defaults.ts';
 import type { SearchResult, HybridSearchMeta } from '../src/core/types.ts';
 
 let engine: PGLiteEngine;
 
-// Build a stable, normalized embedding. PGLite ships pgvector with 1536-dim
-// support (the default); a smaller test dim won't match the column. We
-// truncate / pad to 1536 to match the migration's resolved dim.
-const DIM = 1536;
+// Embeddings match the schema's deterministic default vector width.
+const DIM = DEFAULT_EMBEDDING_DIMENSIONS;
 
 function makeEmbedding(seed: number, dim = DIM): Float32Array {
   const e = new Float32Array(dim);
@@ -80,26 +78,13 @@ const META: HybridSearchMeta = {
 };
 
 beforeAll(async () => {
-  // v0.36.2.0: DEFAULT_EMBEDDING_DIMENSIONS flipped to 1280 (ZE Matryoshka).
-  // This test hardcodes DIM=1536 in its embeddings. If another test file in
-  // the same shard configured the gateway before us, initSchema() would size
-  // query_cache.embedding at vector(1280) and every insert below would fail
-  // with "expected 1280 dimensions, not 1536". Pin the gateway to 1536d
-  // explicitly so this file is hermetic regardless of cross-file state.
-  resetGateway();
-  configureGateway({
-    embedding_model: 'openai:text-embedding-3-large',
-    embedding_dimensions: 1536,
-    env: { OPENAI_API_KEY: 'sk-fake' },
-  });
   engine = new PGLiteEngine();
   await engine.connect({});
   await engine.initSchema();
-});
+}, 60_000);
 
 afterAll(async () => {
   try { await engine.disconnect(); } catch { /* ignore */ }
-  resetGateway();
 });
 
 beforeEach(async () => {

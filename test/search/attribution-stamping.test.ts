@@ -28,6 +28,7 @@ import {
 } from '../../src/core/search/hybrid.ts';
 import { applyExactMatchBoost } from '../../src/core/search/intent-weights.ts';
 import { applyReranker } from '../../src/core/search/rerank.ts';
+import { runGatewayTest } from '../helpers/ai-gateway.ts';
 
 function r(slug: string, score: number, page_id = 1): SearchResult {
   return {
@@ -186,19 +187,20 @@ describe('applyReranker — attribution', () => {
       r('c', 8, 3),
     ];
     // Reranker says: c is the best (index 2 → position 0), then a (0 → 1), then b (1 → 2).
-    const fakeRerank = () => Effect.succeed([
-      { index: 2, relevanceScore: 0.95 },
-      { index: 0, relevanceScore: 0.85 },
-      { index: 1, relevanceScore: 0.75 },
-    ]);
-    const reordered = await Effect.runPromise(applyReranker('query', results, {
-      enabled: true,
-      topNIn: 30,
-      topNOut: null,
-      model: 'test',
-      timeoutMs: 1000,
-      rerankerFn: fakeRerank,
-    }));
+    const reordered = await runGatewayTest(
+      applyReranker('query', results, {
+        enabled: true,
+        topNIn: 30,
+        topNOut: null,
+        model: 'test',
+        timeoutMs: 1000,
+      }),
+      { provider: { rerank: async () => [
+        { index: 2, relevanceScore: 0.95 },
+        { index: 0, relevanceScore: 0.85 },
+        { index: 1, relevanceScore: 0.75 },
+      ] } },
+    );
     // c moved from index 2 → 0 → delta = 2.
     const c = reordered.find(r => r.slug === 'c')!;
     expect(c.reranker_delta).toBe(2);

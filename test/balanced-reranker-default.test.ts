@@ -13,6 +13,7 @@ import { Effect } from 'effect';
 import { MODE_BUNDLES } from '../src/core/search/mode.ts';
 import { applyReranker, type RerankerOpts } from '../src/core/search/rerank.ts';
 import type { SearchResult } from '../src/core/types.ts';
+import { runGatewayTest } from './helpers/ai-gateway.ts';
 
 describe('Mode bundle defaults (D6)', () => {
   test('balanced.reranker_enabled is true (the v0.36.0.0 flip)', () => {
@@ -54,76 +55,53 @@ function makeResults(n: number): SearchResult[] {
 describe('applyReranker — fail-open contract (D6 + R8)', () => {
   test('reranker disabled: passthrough', async () => {
     const results = makeResults(5);
-    const opts: RerankerOpts = {
-      enabled: false,
-      topNIn: 30,
-      topNOut: null,
-      rerankerFn: () => Effect.fail(new Error('should not be called')),
-    };
+    const opts: RerankerOpts = { enabled: false, topNIn: 30, topNOut: null };
     const out = await Effect.runPromise(applyReranker('test query', results, opts));
     expect(out).toEqual(results);
   });
 
   test('reranker enabled + thrown error: returns input order unchanged', async () => {
     const results = makeResults(5);
-    const opts: RerankerOpts = {
-      enabled: true,
-      topNIn: 30,
-      topNOut: null,
-      rerankerFn: () => Effect.fail({ reason: 'auth' }),
-    };
-    const out = await Effect.runPromise(applyReranker('test query', results, opts));
-    // Fail-open: original order preserved.
+    const out = await runGatewayTest(
+      applyReranker('test query', results, { enabled: true, topNIn: 30, topNOut: null }),
+      { provider: { rerank: async () => { throw { reason: 'auth' }; } } },
+    );
     expect(out.map(r => r.slug)).toEqual(results.map(r => r.slug));
   });
 
   test('reranker enabled + happy path: reorders by relevance_score', async () => {
     const results = makeResults(3);
-    const opts: RerankerOpts = {
-      enabled: true,
-      topNIn: 30,
-      topNOut: null,
-      rerankerFn: () => Effect.succeed([
-        // Reverse the order: doc/2 first, doc/0 last.
+    const out = await runGatewayTest(
+      applyReranker('test query', results, { enabled: true, topNIn: 30, topNOut: null }),
+      { provider: { rerank: async () => [
         { index: 2, relevanceScore: 0.95 },
         { index: 1, relevanceScore: 0.50 },
         { index: 0, relevanceScore: 0.10 },
-      ]),
-    };
-    const out = await Effect.runPromise(applyReranker('test query', results, opts));
+      ] } },
+    );
     expect(out.map(r => r.slug)).toEqual(['doc/2', 'doc/1', 'doc/0']);
   });
 
   test('empty results: passthrough (no upstream call)', async () => {
     let called = false;
-    const opts: RerankerOpts = {
-      enabled: true,
-      topNIn: 30,
-      topNOut: null,
-      rerankerFn: () => Effect.sync(() => {
-        called = true;
-        return [];
-      }),
-    };
-    const out = await Effect.runPromise(applyReranker('test query', [], opts));
+    const out = await runGatewayTest(
+      applyReranker('test query', [], { enabled: true, topNIn: 30, topNOut: null }),
+      { provider: { rerank: async () => { called = true; return []; } } },
+    );
     expect(out).toEqual([]);
     expect(called).toBe(false);
   });
 
   test('preserves un-reranked tail past topNIn (recall protection)', async () => {
     const results = makeResults(10);
-    const opts: RerankerOpts = {
-      enabled: true,
-      topNIn: 3, // only rerank top 3
-      topNOut: null,
-      rerankerFn: () => Effect.succeed([
+    const out = await runGatewayTest(
+      applyReranker('test query', results, { enabled: true, topNIn: 3, topNOut: null }),
+      { provider: { rerank: async () => [
         { index: 2, relevanceScore: 0.99 },
         { index: 0, relevanceScore: 0.50 },
         { index: 1, relevanceScore: 0.10 },
-      ]),
-    };
-    const out = await Effect.runPromise(applyReranker('test query', results, opts));
-    // Head: reranked. Tail: original positions 3-9 in order.
+      ] } },
+    );
     expect(out.slice(0, 3).map(r => r.slug)).toEqual(['doc/2', 'doc/0', 'doc/1']);
     expect(out.slice(3).map(r => r.slug)).toEqual([
       'doc/3', 'doc/4', 'doc/5', 'doc/6', 'doc/7', 'doc/8', 'doc/9',
@@ -132,23 +110,20 @@ describe('applyReranker — fail-open contract (D6 + R8)', () => {
 });
 
 describe('Reranker invocation receives query + documents', () => {
-  test('rerankerFn called with query + document texts from top N', async () => {
+  test('reranker receives query + document texts from top N', async () => {
     const results = makeResults(5);
     let received: { query: string; documents: string[] } | null = null;
-    const opts: RerankerOpts = {
-      enabled: true,
-      topNIn: 3,
-      topNOut: null,
-      rerankerFn: (input) => Effect.sync(() => {
+    await runGatewayTest(
+      applyReranker('what is foo?', results, { enabled: true, topNIn: 3, topNOut: null }),
+      { provider: { rerank: async (_config, input) => {
         received = { query: input.query, documents: [...input.documents] };
         return [
           { index: 0, relevanceScore: 0.9 },
           { index: 1, relevanceScore: 0.5 },
           { index: 2, relevanceScore: 0.1 },
         ];
-      }),
-    };
-    await Effect.runPromise(applyReranker('what is foo?', results, opts));
+      } } },
+    );
     expect(received).not.toBeNull();
     expect(received!.query).toBe('what is foo?');
     expect(received!.documents.length).toBe(3);

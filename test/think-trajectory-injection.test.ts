@@ -16,8 +16,10 @@
  */
 
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
+import { Effect } from 'effect';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { runThink, type ThinkLLMClient } from '../src/core/think/index.ts';
+import { runGatewayTest } from './helpers/ai-gateway.ts';
 
 let engine: PGLiteEngine;
 
@@ -59,7 +61,7 @@ afterAll(async () => {
 function captureClient(): { client: ThinkLLMClient; captured: { system: string; user: string }[] } {
   const captured: { system: string; user: string }[] = [];
   const client: ThinkLLMClient = {
-    create: async (params) => {
+    create: (params) => Effect.sync(() => {
       const userMsg = params.messages[0]?.content;
       captured.push({
         system: typeof params.system === 'string' ? params.system : '',
@@ -78,7 +80,7 @@ function captureClient(): { client: ThinkLLMClient; captured: { system: string; 
           text: JSON.stringify({ answer: 'stubbed answer', citations: [], gaps: [] }),
         }],
       } as never;
-    },
+    }),
   };
   return { client, captured };
 }
@@ -86,10 +88,10 @@ function captureClient(): { client: ThinkLLMClient; captured: { system: string; 
 describe('runThink — trajectory injection happy path', () => {
   test('temporal intent → trajectory block appears in user message', async () => {
     const { client, captured } = captureClient();
-    await runThink(engine, {
+    await runGatewayTest(runThink(engine, {
       question: 'When did Marco last switch jobs?',
       client,
-    });
+    }));
     expect(captured.length).toBe(1);
     expect(captured[0].user).toContain('Known trajectory:');
     expect(captured[0].user).toContain('<trajectory entity="people/marco-example"');
@@ -98,10 +100,10 @@ describe('runThink — trajectory injection happy path', () => {
 
   test('"other" intent → no trajectory block', async () => {
     const { client, captured } = captureClient();
-    await runThink(engine, {
+    await runGatewayTest(runThink(engine, {
       question: 'Summarize the deal pipeline',
       client,
-    });
+    }));
     expect(captured.length).toBe(1);
     expect(captured[0].user).not.toContain('Known trajectory:');
     expect(captured[0].user).not.toContain('<trajectory');
@@ -111,11 +113,11 @@ describe('runThink — trajectory injection happy path', () => {
 describe('runThink — kill switches', () => {
   test('withTrajectory: false bypasses injection even for temporal intent', async () => {
     const { client, captured } = captureClient();
-    await runThink(engine, {
+    await runGatewayTest(runThink(engine, {
       question: 'When did Marco last switch jobs?',
       client,
       withTrajectory: false,
-    });
+    }));
     expect(captured[0].user).not.toContain('Known trajectory:');
   });
 
@@ -125,10 +127,10 @@ describe('runThink — kill switches', () => {
        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
     );
     const { client, captured } = captureClient();
-    await runThink(engine, {
+    await runGatewayTest(runThink(engine, {
       question: 'When did Marco last switch jobs?',
       client,
-    });
+    }));
     expect(captured[0].user).not.toContain('Known trajectory:');
     // Restore for subsequent tests
     await engine.executeRaw(`DELETE FROM config WHERE key = 'think.trajectory_enabled'`);
@@ -144,10 +146,10 @@ describe('runThink — empty trajectory short-circuits', () => {
       compiled_truth: 'No facts here.',
     });
     const { client, captured } = captureClient();
-    await runThink(engine, {
+    await runGatewayTest(runThink(engine, {
       question: 'When did empty last visit?',
       client,
-    });
+    }));
     // No facts → empty trajectory → no block emitted (no cue).
     // We can't strictly assert the block is absent because retrieval
     // might pull in Marco's page if "empty" matches anything in the
@@ -167,10 +169,10 @@ describe('runThink — graceful degradation', () => {
     };
     try {
       const { client, captured } = captureClient();
-      const result = await runThink(engine, {
+      const result = await runGatewayTest(runThink(engine, {
         question: 'When did Marco last switch jobs?',
         client,
-      });
+      }));
       // Think doesn't crash; trajectory block is empty.
       expect(captured.length).toBe(1);
       expect(captured[0].user).not.toContain('Known trajectory:');
@@ -188,10 +190,10 @@ describe('runThink — graceful degradation', () => {
 describe('runThink — trajectory points count exposed via warnings', () => {
   test('successful injection records TRAJECTORY_INJECTED_*_POINTS warning', async () => {
     const { client } = captureClient();
-    const result = await runThink(engine, {
+    const result = await runGatewayTest(runThink(engine, {
       question: 'When did Marco last switch jobs?',
       client,
-    });
+    }));
     const trajectoryWarning = result.warnings.find(w => w.startsWith('TRAJECTORY_INJECTED_'));
     expect(trajectoryWarning).toBeDefined();
     // Marco has 3 facts (2 metric + 1 event); kind='all' returns all 3.
@@ -217,11 +219,11 @@ describe('runThink — trajectory points count exposed via warnings', () => {
 describe('runThink — calibration-mode trajectory placement', () => {
   test('default mode: trajectory block lands AFTER retrieved blocks, BEFORE instruction', async () => {
     const { client, captured } = captureClient();
-    await runThink(engine, {
+    await runGatewayTest(runThink(engine, {
       question: 'When did Marco last switch jobs?',
       client,
       // No withCalibration → default-mode prompt assembly.
-    });
+    }));
     const userMsg = captured[0].user;
     const qIdx = userMsg.indexOf('Question:');
     const pagesIdx = userMsg.indexOf('<pages>');
@@ -265,12 +267,12 @@ describe('runThink — calibration-mode trajectory placement', () => {
     }
 
     const { client, captured } = captureClient();
-    await runThink(engine, {
+    await runGatewayTest(runThink(engine, {
       question: 'When did Marco last switch jobs?',
       client,
       withCalibration: true,
       calibrationHolder: 'garry',
-    });
+    }));
     const userMsg = captured[0].user;
     const pagesIdx = userMsg.indexOf('<pages>');
     const takesIdx = userMsg.indexOf('<takes>');
@@ -302,12 +304,12 @@ describe('runThink — calibration-mode trajectory placement', () => {
     // 'other' intent → no trajectory block. Verify calibration mode's
     // shape is unchanged from the v0.36 baseline.
     const { client, captured } = captureClient();
-    await runThink(engine, {
+    await runGatewayTest(runThink(engine, {
       question: 'Summarize the deal pipeline',
       client,
       withCalibration: true,
       calibrationHolder: 'garry',
-    });
+    }));
     const userMsg = captured[0].user;
     // No trajectory header anywhere.
     expect(userMsg).not.toContain('Known trajectory:');
@@ -350,10 +352,10 @@ describe('runThink — resolution_source != fallback_slugify gate', () => {
     `);
 
     const { client, captured } = captureClient();
-    await runThink(engine, {
+    await runGatewayTest(runThink(engine, {
       question: 'When did I last meet zelda?',
       client,
-    });
+    }));
 
     // The Marco page IS seeded, so Marco gets a trajectory block.
     // Zelda is NOT a page, so the gate skips it. Pin: no zelda block.

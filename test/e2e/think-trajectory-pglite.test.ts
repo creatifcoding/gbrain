@@ -25,8 +25,10 @@
  */
 
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
+import { Effect } from 'effect';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { runThink, type ThinkLLMClient } from '../../src/core/think/index.ts';
+import { runGatewayTest } from '../helpers/ai-gateway.ts';
 
 let engine: PGLiteEngine;
 
@@ -53,7 +55,7 @@ function captureClient(): {
 } {
   const captured: Array<{ system: string; user: string }> = [];
   const client: ThinkLLMClient = {
-    create: async (params) => {
+    create: (params) => Effect.sync(() => {
       const userMsg = params.messages[0]?.content;
       captured.push({
         system: typeof params.system === 'string' ? params.system : '',
@@ -85,7 +87,7 @@ function captureClient(): {
           },
         ],
       } as never;
-    },
+    }),
   };
   return { client, captured };
 }
@@ -139,10 +141,10 @@ describe('e2e/think-trajectory: temporal intent end-to-end', () => {
     await seedFounder();
     const { client, captured } = captureClient();
 
-    const result = await runThink(engine, {
+    const result = await runGatewayTest(runThink(engine, {
       question: 'When did Marco last switch jobs?',
       client,
-    });
+    }));
 
     // Pipeline ran through to LLM call.
     expect(captured.length).toBe(1);
@@ -163,10 +165,10 @@ describe('e2e/think-trajectory: temporal intent end-to-end', () => {
     await seedFounder();
     const { client, captured } = captureClient();
 
-    await runThink(engine, {
+    await runGatewayTest(runThink(engine, {
       question: 'What is the current role for marco?',
       client,
-    });
+    }));
 
     const userMsg = captured[0].user;
     // KU intent → supersession annotation fires on the 2nd and 3rd role rows.
@@ -181,10 +183,10 @@ describe('e2e/think-trajectory: other intent short-circuits', () => {
     await seedFounder();
     const { client, captured } = captureClient();
 
-    await runThink(engine, {
+    await runGatewayTest(runThink(engine, {
       question: 'Summarize the company',
       client,
-    });
+    }));
 
     expect(captured[0].user).not.toContain('Known trajectory:');
     expect(captured[0].user).not.toContain('<trajectory');
@@ -200,10 +202,10 @@ describe('e2e/think-trajectory: kill switch via think.trajectory_enabled', () =>
     );
 
     const { client, captured } = captureClient();
-    await runThink(engine, {
+    await runGatewayTest(runThink(engine, {
       question: 'When did Marco last switch jobs?',
       client,
-    });
+    }));
 
     expect(captured[0].user).not.toContain('Known trajectory:');
 
@@ -217,10 +219,10 @@ describe('e2e/think-trajectory: empty brain (no facts) graceful no-op', () => {
     // No seedFounder(); brain is empty of facts.
     const { client, captured } = captureClient();
 
-    const result = await runThink(engine, {
+    const result = await runGatewayTest(runThink(engine, {
       question: 'When did Marco last switch jobs?',
       client,
-    });
+    }));
 
     // No block emitted, but the call succeeds and returns the stub answer.
     expect(captured[0].user).not.toContain('Known trajectory:');
@@ -234,10 +236,10 @@ describe('e2e/think-trajectory: multi-entity ordering deterministic', () => {
     const { client, captured } = captureClient();
 
     // Question references both Marco and Acme — both have facts.
-    await runThink(engine, {
+    await runGatewayTest(runThink(engine, {
       question: 'when did marco at acme last change roles',
       client,
-    });
+    }));
 
     const userMsg = captured[0].user;
     // Both entities surface if found via retrieval or noun-phrase extraction.
@@ -272,10 +274,10 @@ describe('e2e/think-trajectory: prompt sanitization end-to-end', () => {
     `);
 
     const { client, captured } = captureClient();
-    await runThink(engine, {
+    await runGatewayTest(runThink(engine, {
       question: 'When did I meet eve?',
       client,
-    });
+    }));
 
     const userMsg = captured[0].user;
     if (userMsg.includes('Known trajectory:')) {

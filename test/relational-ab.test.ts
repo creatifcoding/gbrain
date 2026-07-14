@@ -20,6 +20,7 @@ import { runRetrievalQuality, parseQuestionsJsonl, type SearchFn } from '../src/
 import { seedRelationalCorpus, RELATIONAL_QUESTIONS } from './fixtures/retrieval-quality/relational/corpus.ts';
 import { readFileSync } from 'fs';
 import { join } from 'path';
+import { runGatewayTest } from './helpers/ai-gateway.ts';
 
 let eng: PGLiteEngine;
 
@@ -33,7 +34,10 @@ beforeAll(async () => {
 afterAll(async () => { await eng.disconnect(); });
 
 const searchFnWith = (relationalRetrieval: boolean): SearchFn => async (q) => {
-  const results = await hybridSearch(eng, q, { limit: 10, relationalRetrieval, expansion: false });
+  const results = await runGatewayTest(
+    hybridSearch(eng, q, { limit: 10, relationalRetrieval, expansion: false }),
+    { config: { credentials: {} } },
+  );
   return results.map(r => r.slug);
 };
 

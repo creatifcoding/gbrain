@@ -8,29 +8,40 @@
 //   - Cache miss: same query asked twice WITH llm_intent=true makes 2 LLM calls
 //     (caching is the existing query_cache layer, not a per-process LRU)
 
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { describe, expect, test } from 'bun:test';
 import {
   classifyModalityWithLLM,
   parseModality,
 } from '../src/core/search/llm-intent.ts';
 import {
-  __setChatTransportForTests,
-  configureGateway,
-  resetGateway,
-} from '../src/core/ai/gateway.ts';
+  runGatewayTest,
+  type GatewayTestLayerOptions,
+} from './helpers/ai-gateway.ts';
 
-beforeEach(() => {
-  configureGateway({
-    embedding_model: 'openai:text-embedding-3-large',
-    embedding_dimensions: 1536,
-    env: { OPENAI_API_KEY: 'test', ANTHROPIC_API_KEY: 'test' },
+type ChatProvider = NonNullable<GatewayTestLayerOptions['provider']>['chat'];
+
+function chatResponse(text: string): NonNullable<ChatProvider> {
+  return async () => ({
+    text,
+    blocks: [{ type: 'text', text }],
+    stopReason: 'end',
+    usage: { input_tokens: 10, output_tokens: 1, cache_read_tokens: 0, cache_creation_tokens: 0 },
+    model: 'anthropic:claude-haiku-4-5',
+    providerId: 'anthropic',
   });
-});
+}
 
-afterEach(() => {
-  resetGateway();
-  __setChatTransportForTests(null);
-});
+function classify(query: string, fallback = 'text', chat?: ChatProvider) {
+  return runGatewayTest(
+    classifyModalityWithLLM(query, fallback),
+    {
+      config: chat
+        ? { chat_model: 'anthropic:claude-haiku-4-5', credentials: { ANTHROPIC_API_KEY: 'test' } }
+        : { credentials: {} },
+      ...(chat ? { provider: { chat } } : {}),
+    },
+  );
+}
 
 describe('parseModality (pure function)', () => {
   test('"text" → text', () => {
@@ -60,78 +71,40 @@ describe('parseModality (pure function)', () => {
 describe('classifyModalityWithLLM — happy path', () => {
   test('"any pictures from offsite?" → LLM says image → returns image', async () => {
     let chatCalled = 0;
-    __setChatTransportForTests(async (_opts) => {
+    const chat: NonNullable<ChatProvider> = async () => {
       chatCalled++;
-      return {
-        text: 'image',
-        blocks: [{ type: 'text', text: 'image' }],
-        stopReason: 'end',
-        usage: { input_tokens: 10, output_tokens: 1, cache_read_tokens: 0, cache_creation_tokens: 0 },
-        model: 'anthropic:claude-haiku-4-5',
-        providerId: 'anthropic',
-      };
-    });
-    const result = await classifyModalityWithLLM('any pictures from offsite?');
-    expect(result).toBe('image');
+      return await chatResponse('image')();
+    };
+    expect(await classify('any pictures from offsite?', 'text', chat)).toBe('image');
     expect(chatCalled).toBe(1);
   });
 
   test('"what is founder mode" → LLM says text → returns text', async () => {
-    __setChatTransportForTests(async () => ({
-      text: 'text',
-      blocks: [{ type: 'text', text: 'text' }],
-      stopReason: 'end',
-      usage: { input_tokens: 10, output_tokens: 1, cache_read_tokens: 0, cache_creation_tokens: 0 },
-      model: 'anthropic:claude-haiku-4-5',
-      providerId: 'anthropic',
-    }));
-    expect(await classifyModalityWithLLM('what is founder mode')).toBe('text');
+    expect(await classify('what is founder mode', 'text', chatResponse('text'))).toBe('text');
   });
 
   test('LLM says "both" → returns both', async () => {
-    __setChatTransportForTests(async () => ({
-      text: 'both',
-      blocks: [{ type: 'text', text: 'both' }],
-      stopReason: 'end',
-      usage: { input_tokens: 10, output_tokens: 1, cache_read_tokens: 0, cache_creation_tokens: 0 },
-      model: 'anthropic:claude-haiku-4-5',
-      providerId: 'anthropic',
-    }));
-    expect(await classifyModalityWithLLM('ambiguous query')).toBe('both');
+    expect(await classify('ambiguous query', 'text', chatResponse('both'))).toBe('both');
   });
 });
 
 describe('classifyModalityWithLLM — fail-open', () => {
   test('LLM throws → returns fallback (text)', async () => {
-    __setChatTransportForTests(async () => {
-      throw new Error('network error');
-    });
-    expect(await classifyModalityWithLLM('q')).toBe('text');
+    const chat: NonNullable<ChatProvider> = async () => { throw new Error('network error'); };
+    expect(await classify('q', 'text', chat)).toBe('text');
   });
 
   test('LLM returns unrecognized output → returns fallback', async () => {
-    __setChatTransportForTests(async () => ({
-      text: 'gibberish output',
-      blocks: [{ type: 'text', text: 'gibberish output' }],
-      stopReason: 'end',
-      usage: { input_tokens: 10, output_tokens: 5, cache_read_tokens: 0, cache_creation_tokens: 0 },
-      model: 'anthropic:claude-haiku-4-5',
-      providerId: 'anthropic',
-    }));
-    expect(await classifyModalityWithLLM('q', 'text')).toBe('text');
+    expect(await classify('q', 'text', chatResponse('gibberish output'))).toBe('text');
   });
 
   test('Gateway not configured → returns fallback', async () => {
-    resetGateway();
-    // No configureGateway called → isAvailable('chat') returns false.
-    expect(await classifyModalityWithLLM('q', 'text')).toBe('text');
+    expect(await classify('q')).toBe('text');
   });
 
   test('Explicit fallback honored', async () => {
-    __setChatTransportForTests(async () => {
-      throw new Error('boom');
-    });
-    expect(await classifyModalityWithLLM('q', 'image')).toBe('image');
-    expect(await classifyModalityWithLLM('q', 'both')).toBe('both');
+    const chat: NonNullable<ChatProvider> = async () => { throw new Error('boom'); };
+    expect(await classify('q', 'image', chat)).toBe('image');
+    expect(await classify('q', 'both', chat)).toBe('both');
   });
 });

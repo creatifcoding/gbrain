@@ -98,7 +98,7 @@ describe('quarantine search exclusion (Q1=A)', () => {
       expect(fres.flagged).toBe(true);
       expect(fres.flag_reason).toBe('markup_heavy');
 
-      const results = await hybridSearch(engine, KW, { limit: 20 });
+      const results = await runGatewayTest(hybridSearch(engine, KW, { limit: 20 }), { config: { credentials: {} } });
       const slugs = results.map((r) => r.slug);
 
       // Quarantined page is hidden (zero chunks + visibility clause).
@@ -147,7 +147,7 @@ describe('quarantine search exclusion (Q1=A)', () => {
         { noEmbed: true },
       );
       expect(q.quarantined).toBe(true);
-      let slugs = (await hybridSearch(engine, KW, { limit: 20 })).map((r) => r.slug);
+      let slugs = (await runGatewayTest(hybridSearch(engine, KW, { limit: 20 }), { config: { credentials: {} } })).map((r) => r.slug);
       expect(slugs).not.toContain('notes/junk2');
 
       // Operator force-clears: re-import the SAME slug with clean content
@@ -162,7 +162,7 @@ describe('quarantine search exclusion (Q1=A)', () => {
       const page = await engine.getPage('notes/junk2');
       expect(isQuarantined(page!.frontmatter as Record<string, unknown>)).toBe(false);
 
-      slugs = (await hybridSearch(engine, KW, { limit: 20 })).map((r) => r.slug);
+      slugs = (await runGatewayTest(hybridSearch(engine, KW, { limit: 20 }), { config: { credentials: {} } })).map((r) => r.slug);
       expect(slugs).toContain('notes/junk2');
     });
   });

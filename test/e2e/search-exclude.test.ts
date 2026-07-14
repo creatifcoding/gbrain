@@ -12,10 +12,12 @@ import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { hybridSearch } from '../../src/core/search/hybrid.ts';
 import type { ChunkInput } from '../../src/core/types.ts';
+import { DEFAULT_EMBEDDING_DIMENSIONS } from '../../src/core/ai/defaults.ts';
+import { runGatewayTest } from '../helpers/ai-gateway.ts';
 
 let engine: PGLiteEngine;
 
-function basisEmbedding(idx: number, dim = 1536): Float32Array {
+function basisEmbedding(idx: number, dim = DEFAULT_EMBEDDING_DIMENSIONS): Float32Array {
   const emb = new Float32Array(dim);
   emb[idx % dim] = 1.0;
   return emb;
@@ -209,7 +211,7 @@ describe('hybridSearch (the real user/MCP surface)', () => {
     // No embedding provider in this hermetic run, so hybridSearch's vector path
     // is skipped and it exercises keyword + dedup + post-fusion. archive/ must
     // still come back by default (it is no longer hard-excluded).
-    const results = await hybridSearch(engine, 'widget', { limit: 20 });
+    const results = await runGatewayTest(hybridSearch(engine, 'widget', { limit: 20 }), { config: { credentials: {} } });
     const slugs = results.map(r => r.slug);
     expect(slugs).toContain('archive/old-stuff/widget-2020');
     // test/ and .raw/ stay hidden through the full pipeline.

@@ -17,7 +17,7 @@ import { z } from 'zod';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { operationsByName } from '../src/core/operations.ts';
 import type { AuthInfo, OperationContext } from '../src/core/operations.ts';
-import { configureGateway, resetGateway } from '../src/core/ai/gateway.ts';
+import { DEFAULT_EMBEDDING_DIMENSIONS } from '../src/core/ai/defaults.ts';
 import { runOp } from './helpers/operations.ts';
 
 
@@ -36,26 +36,16 @@ const TrajectoryResult = z.object({
 let engine: PGLiteEngine;
 
 beforeAll(async () => {
-  // v0.41.5.0+: DEFAULT_EMBEDDING_DIMENSIONS is 1280 (ZE Matryoshka). unitVec()
-  // below inserts 1536-dim vectors into facts.embedding. Without pinning, a
-  // fresh CI environment (no prior gateway configure) sizes the column at
-  // vector(1280) and the inserts throw "expected 1280 dimensions, not 1536"
-  // — CI shard 4 hit this consistently after v0.41.6.0 shard re-balancing
-  // moved this file ahead of any test that pre-configured the gateway.
-  resetGateway();
-  configureGateway({
-    embedding_model: 'openai:text-embedding-3-large',
-    embedding_dimensions: 1536,
-    env: { OPENAI_API_KEY: 'sk-fake' },
-  });
+  // Match the schema's deterministic default vector width rather than mutating
+  // process-wide gateway state.
   engine = new PGLiteEngine();
   await engine.connect({});
   await engine.initSchema();
-});
+}, 60_000);
 
 afterAll(async () => {
   await engine.disconnect();
-  resetGateway();
+
 });
 
 beforeEach(async () => {
@@ -64,8 +54,8 @@ beforeEach(async () => {
 });
 
 function unitVec(idx: number): string {
-  const a = new Float32Array(1536);
-  a[idx % 1536] = 1.0;
+  const a = new Float32Array(DEFAULT_EMBEDDING_DIMENSIONS);
+  a[idx % DEFAULT_EMBEDDING_DIMENSIONS] = 1.0;
   return '[' + Array.from(a).join(',') + ']';
 }
 

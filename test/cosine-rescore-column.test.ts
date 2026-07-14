@@ -19,7 +19,7 @@ import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import {
   EmbeddingColumnNotRegisteredError,
 } from '../src/core/search/embedding-column.ts';
-import { configureGateway, resetGateway } from '../src/core/ai/gateway.ts';
+import { DEFAULT_EMBEDDING_DIMENSIONS } from '../src/core/ai/defaults.ts';
 import type { PageInput, ChunkInput } from '../src/core/types.ts';
 
 let engine: PGLiteEngine;
@@ -27,17 +27,7 @@ let chunkId: number;
 let chunkId2: number;
 
 beforeAll(async () => {
-  // Pin the embedding dim to 1536 BEFORE initSchema. initSchema sizes the
-  // `embedding` column from getEmbeddingDimensions() (default 1280 =
-  // zeroentropyai). This test hardcodes 1536-dim vectors + asserts 1536, so
-  // it must NOT inherit ambient/leaked gateway state (which is 1536 from a
-  // local ~/.gbrain config but 1280 in CI → vector(1280) → insert fails).
-  // Pinning here makes the column deterministically 1536 regardless of order.
-  configureGateway({
-    embedding_model: 'openai:text-embedding-3-large',
-    embedding_dimensions: 1536,
-    env: { OPENAI_API_KEY: 'sk-test-cosine-rescore' },
-  });
+  // The primary vector column uses the deterministic schema default.
   engine = new PGLiteEngine();
   await engine.connect({});
   await engine.initSchema();
@@ -72,20 +62,20 @@ beforeAll(async () => {
   chunkId = rows[0].id;
   chunkId2 = rows[1].id;
 
-  // Plant distinct vectors in 'embedding' (1536d) and 'embedding_voyage'
-  // (1024d) so we can prove the column parameter actually selects.
-  const v1536a = new Array(1536).fill(0).map(() => 0.001).join(',');
-  const v1536b = new Array(1536).fill(0).map(() => 0.002).join(',');
+  // Plant distinct vectors in the primary and alternate columns so we can
+  // prove the column parameter actually selects.
+  const primaryA = new Array(DEFAULT_EMBEDDING_DIMENSIONS).fill(0).map(() => 0.001).join(',');
+  const primaryB = new Array(DEFAULT_EMBEDDING_DIMENSIONS).fill(0).map(() => 0.002).join(',');
   const v1024a = new Array(1024).fill(0).map(() => 0.5).join(',');
   const v1024b = new Array(1024).fill(0).map(() => 0.6).join(',');
 
   await (engine as any).db.query(
     `UPDATE content_chunks SET embedding = $1::vector WHERE id = $2`,
-    [`[${v1536a}]`, chunkId],
+    [`[${primaryA}]`, chunkId],
   );
   await (engine as any).db.query(
     `UPDATE content_chunks SET embedding = $1::vector WHERE id = $2`,
-    [`[${v1536b}]`, chunkId2],
+    [`[${primaryB}]`, chunkId2],
   );
   await (engine as any).db.query(
     `UPDATE content_chunks SET embedding_voyage = $1::vector WHERE id = $2`,
@@ -95,19 +85,19 @@ beforeAll(async () => {
     `UPDATE content_chunks SET embedding_voyage = $1::vector WHERE id = $2`,
     [`[${v1024b}]`, chunkId2],
   );
-});
+}, 60_000);
 
 afterAll(async () => {
   await engine.disconnect();
-  resetGateway();
+
 });
 
 describe('getEmbeddingsByChunkIds — column parameter (D9)', () => {
   test('default param fetches from "embedding" — preserves pre-v0.36 behavior', async () => {
     const map = await engine.getEmbeddingsByChunkIds([chunkId, chunkId2]);
     expect(map.size).toBe(2);
-    expect(map.get(chunkId)!.length).toBe(1536);
-    expect(map.get(chunkId2)!.length).toBe(1536);
+    expect(map.get(chunkId)!.length).toBe(DEFAULT_EMBEDDING_DIMENSIONS);
+    expect(map.get(chunkId2)!.length).toBe(DEFAULT_EMBEDDING_DIMENSIONS);
     // First-element matches what we seeded for the primary column.
     expect(map.get(chunkId)![0]).toBeCloseTo(0.001, 5);
   });
