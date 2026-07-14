@@ -22,6 +22,8 @@ import {
 } from './core/self-upgrade.ts';
 import { loadConfig, loadConfigFileOnly, loadConfigWithEngine, toEngineConfig, isThinClient } from './core/config.ts';
 import type { GBrainConfig } from './core/config.ts';
+import type { AIGatewayConfig } from './core/ai/types.ts';
+import { runWithAiGateway } from './commands/ai-gateway-runtime.ts';
 import type { BrainEngine } from './core/engine.ts';
 import { operations, OperationError } from './core/operations.ts';
 import { formatVolunteeredPage } from './core/context/volunteer.ts';
@@ -1454,7 +1456,7 @@ async function handleCliOnly(command: string, args: string[]) {
   if (command === 'sync' && (args.includes('--help') || args.includes('-h'))) {
     const { runSync } = await import('./commands/sync.ts');
     // The sync help branch returns before dereferencing the engine.
-    await Effect.runPromise(runSync(null as unknown as BrainEngine, args));
+    await runWithAiGateway(buildGatewayConfig(loadConfig() ?? ({} as GBrainConfig)), runSync(null as unknown as BrainEngine, args));
     return;
   }
 
@@ -1660,7 +1662,7 @@ async function handleCliOnly(command: string, args: string[]) {
       }
       case 'sync': {
         const { runSync } = await import('./commands/sync.ts');
-        await Effect.runPromise(runSync(engine, args));
+        await runWithAiGateway(buildGatewayConfig(loadConfig() ?? ({} as GBrainConfig)), runSync(engine, args));
         break;
       }
       case 'extract': {

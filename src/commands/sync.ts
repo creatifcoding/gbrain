@@ -47,8 +47,7 @@ import type { SyncManifest } from '../core/sync.ts';
 import { createProgress } from '../core/progress.ts';
 import { getCliOptions, cliOptsToProgressOptions } from '../core/cli-options.ts';
 import { loadConfig } from '../core/config.ts';
-import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
-import { runWithAiGateway } from './ai-gateway-runtime.ts';
+import { AiGateway } from '../core/ai/gateway.ts';
 import {
   autoConcurrency,
   shouldRunParallel,
@@ -1153,7 +1152,7 @@ export class SyncLockBusyError extends Error {
   }
 }
 
-async function performSyncUnsafe(engine: BrainEngine, opts: SyncOpts): Promise<SyncResult> {
+async function performSyncUnsafe(engine: BrainEngine, opts: SyncOpts, gateway: AiGateway): Promise<SyncResult> {
   // v0.22.13 CODEX-2: cross-process writer lock prevents two concurrent
   // syncs from racing on the same last_commit anchor (last writer wins,
   // bookmark regresses, silent corruption).
@@ -1171,7 +1170,7 @@ async function performSyncUnsafe(engine: BrainEngine, opts: SyncOpts): Promise<S
   // skipLock is reserved for callers that already serialize via another
   // mechanism (e.g. cycle.ts holds gbrain-cycle for the broader scope).
   if (opts.skipLock) {
-    return await performSyncInner(engine, opts);
+    return await performSyncInner(engine, opts, gateway);
   }
 
   const lockKey = opts.lockId ?? syncLockId(opts.sourceId ?? 'default');
@@ -1184,7 +1183,7 @@ async function performSyncUnsafe(engine: BrainEngine, opts: SyncOpts): Promise<S
   // alive (the import loop's event-loop yields ensure the timer fires), and the
   // heartbeat-aware takeover refuses to steal a live, refreshing holder.
   try {
-    return await withRefreshingLock(engine, lockKey, () => performSyncInner(engine, opts));
+    return await withRefreshingLock(engine, lockKey, () => performSyncInner(engine, opts, gateway));
   } catch (err) {
     if (err instanceof LockUnavailableError) {
       throw new SyncLockBusyError(await formatLockBusyMessage(engine, lockKey), lockKey);
@@ -1481,8 +1480,9 @@ function buildPartialResult(opts: {
   };
 }
 
-async function performSyncInner(engine: BrainEngine, opts: SyncOpts): Promise<SyncResult> {
-  const gatewayConfig = buildGatewayConfig(loadConfig() ?? { engine: 'pglite' });
+async function performSyncInner(engine: BrainEngine, opts: SyncOpts, gateway: AiGateway): Promise<SyncResult> {
+  const runImportFile = (...args: Parameters<typeof importFile>) =>
+    Effect.runPromise(importFile(...args).pipe(Effect.provideService(AiGateway, gateway)));
   // v0.41.8.0 (D9 / #1342): phase breadcrumbs. The #1342 reporter saw
   // ZERO stderr output before their sync hang, which made the bug
   // impossible to triage. Mirror the existing `[gbrain phase] sync.git_pull`
@@ -2331,7 +2331,7 @@ async function performSyncInner(engine: BrainEngine, opts: SyncOpts): Promise<Sy
       // Reimport at new path (picks up content changes)
       const filePath = join(repoPath, to);
       if (existsSync(filePath)) {
-        const result = await runWithAiGateway(gatewayConfig, importFile(engine, filePath, to, { noEmbed, sourceId: opts.sourceId, activePack: syncActivePack }));
+        const result = await runImportFile(engine, filePath, to, { noEmbed, sourceId: opts.sourceId, activePack: syncActivePack });
         if (result.status === 'imported') chunksCreated += result.chunks;
       }
       pagesAffected.push(newSlug);
@@ -2524,7 +2524,7 @@ async function performSyncInner(engine: BrainEngine, opts: SyncOpts): Promise<Sy
         // 'default' was applied even for non-default sources, fabricating
         // duplicate rows that crashed bare-slug subqueries with Postgres 21000.
         const result = await observed(pacer, () =>
-          runWithAiGateway(gatewayConfig, importFile(eng, filePath, path, { noEmbed, sourceId: opts.sourceId, activePack: syncActivePack })));
+          runImportFile(eng, filePath, path, { noEmbed, sourceId: opts.sourceId, activePack: syncActivePack }));
         if (result.status === 'imported') {
           chunksCreated += result.chunks;
           pagesAffected.push(result.slug);
@@ -3314,7 +3314,7 @@ export function composeAbortSignals(
   return AbortSignal.any(live);
 }
 
-async function runSyncUnsafe(engine: BrainEngine, args: string[]) {
+async function runSyncUnsafe(engine: BrainEngine, args: string[], gateway: AiGateway) {
   // v0.40 Federated Sync v2: `gbrain sync trigger` subcommand
   // Routes to runSyncTrigger which queues a 'sync' minion job with
   // auto_embed_backfill=true. Falls through to the normal sync path
@@ -3750,7 +3750,7 @@ See also:
       // per-source timer is always cleared, even on throw.
       let result: SyncResult;
       try {
-        result = await withSourcePrefix(src.id, () => performSyncUnsafe(engine, repoOpts));
+        result = await withSourcePrefix(src.id, () => performSyncUnsafe(engine, repoOpts, gateway));
       } finally {
         if (timer !== undefined) clearTimeout(timer);
       }
@@ -4010,7 +4010,7 @@ See also:
     let result: SyncResult;
     process.on('SIGINT', onSingleSourceSigint);
     try {
-      result = await performSyncUnsafe(engine, opts);
+      result = await performSyncUnsafe(engine, opts, gateway);
     } finally {
       if (singleSourceTimer !== undefined) clearTimeout(singleSourceTimer);
       process.off('SIGINT', onSingleSourceSigint);
@@ -4068,7 +4068,7 @@ See also:
 
   while (true) {
     try {
-      const result = await performSyncUnsafe(engine, { ...opts, full: false });
+      const result = await performSyncUnsafe(engine, { ...opts, full: false }, gateway);
       consecutiveErrors = 0;
       if (result.status === 'synced') {
         const ts = new Date().toISOString().slice(11, 19);
@@ -4164,6 +4164,7 @@ export function resolveParallelism(input: {
  */
 async function syncOneSourceUnsafe(
   engine: BrainEngine,
+  gateway: AiGateway,
   src: { id: string; name: string; local_path: string | null; config: Record<string, unknown> },
   shared: {
     dryRun: boolean;
@@ -4197,7 +4198,7 @@ async function syncOneSourceUnsafe(
     // lockId defaults to `gbrain-sync:${src.id}` via the invariant in
     // performSync (no explicit override needed — sourceId triggers it).
   };
-  const result = await withSourcePrefix(src.id, () => performSyncUnsafe(engine, repoOpts));
+  const result = await withSourcePrefix(src.id, () => performSyncUnsafe(engine, repoOpts, gateway));
   return { result, log };
 }
 
@@ -4214,18 +4215,20 @@ const syncFailure = (operation: string, cause: unknown) =>
  * unchanged while callers gain typed failures and interruption.
  */
 export const performSync = Effect.fn('GbrainSync.perform')(
-  function*(...args: Parameters<typeof performSyncUnsafe>) {
+  function*(engine: BrainEngine, opts: SyncOpts) {
+    const gateway = yield* AiGateway;
     return yield* Effect.tryPromise({
-      try: () => performSyncUnsafe(...args),
+      try: () => performSyncUnsafe(engine, opts, gateway),
       catch: (cause) => syncFailure('performSync', cause),
     });
   },
 );
 
 export const runSync = Effect.fn('GbrainSync.run')(
-  function*(...args: Parameters<typeof runSyncUnsafe>) {
+  function*(engine: BrainEngine, args: string[]) {
+    const gateway = yield* AiGateway;
     return yield* Effect.tryPromise({
-      try: () => runSyncUnsafe(...args),
+      try: () => runSyncUnsafe(engine, args, gateway),
       catch: (cause) => syncFailure('runSync', cause),
     });
   },
@@ -4241,9 +4244,14 @@ export const runSyncTrigger = Effect.fn('GbrainSync.trigger')(
 );
 
 export const syncOneSource = Effect.fn('GbrainSync.oneSource')(
-  function*(...args: Parameters<typeof syncOneSourceUnsafe>) {
+  function*(
+    engine: BrainEngine,
+    src: { id: string; name: string; local_path: string | null; config: Record<string, unknown> },
+    shared: Parameters<typeof syncOneSourceUnsafe>[3],
+  ) {
+    const gateway = yield* AiGateway;
     return yield* Effect.tryPromise({
-      try: () => syncOneSourceUnsafe(...args),
+      try: () => syncOneSourceUnsafe(engine, gateway, src, shared),
       catch: (cause) => syncFailure('syncOneSource', cause),
     });
   },
