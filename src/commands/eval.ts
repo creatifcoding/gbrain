@@ -11,6 +11,8 @@
  */
 
 import { readFileSync, existsSync } from 'fs';
+import { Effect } from 'effect';
+import { AiGateway } from '../core/ai/gateway.ts';
 import type { BrainEngine } from '../core/engine.ts';
 import {
   runEval,
@@ -151,17 +153,26 @@ export async function runEvalCommand(engine: BrainEngine, args: string[]): Promi
     progress.start('eval.ab', qrels.length * 2);
     const onProgress = (_done: number, _total: number, q: string) => progress.tick(1, q);
     const [reportA, reportB] = await Promise.all([
-      runEval(engine, qrels, configA, k, { onProgress }),
-      runEval(engine, qrels, configB, k, { onProgress }),
+      runWithAiGateway(
+        buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }),
+        runEval(engine, qrels, configA, k, { onProgress }) as Effect.Effect<EvalReport, unknown, AiGateway>,
+      ),
+      runWithAiGateway(
+        buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }),
+        runEval(engine, qrels, configB, k, { onProgress }) as Effect.Effect<EvalReport, unknown, AiGateway>,
+      ),
     ]);
     progress.finish();
     printABTable(reportA, reportB, k);
   } else {
     // Single-run mode
     progress.start('eval.single', qrels.length);
-    const report = await runEval(engine, qrels, configA, k, {
-      onProgress: (_done, _total, q) => progress.tick(1, q),
-    });
+    const report = await runWithAiGateway(
+      buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }),
+      runEval(engine, qrels, configA, k, {
+        onProgress: (_done, _total, q) => progress.tick(1, q),
+      }) as Effect.Effect<EvalReport, unknown, AiGateway>,
+    );
     progress.finish();
     printSingleTable(report);
   }

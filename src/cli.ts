@@ -24,7 +24,6 @@ import { loadConfig, loadConfigFileOnly, loadConfigWithEngine, toEngineConfig, i
 import type { GBrainConfig } from './core/config.ts';
 import type { AIGatewayConfig } from './core/ai/types.ts';
 import { buildGatewayConfig } from './core/ai/build-gateway-config.ts';
-import { runWithAiGateway } from './commands/ai-gateway-runtime.ts';
 import type { BrainEngine } from './core/engine.ts';
 import { operations, OperationError } from './core/operations.ts';
 import { formatVolunteeredPage } from './core/context/volunteer.ts';
@@ -1381,10 +1380,7 @@ async function handleCliOnly(command: string, args: string[]) {
   // runtime, so it works before a persistent brain is configured.
   if (command === 'eval' && args[0] === 'longmemeval') {
     const { runEvalLongMemEval } = await import('./commands/eval-longmemeval.ts');
-    await runWithAiGateway(
-      buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }),
-      runEvalLongMemEval(args.slice(1)),
-    );
+    await runEvalLongMemEval(args.slice(1));
     return;
   }
 
@@ -2075,7 +2071,6 @@ async function dispatchReadOnlyCommand(engine: BrainEngine, command: string, arg
 
 // Shared, Schema-shaped gateway configuration used by explicit Effect runtime
 // composition roots. Re-exported for existing configuration contract tests.
-import { buildGatewayConfig } from './core/ai/build-gateway-config.ts';
 export { buildGatewayConfig };
 
 async function connectEngine(opts?: { probeOnly?: boolean }): Promise<BrainEngine> {
