@@ -96,7 +96,10 @@ export async function runSearchDiagnose(engine: BrainEngine, args: string[]): Pr
   } catch { /* pre-v110: no alias layer */ }
 
   // Hybrid layer (the production path).
-  const hy = await hybridSearch(engine, query, { limit, ...scope });
+  const hy = await runWithAiGateway(
+    buildGatewayConfig((loadConfig() ?? { engine: 'pglite' }) as GBrainConfig),
+    hybridSearch(engine, query, { limit, ...scope }),
+  );
   const hyTarget = hy.find(r => r.slug === target);
   const hybrid = {
     rank: rankOf(hy.map(r => r.slug), target),
