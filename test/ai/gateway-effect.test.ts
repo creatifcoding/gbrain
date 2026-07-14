@@ -11,6 +11,7 @@ import {
 } from '../../src/core/ai/gateway.ts';
 import { providerHeaders } from '../../src/core/ai/provider-auth.ts';
 import type { AIGatewayConfig } from '../../src/core/ai/types.ts';
+import { makeBudgetTrackerLayer } from '../../src/core/budget/budget-tracker.ts';
 
 function gatewayConfig(token = 'sk-test-secret-12345'): AIGatewayConfig {
   return {
@@ -52,7 +53,10 @@ function adapter(overrides: Partial<AiProviderAdapterService> = {}): AiProviderA
 
 function layer(config: AIGatewayConfig, provider: AiProviderAdapterService) {
   return makeAiGatewayLayer(config).pipe(
-    Layer.provide(Layer.succeed(AiProviderAdapter)(provider)),
+    Layer.provide(Layer.merge(
+      Layer.succeed(AiProviderAdapter)(provider),
+      makeBudgetTrackerLayer({ label: 'gateway-effect-test' }),
+    )),
   );
 }
 

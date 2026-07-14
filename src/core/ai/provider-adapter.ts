@@ -15,11 +15,18 @@ import { createAnthropic } from '@ai-sdk/anthropic';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { z } from 'zod';
 
-import {
-  BudgetTracker,
-  extractUsageFromError as _extractUsageFromError,
-  type BudgetKind,
-} from '../budget/budget-tracker.ts';
+import type {
+  ChatBlock,
+  ChatMessage,
+  ChatOpts,
+  ChatResult,
+  ChatToolDef,
+  EmbedOpts,
+  RerankInput,
+  RerankResult,
+  ToolLoopOpts,
+  ToolLoopResult,
+} from './gateway-contract.ts';
 
 import type {
   EmbedMultimodalOpts,
@@ -39,6 +46,54 @@ export interface AiProviderAdapterConfig {
   readonly chat_fallback_chain?: string[];
   readonly base_urls?: Record<string, string>;
   readonly env: Readonly<Record<string, string | undefined>>;
+}
+
+interface ProviderToolHandler {
+  readonly idempotent?: boolean;
+  readonly execute: (input: unknown, signal: AbortSignal) => Promise<unknown>;
+}
+
+interface ProviderToolLoopReplayState {
+  readonly priorMessages: ReadonlyArray<ChatMessage>;
+  readonly priorTools: ReadonlyMap<string, {
+    readonly status: 'pending' | 'complete' | 'failed';
+    readonly output?: unknown;
+    readonly error?: string;
+  }>;
+  readonly nextTurnIdx: number;
+  readonly nextMessageIdx: number;
+}
+
+/** Promise-shaped transport request, confined to the provider SDK adapter. */
+interface ProviderToolLoopOpts {
+  readonly model?: string;
+  readonly system?: string;
+  readonly initialMessages: ReadonlyArray<ChatMessage>;
+  readonly tools: ReadonlyArray<ChatToolDef>;
+  readonly toolHandlers: ReadonlyMap<string, ProviderToolHandler>;
+  readonly maxTurns?: number;
+  readonly maxTokens?: number;
+  readonly abortSignal?: AbortSignal;
+  readonly cacheSystem?: boolean;
+  readonly replayState?: ProviderToolLoopReplayState;
+  readonly onAssistantTurn?: (
+    turnIdx: number,
+    messageIdx: number,
+    blocks: ReadonlyArray<ChatBlock>,
+    usage: ChatResult['usage'],
+    model: string,
+  ) => Promise<void>;
+  readonly onToolCallStart?: (
+    turnIdx: number,
+    messageIdx: number,
+    ordinal: number,
+    toolName: string,
+    input: unknown,
+    providerToolCallId: string,
+  ) => Promise<{ readonly gbrainToolUseId: string }>;
+  readonly onToolCallComplete?: (gbrainToolUseId: string, output: unknown) => Promise<void>;
+  readonly onToolCallFailed?: (gbrainToolUseId: string, error: string) => Promise<void>;
+  readonly onHeartbeat?: (event: string, data: Readonly<Record<string, unknown>>) => void;
 }
 import { resolveRecipe, assertTouchpoint, parseModelId } from './model-resolver.ts';
 import { dimsProviderOptions } from './dims.ts';
@@ -75,8 +130,7 @@ export interface AiProviderAdapterOperations {
   readonly embed: (texts: string[], options?: EmbedOpts) => Promise<Float32Array[]>;
   readonly embedMultimodal: (inputs: MultimodalInput[], options?: EmbedMultimodalOpts) => Promise<Float32Array[]>;
   readonly chat: (options: ChatOpts) => Promise<ChatResult>;
-  readonly expand: (query: string, abortSignal?: AbortSignal) => Promise<string[]>;
-  readonly toolLoop: (options: ToolLoopOpts) => Promise<ToolLoopResult>;
+  readonly toolLoop: (options: ProviderToolLoopOpts) => Promise<ToolLoopResult>;
   readonly rerank: (input: RerankInput) => Promise<RerankResult[]>;
 }
 
@@ -1275,25 +1329,9 @@ async function embed(texts: string[], opts?: EmbedOpts): Promise<Float32Array[]>
   // global default. resolveEmbeddingProvider validates the override at the
   // recipe layer — bad model strings throw AIConfigError with a clear hint.
   const resolveTarget = opts?.embeddingModel ?? getEmbeddingModel();
-  const tracker: BudgetTracker | null = null;
   const { model, recipe, modelId } = await resolveEmbeddingProvider(resolveTarget, opts?.inputType);
   const truncated = texts.map(t => (t ?? '').slice(0, MAX_CHARS));
 
-  // Reserve up front for the worst-case batch token count. Embeddings have
-  // no output rate, so maxOutputTokens=0. record() at the end uses the
-  // actual total reported by the SDK across all sub-batches.
-  if (tracker) {
-    const charsPerToken = recipe.touchpoints?.embedding?.chars_per_token ?? DEFAULT_CHARS_PER_TOKEN;
-    const totalChars = truncated.reduce((s, t) => s + t.length, 0);
-    const estimatedInputTokens = Math.ceil(totalChars / Math.max(charsPerToken, 1));
-    tracker.reserve({
-      modelId: `${recipe.id}:${modelId}`,
-      estimatedInputTokens,
-      maxOutputTokens: 0,
-      kind: 'embed',
-      label: 'gateway.embed',
-    });
-  }
   // Dim override (D10) — when caller passes `dimensions`, use it. Otherwise
   // fall back to the global cfg default. dimsProviderOptions throws a
   // clear AIConfigError when a Voyage flexible-dim model gets an
@@ -1318,40 +1356,11 @@ async function embed(texts: string[], opts?: EmbedOpts): Promise<Float32Array[]>
     : [truncated];
 
   const allEmbeddings: Float32Array[] = [];
-  let _embedThrew = false;
-  try {
-    for (const batch of batches) {
-      const result = await embedSubBatch(batch, model, providerOpts, expected, recipe, modelId, opts);
-      allEmbeddings.push(...result);
-    }
-    return allEmbeddings;
-  } catch (err) {
-    _embedThrew = true;
-    throw err;
-  } finally {
-    if (tracker) {
-      // Embed token usage is not surfaced by the AI SDK shape we use; charge
-      // based on the truncated input character count using the recipe's
-      // chars-per-token. On failure, A3 amended says charge the pessimistic
-      // estimate too — embed has no output side, so the input estimate IS
-      // the worst case.
-      const charsPerToken = recipe.touchpoints?.embedding?.chars_per_token ?? DEFAULT_CHARS_PER_TOKEN;
-      const totalChars = truncated.reduce((s, t) => s + t.length, 0);
-      const inputTokens = Math.ceil(totalChars / Math.max(charsPerToken, 1));
-      try {
-        tracker.record({
-          modelId: `${recipe.id}:${modelId}`,
-          inputTokens,
-          outputTokens: 0,
-          embeddingDims: expected,
-          kind: 'embed',
-          label: _embedThrew ? 'gateway.embed.failed' : 'gateway.embed',
-        });
-      } catch {
-        // BudgetExhausted (TX1) — original throw (if any) wins.
-      }
-    }
+  for (const batch of batches) {
+    const result = await embedSubBatch(batch, model, providerOpts, expected, recipe, modelId, opts);
+    allEmbeddings.push(...result);
   }
+  return allEmbeddings;
 }
 
 /**
@@ -2155,22 +2164,6 @@ async function generateOcrText(imageBytes: Buffer, mime: string): Promise<string
   return (result.text ?? '').trim();
 }
 
-/** Internal helper: estimate input tokens from messages + system. Heuristic only
- * (~4 chars/token); cap math is best-effort because we pre-flight reservation
- * before the SDK has counted anything. */
-function estimateChatInputTokens(opts: { system?: string; messages?: Array<{ content?: unknown }> }): number {
-  let chars = (opts.system ?? '').length;
-  for (const m of opts.messages ?? []) {
-    if (typeof m.content === 'string') chars += m.content.length;
-    else if (Array.isArray(m.content)) {
-      for (const block of m.content) {
-        const t = (block as { text?: unknown }).text;
-        if (typeof t === 'string') chars += t.length;
-      }
-    }
-  }
-  return Math.ceil(chars / 4);
-}
 
 // ---- Chat (commit 1) ----
 
@@ -2179,24 +2172,6 @@ function estimateChatInputTokens(opts: { system?: string; messages?: Array<{ con
  * Vercel AI SDK's `generateText` accepts this directly via its `messages`
  * parameter; tool-use blocks are normalized across providers.
  */
-type ChatRole = 'system' | 'user' | 'assistant' | 'tool';
-
-type ChatBlock =
-  | { type: 'text'; text: string }
-  | { type: 'tool-call'; toolCallId: string; toolName: string; input: unknown }
-  | { type: 'tool-result'; toolCallId: string; toolName: string; output: unknown; isError?: boolean };
-
-interface ChatMessage {
-  role: ChatRole;
-  content: string | ChatBlock[];
-}
-
-interface ChatToolDef {
-  name: string;
-  description: string;
-  /** JSON Schema for tool input. */
-  inputSchema: Record<string, unknown>;
-}
 
 /**
  * Convert gbrain's provider-neutral ChatMessage[] into AI SDK v6 ModelMessage[].
@@ -2211,7 +2186,7 @@ interface ChatToolDef {
  * production subagent jobs) throws "messages do not match the ModelMessage[]
  * schema" the moment the model calls a tool. Surfaced by the SkillOpt eval.
  */
-function toModelMessages(messages: ChatMessage[]): unknown[] {
+function toModelMessages(messages: ReadonlyArray<ChatMessage>): unknown[] {
   return messages.map((m) => {
     if (typeof m.content === 'string') return { role: m.role, content: m.content };
     const blocks = m.content;
@@ -2244,43 +2219,6 @@ function toModelMessages(messages: ChatMessage[]): unknown[] {
   });
 }
 
-interface ChatResult {
-  /** Final text content concatenated from text blocks. */
-  text: string;
-  /** Raw assistant response blocks (text + tool-call entries) for persistence. */
-  blocks: ChatBlock[];
-  /** Reason the model stopped. Provider-neutral mapping of stop_reason / finish_reason. */
-  stopReason: 'end' | 'tool_calls' | 'length' | 'refusal' | 'content_filter' | 'other';
-  /** Provider-neutral usage. cache_* are present only when the active provider returned them (Anthropic). */
-  usage: {
-    input_tokens: number;
-    output_tokens: number;
-    cache_read_tokens: number;
-    cache_creation_tokens: number;
-  };
-  /** "provider:modelId" string of the model that actually answered. */
-  model: string;
-  /** Recipe id for the answering provider. */
-  providerId: string;
-  /** Raw provider metadata (Anthropic-specific cache fields, OpenAI finish_reason, etc.) for downstream callers that need it. */
-  providerMetadata?: Record<string, any>;
-}
-
-interface ChatOpts {
-  /** "provider:modelId" — defaults to config.chat_model. */
-  model?: string;
-  /** System prompt. */
-  system?: string;
-  messages: ChatMessage[];
-  tools?: ChatToolDef[];
-  maxTokens?: number;
-  abortSignal?: AbortSignal;
-  /**
-   * Anthropic-specific: cache the system prompt + last tool def. Silently
-   * ignored on providers without `supports_prompt_cache`.
-   */
-  cacheSystem?: boolean;
-}
 
 /**
  * v0.41.x (#1698) — id-validity core. Shared by `runThink`'s explicit-model gate
@@ -2335,7 +2273,7 @@ function probeChatModel(
   credentials: Redacted.Redacted<Readonly<Record<string, string>>>,
 ): ChatModelProbe {
   const v = validateModelId(modelStr);
-  if (!v.ok) return { ok: false, reason: v.reason, detail: v.detail, fix: v.fix };
+  if (v.ok === false) return { ok: false, reason: v.reason, detail: v.detail, fix: v.fix };
   if (v.parsed.providerId === 'anthropic' && !hasAnthropicKey(credentials)) {
     return {
       ok: false,
@@ -2466,7 +2404,7 @@ function chatContentToGuardrailText(content: ChatMessage['content']): string {
  * there's no non-empty trailing user message (nothing to classify).
  */
 function lastUserMessageForGuardrail(
-  messages: ChatMessage[],
+  messages: ReadonlyArray<ChatMessage>,
 ): { text: string; index: number } | null {
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i];
@@ -2500,7 +2438,6 @@ async function classifyGatewayGuardrail(input: {
 }
 
 async function chat(opts: ChatOpts): Promise<ChatResult> {
-  const tracker: BudgetTracker | null = null;
   const modelStrEarly = opts.model ?? getChatModel();
 
   // Guardrail seam: classify ONLY the latest user message before provider
@@ -2519,23 +2456,6 @@ async function chat(opts: ChatOpts): Promise<ChatResult> {
       });
     }
   }
-  const estimatedInputTokens = estimateChatInputTokens(opts);
-  const maxOutputTokens = opts.maxTokens ?? 4096;
-
-  // TX5: reserve BEFORE the provider call. Throws BudgetExhausted on cost,
-  // runtime, or no_pricing (when cap is set). Pre-resolution model id is
-  // fine here — resolveChatProvider would map aliases the same way for the
-  // cost lookup. record() below uses the real result.model.
-  if (tracker) {
-    tracker.reserve({
-      modelId: modelStrEarly,
-      estimatedInputTokens,
-      maxOutputTokens,
-      kind: 'chat' as BudgetKind,
-      label: 'gateway.chat',
-    });
-  }
-
 
   const modelStr = modelStrEarly;
   const { model, recipe, modelId } = await resolveChatProvider(modelStr);
@@ -2564,21 +2484,6 @@ async function chat(opts: ChatOpts): Promise<ChatResult> {
     providerOptions.anthropic = { cacheControl: { type: 'ephemeral' } };
   }
 
-  let _budgetRecorded = false;
-  const _recordBudget = (modelLabel: string, inputTokens: number, outputTokens: number): void => {
-    if (!tracker || _budgetRecorded) return;
-    _budgetRecorded = true;
-    try {
-      tracker.record({
-        modelId: modelLabel,
-        inputTokens,
-        outputTokens,
-        label: 'gateway.chat',
-      });
-    } catch {
-      // BudgetExhausted (TX1) raised here; surface via next reserve()
-    }
-  };
 
   try {
     const result = await generateText({
@@ -2628,7 +2533,6 @@ async function chat(opts: ChatOpts): Promise<ChatResult> {
 
     const inTok = Number(usage.inputTokens ?? usage.promptTokens ?? 0);
     const outTok = Number(usage.outputTokens ?? usage.completionTokens ?? 0);
-    _recordBudget(`${recipe.id}:${modelId}`, inTok, outTok);
 
     return {
       text: blocks.filter(b => b.type === 'text').map(b => (b as { type: 'text'; text: string }).text).join(''),
@@ -2645,13 +2549,6 @@ async function chat(opts: ChatOpts): Promise<ChatResult> {
       providerMetadata,
     };
   } catch (err) {
-    // Pessimistic fallback (A3 amended): when err.usage isn't there, charge
-    // the worst-case ceiling — better to overcount on failure than under.
-    const fallback = _extractUsageFromError(err, {
-      inputTokens: estimatedInputTokens,
-      outputTokens: maxOutputTokens,
-    });
-    _recordBudget(`${recipe.id}:${modelId}`, fallback.inputTokens, fallback.outputTokens);
     throw normalizeAIError(err, `chat(${recipe.id}:${modelId})`);
   }
 }
@@ -2663,93 +2560,6 @@ async function chat(opts: ChatOpts): Promise<ChatResult> {
  * safely re-execute a pending row on crash-replay; non-idempotent tools that
  * crashed mid-execute are surfaced as a hard error.
  */
-interface ToolHandler {
-  idempotent?: boolean;
-  execute(input: unknown, signal: AbortSignal): Promise<unknown>;
-}
-
-/**
- * State the caller carries in from a prior crashed run. The reconciler keys
- * by gbrain-owned `gbrainToolUseId` (D11), NOT provider-supplied IDs.
- * `priorMessages` is the chat history up to the assistant's last turn;
- * `priorTools` maps gbrainToolUseId → outcome. The D5 read-time shim
- * synthesizes gbrainToolUseIds for legacy v1 rows so this Map sees both
- * shapes uniformly.
- */
-interface ToolLoopReplayState {
-  priorMessages: ChatMessage[];
-  priorTools: Map<string, { status: 'pending' | 'complete' | 'failed'; output?: unknown; error?: string }>;
-  nextTurnIdx: number;
-  nextMessageIdx: number;
-}
-
-interface ToolLoopOpts {
-  /** "provider:modelId" — defaults to config.chat_model. */
-  model?: string;
-  /** System prompt (provider-neutral). Cached when caching supported + cacheSystem true. */
-  system?: string;
-  /**
-   * Initial user message(s). When `replayState` is set, these are prepended only
-   * if `replayState.priorMessages` is empty — typically empty on a fresh call,
-   * non-empty on a fresh-from-scratch run.
-   */
-  initialMessages: ChatMessage[];
-  /** Tool definitions (provider-neutral JSON Schema). */
-  tools: ChatToolDef[];
-  /** Implementations keyed by tool name. */
-  toolHandlers: Map<string, ToolHandler>;
-  /** Hard cap on loop iterations. Default 20. */
-  maxTurns?: number;
-  /** Per-turn max output tokens. Default 4096. */
-  maxTokens?: number;
-  abortSignal?: AbortSignal;
-  /** Apply Anthropic cache_control to system + last tool. Silently ignored elsewhere. */
-  cacheSystem?: boolean;
-
-  /** Crash-replay state. When set, the loop resumes from the recorded position. */
-  replayState?: ToolLoopReplayState;
-
-  /**
-   * D11 + write-ordering invariant callbacks. Fire BEFORE side effects so a
-   * crash mid-execute is reconcilable on the next replay.
-   *
-   * Ordering per turn:
-   *   1. onAssistantTurn  — assistant message persisted (D11 step 1)
-   *   2. onToolCallStart   — pending row persisted (D11 step 2)
-   *   3. handler.execute   — side effect
-   *   4. onToolCallComplete / onToolCallFailed (D11 step 4)
-   */
-  onAssistantTurn?: (turnIdx: number, messageIdx: number, blocks: ChatBlock[], usage: ChatResult['usage'], model: string) => Promise<void>;
-  /**
-   * Persist a pending tool execution. The caller assigns ordinal + uuid v7 and
-   * returns them so the loop can key replay by gbrainToolUseId. The provider
-   * supplies its own `providerToolCallId` (kept as a debug-only side channel).
-   */
-  onToolCallStart?: (
-    turnIdx: number,
-    messageIdx: number,
-    ordinal: number,
-    toolName: string,
-    input: unknown,
-    providerToolCallId: string,
-  ) => Promise<{ gbrainToolUseId: string }>;
-  onToolCallComplete?: (gbrainToolUseId: string, output: unknown) => Promise<void>;
-  onToolCallFailed?: (gbrainToolUseId: string, error: string) => Promise<void>;
-
-  /** Optional per-call heartbeat for observability. */
-  onHeartbeat?: (event: string, data: Record<string, unknown>) => void;
-}
-
-type ToolLoopStopReason = 'end' | 'max_turns' | 'refusal' | 'content_filter' | 'aborted' | 'unrecoverable';
-
-interface ToolLoopResult {
-  finalText: string;
-  totalTurns: number;
-  totalUsage: ChatResult['usage'];
-  stopReason: ToolLoopStopReason;
-  /** Final messages array including all assistant + tool results. Caller persists if desired. */
-  messages: ChatMessage[];
-}
 
 /**
  * Provider-agnostic tool-calling loop. Wraps `gateway.chat()` with:
@@ -2767,13 +2577,18 @@ interface ToolLoopResult {
  * the loop itself is stateless beyond `replayState`. That keeps it testable
  * via `__setChatTransportForTests` without any DB.
  */
-async function toolLoop(opts: ToolLoopOpts): Promise<ToolLoopResult> {
+async function toolLoop(opts: ProviderToolLoopOpts): Promise<ToolLoopResult> {
   const signal = opts.abortSignal;
   if (!signal) throw new AIConfigError('toolLoop requires the Effect interruption signal.');
   const maxTurns = opts.maxTurns ?? 20;
   const maxTokens = opts.maxTokens ?? 4096;
   const handlers = opts.toolHandlers;
-  const totalUsage: ChatResult['usage'] = {
+  const totalUsage: {
+    input_tokens: number;
+    output_tokens: number;
+    cache_read_tokens: number;
+    cache_creation_tokens: number;
+  } = {
     input_tokens: 0,
     output_tokens: 0,
     cache_read_tokens: 0,
@@ -3042,20 +2857,6 @@ async function rerank(input: RerankInput): Promise<RerankResult[]> {
     getRerankerModel() ??
     DEFAULT_RERANKER_MODEL;
 
-  const tracker: BudgetTracker | null = null;
-  if (tracker) {
-    // Reranker pricing isn't in the canonical pricing map today — when no
-    // cap is set this fires the warn-once path; when a cap IS set TX2 hard-
-    // fails. record() below logs the actual size after success.
-    const totalChars = input.query.length + input.documents.reduce((s, d) => s + d.length, 0);
-    tracker.reserve({
-      modelId: modelStr,
-      estimatedInputTokens: Math.ceil(totalChars / 4),
-      maxOutputTokens: 0,
-      kind: 'rerank',
-      label: 'gateway.rerank',
-    });
-  }
   const { parsed, recipe } = resolveRecipe(modelStr);
   const tp = recipe.touchpoints.reranker;
   if (!tp) {
@@ -3118,23 +2919,6 @@ async function rerank(input: RerankInput): Promise<RerankResult[]> {
   // Effect owns timeout and cancellation; the adapter simply forwards its
   // interruption signal to the provider HTTP request.
 
-  let _rerankRecorded = false;
-  const _rerankRecord = (): void => {
-    if (!tracker || _rerankRecorded) return;
-    _rerankRecorded = true;
-    try {
-      const totalChars = input.query.length + input.documents.reduce((s, d) => s + d.length, 0);
-      tracker.record({
-        modelId: modelStr,
-        inputTokens: Math.ceil(totalChars / 4),
-        outputTokens: 0,
-        kind: 'rerank',
-        label: 'gateway.rerank',
-      });
-    } catch {
-      // BudgetExhausted (TX1) suppressed; surfaces on next reserve().
-    }
-  };
   try {
     const resp = await fetch(url, {
       method: 'POST',
@@ -3168,10 +2952,8 @@ async function rerank(input: RerankInput): Promise<RerankResult[]> {
       index: typeof r.index === 'number' ? r.index : 0,
       relevanceScore: typeof r.relevance_score === 'number' ? r.relevance_score : 0,
     }));
-    _rerankRecord();
     return mapped;
   } catch (err) {
-    _rerankRecord();
     if (err instanceof RerankError) throw err;
     // AbortError on timeout — classify cleanly.
     if (err && typeof err === 'object' && (err as any).name === 'AbortError') {

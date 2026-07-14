@@ -49,10 +49,15 @@ export function buildGatewayConfig(c: GBrainConfig): AIGatewayConfig {
   // server launch — users running both will have two llama-server processes
   // on different ports.
   if (process.env.LLAMA_SERVER_RERANKER_BASE_URL) envBaseUrls['llama-server-reranker'] = process.env.LLAMA_SERVER_RERANKER_BASE_URL;
-  if (process.env.OLLAMA_BASE_URL) envBaseUrls['ollama'] = process.env.OLLAMA_BASE_URL;
-  if (process.env.LMSTUDIO_BASE_URL) envBaseUrls['lmstudio'] = process.env.LMSTUDIO_BASE_URL;
-  if (process.env.LITELLM_BASE_URL) envBaseUrls['litellm'] = process.env.LITELLM_BASE_URL;
-  if (process.env.OPENROUTER_BASE_URL) envBaseUrls['openrouter'] = process.env.OPENROUTER_BASE_URL;
+  if (process.env.OLLAMA_BASE_URL) envBaseUrls.ollama = process.env.OLLAMA_BASE_URL;
+  if (process.env.LMSTUDIO_BASE_URL) envBaseUrls.lmstudio = process.env.LMSTUDIO_BASE_URL;
+  if (process.env.LITELLM_BASE_URL) envBaseUrls.litellm = process.env.LITELLM_BASE_URL;
+  if (process.env.OPENROUTER_BASE_URL) envBaseUrls.openrouter = process.env.OPENROUTER_BASE_URL;
+
+  const processCredentials: Record<string, string> = {};
+  for (const [name, value] of Object.entries(process.env)) {
+    if (value !== undefined && value !== '') processCredentials[name] = value;
+  }
 
   return {
     embedding_model: c.embedding_model,
@@ -71,9 +76,7 @@ export function buildGatewayConfig(c: GBrainConfig): AIGatewayConfig {
     // '0' and 'false' are legitimate values and survive.
     credentials: Redacted.make({
       ...envFromConfig,
-      ...Object.fromEntries(
-        Object.entries(process.env).filter(([, value]) => value !== undefined && value !== ''),
-      ),
+      ...processCredentials,
     }, { label: 'ai-provider-credentials' }),
   };
 }

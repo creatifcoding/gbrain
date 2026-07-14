@@ -63,6 +63,11 @@ export function makeAiProviderAdapterLive(config: AIGatewayConfig) {
             signal.removeEventListener('abort', interrupt);
           }
         };
+        const onAssistantTurn = options.onAssistantTurn;
+        const onToolCallStart = options.onToolCallStart;
+        const onToolCallComplete = options.onToolCallComplete;
+        const onToolCallFailed = options.onToolCallFailed;
+        const onHeartbeat = options.onHeartbeat;
         const request = {
           ...options,
           abortSignal: signal,
@@ -75,22 +80,22 @@ export function makeAiProviderAdapterLive(config: AIGatewayConfig) {
               },
             ]),
           ),
-          onAssistantTurn: options.onAssistantTurn
+          onAssistantTurn: onAssistantTurn
             ? (turnIdx: number, messageIdx: number, blocks: ReadonlyArray<ChatBlock>, usage: ChatResult['usage'], model: string) =>
-              runCallback(options.onAssistantTurn(turnIdx, messageIdx, blocks, usage, model))
+              runCallback(onAssistantTurn(turnIdx, messageIdx, blocks, usage, model))
             : undefined,
-          onToolCallStart: options.onToolCallStart
+          onToolCallStart: onToolCallStart
             ? (turnIdx: number, messageIdx: number, ordinal: number, toolName: string, input: unknown, providerToolCallId: string) =>
-              runCallback(options.onToolCallStart(turnIdx, messageIdx, ordinal, toolName, input, providerToolCallId))
+              runCallback(onToolCallStart(turnIdx, messageIdx, ordinal, toolName, input, providerToolCallId))
             : undefined,
-          onToolCallComplete: options.onToolCallComplete
-            ? (gbrainToolUseId: string, output: unknown) => runCallback(options.onToolCallComplete(gbrainToolUseId, output))
+          onToolCallComplete: onToolCallComplete
+            ? (gbrainToolUseId: string, output: unknown) => runCallback(onToolCallComplete(gbrainToolUseId, output))
             : undefined,
-          onToolCallFailed: options.onToolCallFailed
-            ? (gbrainToolUseId: string, error: string) => runCallback(options.onToolCallFailed(gbrainToolUseId, error))
+          onToolCallFailed: onToolCallFailed
+            ? (gbrainToolUseId: string, error: string) => runCallback(onToolCallFailed(gbrainToolUseId, error))
             : undefined,
-          onHeartbeat: options.onHeartbeat
-            ? (event: string, data: Readonly<Record<string, unknown>>) => runCallback(options.onHeartbeat(event, data))
+          onHeartbeat: onHeartbeat
+            ? (event: string, data: Readonly<Record<string, unknown>>) => runCallback(onHeartbeat(event, data))
             : undefined,
         };
         return provider.toolLoop(request as never);

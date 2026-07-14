@@ -1,6 +1,7 @@
 import { Context, Effect, Layer, Redacted, Schedule } from 'effect';
 
 import { AiError } from '../effect/errors.ts';
+import { BudgetTrackerService } from '../budget/budget-tracker.ts';
 import { getRecipe } from './recipes/index.ts';
 import { parseModelId, resolveRecipe } from './model-resolver.ts';
 import type {
@@ -268,7 +269,7 @@ function configuredFor(config: AIGatewayConfig, touchpoint: TouchpointKind, mode
   const provider = model.split(':', 1)[0];
   const recipe = provider ? getRecipe(provider) : undefined;
   if (!recipe) return false;
-  const credentialNames = recipe.auth_env.required;
+  const credentialNames = recipe.auth_env?.required ?? [];
   const credentials = Redacted.value(config.credentials);
   return credentialNames.every((name) => Boolean(credentials[name])) || credentialNames.length === 0;
 }
@@ -277,11 +278,12 @@ function configuredFor(config: AIGatewayConfig, touchpoint: TouchpointKind, mode
  * Builds an isolated gateway layer. All cache, retry, and cancellation state is
  * scoped to this layer; there is intentionally no configure/reset singleton.
  */
-export function makeAiGatewayLayer(config: AIGatewayConfig): Layer.Layer<AiGateway, never, AiProviderAdapter> {
+export function makeAiGatewayLayer(config: AIGatewayConfig): Layer.Layer<AiGateway, never, AiProviderAdapter | BudgetTrackerService> {
   return Layer.effect(
     AiGateway,
     Effect.gen(function*() {
       const adapter = yield* AiProviderAdapter;
+      yield* BudgetTrackerService;
       const embeddingModel = config.embedding_model ?? DEFAULT_EMBEDDING_MODEL;
       const embeddingDimensions = config.embedding_dimensions ?? DEFAULT_EMBEDDING_DIMENSIONS;
 
