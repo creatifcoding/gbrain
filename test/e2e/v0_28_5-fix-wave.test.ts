@@ -35,6 +35,7 @@
  */
 
 import { describe, test, expect } from 'bun:test';
+import { Effect } from 'effect';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { LATEST_VERSION } from '../../src/core/migrate.ts';
 import {
@@ -157,24 +158,18 @@ describe('v0.28.5 cluster B — embedding dim corruption regression', () => {
     // The wedge: v0.27 silently created vector(1536) regardless of the
     // --embedding-dimensions flag. v0.28.5 (#641) plumbs the dim through
     // `getPGLiteSchema(dims)` so the column is templated correctly.
-    const { configureGateway } = await import('../../src/core/ai/gateway.ts');
-    configureGateway({
-      embedding_model: 'openai:text-embedding-3-small',
-      embedding_dimensions: 768,
-      env: { ...process.env },
-    });
-
     const engine = new PGLiteEngine();
-    await engine.connect({});
+    await engine.connect({
+      embeddingModel: 'openai:text-embedding-3-small',
+      embeddingDimensions: 768,
+    });
     try {
       await engine.initSchema();
-      const dim = await readContentChunksEmbeddingDim(engine);
+      const dim = await Effect.runPromise(readContentChunksEmbeddingDim(engine));
       expect(dim.exists).toBe(true);
       expect(dim.dims).toBe(768);
     } finally {
       await engine.disconnect();
-      // Reset gateway so subsequent tests in the suite see defaults again.
-      configureGateway({ env: { ...process.env } });
     }
   }, 60000);
 
@@ -182,24 +177,17 @@ describe('v0.28.5 cluster B — embedding dim corruption regression', () => {
     // Codex finding #8: dims > 2000 cannot be HNSW-indexed in pgvector.
     // The schema templating path must skip the HNSW CREATE INDEX while
     // still creating the underlying `vector(N)` column.
-    const { configureGateway } = await import('../../src/core/ai/gateway.ts');
-    configureGateway({
-      embedding_model: 'voyage:voyage-4-large',
-      embedding_dimensions: 2048,
-      env: { ...process.env },
-    });
-
     const engine = new PGLiteEngine();
-    await engine.connect({});
+    await engine.connect({
+      embeddingModel: 'voyage:voyage-4-large',
+      embeddingDimensions: 2048,
+    });
     try {
-      // initSchema must NOT crash even though the HNSW index would otherwise
-      // refuse a 2048-d vector column.
       await engine.initSchema();
-      const dim = await readContentChunksEmbeddingDim(engine);
+      const dim = await Effect.runPromise(readContentChunksEmbeddingDim(engine));
       expect(dim.exists).toBe(true);
       expect(dim.dims).toBe(2048);
 
-      // Confirm the HNSW index was correctly skipped.
       const idx = await engine.executeRaw<{ exists: boolean }>(
         `SELECT EXISTS (
            SELECT 1 FROM pg_indexes
@@ -211,7 +199,6 @@ describe('v0.28.5 cluster B — embedding dim corruption regression', () => {
       expect(idx[0]?.exists).toBe(false);
     } finally {
       await engine.disconnect();
-      configureGateway({ env: { ...process.env } });
     }
   }, 60000);
 });
@@ -219,29 +206,16 @@ describe('v0.28.5 cluster B — embedding dim corruption regression', () => {
 describe('v0.28.5 A4 — existing-brain dim mismatch loud failure', () => {
   test('readContentChunksEmbeddingDim correctly identifies a brain at 1536 + mismatch message inlines all four steps', async () => {
     const engine = new PGLiteEngine();
-    await engine.connect({});
+    await engine.connect({
+      embeddingModel: 'openai:text-embedding-3-large',
+      embeddingDimensions: 1536,
+    });
     try {
-      // v0.36.0.0: default flipped to 1280; explicitly configure the gateway
-      // to 1536 so the test still exercises the "existing brain at 1536d"
-      // path it was designed for. This mirrors how a real v0.18-vintage brain
-      // would look post-upgrade.
-      const { configureGateway, resetGateway } = await import('../../src/core/ai/gateway.ts');
-      resetGateway();
-      configureGateway({
-        embedding_model: 'openai:text-embedding-3-large',
-        embedding_dimensions: 1536,
-        env: { OPENAI_API_KEY: 'sk-fake' },
-      });
       await engine.initSchema();
-      const existing = await readContentChunksEmbeddingDim(engine);
+      const existing = await Effect.runPromise(readContentChunksEmbeddingDim(engine));
       expect(existing.exists).toBe(true);
       expect(existing.dims).toBe(1536);
 
-      // Simulate the user passing --embedding-dimensions 768 against this
-      // existing 1536 brain. Build the mismatch message that init would
-      // print to stderr before exiting 1.
-      // v0.37 fix wave: engineKind now required. This E2E uses PGLite; pin
-      // the PGLite recipe (wipe-and-reinit, not ALTER COLUMN).
       const msg = embeddingMismatchMessage({
         currentDims: existing.dims!,
         requestedDims: 768,
@@ -249,10 +223,6 @@ describe('v0.28.5 A4 — existing-brain dim mismatch loud failure', () => {
         source: 'init',
         engineKind: 'pglite',
       });
-
-      // PGLite branch: wipe-and-reinit recipe (no ALTER COLUMN — that fails
-      // on PGLite's WASM pgvector). Asserts the recipe references the
-      // correct dim and model and points at `gbrain init --pglite`.
       expect(msg).toContain('vector(1536)');
       expect(msg).toContain('vector(768)');
       expect(msg).toContain('gbrain init --pglite --embedding-model ollama:nomic-embed-text --embedding-dimensions 768');
