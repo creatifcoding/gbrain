@@ -17,10 +17,11 @@ const patternsSrc = readFileSync(
 );
 
 describe('patterns phase wiring', () => {
-  test('imports queue + waitForCompletion + types', () => {
-    expect(patternsSrc).toContain("import { MinionQueue }");
+  test('uses the Effect-native Minion queue and completion boundary', () => {
+    expect(patternsSrc).toContain('makeMinionQueueService');
     expect(patternsSrc).toContain('waitForCompletion');
     expect(patternsSrc).toContain('SubagentHandlerData');
+    expect(patternsSrc).toContain("Effect.fn('Cycle.runPhasePatterns')");
   });
 
   test('threads allowed_slug_prefixes from filing-rules JSON', () => {
