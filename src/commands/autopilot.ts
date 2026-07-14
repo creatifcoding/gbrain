@@ -962,7 +962,9 @@ export async function runAutopilot(engine: BrainEngine, args: string[]) {
             // pre-v0.17 autopilot behavior). CLI dream defaults false
             // for cron safety; that choice is scoped to dream only.
             pull: true,
-            yieldBetweenPhases: () => Effect.promise(() => new Promise<void>((resolve) => setImmediate(resolve))),
+            yieldBetweenPhases: async () => {
+              await new Promise<void>((resolve) => setImmediate(resolve));
+            },
           }),
         );
         // Only 'failed' (every attempted phase failed) trips the autopilot

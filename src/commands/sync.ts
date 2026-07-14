@@ -644,13 +644,13 @@ async function runInlineCostGate(
   }
 
   // ── Inline path ───────────────────────────────────────────────
-  const inline = await runWithAiGateway(
-    buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }),
-    estimateInlineNewTokens(sources, String(CHUNKER_VERSION)),
-  );
+  const inline = estimateInlineNewTokens(sources, String(CHUNKER_VERSION));
   // D7A: `--full` runs `performFullSync` → `runEmbedCore({stale:true})`, which
   // sweeps the pre-existing stale backlog INLINE on top of the delta. Price it.
-  const costUsd = estimateEmbeddingCostUsd(inline.tokens) + (full ? staleCostUsd : 0);
+  const costUsd = await runWithAiGateway(
+    buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }),
+    estimateEmbeddingCostUsd(inline.tokens),
+  ) + (full ? staleCostUsd : 0);
   const fullNote = full && staleChars > 0
     ? ` (includes ~${staleChars.toLocaleString()} stale-backlog chars swept by --full)`
     : '';
