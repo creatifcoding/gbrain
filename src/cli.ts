@@ -1670,12 +1670,12 @@ async function handleCliOnly(command: string, args: string[]) {
       }
       case 'extract-conversation-facts': {
         const { runExtractConversationFacts } = await import('./commands/extract-conversation-facts.ts');
-        await runExtractConversationFacts(engine, args);
+        await Effect.runPromise(runExtractConversationFacts(engine, args));
         break;
       }
       case 'enrich': {
         const { runEnrich } = await import('./commands/enrich.ts');
-        await runEnrich(engine, args);
+        await Effect.runPromise(runEnrich(engine, args));
         break;
       }
       case 'features': {
