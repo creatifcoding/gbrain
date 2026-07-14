@@ -26,6 +26,7 @@ import type {
   RerankResult,
   ToolLoopOpts,
   ToolLoopResult,
+  ToolLoopStopReason,
 } from './gateway-contract.ts';
 
 import type {
@@ -130,6 +131,7 @@ export interface AiProviderAdapterOperations {
   readonly embed: (texts: string[], options?: EmbedOpts) => Promise<Float32Array[]>;
   readonly embedMultimodal: (inputs: MultimodalInput[], options?: EmbedMultimodalOpts) => Promise<Float32Array[]>;
   readonly chat: (options: ChatOpts) => Promise<ChatResult>;
+  readonly expand: (query: string, abortSignal?: AbortSignal) => Promise<string[]>;
   readonly toolLoop: (options: ProviderToolLoopOpts) => Promise<ToolLoopResult>;
   readonly rerank: (input: RerankInput) => Promise<RerankResult[]>;
 }
@@ -2807,21 +2809,6 @@ class RerankError extends Error {
   }
 }
 
-interface RerankInput {
-  query: string;
-  documents: string[];
-  topN?: number;
-  /** Override the gateway-configured reranker model for this single call. */
-  model?: string;
-  signal?: AbortSignal;
-  /** Timeout in ms (default 5000). Search hot path; long stalls degrade UX. */
-  timeoutMs?: number;
-}
-
-interface RerankResult {
-  index: number;
-  relevanceScore: number;
-}
 
 
 
