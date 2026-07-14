@@ -35,19 +35,19 @@ const PRESERVE_TABLES: ReadonlySet<string> = new Set([
 
 export const createBenchmarkBrain = Effect.fn('LongMemEval.createBenchmarkBrain')(function*() {
   const engine = new PGLiteEngine();
-  yield* Effect.tryPromise(() => engine.connect({}));
-  yield* Effect.tryPromise(() => engine.initSchema());
+  yield* Effect.tryPromise(() => engine.connect({})).pipe(Effect.orDie);
+  yield* Effect.tryPromise(() => engine.initSchema()).pipe(Effect.orDie);
   return engine;
 });
 
 export const resetTables = Effect.fn('LongMemEval.resetTables')(function*(engine: PGLiteEngine) {
   const rows = yield* Effect.tryPromise(() => engine.executeRaw<PgTablesRow>(
     `SELECT tablename FROM pg_tables WHERE schemaname = 'public'`,
-  ));
+  )).pipe(Effect.orDie);
   const targets = rows.map(r => r.tablename).filter(t => !PRESERVE_TABLES.has(t));
   if (targets.length === 0) return;
   const list = targets.map(t => `"${t.replace(/"/g, '""')}"`).join(', ');
-  yield* Effect.tryPromise(() => engine.executeRaw(`TRUNCATE ${list} RESTART IDENTITY CASCADE`));
+  yield* Effect.tryPromise(() => engine.executeRaw(`TRUNCATE ${list} RESTART IDENTITY CASCADE`)).pipe(Effect.orDie);
 });
 
 export const withBenchmarkBrain = <A, E, R>(

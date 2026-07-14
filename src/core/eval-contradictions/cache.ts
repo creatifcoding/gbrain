@@ -116,6 +116,10 @@ export class JudgeCache {
         this.misses++;
         return null;
       }),
+      Effect.catch(() => {
+        this.misses++;
+        return Effect.succeed(null);
+      }),
     );
   }
 
@@ -126,7 +130,7 @@ export class JudgeCache {
       ...key,
       verdict: verdict as unknown as Record<string, unknown>,
       ttl_seconds: this.ttlSeconds,
-    }));
+    })).pipe(Effect.catch(() => Effect.void));
   }
 
   stats(): CacheStats {

@@ -51,30 +51,26 @@ export type CostPromptResult =
 const readLastPromptVersion = Effect.fn('EvalContradictions.readLastPromptVersion')(function*(engine: BrainEngine) {
   const rows = yield* Effect.tryPromise(() => engine.executeRaw<{ prompt_version: string }>(
     `SELECT prompt_version FROM eval_contradictions_runs ORDER BY ran_at DESC LIMIT 1`,
-  )).pipe(Effect.catchAll(() => Effect.succeed([])));
+  )).pipe(Effect.catch(() => Effect.succeed([])));
   return rows.length > 0 && typeof rows[0]?.prompt_version === 'string'
     ? rows[0].prompt_version
     : null;
 });
 
 const defaultWaitFn = (graceSeconds: number): Effect.Effect<'proceed' | 'abort'> =>
-  Effect.async((resume) => {
+  Effect.promise(() => new Promise<'proceed' | 'abort'>((resolve) => {
     let finished = false;
     const finish = (result: 'proceed' | 'abort') => {
       if (finished) return;
       finished = true;
       clearTimeout(timer);
       process.removeListener('SIGINT', onSigint);
-      resume(Effect.succeed(result));
+      resolve(result);
     };
     const onSigint = () => finish('abort');
     process.on('SIGINT', onSigint);
     const timer = setTimeout(() => finish('proceed'), graceSeconds * 1000);
-    return Effect.sync(() => {
-      clearTimeout(timer);
-      process.removeListener('SIGINT', onSigint);
-    });
-  });
+  }));
 
 /**
  * Public entry. Returns whether the runner should proceed. Honors the

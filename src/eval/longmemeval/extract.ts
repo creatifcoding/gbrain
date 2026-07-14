@@ -246,12 +246,12 @@ const callExtractor = Effect.fn('LongMemEval.callExtractor')(function*(
   body: string,
   model: string,
 ) {
-  const response = yield* Effect.tryPromise(() => client.create({
+  const response = yield* client.create({
     model,
     max_tokens: 2000,
     system: EXTRACTOR_SYSTEM_PROMPT,
     messages: [{ role: 'user', content: body }],
-  })).pipe(Effect.catchAll(() => Effect.succeed(null)));
+  }).pipe(Effect.catch(() => Effect.succeed(null)));
   if (response === null) return null;
   const block = response.content.find(b => b.type === 'text');
   const text = block && 'text' in block ? block.text : '';
@@ -342,7 +342,7 @@ export const extractAndInsertClaims = Effect.fn('LongMemEval.extractAndInsertCla
   return yield* Effect.tryPromise(() =>
     opts.engine.insertFacts(rows, { source_id: opts.sourceId }),
   ).pipe(
-    Effect.map(ins => ({ inserted: ins.inserted, parsed: claims.length, cacheHit }) satisfies ExtractResult),
-    Effect.catchAll(() => Effect.succeed({ inserted: 0, parsed: claims.length, cacheHit } satisfies ExtractResult)),
+    Effect.map((inserted) => ({ inserted: inserted.inserted, parsed: claims.length, cacheHit }) satisfies ExtractResult),
+    Effect.catch(() => Effect.succeed({ inserted: 0, parsed: claims.length, cacheHit } satisfies ExtractResult)),
   );
 });

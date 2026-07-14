@@ -304,7 +304,7 @@ export const runContradictionProbe = Effect.fn('EvalContradictions.runProbe')(fu
         b: { slug: pair.b.slug, text: pair.b.text, source_tier: pair.b.source_tier, holder: pair.b.holder, effective_date: pair.b.effective_date },
         model: judgeModel,
         maxPairChars,
-      }).pipe(Effect.catchAll((error) => {
+      }).pipe(Effect.catch((error) => {
         errs.record(pairId(pair), error);
         return Effect.succeed(null);
       }));
