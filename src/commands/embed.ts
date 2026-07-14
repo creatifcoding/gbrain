@@ -1,4 +1,5 @@
 import { Effect } from 'effect';
+import { AiGateway } from '../core/ai/gateway.ts';
 import type { BrainEngine } from '../core/engine.ts';
 import { embedBatch, currentEmbeddingSignature } from '../core/embedding.ts';
 import type { ChunkInput } from '../core/types.ts';
@@ -23,8 +24,7 @@ import {
 } from '../core/pace-mode.ts';
 import { tryAcquireDbLock, type DbLockHandle } from '../core/db-lock.ts';
 import { embedBackfillLockId } from '../core/embed-backfill-lock.ts';
-
-export interface EmbedOpts {
+export interface EmbedOpts<R = never> {
   /** Embed ALL pages (every chunk). */
   all?: boolean;
   /** Embed only stale chunks (missing embedding). */
@@ -46,12 +46,16 @@ export interface EmbedOpts {
    */
   dryRun?: boolean;
   /**
-   * Optional progress callback. Called after each page. CLI wrappers
-   * supply a reporter.tick()-backed implementation; Minion handlers
-   * supply a job.updateProgress()-backed one so per-job progress lives
-   * in the DB where `gbrain jobs get` can read it.
+   * Optional effectful progress callback. `R` is preserved by
+   * `runEmbedCore`, so worker handlers can yield DB-backed job updates with
+   * their own service requirement rather than fork them.
    */
-  onProgress?: (done: number, total: number, embedded: number) => void;
+  onProgress?: (
+    done: number,
+    total: number,
+    embedded: number,
+    phase: 'embed.pages',
+  ) => Effect.Effect<void, unknown, R>;
   /**
    * v0.41.18.0 (A13): override the hardcoded PAGE_SIZE=2000 page-batch.
    * Smaller batches give finer progress granularity; larger batches
@@ -213,7 +217,12 @@ async function preflightDimMismatch(engine: BrainEngine, dryRun: boolean): Promi
   throw new EmbeddingDimMismatchError(recipe);
 }
 
-export async function runEmbedCore(engine: BrainEngine, opts: EmbedOpts): Promise<EmbedResult> {
+async function runEmbedCoreImpl<R>(
+  engine: BrainEngine,
+  opts: Omit<EmbedOpts<R>, 'onProgress'> & {
+    onProgress?: (done: number, total: number, embedded: number) => void;
+  },
+): Promise<EmbedResult> {
   // v0.37.10.0 T7 (D9): refuse cleanly when init persisted the deferred-setup
   // sentinel. Skipped in dryRun mode so plan-mode introspection still works.
   if (!opts.dryRun) {
@@ -379,6 +388,29 @@ export async function runEmbedCore(engine: BrainEngine, opts: EmbedOpts): Promis
   throw new Error('No embed target specified. Pass { slug }, { slugs }, { all }, or { stale }.');
 }
 
+export function runEmbedCore<R>(
+  engine: BrainEngine,
+  opts: EmbedOpts<R>,
+): Effect.Effect<EmbedResult, unknown, AiGateway | R> {
+  return Effect.gen(function*() {
+    yield* AiGateway;
+    const progressEffects: Effect.Effect<void, unknown, R>[] = [];
+    const result = yield* Effect.tryPromise({
+      try: () => runEmbedCoreImpl(engine, {
+        ...opts,
+        onProgress: opts.onProgress
+          ? (done, total, embedded) => {
+            progressEffects.push(opts.onProgress!(done, total, embedded, 'embed.pages'));
+          }
+          : undefined,
+      }),
+      catch: (cause) => cause,
+    });
+    yield* Effect.forEach(progressEffects, (effect) => effect, { discard: true });
+    return result;
+  }).pipe(Effect.withSpan('Embed.runCore'));
+}
+
 /**
  * Parse the `--pace` family from a CLI arg list. Returns ONLY the explicit
  * overrides (CX5: never the full resolved bundle) so they can be serialized
@@ -479,16 +511,19 @@ export async function runEmbed(engine: BrainEngine, args: string[]): Promise<Emb
   // onProgress (see jobs.ts).
   const progress = createProgress(cliOptsToProgressOptions(getCliOptions()));
   let progressStarted = false;
-  opts.onProgress = (done, total, _embedded) => {
+  opts.onProgress = (done, total, _embedded, _phase) => Effect.sync(() => {
     if (!progressStarted) {
       progress.start('embed.pages', total);
       progressStarted = true;
     }
     progress.tick(1);
-  };
+  });
 
   try {
-    const result = await runEmbedCore(engine, opts);
+    const result = await runWithAiGateway(
+      buildGatewayConfig(loadConfig() ?? { engine: engine.kind }),
+      runEmbedCore(engine, opts),
+    );
     if (progressStarted) progress.finish();
     return result;
   } catch (e) {
