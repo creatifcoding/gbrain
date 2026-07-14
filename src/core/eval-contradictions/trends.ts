@@ -6,6 +6,7 @@
  * suspected-contradictions trend`. Pure data structures — no LLM or filesystem.
  */
 
+import { Effect } from 'effect';
 import type { BrainEngine } from '../engine.ts';
 import type { ProbeReport, SourceTierBreakdown } from './types.ts';
 export type { ProbeReport, SourceTierBreakdown } from './types.ts';
@@ -28,12 +29,12 @@ export interface TrendRow {
 }
 
 /** Write one row per run. Returns true iff inserted (idempotent on run_id). */
-export async function writeRunRow(
+export const writeRunRow = Effect.fn('EvalContradictions.writeRunRow')(function*(
   engine: BrainEngine,
   report: ProbeReport,
   durationMs: number,
-): Promise<boolean> {
-  return engine.writeContradictionsRun({
+) {
+  return yield* Effect.tryPromise(() => engine.writeContradictionsRun({
     run_id: report.run_id,
     judge_model: report.judge_model,
     prompt_version: report.prompt_version,
@@ -47,28 +48,27 @@ export async function writeRunRow(
     duration_ms: durationMs,
     source_tier_breakdown: report.source_tier_breakdown as unknown as Record<string, unknown>,
     report_json: report as unknown as Record<string, unknown>,
-  });
-}
-
-/** Load the last N days of runs, newest first. */
-export async function loadTrend(engine: BrainEngine, days: number): Promise<TrendRow[]> {
-  const rows = await engine.loadContradictionsTrend(days);
-  return rows.map((r) => ({
-    run_id: r.run_id,
-    ran_at: r.ran_at,
-    judge_model: r.judge_model,
-    queries_evaluated: r.queries_evaluated,
-    queries_with_contradiction: r.queries_with_contradiction,
-    total_contradictions_flagged: r.total_contradictions_flagged,
-    wilson_ci_lower: r.wilson_ci_lower,
-    wilson_ci_upper: r.wilson_ci_upper,
-    judge_errors_total: r.judge_errors_total,
-    cost_usd_total: r.cost_usd_total,
-    duration_ms: r.duration_ms,
-    source_tier_breakdown: (r.source_tier_breakdown ?? { curated_vs_curated: 0, curated_vs_bulk: 0, bulk_vs_bulk: 0, other: 0 }) as unknown as SourceTierBreakdown,
-    report_json: r.report_json as unknown as ProbeReport,
   }));
-}
+});
+
+export const loadTrend = Effect.fn('EvalContradictions.loadTrend')(function*(engine: BrainEngine, days: number) {
+  const rows = yield* Effect.tryPromise(() => engine.loadContradictionsTrend(days));
+  return rows.map((row) => ({
+    run_id: row.run_id,
+    ran_at: row.ran_at,
+    judge_model: row.judge_model,
+    queries_evaluated: row.queries_evaluated,
+    queries_with_contradiction: row.queries_with_contradiction,
+    total_contradictions_flagged: row.total_contradictions_flagged,
+    wilson_ci_lower: row.wilson_ci_lower,
+    wilson_ci_upper: row.wilson_ci_upper,
+    judge_errors_total: row.judge_errors_total,
+    cost_usd_total: row.cost_usd_total,
+    duration_ms: row.duration_ms,
+    source_tier_breakdown: (row.source_tier_breakdown ?? { curated_vs_curated: 0, curated_vs_bulk: 0, bulk_vs_bulk: 0, other: 0 }) as unknown as SourceTierBreakdown,
+    report_json: row.report_json as unknown as ProbeReport,
+  })) satisfies TrendRow[];
+});
 
 /**
  * Plain-text chart. ~10 columns wide; each row shows the run, headline pct,

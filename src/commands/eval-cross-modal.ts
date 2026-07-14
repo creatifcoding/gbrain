@@ -281,7 +281,7 @@ export interface RunCrossModalOpts {
   runEval?: typeof runEval;
 }
 
-export async function runEvalCrossModal(args: string[], opts: RunCrossModalOpts = {}): Promise<number> {
+async function runEvalCrossModalImpl(args: string[], opts: RunCrossModalOpts = {}): Promise<number> {
   const parsed = parseArgs(args);
 
   if (parsed.help) {
@@ -434,6 +434,17 @@ export async function runEvalCrossModal(args: string[], opts: RunCrossModalOpts 
   if (verdict === 'inconclusive') return 2;
   return 1;
 }
+
+/**
+ * Effect-native CLI operation. Provider runtime construction remains at the
+ * executable edge; the evaluator runner itself consumes AiGateway directly.
+ */
+export const runEvalCrossModal = Effect.fn('EvalCrossModal.run')(function*(
+  args: string[],
+  opts: RunCrossModalOpts = {},
+) {
+  return yield* Effect.tryPromise(() => runEvalCrossModalImpl(args, opts));
+});
 
 // ---------------------------------------------------------------------------
 // v0.40.1.0 Track D / T3 — Batch mode over LongMemEval-shape JSONL.

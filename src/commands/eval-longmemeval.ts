@@ -10,6 +10,7 @@
  */
 
 import { readFileSync, existsSync, openSync, writeSync, closeSync, writeFileSync } from 'fs';
+import { Effect } from 'effect';
 import Anthropic from '@anthropic-ai/sdk';
 import { withBenchmarkBrain, resetTables } from '../eval/longmemeval/harness.ts';
 import { haystackToPages, type LongMemEvalQuestion } from '../eval/longmemeval/adapter.ts';
@@ -397,7 +398,7 @@ export interface RunOpts {
   engine?: PGLiteEngine;
 }
 
-export async function runEvalLongMemEval(args: string[], runOpts: RunOpts = {}): Promise<void> {
+async function runEvalLongMemEvalImpl(args: string[], runOpts: RunOpts = {}): Promise<void> {
   const opts = parseArgs(args);
   if (opts.help) { printHelp(); return; }
   if (!opts.datasetPath) {
@@ -612,6 +613,13 @@ export async function runEvalLongMemEval(args: string[], runOpts: RunOpts = {}):
     }
   }
 }
+
+/** Effect-native LongMemEval command operation. */
+export const runEvalLongMemEval = Effect.fn('LongMemEval.command')(
+  function*(args: string[], runOpts: RunOpts = {}) {
+    yield* Effect.tryPromise(() => runEvalLongMemEvalImpl(args, runOpts));
+  },
+);
 
 interface TrajectoryRunOpts {
   trajectoryEnabled: boolean;

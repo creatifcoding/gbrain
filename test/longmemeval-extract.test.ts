@@ -5,6 +5,7 @@
  * keys, no DATABASE_URL.
  */
 
+import { Effect } from 'effect';
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import {
@@ -94,14 +95,14 @@ describe('extractAndInsertClaims — happy path', () => {
         },
       ]]
     ]));
-    const result = await extractAndInsertClaims({
+    const result = await Effect.runPromise(extractAndInsertClaims({
       engine, client, model: 'stub',
       sessionSlug: 'chat/sess-1',
       sessionId: 'sess-1',
       sessionBody: 'session sess-1 content here',
       sourceId: 'default',
       aliasMap,
-    });
+    }));
     expect(result.inserted).toBe(2);
     expect(result.parsed).toBe(2);
     expect(result.cacheHit).toBe(false);
@@ -126,14 +127,14 @@ describe('extractAndInsertClaims — alias map', () => {
         { entity: 'Marco Smith', metric: 'role', value: 2, unit: null, period: null, event_type: null, valid_from: '2026-04-01', text: 'VP' },
       ]]
     ]));
-    await extractAndInsertClaims({
+    await Effect.runPromise(extractAndInsertClaims({
       engine, client, model: 'stub',
       sessionSlug: 'chat/session-with-both',
       sessionId: 'sess-1',
       sessionBody: 'body with marker session-with-both',
       sourceId: 'default',
       aliasMap,
-    });
+    }));
     const rows = await engine.executeRaw<{ entity_slug: string }>(`SELECT entity_slug FROM facts ORDER BY id`);
     expect(rows.length).toBe(2);
     // Both rows MUST share one slug — alias map collapsed them.
@@ -150,22 +151,22 @@ describe('extractAndInsertClaims — alias map', () => {
         { entity: 'Marco Smith', metric: 'role', value: 2, unit: null, period: null, event_type: null, valid_from: '2026-04-01', text: 'VP' },
       ]],
     ]));
-    await extractAndInsertClaims({
+    await Effect.runPromise(extractAndInsertClaims({
       engine, client, model: 'stub',
       sessionSlug: 'chat/session-A',
       sessionId: 'sess-A',
       sessionBody: 'session-A body',
       sourceId: 'default',
       aliasMap,
-    });
-    await extractAndInsertClaims({
+    }));
+    await Effect.runPromise(extractAndInsertClaims({
       engine, client, model: 'stub',
       sessionSlug: 'chat/session-B',
       sessionId: 'sess-B',
       sessionBody: 'session-B body',
       sourceId: 'default',
       aliasMap,
-    });
+    }));
     const rows = await engine.executeRaw<{ entity_slug: string }>(`SELECT entity_slug FROM facts ORDER BY id`);
     expect(rows.length).toBe(2);
     // Same person across sessions → same slug.
@@ -183,20 +184,20 @@ describe('extractAndInsertClaims — alias map', () => {
         { entity: 'Marco', metric: 'role', value: 2, unit: null, period: null, event_type: null, valid_from: '2026-04-01', text: 'Y' },
       ]],
     ]));
-    await extractAndInsertClaims({
+    await Effect.runPromise(extractAndInsertClaims({
       engine, client, model: 'stub',
       sessionSlug: 'chat/q1-session',
       sessionId: 'q1', sessionBody: 'q1-session', sourceId: 'default', aliasMap: aliasMap1,
-    });
+    }));
     // TRUNCATE between questions (harness contract).
     await engine.executeRaw('DELETE FROM facts');
     // Second question gets a FRESH alias map.
     const aliasMap2 = makeAliasMap();
-    await extractAndInsertClaims({
+    await Effect.runPromise(extractAndInsertClaims({
       engine, client, model: 'stub',
       sessionSlug: 'chat/q2-session',
       sessionId: 'q2', sessionBody: 'q2-session', sourceId: 'default', aliasMap: aliasMap2,
-    });
+    }));
     // Both aliasMaps should have resolved "marco" — but they're separate.
     expect(aliasMap1.has('marco')).toBe(true);
     expect(aliasMap2.has('marco')).toBe(true);
@@ -226,16 +227,16 @@ describe('extractAndInsertClaims — content-hash cache', () => {
       },
     };
     const body = 'identical session body text';
-    const r1 = await extractAndInsertClaims({
+    const r1 = await Effect.runPromise(extractAndInsertClaims({
       engine, client, model: 'stub',
       sessionSlug: 'chat/a', sessionId: 'a', sessionBody: body,
       sourceId: 'default', aliasMap,
-    });
-    const r2 = await extractAndInsertClaims({
+    }));
+    const r2 = await Effect.runPromise(extractAndInsertClaims({
       engine, client, model: 'stub',
       sessionSlug: 'chat/b', sessionId: 'b', sessionBody: body,
       sourceId: 'default', aliasMap,
-    });
+    }));
     expect(r1.cacheHit).toBe(false);
     expect(r2.cacheHit).toBe(true);
     expect(callCounter.count).toBe(1); // Only ONE Haiku call across two sessions
@@ -258,8 +259,8 @@ describe('extractAndInsertClaims — content-hash cache', () => {
         } as never;
       },
     };
-    await extractAndInsertClaims({ engine, client, model: 'stub', sessionSlug: 'chat/a', sessionId: 'a', sessionBody: 'body A', sourceId: 'default', aliasMap });
-    await extractAndInsertClaims({ engine, client, model: 'stub', sessionSlug: 'chat/b', sessionId: 'b', sessionBody: 'body B', sourceId: 'default', aliasMap });
+    await Effect.runPromise(extractAndInsertClaims({ engine, client, model: 'stub', sessionSlug: 'chat/a', sessionId: 'a', sessionBody: 'body A', sourceId: 'default', aliasMap }));
+    await Effect.runPromise(extractAndInsertClaims({ engine, client, model: 'stub', sessionSlug: 'chat/b', sessionId: 'b', sessionBody: 'body B', sourceId: 'default', aliasMap }));
     expect(callCounter.count).toBe(2);
   });
 });
@@ -275,10 +276,10 @@ describe('extractAndInsertClaims — fail-open paths', () => {
         content: [{ type: 'text', text: 'this is not JSON {{{' }],
       } as never),
     };
-    const result = await extractAndInsertClaims({
+    const result = await Effect.runPromise(extractAndInsertClaims({
       engine, client, model: 'stub', sessionSlug: 'chat/a', sessionId: 'a',
       sessionBody: 'body', sourceId: 'default', aliasMap,
-    });
+    }));
     expect(result.inserted).toBe(0);
   });
 
@@ -287,10 +288,10 @@ describe('extractAndInsertClaims — fail-open paths', () => {
     const client: ThinkLLMClient = {
       create: async () => { throw new Error('synthetic API failure'); },
     };
-    const result = await extractAndInsertClaims({
+    const result = await Effect.runPromise(extractAndInsertClaims({
       engine, client, model: 'stub', sessionSlug: 'chat/a', sessionId: 'a',
       sessionBody: 'body', sourceId: 'default', aliasMap,
-    });
+    }));
     expect(result.inserted).toBe(0);
   });
 
@@ -304,10 +305,10 @@ describe('extractAndInsertClaims — fail-open paths', () => {
         content: [{ type: 'text', text: '[]' }],
       } as never),
     };
-    const result = await extractAndInsertClaims({
+    const result = await Effect.runPromise(extractAndInsertClaims({
       engine, client, model: 'stub', sessionSlug: 'chat/a', sessionId: 'a',
       sessionBody: 'body', sourceId: 'default', aliasMap,
-    });
+    }));
     expect(result.inserted).toBe(0);
     expect(result.parsed).toBe(0);
   });
@@ -326,10 +327,10 @@ describe('extractAndInsertClaims — fail-open paths', () => {
         ]) }],
       } as never),
     };
-    const result = await extractAndInsertClaims({
+    const result = await Effect.runPromise(extractAndInsertClaims({
       engine, client, model: 'stub', sessionSlug: 'chat/a', sessionId: 'a',
       sessionBody: 'body', sourceId: 'default', aliasMap,
-    });
+    }));
     expect(result.parsed).toBe(1);  // Only the valid row passed validation
     expect(result.inserted).toBe(1);
   });
@@ -343,10 +344,10 @@ describe('extractAndInsertClaims — event vs metric kind', () => {
         { entity: 'X', metric: null, value: null, unit: null, period: null, event_type: 'meeting', valid_from: '2026-01-01', text: 'met at coffee' },
       ]]
     ]));
-    await extractAndInsertClaims({
+    await Effect.runPromise(extractAndInsertClaims({
       engine, client, model: 'stub', sessionSlug: 'chat/sess-1', sessionId: 'sess-1',
       sessionBody: 'sess-1', sourceId: 'default', aliasMap,
-    });
+    }));
     const rows = await engine.executeRaw<{ kind: string }>(`SELECT kind FROM facts`);
     expect(rows[0].kind).toBe('event');
   });
@@ -358,10 +359,10 @@ describe('extractAndInsertClaims — event vs metric kind', () => {
         { entity: 'X', metric: 'mrr', value: 100, unit: 'USD', period: 'monthly', event_type: null, valid_from: '2026-01-01', text: 'MRR' },
       ]]
     ]));
-    await extractAndInsertClaims({
+    await Effect.runPromise(extractAndInsertClaims({
       engine, client, model: 'stub', sessionSlug: 'chat/sess-1', sessionId: 'sess-1',
       sessionBody: 'sess-1', sourceId: 'default', aliasMap,
-    });
+    }));
     const rows = await engine.executeRaw<{ kind: string }>(`SELECT kind FROM facts`);
     expect(rows[0].kind).toBe('fact');
   });
@@ -375,8 +376,8 @@ describe('extractAndInsertClaims — cache stats reporting', () => {
     const { client } = stubClient(new Map([['x', [
       { entity: 'X', metric: 'mrr', value: 1, unit: null, period: null, event_type: null, valid_from: '2026-01-01', text: 'X' },
     ]]]));
-    await extractAndInsertClaims({ engine, client, model: 'stub', sessionSlug: 'chat/a', sessionId: 'a', sessionBody: 'body-x', sourceId: 'default', aliasMap });
-    await extractAndInsertClaims({ engine, client, model: 'stub', sessionSlug: 'chat/b', sessionId: 'b', sessionBody: 'body-x', sourceId: 'default', aliasMap });
+    await Effect.runPromise(extractAndInsertClaims({ engine, client, model: 'stub', sessionSlug: 'chat/a', sessionId: 'a', sessionBody: 'body-x', sourceId: 'default', aliasMap }));
+    await Effect.runPromise(extractAndInsertClaims({ engine, client, model: 'stub', sessionSlug: 'chat/b', sessionId: 'b', sessionBody: 'body-x', sourceId: 'default', aliasMap }));
     const stats = getCacheStats();
     expect(stats.misses).toBe(1);
     expect(stats.hits).toBe(1);
@@ -423,7 +424,7 @@ describe('extractAndInsertClaims — alias map cross-session stress (10+ session
           },
         ]]
       ]));
-      await extractAndInsertClaims({
+      await Effect.runPromise(extractAndInsertClaims({
         engine,
         client,
         model: 'stub',
@@ -432,7 +433,7 @@ describe('extractAndInsertClaims — alias map cross-session stress (10+ session
         sessionBody: `body marker-${sessionId}`,
         sourceId: 'default',
         aliasMap,
-      });
+      }));
     }
 
     // Pin: all 12 rows landed under ONE entity_slug (the alias map
@@ -461,14 +462,14 @@ describe('extractAndInsertClaims — alias map cross-session stress (10+ session
           { entity: name, metric: 'role', value: i + 1, unit: null, period: null, event_type: null, valid_from: '2026-01-01', text: `claim ${i}` },
         ]],
       ]));
-      await extractAndInsertClaims({
+      await Effect.runPromise(extractAndInsertClaims({
         engine, client, model: 'stub',
         sessionSlug: `chat/pair-${i}`,
         sessionId: `pair-${i}`,
         sessionBody: `body pair-${i}`,
         sourceId: 'default',
         aliasMap,
-      });
+      }));
     }
     const rows = await engine.executeRaw<{ entity_slug: string }>(
       `SELECT DISTINCT entity_slug FROM facts ORDER BY entity_slug`,
@@ -490,14 +491,14 @@ describe('extractAndInsertClaims — persistence shape pins', () => {
         { entity: 'X', metric: null, value: null, unit: null, period: null, event_type: 'meeting', valid_from: '2026-02-01', text: 'met X' },
       ]],
     ]));
-    await extractAndInsertClaims({
+    await Effect.runPromise(extractAndInsertClaims({
       engine, client, model: 'stub',
       sessionSlug: 'chat/sess-emb',
       sessionId: 'sess-emb',
       sessionBody: 'body sess-emb',
       sourceId: 'default',
       aliasMap,
-    });
+    }));
 
     const rows = await engine.executeRaw<{
       embedding: string | null;
@@ -523,14 +524,14 @@ describe('extractAndInsertClaims — persistence shape pins', () => {
         { entity: 'C', metric: 'mrr', value: 3, unit: null, period: null, event_type: null, valid_from: '2026-03-01', text: 'c' },
       ]],
     ]));
-    await extractAndInsertClaims({
+    await Effect.runPromise(extractAndInsertClaims({
       engine, client, model: 'stub',
       sessionSlug: 'chat/multi-rownum',
       sessionId: 'multi-rownum',
       sessionBody: 'body multi',
       sourceId: 'default',
       aliasMap,
-    });
+    }));
 
     const rows = await engine.executeRaw<{
       row_num: number;
@@ -553,14 +554,14 @@ describe('extractAndInsertClaims — persistence shape pins', () => {
         { entity: 'X', metric: 'mrr', value: 1, unit: null, period: null, event_type: null, valid_from: '2026-01-01', text: 'x' },
       ]],
     ]));
-    await extractAndInsertClaims({
+    await Effect.runPromise(extractAndInsertClaims({
       engine, client, model: 'stub',
       sessionSlug: 'chat/tag',
       sessionId: 'tag',
       sessionBody: 'body tag',
       sourceId: 'default',
       aliasMap,
-    });
+    }));
     const rows = await engine.executeRaw<{ source: string; source_session: string }>(
       `SELECT source, source_session FROM facts`,
     );
@@ -590,22 +591,22 @@ describe('extractAndInsertClaims — cache key invariance', () => {
     };
     const body = 'identical body shared across two completely different sessions';
 
-    const r1 = await extractAndInsertClaims({
+    const r1 = await Effect.runPromise(extractAndInsertClaims({
       engine, client, model: 'stub',
       sessionSlug: 'chat/alpha',
       sessionId: 'alpha',
       sessionBody: body,
       sourceId: 'default',
       aliasMap,
-    });
-    const r2 = await extractAndInsertClaims({
+    }));
+    const r2 = await Effect.runPromise(extractAndInsertClaims({
       engine, client, model: 'stub',
       sessionSlug: 'chat/beta-different-slug',
       sessionId: 'beta-completely-different-id',
       sessionBody: body,
       sourceId: 'default',
       aliasMap,
-    });
+    }));
     // Cache hit on r2 because sessionBody hash matches; sessionId and
     // sessionSlug are NOT in the hash key (cache is body-content scoped).
     expect(r1.cacheHit).toBe(false);

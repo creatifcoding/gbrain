@@ -2,6 +2,7 @@
  * Trends helpers tests — write, load, render.
  */
 
+import { Effect } from 'effect';
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { resetPgliteState } from './helpers/reset-pglite.ts';
@@ -71,35 +72,33 @@ function mkReport(runId: string, overrides: Partial<ProbeReport> = {}): ProbeRep
 
 describe('writeRunRow', () => {
   test('persists a run from a ProbeReport', async () => {
-    const inserted = await writeRunRow(engine, mkReport('test-run-1'), 45000);
+    const inserted = await Effect.runPromise(writeRunRow(engine, mkReport('test-run-1'), 45000));
     expect(inserted).toBe(true);
-    const rows = await loadTrend(engine, 30);
+    const rows = await Effect.runPromise(loadTrend(engine, 30));
     expect(rows.length).toBe(1);
     expect(rows[0].run_id).toBe('test-run-1');
     expect(rows[0].wilson_ci_lower).toBeCloseTo(0.14, 5);
   });
 
   test('idempotent on duplicate run_id', async () => {
-    await writeRunRow(engine, mkReport('dup'), 100);
-    const second = await writeRunRow(engine, mkReport('dup'), 100);
+    await Effect.runPromise(writeRunRow(engine, mkReport('dup'), 100));
+    const second = await Effect.runPromise(writeRunRow(engine, mkReport('dup'), 100));
     expect(second).toBe(false);
   });
 
   test('flattens nested structures into top-level columns', async () => {
-    await writeRunRow(
-      engine,
-      mkReport('shape-check', {
+    await Effect.runPromise(writeRunRow(engine,
+    mkReport('shape-check', {
+      queries_with_contradiction: 20,
+      calibration: {
+        queries_total: 100,
+        queries_judged_clean: 80,
         queries_with_contradiction: 20,
-        calibration: {
-          queries_total: 100,
-          queries_judged_clean: 80,
-          queries_with_contradiction: 20,
-          wilson_ci_95: { point: 0.2, lower: 0.13, upper: 0.29 },
-        },
-      }),
-      777,
-    );
-    const rows = await loadTrend(engine, 30);
+        wilson_ci_95: { point: 0.2, lower: 0.13, upper: 0.29 },
+      },
+    }),
+    777,));
+    const rows = await Effect.runPromise(loadTrend(engine, 30));
     expect(rows[0].queries_with_contradiction).toBe(20);
     expect(rows[0].duration_ms).toBe(777);
     expect(rows[0].wilson_ci_upper).toBeCloseTo(0.29, 5);
@@ -108,28 +107,26 @@ describe('writeRunRow', () => {
 
 describe('loadTrend', () => {
   test('newest first', async () => {
-    await writeRunRow(engine, mkReport('old'), 100);
+    await Effect.runPromise(writeRunRow(engine, mkReport('old'), 100));
     await new Promise((r) => setTimeout(r, 10));
-    await writeRunRow(engine, mkReport('new'), 100);
-    const rows = await loadTrend(engine, 30);
+    await Effect.runPromise(writeRunRow(engine, mkReport('new'), 100));
+    const rows = await Effect.runPromise(loadTrend(engine, 30));
     expect(rows[0].run_id).toBe('new');
     expect(rows[1].run_id).toBe('old');
   });
 
   test('empty when no runs exist', async () => {
-    const rows = await loadTrend(engine, 30);
+    const rows = await Effect.runPromise(loadTrend(engine, 30));
     expect(rows).toEqual([]);
   });
 
   test('parses source_tier_breakdown back to typed object', async () => {
-    await writeRunRow(
-      engine,
-      mkReport('tier-check', {
-        source_tier_breakdown: { curated_vs_curated: 99, curated_vs_bulk: 0, bulk_vs_bulk: 0, other: 0 },
-      }),
-      100,
-    );
-    const rows = await loadTrend(engine, 30);
+    await Effect.runPromise(writeRunRow(engine,
+    mkReport('tier-check', {
+      source_tier_breakdown: { curated_vs_curated: 99, curated_vs_bulk: 0, bulk_vs_bulk: 0, other: 0 },
+    }),
+    100,));
+    const rows = await Effect.runPromise(loadTrend(engine, 30));
     expect(rows[0].source_tier_breakdown.curated_vs_curated).toBe(99);
   });
 });

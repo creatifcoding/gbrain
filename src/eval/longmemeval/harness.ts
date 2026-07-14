@@ -10,6 +10,7 @@
  * (a new takes/oauth/dream table) doesn't silently leak across questions.
  */
 
+import { Effect } from 'effect';
 import { PGLiteEngine } from '../../core/pglite-engine.ts';
 
 interface PgTablesRow {
@@ -32,33 +33,28 @@ const PRESERVE_TABLES: ReadonlySet<string> = new Set([
   'subagent_rate_leases',
 ]);
 
-export async function createBenchmarkBrain(): Promise<PGLiteEngine> {
+export const createBenchmarkBrain = Effect.fn('LongMemEval.createBenchmarkBrain')(function*() {
   const engine = new PGLiteEngine();
-  await engine.connect({}); // in-memory; no database_path, no file lock acquired
-  await engine.initSchema();
+  yield* Effect.tryPromise(() => engine.connect({}));
+  yield* Effect.tryPromise(() => engine.initSchema());
   return engine;
-}
+});
 
-export async function resetTables(engine: PGLiteEngine): Promise<void> {
-  const rows = await engine.executeRaw<PgTablesRow>(
+export const resetTables = Effect.fn('LongMemEval.resetTables')(function*(engine: PGLiteEngine) {
+  const rows = yield* Effect.tryPromise(() => engine.executeRaw<PgTablesRow>(
     `SELECT tablename FROM pg_tables WHERE schemaname = 'public'`,
-  );
+  ));
   const targets = rows.map(r => r.tablename).filter(t => !PRESERVE_TABLES.has(t));
   if (targets.length === 0) return;
-  // Quote each tablename as an identifier so reserved words and mixed-case
-  // names work. RESTART IDENTITY resets serial sequences; CASCADE handles
-  // FK dependencies so we don't have to topologically sort.
   const list = targets.map(t => `"${t.replace(/"/g, '""')}"`).join(', ');
-  await engine.executeRaw(`TRUNCATE ${list} RESTART IDENTITY CASCADE`);
-}
+  yield* Effect.tryPromise(() => engine.executeRaw(`TRUNCATE ${list} RESTART IDENTITY CASCADE`));
+});
 
-export async function withBenchmarkBrain<T>(
-  fn: (engine: PGLiteEngine) => Promise<T>,
-): Promise<T> {
-  const engine = await createBenchmarkBrain();
-  try {
-    return await fn(engine);
-  } finally {
-    await engine.disconnect();
-  }
-}
+export const withBenchmarkBrain = <A, E, R>(
+  use: (engine: PGLiteEngine) => Effect.Effect<A, E, R>,
+): Effect.Effect<A, E, R> =>
+  Effect.acquireUseRelease(
+    createBenchmarkBrain(),
+    use,
+    engine => Effect.tryPromise(() => engine.disconnect()).pipe(Effect.orDie),
+  );

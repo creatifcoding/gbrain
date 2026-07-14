@@ -31,6 +31,7 @@
  */
 
 import { createHash } from 'crypto';
+import { Effect } from 'effect';
 import type { ThinkLLMClient } from '../../core/think/index.ts';
 import {
   resolveEntitySlugWithSource,
@@ -174,43 +175,36 @@ function hashSessionBody(body: string): string {
  * a one-token alias under the first token ("Marco Smith" → first-mention
  * "marco" aliases to the same slug as later "Marco" mentions).
  */
-async function canonicalizeEntity(
+const canonicalizeEntity = Effect.fn('LongMemEval.canonicalizeEntity')(function*(
   engine: BrainEngine,
   sourceId: string,
   rawEntity: string,
   aliasMap: AliasMap,
-): Promise<{ slug: string; source: ResolutionSource } | null> {
+) {
   const normalized = rawEntity.trim().toLowerCase();
   if (!normalized) return null;
 
-  // Direct alias hit (full normalized form).
   if (aliasMap.has(normalized)) {
-    return { slug: aliasMap.get(normalized)!, source: 'fuzzy_match' };
+    return { slug: aliasMap.get(normalized)!, source: 'fuzzy_match' as const };
   }
 
-  // Multi-word: check the first-token alias too. "Marco Smith" matches
-  // a prior "marco" mention.
-  const firstToken = normalized.split(/\s+/)[0];
+  const firstToken = normalized.split(/\s+/)[0]!;
   if (firstToken !== normalized && aliasMap.has(firstToken)) {
     aliasMap.set(normalized, aliasMap.get(firstToken)!);
-    return { slug: aliasMap.get(firstToken)!, source: 'fuzzy_match' };
+    return { slug: aliasMap.get(firstToken)!, source: 'fuzzy_match' as const };
   }
 
-  // No alias hit — resolve via engine. Real-page hits take priority over
-  // slugify fallback.
-  const resolved = await resolveEntitySlugWithSource(engine, sourceId, rawEntity);
+  const resolved = yield* Effect.tryPromise(() =>
+    resolveEntitySlugWithSource(engine, sourceId, rawEntity),
+  );
   if (!resolved) return null;
 
-  // Cache the canonical slug under BOTH the full normalized form and the
-  // first token so future short-form mentions hit.
   aliasMap.set(normalized, resolved.slug);
-  if (firstToken !== normalized) {
-    if (!aliasMap.has(firstToken)) {
-      aliasMap.set(firstToken, resolved.slug);
-    }
+  if (firstToken !== normalized && !aliasMap.has(firstToken)) {
+    aliasMap.set(firstToken, resolved.slug);
   }
   return resolved;
-}
+});
 
 /**
  * Validates that a single record from the Haiku output has the shape we
@@ -247,35 +241,30 @@ function validateClaim(raw: unknown): ExtractedClaim | null {
  * null on any error (caller treats null as "extract nothing for this
  * session" — fail-open posture preserves benchmark progress).
  */
-async function callExtractor(
+const callExtractor = Effect.fn('LongMemEval.callExtractor')(function*(
   client: ThinkLLMClient,
   body: string,
   model: string,
-): Promise<ExtractedClaim[] | null> {
-  let response;
-  try {
-    response = await client.create({
-      model,
-      max_tokens: 2000,
-      system: EXTRACTOR_SYSTEM_PROMPT,
-      messages: [{ role: 'user', content: body }],
-    });
-  } catch {
-    return null;
-  }
+) {
+  const response = yield* Effect.tryPromise(() => client.create({
+    model,
+    max_tokens: 2000,
+    system: EXTRACTOR_SYSTEM_PROMPT,
+    messages: [{ role: 'user', content: body }],
+  })).pipe(Effect.catchAll(() => Effect.succeed(null)));
+  if (response === null) return null;
   const block = response.content.find(b => b.type === 'text');
   const text = block && 'text' in block ? block.text : '';
   if (!text) return [];
 
   const parsed = parseExtractedJsonArray(text);
-  if (parsed.length === 0) return [];
   const claims: ExtractedClaim[] = [];
   for (const item of parsed) {
-    const v = validateClaim(item);
-    if (v) claims.push(v);
+    const valid = validateClaim(item);
+    if (valid) claims.push(valid);
   }
   return claims;
-}
+});
 
 /**
  * Public entry: extract claims from one session body, canonicalize
@@ -295,7 +284,7 @@ export interface ExtractResult {
   cacheHit: boolean;
 }
 
-export async function extractAndInsertClaims(opts: {
+export const extractAndInsertClaims = Effect.fn('LongMemEval.extractAndInsertClaims')(function*(opts: {
   engine: BrainEngine;
   client: ThinkLLMClient;
   model: string;
@@ -304,7 +293,7 @@ export async function extractAndInsertClaims(opts: {
   sessionBody: string;
   sourceId: string;
   aliasMap: AliasMap;
-}): Promise<ExtractResult> {
+}) {
   const hash = hashSessionBody(opts.sessionBody);
   let claims: ExtractedClaim[] | null;
   let cacheHit = false;
@@ -316,51 +305,44 @@ export async function extractAndInsertClaims(opts: {
     claims = cached.claims;
   } else {
     cacheMisses++;
-    claims = await callExtractor(opts.client, opts.sessionBody, opts.model);
-    if (claims !== null) {
-      cache.set(hash, { claims, hits: 0 });
-    }
+    claims = yield* callExtractor(opts.client, opts.sessionBody, opts.model);
+    if (claims !== null) cache.set(hash, { claims, hits: 0 });
   }
 
   if (!claims || claims.length === 0) {
-    return { inserted: 0, parsed: 0, cacheHit };
+    return { inserted: 0, parsed: 0, cacheHit } satisfies ExtractResult;
   }
 
-  // Canonicalize entities + build NewFact rows. Drop rows whose entity
-  // resolves to null (empty after trim).
   const rows: Array<NewFact & { row_num: number; source_markdown_slug: string }> = [];
   let rowNum = 1;
-  for (const c of claims) {
-    const canonical = await canonicalizeEntity(opts.engine, opts.sourceId, c.entity, opts.aliasMap);
+  for (const claim of claims) {
+    const canonical = yield* canonicalizeEntity(opts.engine, opts.sourceId, claim.entity, opts.aliasMap);
     if (!canonical) continue;
     rows.push({
-      fact: c.text,
-      kind: c.event_type ? 'event' : 'fact',
+      fact: claim.text,
+      kind: claim.event_type ? 'event' : 'fact',
       entity_slug: canonical.slug,
       visibility: 'private',
-      valid_from: new Date(c.valid_from),
+      valid_from: new Date(claim.valid_from),
       source: 'longmemeval:extractor',
       source_session: opts.sessionId,
       notability: 'medium',
       embedding: null,
-      claim_metric: c.metric,
-      claim_value: c.value,
-      claim_unit: c.unit,
-      claim_period: c.period,
-      event_type: c.event_type,
+      claim_metric: claim.metric,
+      claim_value: claim.value,
+      claim_unit: claim.unit,
+      claim_period: claim.period,
+      event_type: claim.event_type,
       row_num: rowNum++,
       source_markdown_slug: opts.sessionSlug,
     });
   }
 
-  if (rows.length === 0) return { inserted: 0, parsed: claims.length, cacheHit };
-  try {
-    const ins = await opts.engine.insertFacts(rows, { source_id: opts.sourceId }); // gbrain-allow-direct-insert: benchmark harness only — populates ephemeral in-memory PGLite per LongMemEval run; no markdown source-of-truth contract applies (chat sessions are the corpus, NOT a brain repo).
-    return { inserted: ins.inserted, parsed: claims.length, cacheHit };
-  } catch {
-    // Insert collision (row_num unique-index conflict on cache hit
-    // where prior session already populated). Treat as 0-inserted but
-    // count parsed for the telemetry.
-    return { inserted: 0, parsed: claims.length, cacheHit };
-  }
-}
+  if (rows.length === 0) return { inserted: 0, parsed: claims.length, cacheHit } satisfies ExtractResult;
+  return yield* Effect.tryPromise(() =>
+    opts.engine.insertFacts(rows, { source_id: opts.sourceId }),
+  ).pipe(
+    Effect.map(ins => ({ inserted: ins.inserted, parsed: claims.length, cacheHit }) satisfies ExtractResult),
+    Effect.catchAll(() => Effect.succeed({ inserted: 0, parsed: claims.length, cacheHit } satisfies ExtractResult)),
+  );
+});

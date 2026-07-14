@@ -166,46 +166,33 @@ function generateCrossSlugPairs(results: SearchResult[]): ContradictionPair[] {
 }
 
 /** Build intra-page pairs: for each result page, pair its chunks with the page's takes. */
-async function generateIntraPagePairs(
+const generateIntraPagePairs = Effect.fn('EvalContradictions.generateIntraPagePairs')(function*(
   engine: BrainEngine,
   results: SearchResult[],
-): Promise<ContradictionPair[]> {
+) {
   if (results.length === 0) return [];
-  // Unique, FINITE page_ids only. Defensive backstop for the alias-hop bug
-  // (#2339 sibling): an alias-injected synthetic result with an undefined/NaN
-  // page_id must never reach `ANY($1::int[])` — postgres.js rejects it with
-  // UNDEFINED_VALUE and aborts the whole probe. Mirrors the hybrid.ts:63 filter.
   const pageIds = Array.from(
     new Set(
-      results.map((r) => r.page_id).filter((n): n is number => typeof n === 'number' && Number.isFinite(n)),
+      results.map((result) => result.page_id).filter((id): id is number => typeof id === 'number' && Number.isFinite(id)),
     ),
   );
-  const takesByPage = await engine.listActiveTakesForPages(pageIds);
-  const out: ContradictionPair[] = [];
-  for (const r of results) {
-    if (typeof r.page_id !== 'number' || !Number.isFinite(r.page_id)) continue;
-    const takes = takesByPage.get(r.page_id) ?? [];
-    if (takes.length === 0) continue;
-    const chunkMember = searchResultToMember(r);
-    for (const t of takes) {
-      const takeMember = takeToMember(
-        t,
-        chunkMember.source_tier,
-        chunkMember.effective_date,
-        chunkMember.effective_date_source,
-      );
-      out.push({
+  const takesByPage = yield* Effect.tryPromise(() => engine.listActiveTakesForPages(pageIds));
+  const pairs: ContradictionPair[] = [];
+  for (const result of results) {
+    if (typeof result.page_id !== 'number' || !Number.isFinite(result.page_id)) continue;
+    const takes = takesByPage.get(result.page_id) ?? [];
+    const chunkMember = searchResultToMember(result);
+    for (const take of takes) {
+      pairs.push({
         kind: 'intra_page_chunk_take',
         a: chunkMember,
-        b: takeMember,
-        // Take has no retrieval score; weight 1.0 so intra-page pairs surface
-        // alongside cross-slug ones in deterministic ordering.
-        combined_score: (r.score ?? 0) + 1.0,
+        b: takeToMember(take, chunkMember.source_tier, chunkMember.effective_date, chunkMember.effective_date_source),
+        combined_score: (result.score ?? 0) + 1.0,
       });
     }
   }
-  return out;
-}
+  return pairs;
+});
 
 /**
  * Sort pairs by the chosen sampling policy.
@@ -280,7 +267,7 @@ export const runContradictionProbe = Effect.fn('EvalContradictions.runProbe')(fu
     }
     const results = yield* searchFn(opts.engine, query, { limit: topK });
     const cross = generateCrossSlugPairs(results);
-    const intra = yield* Effect.tryPromise(() => generateIntraPagePairs(opts.engine, results));
+    const intra = yield* generateIntraPagePairs(opts.engine, results);
     const allPairsForQuery = [...cross, ...intra];
     allPairs.push(...allPairsForQuery);
     const survivedDate: ContradictionPair[] = [];
@@ -304,7 +291,7 @@ export const runContradictionProbe = Effect.fn('EvalContradictions.runProbe')(fu
         capHitMidRun = true;
         break;
       }
-      const cached = yield* Effect.tryPromise(() => cache.lookup(pair.a.text, pair.b.text));
+      const cached = yield* cache.lookup(pair.a.text, pair.b.text);
       if (cached) {
         cacheHits++;
         tallyVerdict(cached.verdict);
@@ -323,7 +310,7 @@ export const runContradictionProbe = Effect.fn('EvalContradictions.runProbe')(fu
       }));
       if (output === null) continue;
       tracker.recordJudgeCall(judgeModel, output.usage);
-      yield* Effect.tryPromise(() => cache.store(pair.a.text, pair.b.text, output.verdict));
+      yield* cache.store(pair.a.text, pair.b.text, output.verdict);
       judged++;
       tallyVerdict(output.verdict.verdict);
       if (output.verdict.verdict !== 'no_contradiction') findings.push(pairToFinding(pair, output.verdict));

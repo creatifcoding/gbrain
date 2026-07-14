@@ -13,6 +13,7 @@
  * table to prove the cross-process state actually round-trips.
  */
 
+import { Effect } from 'effect';
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { resetPgliteState } from './helpers/reset-pglite.ts';
@@ -61,7 +62,7 @@ function mkBaseOpts(overrides: Partial<Parameters<typeof maybePromptForCostBefor
 describe('maybePromptForCostBeforeProbe', () => {
   test('--yes override returns proceed without checking versions', async () => {
     const { opts, capture } = mkBaseOpts({ yesOverride: true });
-    const r = await maybePromptForCostBeforeProbe(opts);
+    const r = await Effect.runPromise(maybePromptForCostBeforeProbe(opts));
     expect(r.kind).toBe('proceed');
     if (r.kind === 'proceed') expect(r.reason).toBe('yes_override');
     expect(capture.lines.length).toBe(0);
@@ -70,7 +71,7 @@ describe('maybePromptForCostBeforeProbe', () => {
   test('GBRAIN_NO_PROBE_PROMPT=1 skips entirely', async () => {
     await withEnv({ GBRAIN_NO_PROBE_PROMPT: '1' }, async () => {
       const { opts, capture } = mkBaseOpts();
-      const r = await maybePromptForCostBeforeProbe(opts);
+      const r = await Effect.runPromise(maybePromptForCostBeforeProbe(opts));
       expect(r.kind).toBe('proceed');
       if (r.kind === 'proceed') expect(r.reason).toBe('env_skip');
       expect(capture.lines.length).toBe(0);
@@ -80,9 +81,9 @@ describe('maybePromptForCostBeforeProbe', () => {
   test('prompt_version unchanged from last run → skip (no surprise)', async () => {
     // Seed a run with the CURRENT PROMPT_VERSION so the comparison returns equal.
     const report: ProbeReport = mkSeedReport(PROMPT_VERSION);
-    await writeRunRow(engine, report, 100);
+    await Effect.runPromise(writeRunRow(engine, report, 100));
     const { opts, capture } = mkBaseOpts();
-    const r = await maybePromptForCostBeforeProbe(opts);
+    const r = await Effect.runPromise(maybePromptForCostBeforeProbe(opts));
     expect(r.kind).toBe('proceed');
     if (r.kind === 'proceed') expect(r.reason).toBe('no_version_change');
     expect(capture.lines.length).toBe(0);
@@ -91,9 +92,9 @@ describe('maybePromptForCostBeforeProbe', () => {
   test('non-TTY auto-proceeds with stderr note when version changed', async () => {
     // Seed a run with an OLDER prompt_version so the comparison detects change.
     const report: ProbeReport = mkSeedReport('1');
-    await writeRunRow(engine, report, 100);
+    await Effect.runPromise(writeRunRow(engine, report, 100));
     const { opts, capture } = mkBaseOpts({ isTtyOverride: false });
-    const r = await maybePromptForCostBeforeProbe(opts);
+    const r = await Effect.runPromise(maybePromptForCostBeforeProbe(opts));
     expect(r.kind).toBe('proceed');
     if (r.kind === 'proceed') expect(r.reason).toBe('non_tty_auto');
     const out = capture.lines.join('');
@@ -103,13 +104,13 @@ describe('maybePromptForCostBeforeProbe', () => {
 
   test('TTY proceeds after the grace window (waitFn returns proceed)', async () => {
     const report: ProbeReport = mkSeedReport('1');
-    await writeRunRow(engine, report, 100);
+    await Effect.runPromise(writeRunRow(engine, report, 100));
     let waitedSeconds = -1;
     const { opts, capture } = mkBaseOpts({
       isTtyOverride: true,
-      waitFn: async (s) => { waitedSeconds = s; return 'proceed'; },
+      waitFn: (seconds) => Effect.sync(() => { waitedSeconds = seconds; return 'proceed' as const; }),
     });
-    const r = await maybePromptForCostBeforeProbe(opts);
+    const r = await Effect.runPromise(maybePromptForCostBeforeProbe(opts));
     expect(r.kind).toBe('proceed');
     if (r.kind === 'proceed') expect(r.reason).toBe('tty_proceed');
     expect(waitedSeconds).toBeGreaterThan(0);  // default 10s
@@ -119,12 +120,12 @@ describe('maybePromptForCostBeforeProbe', () => {
 
   test('TTY aborts on Ctrl-C (waitFn returns abort)', async () => {
     const report: ProbeReport = mkSeedReport('1');
-    await writeRunRow(engine, report, 100);
+    await Effect.runPromise(writeRunRow(engine, report, 100));
     const { opts, capture } = mkBaseOpts({
       isTtyOverride: true,
-      waitFn: async () => 'abort',
+      waitFn: () => Effect.succeed('abort' as const),
     });
-    const r = await maybePromptForCostBeforeProbe(opts);
+    const r = await Effect.runPromise(maybePromptForCostBeforeProbe(opts));
     expect(r.kind).toBe('abort');
     if (r.kind === 'abort') expect(r.reason).toBe('tty_ctrl_c');
     const out = capture.lines.join('');
@@ -135,9 +136,9 @@ describe('maybePromptForCostBeforeProbe', () => {
     // No seed — readLastPromptVersion returns null.
     const { opts, capture } = mkBaseOpts({
       isTtyOverride: true,
-      waitFn: async () => 'proceed',
+      waitFn: () => Effect.succeed('proceed' as const),
     });
-    const r = await maybePromptForCostBeforeProbe(opts);
+    const r = await Effect.runPromise(maybePromptForCostBeforeProbe(opts));
     expect(r.kind).toBe('proceed');
     if (r.kind === 'proceed') expect(r.reason).toBe('tty_proceed');
     const out = capture.lines.join('');
@@ -148,25 +149,25 @@ describe('maybePromptForCostBeforeProbe', () => {
     await withEnv({ GBRAIN_PROBE_PROMPT_GRACE_SECONDS: '0' }, async () => {
       let waitedSeconds = -1;
       const report: ProbeReport = mkSeedReport('1');
-      await writeRunRow(engine, report, 100);
+      await Effect.runPromise(writeRunRow(engine, report, 100));
       const { opts } = mkBaseOpts({
         isTtyOverride: true,
-        waitFn: async (s) => { waitedSeconds = s; return 'proceed'; },
+        waitFn: (seconds) => Effect.sync(() => { waitedSeconds = seconds; return 'proceed' as const; }),
       });
-      await maybePromptForCostBeforeProbe(opts);
+      await Effect.runPromise(maybePromptForCostBeforeProbe(opts));
       expect(waitedSeconds).toBe(0);
     });
   });
 
   test('estimate scales with query count + judge model in the banner text', async () => {
     const report: ProbeReport = mkSeedReport('1');
-    await writeRunRow(engine, report, 100);
+    await Effect.runPromise(writeRunRow(engine, report, 100));
     const { opts, capture } = mkBaseOpts({
       isTtyOverride: false,
       queryCount: 500,
       judgeModel: 'anthropic:claude-sonnet-4-6',
     });
-    await maybePromptForCostBeforeProbe(opts);
+    await Effect.runPromise(maybePromptForCostBeforeProbe(opts));
     const out = capture.lines.join('');
     expect(out).toContain('500 queries');
     expect(out).toContain('anthropic:claude-sonnet-4-6');

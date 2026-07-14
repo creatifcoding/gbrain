@@ -9,6 +9,7 @@
  * test-isolation rules.
  */
 
+import { Effect } from 'effect';
 import { describe, test, expect } from 'bun:test';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { join } from 'path';
@@ -29,26 +30,24 @@ function writeBatchFixture(rows: object[]): string {
 }
 
 function makeStubRunEval(verdicts: Array<'pass' | 'fail' | 'inconclusive' | 'throw'>) {
-  let i = 0;
-  return async function stubRunEval(_opts: any): Promise<RunEvalResult> {
-    const idx = i++;
-    const v = verdicts[idx % verdicts.length];
-    if (v === 'throw') {
-      throw new Error(`stub error for question ${idx}`);
-    }
+  let index = 0;
+  return (_opts: unknown) => {
+    const current = index++;
+    const verdict = verdicts[current % verdicts.length]!;
+    if (verdict === 'throw') return Effect.fail(new Error(`stub error for question ${current}`));
     const aggregate: AggregateResult = {
-      verdict: v,
-      verdictMessage: `stub: ${v}`,
-      overall: v === 'pass' ? 8 : v === 'fail' ? 4 : 0,
+      verdict,
+      verdictMessage: `stub: ${verdict}`,
+      overall: verdict === 'pass' ? 8 : verdict === 'fail' ? 4 : 0,
       perDimension: {},
       successCount: 3,
       modelCount: 3,
-    } as any;
-    return {
+    } as AggregateResult;
+    return Effect.succeed({
       finalAggregate: aggregate,
       cycles: [],
       finalReceiptPath: '/tmp/fake-receipt.json',
-    };
+    } satisfies RunEvalResult);
   };
 }
 
@@ -172,11 +171,9 @@ describe('runEvalCrossModal --batch end-to-end (v0.40.1.0 Track D / T3, per D5+D
     ]);
     const summaryPath = join(mkdtempSync(join(tmpdir(), 'cm-summary-')), 'summary.json');
     try {
-      const exit = await runEvalCrossModal(
-        ['--batch', fixturePath, '--output', summaryPath, '--limit', '3',
-         '--cycles', '1', '--concurrent', '2', '--max-usd', '1000'],
-        { runEval: makeStubRunEval(['pass', 'pass', 'pass']) },
-      );
+      const exit = await Effect.runPromise(runEvalCrossModal(['--batch', fixturePath, '--output', summaryPath, '--limit', '3',
+       '--cycles', '1', '--concurrent', '2', '--max-usd', '1000'],
+      { runEval: makeStubRunEval(['pass', 'pass', 'pass']) },));
       expect(exit).toBe(0);
       expect(existsSync(summaryPath)).toBe(true);
       const summary = JSON.parse(readFileSync(summaryPath, 'utf8')) as BatchSummary;
@@ -204,11 +201,9 @@ describe('runEvalCrossModal --batch end-to-end (v0.40.1.0 Track D / T3, per D5+D
     ]);
     const summaryPath = join(mkdtempSync(join(tmpdir(), 'cm-summary-')), 'summary.json');
     try {
-      const exit = await runEvalCrossModal(
-        ['--batch', fixturePath, '--output', summaryPath, '--limit', '3',
-         '--cycles', '1', '--concurrent', '3', '--max-usd', '1000'],
-        { runEval: makeStubRunEval(['pass', 'fail', 'pass']) },
-      );
+      const exit = await Effect.runPromise(runEvalCrossModal(['--batch', fixturePath, '--output', summaryPath, '--limit', '3',
+       '--cycles', '1', '--concurrent', '3', '--max-usd', '1000'],
+      { runEval: makeStubRunEval(['pass', 'fail', 'pass']) },));
       expect(exit).toBe(1);
       const summary = JSON.parse(readFileSync(summaryPath, 'utf8')) as BatchSummary;
       expect(summary.verdict).toBe('fail');
@@ -228,11 +223,9 @@ describe('runEvalCrossModal --batch end-to-end (v0.40.1.0 Track D / T3, per D5+D
     ]);
     const summaryPath = join(mkdtempSync(join(tmpdir(), 'cm-summary-')), 'summary.json');
     try {
-      const exit = await runEvalCrossModal(
-        ['--batch', fixturePath, '--output', summaryPath, '--limit', '3',
-         '--cycles', '1', '--concurrent', '3', '--max-usd', '1000'],
-        { runEval: makeStubRunEval(['pass', 'throw', 'fail']) },
-      );
+      const exit = await Effect.runPromise(runEvalCrossModal(['--batch', fixturePath, '--output', summaryPath, '--limit', '3',
+       '--cycles', '1', '--concurrent', '3', '--max-usd', '1000'],
+      { runEval: makeStubRunEval(['pass', 'throw', 'fail']) },));
       // ERROR wins precedence over FAIL.
       expect(exit).toBe(2);
       const summary = JSON.parse(readFileSync(summaryPath, 'utf8')) as BatchSummary;
@@ -256,11 +249,9 @@ describe('runEvalCrossModal --batch end-to-end (v0.40.1.0 Track D / T3, per D5+D
     ]);
     const summaryPath = join(mkdtempSync(join(tmpdir(), 'cm-summary-')), 'summary.json');
     try {
-      const exit = await runEvalCrossModal(
-        ['--batch', fixturePath, '--output', summaryPath, '--limit', '2',
-         '--cycles', '1', '--concurrent', '2', '--max-usd', '1000'],
-        { runEval: makeStubRunEval(['pass', 'inconclusive']) },
-      );
+      const exit = await Effect.runPromise(runEvalCrossModal(['--batch', fixturePath, '--output', summaryPath, '--limit', '2',
+       '--cycles', '1', '--concurrent', '2', '--max-usd', '1000'],
+      { runEval: makeStubRunEval(['pass', 'inconclusive']) },));
       expect(exit).toBe(2);
       const summary = JSON.parse(readFileSync(summaryPath, 'utf8')) as BatchSummary;
       expect(summary.verdict).toBe('inconclusive');
@@ -272,18 +263,14 @@ describe('runEvalCrossModal --batch end-to-end (v0.40.1.0 Track D / T3, per D5+D
   });
 
   test('--batch + --task mutex → exit 1 with clear error', async () => {
-    const exit = await runEvalCrossModal(
-      ['--batch', '/tmp/fake.jsonl', '--task', 'something', '--output', '/tmp/out.json'],
-      { runEval: makeStubRunEval(['pass']) },
-    );
+    const exit = await Effect.runPromise(runEvalCrossModal(['--batch', '/tmp/fake.jsonl', '--task', 'something', '--output', '/tmp/out.json'],
+    { runEval: makeStubRunEval(['pass']) },));
     expect(exit).toBe(1);
   });
 
   test('--batch with non-existent file → exit 1', async () => {
-    const exit = await runEvalCrossModal(
-      ['--batch', '/tmp/this-does-not-exist-' + Date.now() + '.jsonl', '--max-usd', '1000'],
-      { runEval: makeStubRunEval(['pass']) },
-    );
+    const exit = await Effect.runPromise(runEvalCrossModal(['--batch', '/tmp/this-does-not-exist-' + Date.now() + '.jsonl', '--max-usd', '1000'],
+    { runEval: makeStubRunEval(['pass']) },));
     expect(exit).toBe(1);
   });
 
@@ -296,11 +283,9 @@ describe('runEvalCrossModal --batch end-to-end (v0.40.1.0 Track D / T3, per D5+D
     ]);
     const summaryPath = join(mkdtempSync(join(tmpdir(), 'cm-summary-')), 'summary.json');
     try {
-      const exit = await runEvalCrossModal(
-        ['--batch', fixturePath, '--output', summaryPath, '--limit', '10',
-         '--cycles', '1', '--concurrent', '2', '--max-usd', '1000'],
-        { runEval: makeStubRunEval(['pass', 'pass']) },
-      );
+      const exit = await Effect.runPromise(runEvalCrossModal(['--batch', fixturePath, '--output', summaryPath, '--limit', '10',
+       '--cycles', '1', '--concurrent', '2', '--max-usd', '1000'],
+      { runEval: makeStubRunEval(['pass', 'pass']) },));
       expect(exit).toBe(0);
       const summary = JSON.parse(readFileSync(summaryPath, 'utf8')) as BatchSummary;
       // 2 rows, NOT 3 — the summary row was filtered.
@@ -317,10 +302,8 @@ describe('runEvalCrossModal --batch end-to-end (v0.40.1.0 Track D / T3, per D5+D
       { question_id: 'q1', question: 'a', hypothesis: 'a-ans' },
     ]);
     try {
-      const exit = await runEvalCrossModal(
-        ['--batch', fixturePath, '--limit', '1', '--cycles', '1', '--max-usd', '0.001'],
-        { runEval: makeStubRunEval(['pass']) },
-      );
+      const exit = await Effect.runPromise(runEvalCrossModal(['--batch', fixturePath, '--limit', '1', '--cycles', '1', '--max-usd', '0.001'],
+      { runEval: makeStubRunEval(['pass']) },));
       expect(exit).toBe(1);
     } finally {
       rmSync(fixturePath, { recursive: true, force: true });
@@ -333,11 +316,9 @@ describe('runEvalCrossModal --batch end-to-end (v0.40.1.0 Track D / T3, per D5+D
     ]);
     const summaryPath = join(mkdtempSync(join(tmpdir(), 'cm-summary-')), 'summary.json');
     try {
-      const exit = await runEvalCrossModal(
-        ['--batch', fixturePath, '--output', summaryPath,
-         '--limit', '1', '--cycles', '1', '--max-usd', '0.001', '--yes'],
-        { runEval: makeStubRunEval(['pass']) },
-      );
+      const exit = await Effect.runPromise(runEvalCrossModal(['--batch', fixturePath, '--output', summaryPath,
+       '--limit', '1', '--cycles', '1', '--max-usd', '0.001', '--yes'],
+      { runEval: makeStubRunEval(['pass']) },));
       expect(exit).toBe(0);
     } finally {
       rmSync(fixturePath, { recursive: true, force: true });
@@ -356,10 +337,8 @@ describe('argument parser strictness (v0.40.1.0 Track D / coverage gap)', () => 
       { question_id: 'q1', question: 'a', hypothesis: 'a-ans' },
     ]);
     try {
-      const exit = await runEvalCrossModal(
-        ['--batch', fixturePath, '--limit', 'not-a-number'],
-        { runEval: makeStubRunEval(['pass']) },
-      );
+      const exit = await Effect.runPromise(runEvalCrossModal(['--batch', fixturePath, '--limit', 'not-a-number'],
+      { runEval: makeStubRunEval(['pass']) },));
       // parseIntStrict throws synchronously inside parseArgs → caller catches in CLI
       // dispatch and returns 1. Either path is acceptable; what matters is no PASS.
       expect(exit).not.toBe(0);
@@ -377,10 +356,8 @@ describe('argument parser strictness (v0.40.1.0 Track D / coverage gap)', () => 
       { question_id: 'q1', question: 'a', hypothesis: 'a-ans' },
     ]);
     try {
-      const exit = await runEvalCrossModal(
-        ['--batch', fixturePath, '--max-usd', '-1'],
-        { runEval: makeStubRunEval(['pass']) },
-      );
+      const exit = await Effect.runPromise(runEvalCrossModal(['--batch', fixturePath, '--max-usd', '-1'],
+      { runEval: makeStubRunEval(['pass']) },));
       expect(exit).not.toBe(0);
     } catch (err) {
       expect(String(err)).toMatch(/non-negative number/);
@@ -406,11 +383,10 @@ describe('codex CDX-1 + CDX-2 — denominator-bypass defenses', () => {
     ]);
     const summaryPath = join(mkdtempSync(join(tmpdir(), 'cm-summary-')), 'summary.json');
     try {
-      const exit = await runEvalCrossModal(
-        ['--batch', fixturePath, '--output', summaryPath, '--limit', '10',
-         '--cycles', '1', '--concurrent', '2', '--max-usd', '1000'],
-        { runEval: makeStubRunEval(['pass', 'pass']) },  // only 2 calls (q1, q3) — q2 is upstream error
-      );
+      const exit = await Effect.runPromise(runEvalCrossModal(['--batch', fixturePath, '--output', summaryPath, '--limit', '10',
+       '--cycles', '1', '--concurrent', '2', '--max-usd', '1000'],
+      // only 2 calls (q1, q3) — q2 is upstream error
+      { runEval: makeStubRunEval(['pass', 'pass']) },));
       // Exit 2 because upstream_error_count > 0 (CDX-1).
       expect(exit).toBe(2);
       const summary = JSON.parse(readFileSync(summaryPath, 'utf8')) as BatchSummary;
@@ -439,11 +415,9 @@ describe('codex CDX-1 + CDX-2 — denominator-bypass defenses', () => {
     ]);
     const summaryPath = join(mkdtempSync(join(tmpdir(), 'cm-summary-')), 'summary.json');
     try {
-      const exit = await runEvalCrossModal(
-        ['--batch', fixturePath, '--output', summaryPath, '--limit', '10',
-         '--cycles', '1', '--concurrent', '2', '--max-usd', '1000'],
-        { runEval: makeStubRunEval(['pass', 'pass']) },
-      );
+      const exit = await Effect.runPromise(runEvalCrossModal(['--batch', fixturePath, '--output', summaryPath, '--limit', '10',
+       '--cycles', '1', '--concurrent', '2', '--max-usd', '1000'],
+      { runEval: makeStubRunEval(['pass', 'pass']) },));
       expect(exit).toBe(2);
       const summary = JSON.parse(readFileSync(summaryPath, 'utf8')) as BatchSummary;
       expect(summary.malformed_count).toBe(1);
@@ -460,10 +434,8 @@ describe('codex CDX-1 + CDX-2 — denominator-bypass defenses', () => {
       { question_id: 'q1', question: 'a', hypothesis: 'a-ans' },
     ]);
     try {
-      const exit = await runEvalCrossModal(
-        ['--batch', fixturePath, '--limit', '0'],
-        { runEval: makeStubRunEval(['pass']) },
-      );
+      const exit = await Effect.runPromise(runEvalCrossModal(['--batch', fixturePath, '--limit', '0'],
+      { runEval: makeStubRunEval(['pass']) },));
       expect(exit).toBe(1);
     } finally {
       rmSync(fixturePath, { recursive: true, force: true });

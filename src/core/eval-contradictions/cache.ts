@@ -15,6 +15,7 @@
  * verdict object directly (sql.json on Postgres, $N::jsonb on PGLite).
  */
 
+import { Effect } from 'effect';
 import { createHash } from 'node:crypto';
 import type { BrainEngine } from '../engine.ts';
 import { PROMPT_VERSION, TRUNCATION_POLICY } from './types.ts';
@@ -100,29 +101,32 @@ export class JudgeCache {
     this.disabled = !!opts.disabled;
   }
 
-  async lookup(textA: string, textB: string): Promise<JudgeVerdict | null> {
+  lookup(textA: string, textB: string): Effect.Effect<JudgeVerdict | null> {
     if (this.disabled) {
       this.misses++;
-      return null;
+      return Effect.succeed(null);
     }
     const key = buildCacheKey({ textA, textB, modelId: this.modelId });
-    const raw = await this.engine.getContradictionCacheEntry(key);
-    if (raw && isJudgeVerdict(raw)) {
-      this.hits++;
-      return raw;
-    }
-    this.misses++;
-    return null;
+    return Effect.tryPromise(() => this.engine.getContradictionCacheEntry(key)).pipe(
+      Effect.map((raw) => {
+        if (raw && isJudgeVerdict(raw)) {
+          this.hits++;
+          return raw;
+        }
+        this.misses++;
+        return null;
+      }),
+    );
   }
 
-  async store(textA: string, textB: string, verdict: JudgeVerdict): Promise<void> {
-    if (this.disabled) return;
+  store(textA: string, textB: string, verdict: JudgeVerdict): Effect.Effect<void> {
+    if (this.disabled) return Effect.void;
     const key = buildCacheKey({ textA, textB, modelId: this.modelId });
-    await this.engine.putContradictionCacheEntry({
+    return Effect.tryPromise(() => this.engine.putContradictionCacheEntry({
       ...key,
       verdict: verdict as unknown as Record<string, unknown>,
       ttl_seconds: this.ttlSeconds,
-    });
+    }));
   }
 
   stats(): CacheStats {

@@ -7,6 +7,7 @@
  * intra-page pairs (P1 batched fetch), and the run-row write integration.
  */
 
+import { Effect } from 'effect';
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { resetPgliteState } from './helpers/reset-pglite.ts';
@@ -18,7 +19,12 @@ import {
 import type { JudgeOutput } from '../src/core/eval-contradictions/judge.ts';
 import type { SearchResult } from '../src/core/types.ts';
 
+import { makeBudgetTrackerLayer } from '../src/core/budget/budget-tracker.ts';
 let engine: PGLiteEngine;
+const runProbe = (opts: Parameters<typeof runContradictionProbe>[0]) =>
+  Effect.runPromise(runContradictionProbe(opts).pipe(
+    Effect.provide(makeBudgetTrackerLayer({ label: 'eval-contradictions-runner-test', auditPath: '/tmp/eval-contradictions-runner-test.jsonl' })),
+  ));
 
 beforeAll(async () => {
   engine = new PGLiteEngine();
@@ -77,16 +83,13 @@ function stubJudge(opts: {
   throwOn?: (i: number) => boolean;
 }): JudgeFn {
   let calls = 0;
-  return async (): Promise<JudgeOutput> => {
-    const idx = calls++;
-    if (opts.throwOn && opts.throwOn(idx)) {
-      throw new Error('stub: simulated transient 503');
-    }
-    const resolvedVerdict =
-      opts.verdict ?? (opts.contradicts === false ? 'no_contradiction' : 'contradiction');
-    return {
+  return () => {
+    const index = calls++;
+    if (opts.throwOn?.(index)) return Effect.fail(new Error('stub: simulated transient 503'));
+    const verdict = opts.verdict ?? (opts.contradicts === false ? 'no_contradiction' : 'contradiction');
+    return Effect.succeed({
       verdict: {
-        verdict: resolvedVerdict,
+        verdict,
         severity: opts.severity ?? 'medium',
         axis: 'stub axis',
         confidence: opts.confidence ?? 0.85,
@@ -96,17 +99,17 @@ function stubJudge(opts: {
         inputTokens: opts.inputTokens ?? 500,
         outputTokens: opts.outputTokens ?? 80,
       },
-    };
+    } satisfies JudgeOutput);
   };
 }
 
 describe('runContradictionProbe', () => {
   test('empty queries returns a report with zero counts', async () => {
-    const out = await runContradictionProbe({
+    const out = await runProbe({
       engine,
       queries: [],
       judgeFn: stubJudge({}),
-      searchFn: async () => [],
+      searchFn: () => Effect.succeed([]),
       budgetUsd: 5,
     });
     expect(out.report.queries_evaluated).toBe(0);
@@ -116,14 +119,12 @@ describe('runContradictionProbe', () => {
   test('cross-slug pair detection with stubbed search + judge', async () => {
     const idA = await seedPage('companies/acme', 'Acme');
     const idB = await seedPage('openclaw/chat/x', 'Chat');
-    const out = await runContradictionProbe({
+    const out = await runProbe({
       engine,
       queries: ['what is acme MRR'],
       judgeFn: stubJudge({ contradicts: true, severity: 'medium' }),
-      searchFn: async () => [
-        mkResult('companies/acme', idA, 1, 'Acme MRR is $2M', 1.5),
-        mkResult('openclaw/chat/x', idB, 2, 'Acme MRR is $50K', 0.5),
-      ],
+      searchFn: () => Effect.succeed([mkResult('companies/acme', idA, 1, 'Acme MRR is $2M', 1.5),
+      mkResult('openclaw/chat/x', idB, 2, 'Acme MRR is $50K', 0.5),]),
       budgetUsd: 5,
     });
     expect(out.report.total_contradictions_flagged).toBe(1);
@@ -139,13 +140,11 @@ describe('runContradictionProbe', () => {
         holder: 'garry', weight: 1, active: true, superseded_by: null,
       },
     ]);
-    const out = await runContradictionProbe({
+    const out = await runProbe({
       engine,
       queries: ['what is alice role'],
       judgeFn: stubJudge({ contradicts: true, severity: 'high' }),
-      searchFn: async () => [
-        mkResult('people/alice', id1, 1, 'Alice is the CFO of acme'),
-      ],
+      searchFn: () => Effect.succeed([mkResult('people/alice', id1, 1, 'Alice is the CFO of acme'),]),
       budgetUsd: 5,
     });
     expect(out.report.total_contradictions_flagged).toBe(1);
@@ -157,15 +156,13 @@ describe('runContradictionProbe', () => {
 
   test('same-slug pairs are NOT generated (cross_slug skip rule)', async () => {
     const idA = await seedPage('a/page', 'A');
-    const out = await runContradictionProbe({
+    const out = await runProbe({
       engine,
       queries: ['q'],
       judgeFn: stubJudge({}),
-      searchFn: async () => [
-        // Both results from the same page — pair should NOT form.
-        mkResult('a/page', idA, 1, 'chunk one'),
-        mkResult('a/page', idA, 2, 'chunk two'),
-      ],
+      searchFn: () => Effect.succeed([// Both results from the same page — pair should NOT form.
+      mkResult('a/page', idA, 1, 'chunk one'),
+      mkResult('a/page', idA, 2, 'chunk two'),]),
       budgetUsd: 5,
     });
     expect(out.report.per_query[0].pairs_judged).toBe(0);
@@ -174,14 +171,12 @@ describe('runContradictionProbe', () => {
   test('date pre-filter rejects quarterly-shape pairs', async () => {
     const idA = await seedPage('companies/acme', 'Acme');
     const idB = await seedPage('openclaw/chat/2024', 'Chat');
-    const out = await runContradictionProbe({
+    const out = await runProbe({
       engine,
       queries: ['q'],
       judgeFn: stubJudge({}),
-      searchFn: async () => [
-        mkResult('companies/acme', idA, 1, 'Acme MRR was $50K (2024-08-01)'),
-        mkResult('openclaw/chat/2024', idB, 2, 'Acme MRR is $2M (2026-03-15)'),
-      ],
+      searchFn: () => Effect.succeed([mkResult('companies/acme', idA, 1, 'Acme MRR was $50K (2024-08-01)'),
+      mkResult('openclaw/chat/2024', idB, 2, 'Acme MRR is $2M (2026-03-15)'),]),
       budgetUsd: 5,
     });
     expect(out.report.per_query[0].pairs_skipped_by_date).toBe(1);
@@ -191,15 +186,13 @@ describe('runContradictionProbe', () => {
   test('judge throw counts as judge_errors, does not crash run', async () => {
     const idA = await seedPage('a/1', 'A');
     const idB = await seedPage('b/1', 'B');
-    const out = await runContradictionProbe({
+    const out = await runProbe({
       engine,
       queries: ['q'],
       // Throw on the first (and only) call.
       judgeFn: stubJudge({ throwOn: (i) => i === 0 }),
-      searchFn: async () => [
-        mkResult('a/1', idA, 1, 'chunk a'),
-        mkResult('b/1', idB, 2, 'chunk b'),
-      ],
+      searchFn: () => Effect.succeed([mkResult('a/1', idA, 1, 'chunk a'),
+      mkResult('b/1', idB, 2, 'chunk b'),]),
       budgetUsd: 5,
     });
     expect(out.report.judge_errors.total).toBe(1);
@@ -211,16 +204,14 @@ describe('runContradictionProbe', () => {
     const idA = await seedPage('a/1', 'A');
     const idB = await seedPage('b/1', 'B');
     const idC = await seedPage('c/1', 'C');
-    const out = await runContradictionProbe({
+    const out = await runProbe({
       engine,
       queries: ['q1', 'q2', 'q3'],
       // Huge tokens per call so cap blows fast.
       judgeFn: stubJudge({ inputTokens: 1_000_000, outputTokens: 200_000 }),
-      searchFn: async () => [
-        mkResult('a/1', idA, 1, 'a'),
-        mkResult('b/1', idB, 2, 'b'),
-        mkResult('c/1', idC, 3, 'c'),
-      ],
+      searchFn: () => Effect.succeed([mkResult('a/1', idA, 1, 'a'),
+      mkResult('b/1', idB, 2, 'b'),
+      mkResult('c/1', idC, 3, 'c'),]),
       budgetUsd: 0.001,
       yesOverride: true,  // bypass pre-flight refusal
     });
@@ -232,22 +223,22 @@ describe('runContradictionProbe', () => {
 
   test('pre-flight refuses when estimate > budget AND --yes not set', async () => {
     await expect(
-      runContradictionProbe({
+      runProbe({
         engine,
         queries: Array(1000).fill('q'),
         judgeFn: stubJudge({}),
-        searchFn: async () => [],
+        searchFn: () => Effect.succeed([]),
         budgetUsd: 0.0000001,
       })
     ).rejects.toBeInstanceOf(PreFlightBudgetError);
   });
 
   test('pre-flight passes when --yes is set', async () => {
-    const out = await runContradictionProbe({
+    const out = await runProbe({
       engine,
       queries: ['q'],
       judgeFn: stubJudge({}),
-      searchFn: async () => [],
+      searchFn: () => Effect.succeed([]),
       budgetUsd: 0.0000001,
       yesOverride: true,
     });
@@ -257,14 +248,12 @@ describe('runContradictionProbe', () => {
   test('Wilson CI populated on the headline percentage', async () => {
     const idA = await seedPage('a/1', 'A');
     const idB = await seedPage('b/1', 'B');
-    const out = await runContradictionProbe({
+    const out = await runProbe({
       engine,
       queries: ['q'],
       judgeFn: stubJudge({ contradicts: true, severity: 'medium' }),
-      searchFn: async () => [
-        mkResult('a/1', idA, 1, 'a'),
-        mkResult('b/1', idB, 2, 'b'),
-      ],
+      searchFn: () => Effect.succeed([mkResult('a/1', idA, 1, 'a'),
+      mkResult('b/1', idB, 2, 'b'),]),
       budgetUsd: 5,
     });
     expect(out.report.calibration.wilson_ci_95.point).toBe(1);  // 1/1 query
@@ -274,14 +263,12 @@ describe('runContradictionProbe', () => {
   test('source_tier_breakdown computed from observed pairs', async () => {
     const idA = await seedPage('companies/acme', 'Acme');
     const idB = await seedPage('openclaw/chat/x', 'Chat');
-    const out = await runContradictionProbe({
+    const out = await runProbe({
       engine,
       queries: ['q'],
       judgeFn: stubJudge({}),
-      searchFn: async () => [
-        mkResult('companies/acme', idA, 1, 'a'),
-        mkResult('openclaw/chat/x', idB, 2, 'b'),
-      ],
+      searchFn: () => Effect.succeed([mkResult('companies/acme', idA, 1, 'a'),
+      mkResult('openclaw/chat/x', idB, 2, 'b'),]),
       budgetUsd: 5,
     });
     // One pair: curated vs bulk
@@ -293,23 +280,19 @@ describe('runContradictionProbe', () => {
     const id1 = await seedPage('people/alice', 'A');
     const id2 = await seedPage('companies/acme', 'C');
     const id3 = await seedPage('openclaw/chat/x', 'X');
-    const out = await runContradictionProbe({
+    const out = await runProbe({
       engine,
       queries: ['q1', 'q2'],
       judgeFn: stubJudge({ contradicts: true, severity: 'high' }),
-      searchFn: async (_engine, q) => {
-        // Both queries feature alice; one features acme.
-        if (q === 'q1') {
-          return [
-            mkResult('people/alice', id1, 1, 'a1'),
-            mkResult('companies/acme', id2, 2, 'c'),
-          ];
-        }
-        return [
+      searchFn: (_engine, query) => Effect.sync(() => query === 'q1'
+        ? [
+          mkResult('people/alice', id1, 1, 'a1'),
+          mkResult('companies/acme', id2, 2, 'c'),
+        ]
+        : [
           mkResult('people/alice', id1, 3, 'a2'),
           mkResult('openclaw/chat/x', id3, 4, 'x'),
-        ];
-      },
+        ]),
       budgetUsd: 5,
     });
     const alice = out.report.hot_pages.find((p) => p.slug === 'people/alice');
@@ -320,11 +303,9 @@ describe('runContradictionProbe', () => {
     const idA = await seedPage('a/1', 'A');
     const idB = await seedPage('b/1', 'B');
     const queries = ['q'];
-    const stubSearch = async () => [
-      mkResult('a/1', idA, 1, 'aaa'),
-      mkResult('b/1', idB, 2, 'bbb'),
-    ];
-    const first = await runContradictionProbe({
+    const stubSearch = () => Effect.succeed([mkResult('a/1', idA, 1, 'aaa'),
+    mkResult('b/1', idB, 2, 'bbb'),]);
+    const first = await runProbe({
       engine,
       queries,
       judgeFn: stubJudge({}),
@@ -334,7 +315,7 @@ describe('runContradictionProbe', () => {
     expect(first.report.cache.hits).toBe(0);
     expect(first.report.cache.misses).toBe(1);
 
-    const second = await runContradictionProbe({
+    const second = await runProbe({
       engine,
       queries,
       judgeFn: stubJudge({}),
@@ -347,24 +328,20 @@ describe('runContradictionProbe', () => {
   test('--no-cache forces every pair to the judge', async () => {
     const idA = await seedPage('a/1', 'A');
     const idB = await seedPage('b/1', 'B');
-    await runContradictionProbe({
+    await runProbe({
       engine,
       queries: ['q'],
       judgeFn: stubJudge({}),
-      searchFn: async () => [
-        mkResult('a/1', idA, 1, 'aaa'),
-        mkResult('b/1', idB, 2, 'bbb'),
-      ],
+      searchFn: () => Effect.succeed([mkResult('a/1', idA, 1, 'aaa'),
+      mkResult('b/1', idB, 2, 'bbb'),]),
       budgetUsd: 5,
     });
-    const second = await runContradictionProbe({
+    const second = await runProbe({
       engine,
       queries: ['q'],
       judgeFn: stubJudge({}),
-      searchFn: async () => [
-        mkResult('a/1', idA, 1, 'aaa'),
-        mkResult('b/1', idB, 2, 'bbb'),
-      ],
+      searchFn: () => Effect.succeed([mkResult('a/1', idA, 1, 'aaa'),
+      mkResult('b/1', idB, 2, 'bbb'),]),
       budgetUsd: 5,
       noCache: true,
     });
@@ -376,21 +353,15 @@ describe('runContradictionProbe', () => {
     const idB = await seedPage('b/1', 'B');
     const ctrl = new AbortController();
     setTimeout(() => ctrl.abort(), 0);
-    const out = await runContradictionProbe({
+    const out = await runProbe({
       engine,
       queries: ['q1', 'q2', 'q3', 'q4'],
-      judgeFn: async () => {
-        // Yield to let the abort fire.
-        await new Promise((r) => setTimeout(r, 1));
-        return {
-          verdict: { verdict: 'no_contradiction', severity: 'info', axis: '', confidence: 0.3, resolution_kind: null },
-          usage: { inputTokens: 1, outputTokens: 1 },
-        };
-      },
-      searchFn: async () => [
-        mkResult('a/1', idA, 1, 'a'),
-        mkResult('b/1', idB, 2, 'b'),
-      ],
+      judgeFn: () => Effect.sleep('1 millis').pipe(Effect.as({
+        verdict: { verdict: 'no_contradiction', severity: 'info', axis: '', confidence: 0.3, resolution_kind: null },
+        usage: { inputTokens: 1, outputTokens: 1 },
+      })),
+      searchFn: () => Effect.succeed([mkResult('a/1', idA, 1, 'a'),
+      mkResult('b/1', idB, 2, 'b'),]),
       budgetUsd: 5,
       abortSignal: ctrl.signal,
     });
@@ -399,11 +370,11 @@ describe('runContradictionProbe', () => {
   });
 
   test('report shape matches schema_version: 1 contract', async () => {
-    const out = await runContradictionProbe({
+    const out = await runProbe({
       engine,
       queries: ['q'],
       judgeFn: stubJudge({}),
-      searchFn: async () => [],
+      searchFn: () => Effect.succeed([]),
       budgetUsd: 5,
     });
     expect(out.report.schema_version).toBe(1);
@@ -417,25 +388,23 @@ describe('runContradictionProbe', () => {
     const idA = await seedPage('a/1', 'A');
     const idB = await seedPage('b/1', 'B');
     const idC = await seedPage('c/1', 'C');
-    const search = async () => [
-      mkResult('a/1', idA, 1, 'aaa', 1.0),
-      mkResult('b/1', idB, 2, 'bbb', 0.9),
-      mkResult('c/1', idC, 3, 'ccc', 0.8),
-    ];
+    const search = () => Effect.succeed([mkResult('a/1', idA, 1, 'aaa', 1.0),
+    mkResult('b/1', idB, 2, 'bbb', 0.9),
+    mkResult('c/1', idC, 3, 'ccc', 0.8),]);
     let order1: string[] = [];
     let order2: string[] = [];
-    const recordOrder = (out: string[]): JudgeFn => async (input) => {
+    const recordOrder = (out: string[]): JudgeFn => (input) => Effect.sync(() => {
       out.push(`${input.a.slug}|${input.b.slug}`);
       return {
         verdict: { verdict: 'no_contradiction', severity: 'info', axis: '', confidence: 0.4, resolution_kind: null },
         usage: { inputTokens: 1, outputTokens: 1 },
       };
-    };
-    await runContradictionProbe({
+    });
+    await runProbe({
       engine, queries: ['q'], judgeFn: recordOrder(order1), searchFn: search,
       budgetUsd: 5, noCache: true,
     });
-    await runContradictionProbe({
+    await runProbe({
       engine, queries: ['q'], judgeFn: recordOrder(order2), searchFn: search,
       budgetUsd: 5, noCache: true,
     });
@@ -458,14 +427,12 @@ describe('runContradictionProbe', () => {
     test(`R4 regression: verdict='${verdict}' surfaces as a finding`, async () => {
       const idA = await seedPage(`a/${verdict}`, 'A');
       const idB = await seedPage(`b/${verdict}`, 'B');
-      const out = await runContradictionProbe({
+      const out = await runProbe({
         engine,
         queries: [`q-${verdict}`],
         judgeFn: stubJudge({ verdict, severity: 'medium', confidence: 0.85 }),
-        searchFn: async () => [
-          mkResult(`a/${verdict}`, idA, 1, `text-a-${verdict}`, 1.0),
-          mkResult(`b/${verdict}`, idB, 2, `text-b-${verdict}`, 0.5),
-        ],
+        searchFn: () => Effect.succeed([mkResult(`a/${verdict}`, idA, 1, `text-a-${verdict}`, 1.0),
+        mkResult(`b/${verdict}`, idB, 2, `text-b-${verdict}`, 0.5),]),
         budgetUsd: 5,
         noCache: true,
       });
@@ -489,14 +456,12 @@ describe('runContradictionProbe', () => {
   test(`R4 regression: verdict='no_contradiction' produces ZERO findings`, async () => {
     const idA = await seedPage('a/noc', 'A');
     const idB = await seedPage('b/noc', 'B');
-    const out = await runContradictionProbe({
+    const out = await runProbe({
       engine,
       queries: ['q-noc'],
       judgeFn: stubJudge({ verdict: 'no_contradiction', severity: 'info', confidence: 0.85 }),
-      searchFn: async () => [
-        mkResult('a/noc', idA, 1, 'no contradiction here', 1.0),
-        mkResult('b/noc', idB, 2, 'also no contradiction', 0.5),
-      ],
+      searchFn: () => Effect.succeed([mkResult('a/noc', idA, 1, 'no contradiction here', 1.0),
+      mkResult('b/noc', idB, 2, 'also no contradiction', 0.5),]),
       budgetUsd: 5,
       noCache: true,
     });

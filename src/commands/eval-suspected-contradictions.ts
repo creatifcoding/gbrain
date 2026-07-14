@@ -28,6 +28,7 @@
  *     exclusive sources OR empty capture table with hint
  */
 
+import { Effect } from 'effect';
 import { readFileSync } from 'node:fs';
 import type { BrainEngine } from '../core/engine.ts';
 import { resolveModel } from '../core/model-config.ts';
@@ -428,7 +429,7 @@ async function runReview(engine: BrainEngine, f: ParsedFlags): Promise<void> {
   }
 }
 
-export async function runEvalSuspectedContradictions(
+async function runEvalSuspectedContradictionsImpl(
   engine: BrainEngine,
   args: string[],
 ): Promise<void> {
@@ -448,3 +449,10 @@ export async function runEvalSuspectedContradictions(
   if (flags.sub === 'trend') return runTrend(engine, flags);
   if (flags.sub === 'review') return runReview(engine, flags);
 }
+
+/** Effect-native command operation; process I/O and the connected engine are explicit inputs. */
+export const runEvalSuspectedContradictions = Effect.fn('EvalContradictions.command')(
+  function*(engine: BrainEngine, args: string[]) {
+    yield* Effect.tryPromise(() => runEvalSuspectedContradictionsImpl(engine, args));
+  },
+);
