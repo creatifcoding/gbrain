@@ -1,32 +1,15 @@
-/**
- * Regression guard for engine-ownership invariant on worker shutdown.
- *
- * Earlier waves of this branch experimented with calling
- * `engine.disconnect()` inside `MinionWorker.start()`'s finally block to
- * free PgBouncer pool slots faster on shutdown. That violated engine
- * ownership: the worker doesn't create the engine, it's passed in. Tests
- * that share an engine across multiple worker.start() / worker.stop()
- * cycles (every PGLite-shared E2E + every Postgres test that calls
- * makeEngine() + engine.disconnect() in its own finally) all broke
- * because the engine got disconnected behind their back.
- *
- * Final design (commit 7 of this branch): the worker leaves the engine
- * alone. The CLI handler in src/commands/jobs.ts case 'work' calls
- * engine.disconnect() itself in its own try/finally — the CLI owns the
- * engine, so the CLI disposes of it.
- *
- * This test pins the invariant so future refactors can't silently
- * reintroduce the regression. The check uses spyOn against the engine
- * instance (object-level monkey-patching, parallel-safe) rather than
- * module-level mocking which R2 of scripts/check-test-isolation.sh
- * forbids in non-serial unit tests.
- */
+import { afterAll, beforeAll, describe, expect, spyOn, test } from 'bun:test';
+import { Effect, Fiber } from 'effect';
 
-import { describe, test, expect, beforeAll, afterAll, spyOn } from 'bun:test';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
-import { MinionWorker } from '../src/core/minions/worker.ts';
+import { makeMinionQueueService } from '../src/core/minions/effect-services.ts';
+import { makeMinionWorkerService } from '../src/core/minions/worker-effect.ts';
+import { makeGatewayTestRuntimeLayer } from './helpers/ai-gateway.ts';
 
 let engine: PGLiteEngine;
+
+const run = <A, E, R>(program: Effect.Effect<A, E, R>) =>
+  Effect.runPromise(program.pipe(Effect.provide(makeGatewayTestRuntimeLayer())) as Effect.Effect<A, E, never>);
 
 beforeAll(async () => {
   engine = new PGLiteEngine();
@@ -35,36 +18,33 @@ beforeAll(async () => {
 }, 30_000);
 
 afterAll(async () => {
-  try { await engine.disconnect(); } catch { /* already disconnected */ }
+  await engine.disconnect();
 });
 
-describe('MinionWorker engine-ownership invariant', () => {
-  test('worker.start() shutdown does NOT call engine.disconnect()', async () => {
-    const worker = new MinionWorker(engine, { queue: 'test-no-disconnect', pollInterval: 10 });
-    worker.register('noop', async () => ({ ok: true }));
+const startAndStop = () => run(Effect.scoped(Effect.gen(function*() {
+  const worker = yield* makeMinionWorkerService(makeMinionQueueService(engine), {
+    queue: 'test-no-disconnect',
+    pollInterval: 1,
+  });
+  yield* worker.register('noop', () => Effect.succeed({ ok: true }));
+  const fiber = yield* Effect.forkScoped(worker.run);
+  yield* Effect.sleep(25);
+  yield* worker.stop;
+  yield* Fiber.join(fiber);
+})));
 
+describe('Effect worker engine-ownership invariant', () => {
+  test('stopping a worker does not call engine.disconnect()', async () => {
     const disconnectSpy = spyOn(engine, 'disconnect');
-
-    setTimeout(() => worker.stop(), 50);
-    await worker.start();
-
-    // Critical invariant: worker leaves engine.disconnect() to its caller.
+    await startAndStop();
     expect(disconnectSpy).not.toHaveBeenCalled();
     disconnectSpy.mockRestore();
   });
 
-  test('engine remains usable after worker.start() returns', async () => {
-    const worker = new MinionWorker(engine, { queue: 'test-still-usable', pollInterval: 10 });
-    worker.register('noop', async () => ({ ok: true }));
-
-    setTimeout(() => worker.stop(), 50);
-    await worker.start();
-
-    // Engine must still be connected and queryable. If worker.start()
-    // ever disconnects again, this throws "PGLite not connected" and the
-    // regression is loud.
-    const result = await engine.executeRaw('SELECT 1 as ok');
-    expect(result.length).toBe(1);
-    expect((result[0] as { ok: number }).ok).toBe(1);
+  test('the caller-owned engine remains usable after the worker scope completes', async () => {
+    await startAndStop();
+    const rows = await engine.executeRaw('SELECT 1 as ok');
+    expect(rows.length).toBe(1);
+    expect(rows[0]).toEqual({ ok: 1 });
   });
 });
