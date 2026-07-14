@@ -20,13 +20,18 @@
 import type Anthropic from '@anthropic-ai/sdk';
 import { Effect } from 'effect';
 import type { BrainEngine, SynthesisEvidenceInput } from '../engine.ts';
-import { runGather, renderPagesBlock, takesHitToTakeForPrompt } from './gather.ts';
+import { runGather, renderPagesBlock, takesHitToTakeForPrompt, type ThinkGatherResult } from './gather.ts';
 import { renderTakesBlock } from './sanitize.ts';
 import { buildThinkSystemPrompt, buildThinkUserMessage } from './prompt.ts';
 import { resolveCitations, type ParsedCitation } from './cite-render.ts';
 import { resolveModel } from '../model-config.ts';
-import { AiGateway, type ChatResult } from '../ai/gateway.ts';
+import { AiGateway, type AiGatewayService, type ChatResult } from '../ai/gateway.ts';
 import { normalizeModelId } from '../model-id.ts';
+import { getLatestProfile } from '../../commands/calibration.ts';
+import { classifyIntent } from './intent.ts';
+import { extractCandidateEntities } from './entity-extract.ts';
+import { resolveEntitySlugWithSource } from '../entities/resolve.ts';
+import { formatTrajectoryBlock } from '../trajectory-format.ts';
 
 /** Effect-native LLM boundary. Production calls are supplied by AiGateway; tests provide a layer-safe client. */
 export interface ThinkLLMClient {
@@ -348,22 +353,13 @@ export const runThink = Effect.fn('Think.runThink')(function*(engine: BrainEngin
   } satisfies ThinkResult;
 });
 
-/**
- * Persist a synthesis page + its evidence. Returns the saved slug.
- * Synthesis pages are written under `synthesis/<slugified-question>-<date>.md`.
- */
-export async function persistSynthesis(
+export const persistSynthesis = Effect.fn('Think.persistSynthesis')(function*(
   engine: BrainEngine,
   result: ThinkResult,
-): Promise<{ slug: string; evidenceInserted: number; warnings: string[] }> {
-  // #1698: never persist an empty synthesis. Returned signal (NOT a throw, F3) so
-  // the MCP `think` op can return the gather result + warning instead of a bare error
-  // envelope; the CLI keys off this warning to exit non-zero. Guard on `=== false` so
-  // pre-existing/test ThinkResult literals without the field still persist (back-compat).
+) {
   if (result.synthesisOk === false) {
     return { slug: '', evidenceInserted: 0, warnings: ['SYNTHESIS_EMPTY_NOT_PERSISTED'] };
   }
-
   const today = new Date().toISOString().slice(0, 10);
   const slugSafe = result.question
     .toLowerCase()
@@ -372,17 +368,14 @@ export async function persistSynthesis(
     .replace(/\s+/g, '-')
     .slice(0, 60) || 'untitled';
   const slug = `synthesis/${slugSafe}-${today}`;
-
-  // Build the markdown body
   const body = [
     `# ${result.question}`,
     '',
     result.answer,
     '',
-    result.gaps.length > 0 ? '## Gaps\n\n' + result.gaps.map(g => `- ${g}`).join('\n') : '',
+    result.gaps.length > 0 ? `## Gaps\n\n${result.gaps.map((gap) => `- ${gap}`).join('\n')}` : '',
   ].filter(Boolean).join('\n');
-
-  const page = await engine.putPage(slug, {
+  const page = yield* Effect.tryPromise(() => engine.putPage(slug, {
     title: result.question.slice(0, 200),
     type: 'synthesis',
     compiled_truth: body,
@@ -394,202 +387,149 @@ export async function persistSynthesis(
       pages_gathered: result.pagesGathered,
       takes_gathered: result.takesGathered,
     },
-  });
-
-  const persisted = await persistCitations(engine, page.id, result.citations);
+  }));
+  const persisted = yield* persistCitations(engine, page.id, result.citations);
   return { slug, evidenceInserted: persisted.inserted, warnings: persisted.warnings };
+});
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
-// ─────────────────────────────────────────────────────────────────
-// Gateway adapter for #952 (think over MCP returns "no LLM available").
-// ─────────────────────────────────────────────────────────────────
-// Pre-v0.36, runThink instantiated `new Anthropic()` directly and read
-// ANTHROPIC_API_KEY from process.env. Claude Desktop's stdio MCP launch
-// doesn't inherit shell env, so `gbrain config set anthropic_api_key sk-...`
-// (which writes to ~/.gbrain/config.json) never reached the SDK and every
-// MCP think call degraded to "no LLM available."
-//
-// The adapter routes through gateway.chat() — the canonical seam per
-// CLAUDE.md. Gateway reads the API key from gbrain config OR env, picks
-// up prompt caching, rate-leases, retry, and the test seam
-// (__setChatTransportForTests) that v0.31.12 already established.
-//
-// Per plan-eng-review D10 (cross-model tension with codex C7+C8+C9+C10),
-// the adapter implements four fixes:
-//   1. Drop the new Anthropic() direct path entirely — always route through gateway
-//   2. Real availability check via try/catch around resolveRecipe + assertion
-//      (NOT the false-positive `getChatModel()` truthy check)
-//   3. Model-id resolution: handle both bare (`claude-opus-4-7`) and
-//      provider-prefixed (`anthropic:claude-opus-4-7`) shapes
-//   4. Response-shape conversion: ChatResult → Anthropic.Message
-//
-// `opts.client` injection path is preserved (test seam — see ThinkLLMClient).
-// `opts.stubResponse` path is preserved (pure-test escape).
-// ─────────────────────────────────────────────────────────────────
+function thinkUnavailable(
+  question: string,
+  gather: ThinkGatherResult,
+  modelUsed: string,
+  warnings: string[],
+): ThinkResult {
+  return {
+    question,
+    answer: '(no LLM available — configure a chat provider or pass `client`)',
+    citations: [],
+    gaps: ['no LLM available; gather succeeded but synthesis skipped'],
+    pagesGathered: gather.pages.length,
+    takesGathered: gather.takes.length,
+    graphHits: gather.graphSlugs.length,
+    modelUsed,
+    rounds: 0,
+    warnings,
+    synthesisOk: false,
+    diagnostics: {
+      pagesFromHybrid: gather.diagnostics.pagesFromHybrid,
+      takesFromKeyword: gather.diagnostics.takesFromKeyword,
+      takesFromVector: gather.diagnostics.takesFromVector,
+      graphHits: gather.diagnostics.graphHits,
+    },
+  };
+}
 
-/**
- * v0.40.2.0 — read the `think.trajectory_enabled` config key. Default
- * true. Returns false ONLY when the value is set AND parses to a false
- * string. Any read error (table missing on pre-v36 brains, etc.) returns
- * true so users on legacy installs still get the feature. The flag is
- * the kill switch for the rare prod regression.
- */
+function makeGatewayThinkClient(
+  gateway: AiGatewayService,
+  model: string,
+): ThinkLLMClient {
+  return {
+    create: (params) => {
+      const messages = params.messages.map((message) => ({
+        role: message.role,
+        content: typeof message.content === 'string'
+          ? message.content
+          : message.content.map((block) => 'text' in block ? block.text : '').join(''),
+      }));
+      const system = typeof params.system === 'string'
+        ? params.system
+        : params.system?.map((block) => 'text' in block ? block.text : '').join('');
+      return gateway.chat({
+        model,
+        system,
+        messages,
+        maxTokens: params.max_tokens,
+      }).pipe(Effect.map((result) => chatResultToMessage(result, model) as Anthropic.Message));
+    },
+  };
+}
+
+async function loadThinkOptionalContext(
+  engine: BrainEngine,
+  opts: RunThinkOpts,
+  retrievedSlugs: string[],
+): Promise<{
+  calibration?: { holder: string; patternStatements: string[]; activeBiasTags: string[]; brier?: number | null };
+  trajectoryBlock: string;
+  trajectoryPointsCount: number;
+  warnings: string[];
+}> {
+  const warnings: string[] = [];
+  let calibration: { holder: string; patternStatements: string[]; activeBiasTags: string[]; brier?: number | null } | undefined;
+  if (opts.withCalibration) {
+    try {
+      const profile = await getLatestProfile(engine, { holder: opts.calibrationHolder ?? 'garry' });
+      if (profile) {
+        calibration = {
+          holder: profile.holder,
+          patternStatements: profile.pattern_statements,
+          activeBiasTags: profile.active_bias_tags,
+          brier: profile.brier,
+        };
+      } else {
+        warnings.push('NO_CALIBRATION_PROFILE');
+      }
+    } catch (error) {
+      warnings.push(`CALIBRATION_FETCH_FAILED: ${errorMessage(error)}`);
+    }
+  }
+
+  if (opts.withTrajectory === false || !(await readThinkTrajectoryEnabled(engine))) {
+    return { calibration, trajectoryBlock: '', trajectoryPointsCount: 0, warnings };
+  }
+  const intent = classifyIntent(opts.question);
+  if (intent !== 'temporal' && intent !== 'knowledge_update') {
+    return { calibration, trajectoryBlock: '', trajectoryPointsCount: 0, warnings };
+  }
+  try {
+    const seen = new Set<string>();
+    const blocks: string[] = [];
+    let trajectoryPointsCount = 0;
+    for (const candidate of extractCandidateEntities(opts.question, retrievedSlugs)) {
+      const resolved = await resolveEntitySlugWithSource(engine, opts.sourceId ?? 'default', candidate.raw);
+      if (!resolved || resolved.source === 'fallback_slugify' || seen.has(resolved.slug)) continue;
+      seen.add(resolved.slug);
+      const points = await engine.findTrajectory({
+        entitySlug: resolved.slug,
+        ...(opts.sourceId !== undefined ? { sourceId: opts.sourceId } : {}),
+        ...(opts.allowedSources !== undefined ? { sourceIds: opts.allowedSources } : {}),
+        ...(opts.remote !== undefined ? { remote: opts.remote } : {}),
+        kind: 'all',
+        limit: 100,
+      });
+      const formatted = formatTrajectoryBlock(points, resolved.slug, { intent });
+      if (formatted.rendered.length === 0) continue;
+      blocks.push(formatted.rendered);
+      trajectoryPointsCount += formatted.emittedPoints;
+    }
+    return { calibration, trajectoryBlock: blocks.join('\n\n'), trajectoryPointsCount, warnings };
+  } catch (error) {
+    warnings.push(`TRAJECTORY_INJECTION_FAILED: ${errorMessage(error)}`);
+    return { calibration, trajectoryBlock: '', trajectoryPointsCount: 0, warnings };
+  }
+}
+
 async function readThinkTrajectoryEnabled(engine: BrainEngine): Promise<boolean> {
   try {
-    const v = await engine.getConfig('think.trajectory_enabled');
-    if (v === null || v === undefined) return true;
-    const lower = v.trim().toLowerCase();
-    if (lower === 'false' || lower === '0' || lower === 'no' || lower === 'off') return false;
-    return true;
+    const value = await engine.getConfig('think.trajectory_enabled');
+    return value === null || value === undefined || !['false', '0', 'no', 'off'].includes(value.trim().toLowerCase());
   } catch {
     return true;
   }
 }
 
-/**
- * Try to build a gateway-backed ThinkLLMClient for the given model.
- * Returns null when the gateway cannot resolve a usable chat provider for
- * this model (missing API key for the resolved provider, unknown provider,
- * touchpoint not supported, etc.). Caller falls through to the graceful
- * "no LLM available" stub on null.
- */
-async function tryBuildGatewayClient(
-  modelUsed: string,
-  opts: { explicitModel?: boolean } = {},
-): Promise<ThinkLLMClient | null> {
-  // Normalize: ensure provider:model shape (and slash→colon — #1698). resolveModel
-  // returns bare anthropic ids (`claude-opus-4-7`); gateway.chat needs `anthropic:...`.
-  const modelStr = normalizeModelId(modelUsed);
-
-  // #1698: ONE shared probe (resolveRecipe + assertTouchpoint + isAvailable).
-  // assertTouchpoint catches typo'd native models; isAvailable catches missing keys.
-  // For an EXPLICIT model the user typed, an unusable model is a HARD ERROR (throw)
-  // — never silently degrade to the no-LLM stub. For the default/configured-model
-  // path, return null so the caller falls through to the graceful "no LLM" stub
-  // (preserves the documented no-key gather-only behavior).
-  const probe = probeChatModel(modelStr);
-  if (!probe.ok) {
-    if (opts.explicitModel) {
-      throw new Error(
-        `think: --model "${modelUsed}" is not usable (${probe.reason}): ${probe.detail}. ` +
-        `Refusing to run synthesis with no model — fix the model id or omit --model.` +
-        (probe.fix ? ` Fix: ${probe.fix}` : ''),
-      );
-    }
-    return null;
-  }
-
-  return {
-    create: async (params): Promise<Anthropic.Message> => {
-      // Build ChatOpts from Anthropic.MessageCreateParamsNonStreaming.
-      const messages = params.messages.map(m => ({
-        role: m.role,
-        content: typeof m.content === 'string'
-          ? m.content
-          : (Array.isArray(m.content) ? m.content.map(b => 'text' in b ? b.text : '').join('') : ''),
-      }));
-      const system = typeof params.system === 'string'
-        ? params.system
-        : (Array.isArray(params.system) ? params.system.map(b => 'text' in b ? b.text : '').join('') : undefined);
-
-      let result: ChatResult;
-      try {
-        result = await gatewayChat({
-          model: modelStr,
-          system,
-          messages,
-          maxTokens: params.max_tokens,
-        });
-      } catch (e) {
-        // AIConfigError at chat time = e.g. key revoked mid-run. For an EXPLICIT
-        // model the user typed, this is a hard error (rethrow) — the early gate
-        // normally catches it first; this is defense-in-depth. For the default
-        // path, surface a sentinel "no LLM available"-shaped Message so the
-        // existing JSON-parse path produces the graceful degradation answer.
-        if (e instanceof AIConfigError) {
-          if (opts.explicitModel) throw e;
-          return buildGracefulMessage(modelStr) as unknown as Anthropic.Message;
-        }
-        throw e;
-      }
-      return chatResultToMessage(result, modelStr) as unknown as Anthropic.Message;
-    },
-  };
-}
-
-/**
- * Convert gateway's `ChatResult` into an Anthropic-Message-shaped object.
- * The caller (`runThink`) parses `result.content[0].text` as JSON; the
- * other fields (usage, stop_reason) are returned with best-effort mapping
- * for downstream telemetry compat.
- */
-function chatResultToMessage(result: ChatResult, modelStr: string): {
-  id: string;
-  type: 'message';
-  role: 'assistant';
-  model: string;
-  content: Array<{ type: 'text'; text: string }>;
-  usage: { input_tokens: number; output_tokens: number };
-  stop_reason: 'end_turn' | 'max_tokens' | 'tool_use' | 'stop_sequence';
-} {
+function chatResultToMessage(result: ChatResult, model: string): Anthropic.Message {
   return {
     id: '',
     type: 'message',
     role: 'assistant',
-    model: modelStr,
+    model,
     content: [{ type: 'text', text: result.text }],
-    usage: {
-      input_tokens: result.usage.input_tokens,
-      output_tokens: result.usage.output_tokens,
-    },
-    stop_reason: mapStopReason(result.stopReason),
-  };
+    usage: { input_tokens: result.usage.input_tokens, output_tokens: result.usage.output_tokens },
+    stop_reason: result.stopReason === 'length' ? 'max_tokens' : result.stopReason === 'tool_calls' ? 'tool_use' : 'end_turn',
+  } as Anthropic.Message;
 }
-
-function mapStopReason(s: ChatResult['stopReason']): 'end_turn' | 'max_tokens' | 'tool_use' | 'stop_sequence' {
-  switch (s) {
-    case 'end': return 'end_turn';
-    case 'length': return 'max_tokens';
-    case 'tool_calls': return 'tool_use';
-    // 'refusal', 'content_filter', 'other' → end_turn (no Anthropic equivalent)
-    default: return 'end_turn';
-  }
-}
-
-/**
- * Sentinel Message returned when gateway.chat throws AIConfigError (typically
- * missing API key for the resolved provider). The caller's JSON parser will
- * fail on this text, fall through to `LLM_OUTPUT_NOT_JSON`, and surface the
- * sentinel as the answer — matches the legacy graceful-degradation shape.
- */
-function buildGracefulMessage(modelStr: string): {
-  id: string;
-  type: 'message';
-  role: 'assistant';
-  model: string;
-  content: Array<{ type: 'text'; text: string }>;
-  usage: { input_tokens: number; output_tokens: number };
-  stop_reason: 'end_turn';
-} {
-  return {
-    id: '',
-    type: 'message',
-    role: 'assistant',
-    model: modelStr,
-    content: [{ type: 'text', text: '(no LLM available — set anthropic_api_key via gbrain config or ANTHROPIC_API_KEY env)' }],
-    usage: { input_tokens: 0, output_tokens: 0 },
-    stop_reason: 'end_turn',
-  };
-}
-
-// Test-only exports for the adapter helpers. The functions live at module
-// scope (not inside runThink) so they can be unit-tested directly. Naming
-// follows the `__` prefix convention already established by
-// `__setChatTransportForTests` in gateway.ts.
-export const __thinkAdapter = {
-  tryBuildGatewayClient,
-  chatResultToMessage,
-  mapStopReason,
-  buildGracefulMessage,
-  hasAnthropicKey,
-};
