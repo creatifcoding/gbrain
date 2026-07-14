@@ -1,5 +1,7 @@
 import { Effect, Layer, ManagedRuntime } from 'effect';
 
+import { makeAiGatewayLiveLayer } from '../ai/provider-adapter-live.ts';
+import type { AIGatewayConfig } from '../ai/types.ts';
 import type { BrainEngine } from '../engine.ts';
 import { BrainEngineResource } from './services.ts';
 
@@ -14,8 +16,11 @@ export interface ManagedServeRuntime {
  * connecting, and commands/serve invokes `close` from every termination path.
  * The only Promise bridge is the foreign BrainEngine disconnect finalizer.
  */
-export function makeManagedServeRuntime(engine: BrainEngine): ManagedServeRuntime {
-  const layer = Layer.effect(
+export function makeManagedServeRuntime(
+  engine: BrainEngine,
+  gatewayConfig: AIGatewayConfig,
+): ManagedServeRuntime {
+  const engineLayer = Layer.effect(
     BrainEngineResource,
     Effect.acquireRelease(
       Effect.succeed({ engine }),
@@ -25,7 +30,12 @@ export function makeManagedServeRuntime(engine: BrainEngine): ManagedServeRuntim
       }).pipe(Effect.catch(() => Effect.void)),
     ),
   );
-  const runtime = ManagedRuntime.make(layer);
+  // The serve process has one gateway lifetime. MCP tool invocations still
+  // cross the SDK callback adapter, but no module-global gateway is configured
+  // or reconfigured between requests.
+  const runtime = ManagedRuntime.make(
+    Layer.merge(engineLayer, makeAiGatewayLiveLayer(gatewayConfig)),
+  );
 
   return {
     engine: Effect.map(BrainEngineResource, ({ engine: acquired }) => acquired),

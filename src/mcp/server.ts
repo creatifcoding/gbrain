@@ -25,7 +25,7 @@ export class McpServerFailure extends Schema.TaggedErrorClass<McpServerFailure>(
 }) {}
 
 export interface McpServerHandle {
-  readonly close: Effect.Effect<void>;
+  readonly close: Effect.Effect<void, never>;
   readonly onClose: (listener: () => void) => void;
 }
 
@@ -38,7 +38,9 @@ interface McpTransportClosePort {
  * transport-local IPC resource; process signals and the BrainEngine lifetime
  * belong to commands/serve.ts' single runtime owner.
  */
-export const startMcpServer = Effect.fn('McpServer.start')(
+export const startMcpServer: (
+  engine: BrainEngine,
+) => Effect.Effect<McpServerHandle, McpServerFailure> = Effect.fn('McpServer.start')(
   function*(engine: BrainEngine) {
     const server = new Server(
       { name: 'gbrain', version: VERSION },

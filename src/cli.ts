@@ -11,7 +11,6 @@ installCleanupSignalHandlers();
 
 import { Effect } from 'effect';
 import { readFileSync, existsSync, unlinkSync } from 'fs';
-import { Effect } from 'effect';
 import { spawn } from 'child_process';
 import {
   readUpdateCache,
@@ -23,7 +22,6 @@ import {
 } from './core/self-upgrade.ts';
 import { loadConfig, loadConfigFileOnly, loadConfigWithEngine, toEngineConfig, isThinClient } from './core/config.ts';
 import type { GBrainConfig } from './core/config.ts';
-import type { AIGatewayConfig } from './core/ai/types.ts';
 import type { BrainEngine } from './core/engine.ts';
 import { operations, OperationError } from './core/operations.ts';
 import { formatVolunteeredPage } from './core/context/volunteer.ts';
@@ -1602,7 +1600,9 @@ async function handleCliOnly(command: string, args: string[]) {
         }
 
         const { makeManagedServeRuntime } = await import('./core/effect/serve-runtime.ts');
-        const runtime = makeManagedServeRuntime(engine);
+        const serveConfig = loadConfig();
+        if (!serveConfig) throw new Error('No brain configured');
+        const runtime = makeManagedServeRuntime(engine, buildGatewayConfig(serveConfig));
         try {
           const scopedEngine = await runtime.runPromise(runtime.engine);
           await runServe(scopedEngine, args, { closeEffect: runtime.close });
@@ -2067,14 +2067,8 @@ async function dispatchReadOnlyCommand(engine: BrainEngine, command: string, arg
   }
 }
 
-// Build the AIGatewayConfig payload from a GBrainConfig. Both configureGateway
-// sites in connectEngine() pass through this helper so adding a new field
-// touches one place.
-// v0.42 (#1780): moved to src/core/ai/build-gateway-config.ts so core modules
-// (init-embed-check) can reuse it without importing the CLI entrypoint. Still
-// re-exported here for back-compat with `test/ai/build-gateway-config.test.ts`
-// and other callers that import it from `../../src/cli.ts`. Imported (not just
-// re-exported) so cli.ts's own connectEngine() call sites bind it locally.
+// Shared, Schema-shaped gateway configuration used by explicit Effect runtime
+// composition roots. Re-exported for existing configuration contract tests.
 import { buildGatewayConfig } from './core/ai/build-gateway-config.ts';
 export { buildGatewayConfig };
 

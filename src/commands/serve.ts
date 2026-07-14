@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { Effect } from 'effect';
 import type { BrainEngine } from '../core/engine.ts';
 import { startMcpServer } from '../mcp/server.ts';
-import type { McpServerHandle } from '../mcp/server.ts';
+import type { McpServerFailure, McpServerHandle } from '../mcp/server.ts';
 
 // Maximum time the stdio path will wait for engine.disconnect() (PGLite
 // close + advisory lock release) before forcing exit. Keeps a wedged
@@ -33,7 +33,7 @@ export interface ServeOptions {
   log?: (msg: string) => void;
   // Test seam: replace the Effect-native MCP adapter to avoid booting the
   // real MCP SDK, which unconditionally attaches a data listener to stdin.
-  startMcpServer?: (engine: BrainEngine) => Effect.Effect<McpServerHandle>;
+  startMcpServer?: (engine: BrainEngine) => Effect.Effect<McpServerHandle, McpServerFailure>;
   // The application runtime supplies this scoped finalizer for stdio serve.
   // Omitted only for direct runner tests, where the engine is the owner.
   closeEffect?: Effect.Effect<void>;
@@ -135,7 +135,13 @@ export async function runServe(
 
   const lifecycle = installStdioLifecycle(engine, args, opts);
   const start = opts.startMcpServer ?? startMcpServer;
-  const handle = await Effect.runPromise(start(engine));
+  let handle: McpServerHandle;
+  try {
+    handle = await Effect.runPromise(start(engine));
+  } catch (error) {
+    await Effect.runPromise(lifecycle.close);
+    throw error;
+  }
   lifecycle.setTransportClose(handle.close);
   handle.onClose(() => lifecycle.beginShutdown('transport-close'));
   // server.connect resolves once the foreign transport is ready. The runner
@@ -154,6 +160,8 @@ interface StdioLifecycleDeps {
   probeWatchdog: () => boolean;
 }
 interface StdioLifecycle {
+  /** The one cached shutdown Effect; callers use it when startup fails. */
+  readonly close: Effect.Effect<void>;
   readonly beginShutdown: (reason: string) => void;
   readonly setTransportClose: (close: Effect.Effect<void>) => void;
 }
@@ -315,6 +323,7 @@ function installStdioLifecycle(
     deps.log(`GBrain MCP server: stdio idle timeout = ${idleTimeoutSec}s`);
   }
   return {
+    close: closeOnce,
     beginShutdown,
     setTransportClose: (close) => {
       transportClose = close;
