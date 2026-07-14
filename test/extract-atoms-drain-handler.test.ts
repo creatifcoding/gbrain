@@ -3,9 +3,11 @@
  * gate. Canonical PGLite block (CLAUDE.md R3+R4).
  */
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
+import { Effect } from 'effect';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { MinionQueue } from '../src/core/minions/queue.ts';
-import { MinionWorker } from '../src/core/minions/worker.ts';
+import { makeMinionQueueService } from '../src/core/minions/effect-services.ts';
+import { makeMinionWorkerService } from '../src/core/minions/worker-effect.ts';
 import { registerBuiltinHandlers } from '../src/commands/jobs.ts';
 
 let engine: PGLiteEngine;
@@ -28,9 +30,12 @@ beforeEach(async () => {
 
 describe('extract-atoms-drain handler', () => {
   test('registerBuiltinHandlers registers the handler', async () => {
-    const worker = new MinionWorker(engine);
-    await registerBuiltinHandlers(worker, engine);
-    expect(worker.registeredNames).toContain('extract-atoms-drain');
+    const names = await Effect.runPromise(Effect.gen(function*() {
+      const worker = yield* makeMinionWorkerService(makeMinionQueueService(engine));
+      yield* registerBuiltinHandlers(worker, engine, { quiet: true });
+      return yield* worker.registeredNames;
+    }));
+    expect(names).toContain('extract-atoms-drain');
   });
 
   test('queue.add rejects an untrusted submission (PROTECTED, CODEX #1)', async () => {

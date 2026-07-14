@@ -20,6 +20,7 @@
  */
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
+import { Effect } from 'effect';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
@@ -38,23 +39,20 @@ const pollingWatchFactory = (paths: string, opts: ChokidarOptions): FSWatcher =>
   watch(paths, { ...opts, usePolling: true, interval: 20, binaryInterval: 20 });
 import { makeIngestCaptureHandler } from '../../src/core/minions/handlers/ingest-capture.ts';
 import type { IngestionEvent } from '../../src/core/ingestion/types.ts';
-import type { MinionJobContext } from '../../src/core/minions/types.ts';
+import type { EffectMinionJobContext } from '../../src/core/minions/types.ts';
 
-// Fake job-context constructor so we can drive the handler directly
-// from the dispatcher without spinning up a Minion worker.
-function makeFakeJobCtx(data: Record<string, unknown>): MinionJobContext {
+// Direct dispatcher tests still use the canonical Effect handler context.
+function makeFakeJobCtx(data: Record<string, unknown>): EffectMinionJobContext {
   return {
     id: Math.floor(Math.random() * 1_000_000),
     name: 'ingest_capture',
     data,
     attempts_made: 1,
-    signal: new AbortController().signal,
-    shutdownSignal: new AbortController().signal,
-    updateProgress: async () => {},
-    updateTokens: async () => {},
-    log: async () => {},
-    isActive: async () => true,
-    readInbox: async () => [],
+    updateProgress: () => Effect.void,
+    updateTokens: () => Effect.void,
+    log: () => Effect.void,
+    isActive: () => Effect.succeed(true),
+    readInbox: () => Effect.succeed([]),
   };
 }
 
@@ -127,7 +125,7 @@ describe('ingestion roundtrip — inbox-folder → daemon → ingest_capture →
         // Route the event into the handler directly. In production the
         // daemon would submit a Minion job and the worker would invoke
         // the handler; here we collapse that for test-loop efficiency.
-        await handler(makeFakeJobCtx({ event }));
+        await Effect.runPromise(handler(makeFakeJobCtx({ event })) as Effect.Effect<unknown, unknown, never>);
         return { kind: 'queued' };
       },
     });
@@ -188,7 +186,7 @@ describe('ingestion roundtrip — inbox-folder → daemon → ingest_capture →
       logger,
       dispatch: async (event) => {
         dispatchedEvents.push(event);
-        await handler(makeFakeJobCtx({ event }));
+        await Effect.runPromise(handler(makeFakeJobCtx({ event })) as Effect.Effect<unknown, unknown, never>);
         return { kind: 'queued' };
       },
     });
@@ -246,7 +244,7 @@ describe('ingestion roundtrip — multi-source coordination', () => {
       logger,
       dispatch: async (event) => {
         dispatchedEvents.push(event);
-        await handler(makeFakeJobCtx({ event }));
+        await Effect.runPromise(handler(makeFakeJobCtx({ event })) as Effect.Effect<unknown, unknown, never>);
         return { kind: 'queued' };
       },
     });

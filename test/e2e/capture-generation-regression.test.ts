@@ -23,10 +23,11 @@
  */
 
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
+import { Effect } from 'effect';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { resetPgliteState } from '../helpers/reset-pglite.ts';
 import { makeIngestCaptureHandler } from '../../src/core/minions/handlers/ingest-capture.ts';
-import type { MinionJobContext } from '../../src/core/minions/types.ts';
+import type { EffectMinionJobContext } from '../../src/core/minions/types.ts';
 import type { IngestionEvent } from '../../src/core/ingestion/types.ts';
 import { createHash } from 'node:crypto';
 
@@ -46,20 +47,19 @@ function buildEvent(content: string, sourceUri: string): IngestionEvent {
   };
 }
 
-/**
- * Minimal MinionJobContext for the handler. The handler only reads
- * `job.data`; other fields can be undefined/no-op for this test.
- */
-function buildJobCtx(data: Record<string, unknown>): MinionJobContext {
+/** Minimal Effect context for the capture handler. */
+function buildJobCtx(data: Record<string, unknown>): EffectMinionJobContext {
   return {
+    id: 1,
+    name: 'ingest_capture',
     data,
-    job: { id: 1, name: 'ingest_capture', status: 'active' } as never,
-    signal: new AbortController().signal,
-    shutdownSignal: new AbortController().signal,
-    updateProgress: async () => { /* no-op */ },
-    onHeartbeat: undefined,
-    readInbox: undefined,
-  } as unknown as MinionJobContext;
+    attempts_made: 0,
+    updateProgress: () => Effect.void,
+    updateTokens: () => Effect.void,
+    log: () => Effect.void,
+    isActive: () => Effect.succeed(true),
+    readInbox: () => Effect.succeed([]),
+  };
 }
 
 describe('capture-generation regression (D3 + codex #5)', () => {
@@ -111,7 +111,7 @@ describe('capture-generation regression (D3 + codex #5)', () => {
     const event = buildEvent('# A new captured note\n\nbody.', 'mcp://capture/test-1');
     const newSlug = 'test/capture-new';
     const ctx = buildJobCtx({ event, slug: newSlug, noEmbed: true });
-    const result = await handler(ctx);
+    const result = await Effect.runPromise(handler(ctx) as Effect.Effect<any, unknown, never>);
     expect(result.status).toBe('imported');
 
     // The new page exists with generation = MAX(previous) + 1.
@@ -131,13 +131,13 @@ describe('capture-generation regression (D3 + codex #5)', () => {
     const handler = makeIngestCaptureHandler(engine);
     const v1Event = buildEvent('# Captured v1\n\noriginal body.', 'mcp://capture/u1');
     const slug = 'test/capture-update';
-    await handler(buildJobCtx({ event: v1Event, slug, noEmbed: true }));
+    await Effect.runPromise(handler(buildJobCtx({ event: v1Event, slug, noEmbed: true })) as Effect.Effect<any, unknown, never>);
     const v1Gen = await readGeneration(slug);
     expect(v1Gen).not.toBeNull();
 
     // Capture an UPDATE: same slug, NEW content (different hash → trigger fires).
     const v2Event = buildEvent('# Captured v2 — modified\n\nupdated body.', 'mcp://capture/u1');
-    await handler(buildJobCtx({ event: v2Event, slug, noEmbed: true }));
+    await Effect.runPromise(handler(buildJobCtx({ event: v2Event, slug, noEmbed: true })) as Effect.Effect<any, unknown, never>);
 
     // generation must have incremented because compiled_truth IS DISTINCT FROM
     // OR content_hash IS DISTINCT FROM the previous value.
@@ -153,10 +153,10 @@ describe('capture-generation regression (D3 + codex #5)', () => {
     const event = buildEvent('# Same content', 'mcp://capture/idem');
     const slug = 'test/capture-idem';
 
-    await handler(buildJobCtx({ event, slug, noEmbed: true }));
+    await Effect.runPromise(handler(buildJobCtx({ event, slug, noEmbed: true })) as Effect.Effect<any, unknown, never>);
     const firstGen = await readGeneration(slug);
 
-    await handler(buildJobCtx({ event, slug, noEmbed: true }));
+    await Effect.runPromise(handler(buildJobCtx({ event, slug, noEmbed: true })) as Effect.Effect<any, unknown, never>);
     const secondGen = await readGeneration(slug);
 
     // Trigger sees content_hash IS NOT DISTINCT FROM → no bump.

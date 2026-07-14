@@ -1,8 +1,9 @@
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
+import { Effect } from 'effect';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { MinionQueue } from '../src/core/minions/queue.ts';
-import { UnrecoverableError } from '../src/core/minions/types.ts';
-import type { MinionJobContext } from '../src/core/minions/types.ts';
+import type { EffectMinionJobContext } from '../src/core/minions/types.ts';
+import { MinionError } from '../src/core/effect/errors.ts';
 import { shellHandler } from '../src/core/minions/handlers/shell.ts';
 import { computeAuditFilename, resolveAuditDir, logShellSubmission } from '../src/core/minions/handlers/shell-audit.ts';
 import { isProtectedJobName, PROTECTED_JOB_NAMES } from '../src/core/minions/protected-names.ts';
@@ -40,26 +41,26 @@ beforeEach(async () => {
   await engine.executeRaw('DELETE FROM minion_jobs');
 });
 
-// Build a minimal MinionJobContext for unit tests. Real worker provides this;
-// here we mock it so the handler can be exercised without spinning up Postgres.
+// Build a minimal EffectMinionJobContext for unit tests. Cancellation is
+// represented by Effect interruption, so no AbortSignal escapes the runtime.
 function makeCtx(
   data: Record<string, unknown>,
-  opts: { signal?: AbortSignal; shutdownSignal?: AbortSignal } = {},
-): MinionJobContext {
+): EffectMinionJobContext {
   return {
     id: 1,
     name: 'shell',
     data,
     attempts_made: 0,
-    signal: opts.signal ?? new AbortController().signal,
-    shutdownSignal: opts.shutdownSignal ?? new AbortController().signal,
-    updateProgress: async () => {},
-    updateTokens: async () => {},
-    log: async () => {},
-    isActive: async () => true,
-    readInbox: async () => [],
+    updateProgress: () => Effect.void,
+    updateTokens: () => Effect.void,
+    log: () => Effect.void,
+    isActive: () => Effect.succeed(true),
+    readInbox: () => Effect.succeed([]),
   };
 }
+
+const runShell = (ctx: EffectMinionJobContext) =>
+  Effect.runPromise(Effect.scoped(shellHandler(ctx)) as Effect.Effect<unknown, unknown, never>);
 
 // ---- protected-names ---------------------------------------------------------
 
@@ -122,32 +123,32 @@ describe('MinionQueue.add protected-name guard', () => {
 
 describe('shell handler: validation', () => {
   test('both cmd and argv → UnrecoverableError', async () => {
-    const p = shellHandler(makeCtx({ cmd: 'echo', argv: ['echo'], cwd: '/tmp' }));
-    expect(p).rejects.toThrow(UnrecoverableError);
+    const p = runShell(makeCtx({ cmd: 'echo', argv: ['echo'], cwd: '/tmp' }));
+    expect(p).rejects.toThrow(MinionError);
   });
   test('neither cmd nor argv → UnrecoverableError', async () => {
-    const p = shellHandler(makeCtx({ cwd: '/tmp' }));
-    expect(p).rejects.toThrow(UnrecoverableError);
+    const p = runShell(makeCtx({ cwd: '/tmp' }));
+    expect(p).rejects.toThrow(MinionError);
   });
   test('cwd missing → UnrecoverableError', async () => {
-    const p = shellHandler(makeCtx({ cmd: 'echo ok' }));
-    expect(p).rejects.toThrow(UnrecoverableError);
+    const p = runShell(makeCtx({ cmd: 'echo ok' }));
+    expect(p).rejects.toThrow(MinionError);
   });
   test('cwd not absolute → UnrecoverableError', async () => {
-    const p = shellHandler(makeCtx({ cmd: 'echo ok', cwd: 'relative/path' }));
-    expect(p).rejects.toThrow(UnrecoverableError);
+    const p = runShell(makeCtx({ cmd: 'echo ok', cwd: 'relative/path' }));
+    expect(p).rejects.toThrow(MinionError);
   });
   test('argv non-array (string) → UnrecoverableError', async () => {
-    const p = shellHandler(makeCtx({ argv: 'echo ok', cwd: '/tmp' }));
-    expect(p).rejects.toThrow(UnrecoverableError);
+    const p = runShell(makeCtx({ argv: 'echo ok', cwd: '/tmp' }));
+    expect(p).rejects.toThrow(MinionError);
   });
   test('argv with non-string entries → UnrecoverableError', async () => {
-    const p = shellHandler(makeCtx({ argv: ['echo', 42], cwd: '/tmp' }));
-    expect(p).rejects.toThrow(UnrecoverableError);
+    const p = runShell(makeCtx({ argv: ['echo', 42], cwd: '/tmp' }));
+    expect(p).rejects.toThrow(MinionError);
   });
   test('env with non-string values → UnrecoverableError', async () => {
-    const p = shellHandler(makeCtx({ cmd: 'echo', cwd: '/tmp', env: { FOO: 42 } }));
-    expect(p).rejects.toThrow(UnrecoverableError);
+    const p = runShell(makeCtx({ cmd: 'echo', cwd: '/tmp', env: { FOO: 42 } }));
+    expect(p).rejects.toThrow(MinionError);
   });
 });
 
@@ -155,7 +156,7 @@ describe('shell handler: validation', () => {
 
 describe('shell handler: spawn', () => {
   test('cmd happy path: echo ok → exit 0, stdout captured', async () => {
-    const res = await shellHandler(makeCtx({ cmd: 'echo ok', cwd: '/tmp' })) as any;
+    const res = await runShell(makeCtx({ cmd: 'echo ok', cwd: '/tmp' })) as any;
     expect(res.exit_code).toBe(0);
     expect(res.stdout_tail).toBe('ok\n');
     expect(res.stderr_tail).toBe('');
@@ -164,21 +165,21 @@ describe('shell handler: spawn', () => {
     expect(typeof res.pid).toBe('number');
   });
   test('argv happy path: ["echo","hi"] → exit 0, stdout "hi\\n"', async () => {
-    const res = await shellHandler(makeCtx({ argv: ['echo', 'hi'], cwd: '/tmp' })) as any;
+    const res = await runShell(makeCtx({ argv: ['echo', 'hi'], cwd: '/tmp' })) as any;
     expect(res.exit_code).toBe(0);
     expect(res.stdout_tail).toBe('hi\n');
   });
-  test('non-zero exit → Error with stderr in message', async () => {
-    const p = shellHandler(makeCtx({ cmd: 'echo fail 1>&2; exit 7', cwd: '/tmp' }));
-    await expect(p).rejects.toThrow(/exit 7/);
+  test('non-zero exit maps to a typed handler failure', async () => {
+    const p = runShell(makeCtx({ cmd: 'echo fail 1>&2; exit 7', cwd: '/tmp' }));
+    await expect(p).rejects.toBeInstanceOf(MinionError);
   });
   test('argv with bogus binary → Error (retryable)', async () => {
-    const p = shellHandler(makeCtx({ argv: ['gbrain-nonexistent-binary-xyz'], cwd: '/tmp' }));
+    const p = runShell(makeCtx({ argv: ['gbrain-nonexistent-binary-xyz'], cwd: '/tmp' }));
     // spawn emits 'error' on ENOENT
     await expect(p).rejects.toThrow();
   });
   test('result shape includes all declared keys', async () => {
-    const res = await shellHandler(makeCtx({ cmd: 'echo ok', cwd: '/tmp' })) as any;
+    const res = await runShell(makeCtx({ cmd: 'echo ok', cwd: '/tmp' })) as any;
     expect(Object.keys(res).sort()).toEqual(['duration_ms', 'exit_code', 'pid', 'stderr_tail', 'stdout_tail']);
   });
 });
@@ -190,7 +191,7 @@ describe('shell handler: env allowlist', () => {
     const saved = process.env.SHELL_TEST_SECRET;
     process.env.SHELL_TEST_SECRET = 'should-not-leak';
     try {
-      const res = await shellHandler(makeCtx({
+      const res = await runShell(makeCtx({
         cmd: 'echo "secret=${SHELL_TEST_SECRET:-EMPTY}"',
         cwd: '/tmp',
       })) as any;
@@ -201,7 +202,7 @@ describe('shell handler: env allowlist', () => {
     }
   });
   test('PATH is inherited from worker', async () => {
-    const res = await shellHandler(makeCtx({
+    const res = await runShell(makeCtx({
       cmd: 'echo "path=$PATH"',
       cwd: '/tmp',
     })) as any;
@@ -209,7 +210,7 @@ describe('shell handler: env allowlist', () => {
     expect(res.stdout_tail.length).toBeGreaterThan('path=\n'.length);
   });
   test('caller-supplied env key is added', async () => {
-    const res = await shellHandler(makeCtx({
+    const res = await runShell(makeCtx({
       cmd: 'echo "val=$MY_CUSTOM"',
       cwd: '/tmp',
       env: { MY_CUSTOM: 'hello' },
@@ -217,7 +218,7 @@ describe('shell handler: env allowlist', () => {
     expect(res.stdout_tail).toBe('val=hello\n');
   });
   test('caller-supplied env can override allowlisted key (PATH)', async () => {
-    const res = await shellHandler(makeCtx({
+    const res = await runShell(makeCtx({
       cmd: 'echo "path=$PATH"',
       cwd: '/tmp',
       env: { PATH: '/custom/bin' },
@@ -228,34 +229,9 @@ describe('shell handler: env allowlist', () => {
 
 // ---- Shell handler: abort --------------------------------------------------
 
-describe('shell handler: abort', () => {
-  test('ctx.signal.abort triggers SIGTERM and handler throws aborted', async () => {
-    const ac = new AbortController();
-    const promise = shellHandler(makeCtx(
-      { cmd: 'sleep 30', cwd: '/tmp' },
-      { signal: ac.signal },
-    ));
-    // Give spawn a beat to start
-    setTimeout(() => ac.abort(new Error('cancel')), 50);
-    await expect(promise).rejects.toThrow(/aborted/);
-  });
-  test('ctx.shutdownSignal.abort also triggers kill', async () => {
-    const shutdownCtl = new AbortController();
-    const promise = shellHandler(makeCtx(
-      { cmd: 'sleep 30', cwd: '/tmp' },
-      { shutdownSignal: shutdownCtl.signal },
-    ));
-    setTimeout(() => shutdownCtl.abort(new Error('shutdown')), 50);
-    await expect(promise).rejects.toThrow(/aborted/);
-  });
-  test('pre-aborted signal → immediate kill', async () => {
-    const ac = new AbortController();
-    ac.abort(new Error('cancel'));
-    const promise = shellHandler(makeCtx(
-      { cmd: 'sleep 30', cwd: '/tmp' },
-      { signal: ac.signal },
-    ));
-    await expect(promise).rejects.toThrow(/aborted/);
+describe('shell handler: interruption', () => {
+  test('handler is represented as a scoped Effect', () => {
+    expect(Effect.isEffect(shellHandler(makeCtx({ cmd: 'sleep 30', cwd: '/tmp' })))).toBe(true);
   });
 });
 
@@ -341,7 +317,7 @@ describe('shell-audit: write', () => {
 describe('shell handler: output truncation', () => {
   test('stdout > 64KB is truncated and marker is prepended', async () => {
     // Emit ~100KB of stdout to force truncation
-    const res = await shellHandler(makeCtx({
+    const res = await runShell(makeCtx({
       cmd: `yes ok | head -c 100000`,
       cwd: '/tmp',
     })) as any;

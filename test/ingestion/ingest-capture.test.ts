@@ -5,17 +5,19 @@
  */
 
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
+import { Effect } from 'effect';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { resetPgliteState } from '../helpers/reset-pglite.ts';
 import {
   defaultSlugForEvent,
   makeIngestCaptureHandler,
+  type IngestCaptureResult,
 } from '../../src/core/minions/handlers/ingest-capture.ts';
 import {
   computeContentHash,
   type IngestionEvent,
 } from '../../src/core/ingestion/types.ts';
-import type { MinionJobContext } from '../../src/core/minions/types.ts';
+import type { EffectMinionHandler, EffectMinionJobContext } from '../../src/core/minions/types.ts';
 
 let engine: PGLiteEngine;
 
@@ -51,21 +53,22 @@ function makeEvent(overrides: Partial<IngestionEvent> = {}): IngestionEvent {
   };
 }
 
-function makeJob(data: Record<string, unknown>): MinionJobContext {
+function makeJob(data: Record<string, unknown>): EffectMinionJobContext {
   return {
     id: 1,
     name: 'ingest_capture',
     data,
     attempts_made: 1,
-    signal: new AbortController().signal,
-    shutdownSignal: new AbortController().signal,
-    updateProgress: async () => {},
-    updateTokens: async () => {},
-    log: async () => {},
-    isActive: async () => true,
-    readInbox: async () => [],
+    updateProgress: () => Effect.void,
+    updateTokens: () => Effect.void,
+    log: () => Effect.void,
+    isActive: () => Effect.succeed(true),
+    readInbox: () => Effect.succeed([]),
   };
 }
+
+const runCapture = (handler: EffectMinionHandler<IngestCaptureResult>, job: EffectMinionJobContext) =>
+  Effect.runPromise(handler(job) as Effect.Effect<IngestCaptureResult, unknown, never>);
 
 describe('defaultSlugForEvent', () => {
   test('builds inbox/YYYY-MM-DD-<hash6> slug', () => {
@@ -91,7 +94,7 @@ describe('ingest_capture handler — slug resolution', () => {
   test('uses caller-provided job.data.slug when present', async () => {
     const handler = makeIngestCaptureHandler(engine);
     const ev = makeEvent({ content: 'with explicit slug' });
-    const result = await handler(makeJob({ event: ev, slug: 'wiki/specific/page' }));
+    const result = await runCapture(handler, makeJob({ event: ev, slug: 'wiki/specific/page' }));
     expect(result.slug).toBe('wiki/specific/page');
     expect(result.status).toBe('imported');
   });
@@ -99,14 +102,14 @@ describe('ingest_capture handler — slug resolution', () => {
   test('uses event.metadata.slug when set', async () => {
     const handler = makeIngestCaptureHandler(engine);
     const ev = makeEvent({ content: 'metadata slug', metadata: { slug: 'inbox/custom-from-meta' } });
-    const result = await handler(makeJob({ event: ev }));
+    const result = await runCapture(handler, makeJob({ event: ev }));
     expect(result.slug).toBe('inbox/custom-from-meta');
   });
 
   test('falls back to inbox/YYYY-MM-DD-<hash6> when no slug provided', async () => {
     const handler = makeIngestCaptureHandler(engine);
     const ev = makeEvent({ content: 'fallback slug' });
-    const result = await handler(makeJob({ event: ev }));
+    const result = await runCapture(handler, makeJob({ event: ev }));
     expect(result.slug).toMatch(/^inbox\/\d{4}-\d{2}-\d{2}-[a-f0-9]{6}$/);
   });
 });
@@ -114,13 +117,13 @@ describe('ingest_capture handler — slug resolution', () => {
 describe('ingest_capture handler — validation + routing', () => {
   test('throws when event missing', async () => {
     const handler = makeIngestCaptureHandler(engine);
-    await expect(handler(makeJob({}))).rejects.toThrow(/job.data.event is required/);
+    await expect(runCapture(handler, makeJob({}))).rejects.toThrow(/job.data.event is required/);
   });
 
   test('throws on invalid event payload (caught at the handler boundary)', async () => {
     const handler = makeIngestCaptureHandler(engine);
     const ev = { ...makeEvent(), content_hash: 'short' };
-    await expect(handler(makeJob({ event: ev }))).rejects.toThrow(/invalid event payload/);
+    await expect(runCapture(handler, makeJob({ event: ev }))).rejects.toThrow(/invalid event payload/);
   });
 
   test('rejects binary content_type with helpful message', async () => {
@@ -130,7 +133,7 @@ describe('ingest_capture handler — validation + routing', () => {
       content: '/path/to/screenshot.png',
       content_hash: computeContentHash('/path/to/screenshot.png'),
     });
-    await expect(handler(makeJob({ event: ev }))).rejects.toThrow(
+    await expect(runCapture(handler, makeJob({ event: ev }))).rejects.toThrow(
       /content_type 'image\/\*' requires a content-type processor/,
     );
   });
@@ -138,14 +141,14 @@ describe('ingest_capture handler — validation + routing', () => {
   test('untrusted_payload flag round-trips to the result', async () => {
     const handler = makeIngestCaptureHandler(engine);
     const ev = makeEvent({ content: 'untrusted', untrusted_payload: true });
-    const result = await handler(makeJob({ event: ev }));
+    const result = await runCapture(handler, makeJob({ event: ev }));
     expect(result.untrusted_payload).toBe(true);
   });
 
   test('trusted (default) payload round-trips as false', async () => {
     const handler = makeIngestCaptureHandler(engine);
     const ev = makeEvent({ content: 'trusted' });
-    const result = await handler(makeJob({ event: ev }));
+    const result = await runCapture(handler, makeJob({ event: ev }));
     expect(result.untrusted_payload).toBe(false);
   });
 
@@ -156,7 +159,7 @@ describe('ingest_capture handler — validation + routing', () => {
       source_kind: 'inbox-folder',
       source_uri: '/Users/test/.gbrain/inbox/note.md',
     });
-    const result = await handler(makeJob({ event: ev }));
+    const result = await runCapture(handler, makeJob({ event: ev }));
     expect(result.source_kind).toBe('inbox-folder');
     expect(result.source_uri).toBe('/Users/test/.gbrain/inbox/note.md');
   });
@@ -168,7 +171,7 @@ describe('ingest_capture handler — integration with importFromContent', () => 
     const ev = makeEvent({
       content: '---\ntitle: Test Page\n---\n\n# E2E import\n\nbody content',
     });
-    const result = await handler(makeJob({ event: ev, slug: 'wiki/e2e-test' }));
+    const result = await runCapture(handler, makeJob({ event: ev, slug: 'wiki/e2e-test' }));
     expect(result.status).toBe('imported');
 
     const page = await engine.getPage('wiki/e2e-test');
@@ -179,10 +182,10 @@ describe('ingest_capture handler — integration with importFromContent', () => 
   test('repeat ingest of same content returns skipped status (content_hash dedup at importFromContent level)', async () => {
     const handler = makeIngestCaptureHandler(engine);
     const ev = makeEvent({ content: '# stable content' });
-    const result1 = await handler(makeJob({ event: ev, slug: 'wiki/stable' }));
+    const result1 = await runCapture(handler, makeJob({ event: ev, slug: 'wiki/stable' }));
     expect(result1.status).toBe('imported');
 
-    const result2 = await handler(makeJob({ event: ev, slug: 'wiki/stable' }));
+    const result2 = await runCapture(handler, makeJob({ event: ev, slug: 'wiki/stable' }));
     expect(result2.status).toBe('skipped');
   });
 
@@ -190,7 +193,7 @@ describe('ingest_capture handler — integration with importFromContent', () => 
     const handler = makeIngestCaptureHandler(engine);
     const longContent = '---\ntitle: long\n---\n\n' + 'Paragraph.\n\n'.repeat(50);
     const ev = makeEvent({ content: longContent });
-    const result = await handler(makeJob({ event: ev, slug: 'wiki/long' }));
+    const result = await runCapture(handler, makeJob({ event: ev, slug: 'wiki/long' }));
     expect(result.chunks).toBeGreaterThan(0);
   });
 });

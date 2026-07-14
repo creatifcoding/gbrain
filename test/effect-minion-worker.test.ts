@@ -3,6 +3,7 @@ import { Effect, Ref } from 'effect';
 
 import { makeMinionWorkerService } from '../src/core/minions/worker-effect.ts';
 import type { MinionQueueEffectService } from '../src/core/minions/effect-services.ts';
+import { makeGatewayTestRuntimeLayer } from './helpers/ai-gateway.ts';
 import type { MinionJob } from '../src/core/minions/types.ts';
 
 const job = (id: number): MinionJob => ({
@@ -91,7 +92,7 @@ describe('EffectMinionWorker', () => {
       yield* awaitCompleted();
       yield* worker.stop;
       return yield* Ref.get(maximum);
-    })));
+    }).pipe(Effect.provide(makeGatewayTestRuntimeLayer()))));
 
     expect(completed).toEqual([1, 2, 3, 4]);
     expect(observed).toBeLessThanOrEqual(2);
