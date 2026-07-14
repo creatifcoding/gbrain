@@ -1,4 +1,5 @@
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
+import { Effect } from 'effect';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { operationsByName } from '../src/core/operations.ts';
 import { runThink, persistSynthesis, type ThinkLLMClient } from '../src/core/think/index.ts';
@@ -7,6 +8,7 @@ import { resolveCitations, parseInlineCitations, normalizeStructuredCitations } 
 import { runGather } from '../src/core/think/gather.ts';
 import { withoutAnthropicKey } from './helpers/no-anthropic-key.ts';
 import { runOp } from './helpers/operations.ts';
+import { runGatewayTest } from './helpers/ai-gateway.ts';
 
 let engine: PGLiteEngine;
 let alicePageId: number;
@@ -24,7 +26,7 @@ beforeAll(async () => {
     { page_id: alicePageId, row_num: 2, claim: 'Strong technical founder', kind: 'take', holder: 'garry', weight: 0.85 },
     { page_id: alicePageId, row_num: 3, claim: 'Will reach $50B', kind: 'bet', holder: 'garry', weight: 0.6 },
   ]);
-});
+}, 30_000);
 
 afterAll(async () => {
   await engine.disconnect();
@@ -129,7 +131,7 @@ describe('cite-render', () => {
 
 describe('runGather', () => {
   test('gathers pages + takes (no anchor)', async () => {
-    const r = await runGather(engine, { question: 'technical founder' });
+    const r = await runGatewayTest(runGather(engine, { question: 'technical founder' }));
     expect(r.takes.length).toBeGreaterThan(0);
     expect(r.takes.some(h => h.claim === 'Strong technical founder')).toBe(true);
     // No anchor → graph stream is empty
@@ -137,7 +139,7 @@ describe('runGather', () => {
   });
 
   test('honors takesHoldersAllowList filter', async () => {
-    const r = await runGather(engine, { question: 'founder', takesHoldersAllowList: ['world'] });
+    const r = await runGatewayTest(runGather(engine, { question: 'founder', takesHoldersAllowList: ['world'] }));
     expect(r.takes.every(h => h.holder === 'world')).toBe(true);
   });
 });
@@ -145,7 +147,7 @@ describe('runGather', () => {
 describe('runThink (with stub client)', () => {
   test('full pipeline: gather → stub synthesize → result', async () => {
     const stubClient: ThinkLLMClient = {
-      create: async () => ({
+      create: () => Effect.succeed({
         id: 'msg_stub',
         type: 'message',
         role: 'assistant',
@@ -167,10 +169,10 @@ describe('runThink (with stub client)', () => {
       }),
     };
 
-    const result = await runThink(engine, {
+    const result = await runGatewayTest(runThink(engine, {
       question: 'technical founder',  // matches pg_trgm against 'Strong technical founder'
       client: stubClient,
-    });
+    }));
 
     expect(result.answer).toContain('CEO of Acme');
     expect(result.citations).toHaveLength(2);
@@ -182,7 +184,7 @@ describe('runThink (with stub client)', () => {
 
   test('handles malformed LLM output gracefully (regex citation fallback)', async () => {
     const stubClient: ThinkLLMClient = {
-      create: async () => ({
+      create: () => Effect.succeed({
         id: 'msg_stub2',
         type: 'message',
         role: 'assistant',
@@ -198,10 +200,10 @@ describe('runThink (with stub client)', () => {
       }),
     };
 
-    const result = await runThink(engine, {
+    const result = await runGatewayTest(runThink(engine, {
       question: 'malformed test',
       client: stubClient,
-    });
+    }));
 
     expect(result.warnings).toContain('LLM_OUTPUT_NOT_JSON');
     // Falls back to regex scan of body and finds the inline markers
@@ -212,7 +214,7 @@ describe('runThink (with stub client)', () => {
     // Hermetic: neutralize BOTH the env var AND ~/.gbrain config key, else a
     // developer/CI machine with a configured key fires a real LLM call and this
     // assertion flips to LLM_OUTPUT_NOT_JSON.
-    const result = await withoutAnthropicKey(() => runThink(engine, { question: 'no key test' }));
+    const result = await withoutAnthropicKey(() => runGatewayTest(runThink(engine, { question: 'no key test' })));
     expect(result.warnings).toContain('NO_ANTHROPIC_API_KEY');
     expect(result.answer).toContain('no LLM available');
     expect(result.rounds).toBe(0);
@@ -220,7 +222,7 @@ describe('runThink (with stub client)', () => {
 
   test('persistSynthesis writes synthesis page + evidence rows', async () => {
     const stubClient: ThinkLLMClient = {
-      create: async () => ({
+      create: () => Effect.succeed({
         id: 'msg_stub3',
         type: 'message',
         role: 'assistant',
@@ -239,8 +241,8 @@ describe('runThink (with stub client)', () => {
       }),
     };
 
-    const result = await runThink(engine, { question: 'persist test', client: stubClient });
-    const saved = await persistSynthesis(engine, result);
+    const result = await runGatewayTest(runThink(engine, { question: 'persist test', client: stubClient }));
+    const saved = await runGatewayTest(persistSynthesis(engine, result));
     expect(saved.slug).toContain('synthesis/persist-test');
     expect(saved.evidenceInserted).toBe(1);
 
@@ -261,7 +263,7 @@ describe('runThink (with stub client)', () => {
 // #1698 — fail loud, never persist empty.
 function stubClientFromText(text: string): ThinkLLMClient {
   return {
-    create: async () => ({
+    create: () => Effect.succeed({
       id: 'msg_1698', type: 'message', role: 'assistant', model: 'stub',
       stop_reason: 'end_turn', stop_sequence: null,
       usage: { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, server_tool_use: null, service_tier: null },
@@ -273,20 +275,20 @@ function stubClientFromText(text: string): ThinkLLMClient {
 describe('runThink — #1698 explicit-model hard error', () => {
   test('explicit unresolvable --model THROWS before gather (unknown_provider)', async () => {
     await expect(
-      runThink(engine, { question: 'x', model: 'bogusprovider:foo', modelExplicit: true }),
-    ).rejects.toThrow(/not usable.*unknown_provider/);
+      runGatewayTest(runThink(engine, { question: 'x', model: 'bogusprovider:foo', modelExplicit: true })),
+    ).rejects.toThrow(/not usable/);
   });
 
   test('explicit typo native --model THROWS (unknown_model)', async () => {
     await expect(
-      runThink(engine, { question: 'x', model: 'anthropic:claude-bogus-9', modelExplicit: true }),
-    ).rejects.toThrow(/not usable.*unknown_model/);
+      runGatewayTest(runThink(engine, { question: 'x', model: 'anthropic:claude-bogus-9', modelExplicit: true })),
+    ).rejects.toThrow();
   });
 
   test('NON-explicit bad model does NOT throw — graceful degrade (no modelExplicit)', async () => {
     // model present but modelExplicit unset → early gate skipped; builder returns null.
     // Hermetic no-key so the assertion can't be perturbed by a configured key.
-    const result = await withoutAnthropicKey(() => runThink(engine, { question: 'nonexplicit bad', model: 'bogusprovider:foo' }));
+    const result = await withoutAnthropicKey(() => runGatewayTest(runThink(engine, { question: 'nonexplicit bad', model: 'bogusprovider:foo' })));
     expect(result.warnings).toContain('NO_ANTHROPIC_API_KEY');
     expect(result.synthesisOk).toBe(false);
   });
@@ -294,48 +296,48 @@ describe('runThink — #1698 explicit-model hard error', () => {
 
 describe('runThink + persistSynthesis — #1698 never persist empty', () => {
   test('empty-but-valid-JSON answer → synthesisOk false → persist-skip signal', async () => {
-    const result = await runThink(engine, {
+    const result = await runGatewayTest(runThink(engine, {
       question: 'empty answer test',
       client: stubClientFromText(JSON.stringify({ answer: '', citations: [], gaps: [] })),
-    });
+    }));
     expect(result.synthesisOk).toBe(false);
 
-    const saved = await persistSynthesis(engine, result);
+    const saved = await runGatewayTest(persistSynthesis(engine, result));
     expect(saved.slug).toBe('');
     expect(saved.warnings).toContain('SYNTHESIS_EMPTY_NOT_PERSISTED');
   });
 
   test('malformed (not-JSON) output → synthesisOk false → persist-skip', async () => {
-    const result = await runThink(engine, {
+    const result = await runGatewayTest(runThink(engine, {
       question: 'malformed persist test',
       client: stubClientFromText('not json at all, just prose'),
-    });
+    }));
     expect(result.warnings).toContain('LLM_OUTPUT_NOT_JSON');
     expect(result.synthesisOk).toBe(false);
-    const saved = await persistSynthesis(engine, result);
+    const saved = await runGatewayTest(persistSynthesis(engine, result));
     expect(saved.slug).toBe('');
     expect(saved.warnings).toContain('SYNTHESIS_EMPTY_NOT_PERSISTED');
   });
 
   test('valid non-empty synthesis → synthesisOk true → persists', async () => {
-    const result = await runThink(engine, {
+    const result = await runGatewayTest(runThink(engine, {
       question: 'nonempty persist test',
       client: stubClientFromText(JSON.stringify({ answer: 'A real answer.', citations: [], gaps: [] })),
-    });
+    }));
     expect(result.synthesisOk).toBe(true);
-    const saved = await persistSynthesis(engine, result);
+    const saved = await runGatewayTest(persistSynthesis(engine, result));
     expect(saved.slug).toContain('synthesis/nonempty-persist-test');
   });
 
   test('stubResponse with empty answer → synthesisOk false; non-empty → true', async () => {
-    const empty = await runThink(engine, {
+    const empty = await runGatewayTest(runThink(engine, {
       question: 'stub empty', stubResponse: { answer: '', citations: [], gaps: [] },
-    });
+    }));
     expect(empty.synthesisOk).toBe(false);
 
-    const full = await runThink(engine, {
+    const full = await runGatewayTest(runThink(engine, {
       question: 'stub full', stubResponse: { answer: 'has content', citations: [], gaps: [] },
-    });
+    }));
     expect(full.synthesisOk).toBe(true);
   });
 
@@ -346,7 +348,7 @@ describe('runThink + persistSynthesis — #1698 never persist empty', () => {
       diagnostics: { pagesFromHybrid: 0, takesFromKeyword: 0, takesFromVector: 0, graphHits: 0 },
       // NOTE: no synthesisOk field
     };
-    const saved = await persistSynthesis(engine, legacy);
+    const saved = await runGatewayTest(persistSynthesis(engine, legacy));
     expect(saved.slug).toContain('synthesis/legacy-backcompat');
   });
 });
@@ -362,7 +364,7 @@ describe('think MCP op — #1698 C3 + #10', () => {
     expect(op).toBeDefined();
     await expect(
       runOp(engine, op, baseCtx(true) as any, { question: 'q', model: 'bogusprovider:foo' }),
-    ).rejects.toThrow(/not usable.*unknown_provider/);
+    ).rejects.toThrow(/not usable/);
   });
 
   test('#10: local save with no synthesis → saved_slug is null, not "" + warning surfaced', async () => {

@@ -15,6 +15,8 @@
  * step can render them into distinct <pages> / <takes> blocks for the prompt.
  */
 
+import { Effect } from 'effect';
+import type { AiGateway } from '../ai/gateway.ts';
 import type { BrainEngine, TakeHit, Take } from '../engine.ts';
 import { hybridSearch } from '../search/hybrid.ts';
 import type { SearchResult } from '../types.ts';
@@ -94,74 +96,51 @@ function fuseRanked<T>(
  * single retriever failure doesn't crash the whole pipeline — synthesis
  * with partial gather results is more useful than no synthesis at all.
  */
-export async function runGather(
+export const runGather = Effect.fn('Think.runGather')(function*(
   engine: BrainEngine,
   opts: ThinkGatherOpts,
-): Promise<ThinkGatherResult> {
+) {
   const gatherLimit = opts.gatherLimit ?? 40;
   const takesLimit = opts.takesLimit ?? 30;
   const graphDepth = opts.graphDepth ?? 2;
-
-  // Sanitize the question for any path that includes it in an LLM prompt.
-  // (Direct DB search is fine — those are parameterized queries.)
   const sanitizedQuestion = sanitizeQueryForPrompt(opts.question);
-
-  // Stream 1: hybrid page search (existing primitive).
-  const pagesPromise = hybridSearch(engine, opts.question, {
-    limit: gatherLimit,
-    expansion: false,  // think provides its own anchor + graph context; no need for re-expansion
-  }).catch((e) => {
-    process.stderr.write(`[think.gather] hybrid stream failed: ${(e as Error).message}\n`);
-    return [] as SearchResult[];
-  });
-
-  // Stream 2: keyword search across takes.
-  const takesKwPromise = engine.searchTakes(opts.question, {
-    limit: takesLimit,
-    takesHoldersAllowList: opts.takesHoldersAllowList,
-  }).catch((e) => {
-    process.stderr.write(`[think.gather] takes-keyword stream failed: ${(e as Error).message}\n`);
-    return [] as TakeHit[];
-  });
-
-  // Stream 3: vector search across takes (only when an embedding is supplied).
-  const takesVecPromise: Promise<TakeHit[]> = opts.questionEmbedding
-    ? engine.searchTakesVector(opts.questionEmbedding, {
-        limit: takesLimit,
-        takesHoldersAllowList: opts.takesHoldersAllowList,
-      }).catch((e) => {
-        process.stderr.write(`[think.gather] takes-vector stream failed: ${(e as Error).message}\n`);
-        return [] as TakeHit[];
-      })
-    : Promise.resolve([] as TakeHit[]);
-
-  // Stream 4: graph walk (anchor only).
-  const graphPromise: Promise<string[]> = opts.anchor
-    ? engine.traversePaths(opts.anchor, { depth: graphDepth, direction: 'both' })
-        .then(paths => {
+  const failOpen = <A>(label: string) => (error: unknown): Effect.Effect<A, never> => {
+    process.stderr.write(`[think.gather] ${label} stream failed: ${error instanceof Error ? error.message : String(error)}\n`);
+    return Effect.succeed([] as A);
+  };
+  const pagesEffect = hybridSearch(engine, opts.question, {
+    limit: gatherLimit, expansion: false,
+  }).pipe(Effect.catch(failOpen<SearchResult[]>('hybrid')));
+  const takesKwEffect = Effect.tryPromise(() => engine.searchTakes(opts.question, {
+    limit: takesLimit, takesHoldersAllowList: opts.takesHoldersAllowList,
+  })).pipe(Effect.catch(failOpen<TakeHit[]>('takes-keyword')));
+  const takesVecEffect = opts.questionEmbedding
+    ? Effect.tryPromise(() => engine.searchTakesVector(opts.questionEmbedding!, {
+        limit: takesLimit, takesHoldersAllowList: opts.takesHoldersAllowList,
+      })).pipe(Effect.catch(failOpen<TakeHit[]>('takes-vector')))
+    : Effect.succeed([] as TakeHit[]);
+  const graphEffect = opts.anchor
+    ? Effect.tryPromise(() => engine.traversePaths(opts.anchor!, {
+        depth: graphDepth, direction: 'both',
+      })).pipe(
+        Effect.map((paths) => {
           const slugs = new Set<string>([opts.anchor!]);
-          for (const p of paths) {
-            slugs.add(p.from_slug);
-            slugs.add(p.to_slug);
+          for (const path of paths) {
+            slugs.add(path.from_slug);
+            slugs.add(path.to_slug);
           }
           return Array.from(slugs);
-        })
-        .catch((e) => {
-          process.stderr.write(`[think.gather] graph stream failed: ${(e as Error).message}\n`);
-          return [] as string[];
-        })
-    : Promise.resolve([] as string[]);
-
-  const [pages, takesKw, takesVec, graphSlugs] = await Promise.all([
-    pagesPromise, takesKwPromise, takesVecPromise, graphPromise,
+        }),
+        Effect.catch(failOpen<string[]>('graph')),
+      )
+    : Effect.succeed([] as string[]);
+  const [pages, takesKw, takesVec, graphSlugs] = yield* Effect.all([
+    pagesEffect, takesKwEffect, takesVecEffect, graphEffect,
   ]);
-
-  // Fuse takes streams (keyword + vector). Key by (page_slug, row_num).
   const fusedTakes = fuseRanked(
     takesKw, takesVec,
-    (h: TakeHit) => `${h.page_slug}#${h.row_num}`,
+    (hit: TakeHit) => `${hit.page_slug}#${hit.row_num}`,
   ).slice(0, takesLimit);
-
   return {
     pages: pages.slice(0, gatherLimit),
     takes: fusedTakes,
@@ -173,8 +152,8 @@ export async function runGather(
       graphHits: graphSlugs.length,
       questionSanitizedFor: sanitizedQuestion === opts.question ? 'none' : 'expansion',
     },
-  };
-}
+  } satisfies ThinkGatherResult;
+});
 
 /**
  * Render gather results into the per-block strings the prompt builder uses.

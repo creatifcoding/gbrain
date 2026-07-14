@@ -250,19 +250,19 @@ export const runThink = Effect.fn('Think.runThink')(function*(engine: BrainEngin
   let questionEmbedding: Float32Array | undefined;
   if (opts.embedQuestion) {
     const embedded = yield* opts.embedQuestion(opts.question).pipe(Effect.result);
-    if (embedded._tag === 'Success' && embedded.value) {
-      questionEmbedding = embedded.value;
+    if (embedded._tag === 'Success' && embedded.success) {
+      questionEmbedding = embedded.success;
     } else if (embedded._tag === 'Failure') {
-      warnings.push(`QUESTION_EMBED_FAILED: ${errorMessage(embedded.error)}`);
+      warnings.push(`QUESTION_EMBED_FAILED: ${errorMessage(embedded.failure)}`);
     }
   }
 
-  const gather = yield* Effect.tryPromise(() => runGather(engine, {
+  const gather = yield* runGather(engine, {
     question: opts.question,
     anchor: opts.anchor,
     questionEmbedding,
     takesHoldersAllowList: opts.takesHoldersAllowList,
-  }));
+  });
   const pagesBlock = renderPagesBlock(gather.pages);
   const { rendered: takesBlock, sanitizedCount } = renderTakesBlock(gather.takes.map(takesHitToTakeForPrompt));
   if (sanitizedCount > 0) warnings.push(`SANITIZED_${sanitizedCount}_TAKE_CLAIMS`);
@@ -307,12 +307,12 @@ export const runThink = Effect.fn('Think.runThink')(function*(engine: BrainEngin
     }).pipe(Effect.result);
 
     if (result._tag === 'Failure') {
-      if (opts.modelExplicit) return yield* Effect.fail(result.error);
+      if (opts.modelExplicit) return yield* Effect.fail(result.failure);
       warnings.push('NO_ANTHROPIC_API_KEY');
       return thinkUnavailable(opts.question, gather, modelUsed, warnings);
     }
 
-    const block = result.value.content.find((entry) => entry.type === 'text');
+    const block = result.success.content.find((entry) => entry.type === 'text');
     const text = block && 'text' in block ? block.text : '';
     const parsed = tryParseJSON(text);
     if (!parsed || typeof parsed !== 'object') {
