@@ -48,7 +48,7 @@ import { createProgress } from '../core/progress.ts';
 import { getCliOptions, cliOptsToProgressOptions } from '../core/cli-options.ts';
 import { loadConfig } from '../core/config.ts';
 import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
-import { AiGateway } from '../core/ai/gateway.ts';
+import { AiGateway, type AiGatewayService } from '../core/ai/gateway.ts';
 import {
   autoConcurrency,
   shouldRunParallel,
@@ -581,7 +581,7 @@ type CostGateOutcome =
 async function runInlineCostGate(
   engine: BrainEngine,
   ctx: CostGateContext,
-  gateway: AiGateway,
+  gateway: AiGatewayService,
 ): Promise<CostGateOutcome> {
   const runGateway = <A, E>(program: Effect.Effect<A, E, AiGateway>) =>
     Effect.runPromise(program.pipe(Effect.provideService(AiGateway, gateway)));
@@ -1151,7 +1151,7 @@ export class SyncLockBusyError extends Error {
   }
 }
 
-async function performSyncUnsafe(engine: BrainEngine, opts: SyncOpts, gateway: AiGateway): Promise<SyncResult> {
+async function performSyncUnsafe(engine: BrainEngine, opts: SyncOpts, gateway: AiGatewayService): Promise<SyncResult> {
   // v0.22.13 CODEX-2: cross-process writer lock prevents two concurrent
   // syncs from racing on the same last_commit anchor (last writer wins,
   // bookmark regresses, silent corruption).
@@ -1479,7 +1479,7 @@ function buildPartialResult(opts: {
   };
 }
 
-async function performSyncInner(engine: BrainEngine, opts: SyncOpts, gateway: AiGateway): Promise<SyncResult> {
+async function performSyncInner(engine: BrainEngine, opts: SyncOpts, gateway: AiGatewayService): Promise<SyncResult> {
   const runImportFile = (...args: Parameters<typeof importFile>) =>
     Effect.runPromise(importFile(...args).pipe(Effect.provideService(AiGateway, gateway)));
   // v0.41.8.0 (D9 / #1342): phase breadcrumbs. The #1342 reporter saw
@@ -3313,7 +3313,7 @@ export function composeAbortSignals(
   return AbortSignal.any(live);
 }
 
-async function runSyncUnsafe(engine: BrainEngine, args: string[], gateway: AiGateway) {
+async function runSyncUnsafe(engine: BrainEngine, args: string[], gateway: AiGatewayService) {
   // v0.40 Federated Sync v2: `gbrain sync trigger` subcommand
   // Routes to runSyncTrigger which queues a 'sync' minion job with
   // auto_embed_backfill=true. Falls through to the normal sync path
@@ -4163,7 +4163,7 @@ export function resolveParallelism(input: {
  */
 async function syncOneSourceUnsafe(
   engine: BrainEngine,
-  gateway: AiGateway,
+  gateway: AiGatewayService,
   src: { id: string; name: string; local_path: string | null; config: Record<string, unknown> },
   shared: {
     dryRun: boolean;
