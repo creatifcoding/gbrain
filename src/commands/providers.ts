@@ -297,7 +297,7 @@ async function runExplain(args: string[]): Promise<void> {
         dims: m.default_dims,
         cost_per_1m_tokens_usd: m.cost_per_1m_tokens_usd,
         price_last_verified: m.price_last_verified,
-        env_ready: envReady(r) || (r.id === 'ollama' && ollama.models_endpoint_valid === true),
+        env_ready: envReady(r) || (r.id === 'ollama' && 'models_endpoint_valid' in ollama && ollama.models_endpoint_valid === true),
         tier: r.tier,
         pros: prosFor(r, 'embedding'),
         cons: consFor(r),
@@ -334,15 +334,15 @@ async function runExplain(args: string[]): Promise<void> {
     }
   }
 
-  const recommended = pickRecommended(options, env_detected, ollama.models_endpoint_valid === true);
+  const recommended = pickRecommended(options, env_detected, 'models_endpoint_valid' in ollama && ollama.models_endpoint_valid === true);
 
   const matrix = {
     schema_version: SCHEMA_VERSION,
     generated_at: new Date().toISOString(),
     env_detected,
     local_probes: {
-      ollama: { url: process.env.OLLAMA_BASE_URL ?? 'http://localhost:11434/v1', reachable: ollama.reachable, models_endpoint_valid: ollama.models_endpoint_valid === true },
-      lmstudio: { url: process.env.LMSTUDIO_BASE_URL ?? 'http://localhost:1234/v1', reachable: lmstudio.reachable, models_endpoint_valid: lmstudio.models_endpoint_valid === true },
+      ollama: { url: process.env.OLLAMA_BASE_URL ?? 'http://localhost:11434/v1', reachable: ollama.reachable, models_endpoint_valid: 'models_endpoint_valid' in ollama && ollama.models_endpoint_valid === true },
+      lmstudio: { url: process.env.LMSTUDIO_BASE_URL ?? 'http://localhost:1234/v1', reachable: lmstudio.reachable, models_endpoint_valid: 'models_endpoint_valid' in lmstudio && lmstudio.models_endpoint_valid === true },
     },
     options,
     recommended: recommended.id,

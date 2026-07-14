@@ -666,7 +666,14 @@ async function runOneQuestion(
     results = await engine.searchKeyword(q.question, { limit: opts.topK });
   } else {
     const searchOpts = opts.expansion
-      ? { limit: opts.topK, expansion: true, expandFn: expandQuery }
+      ? {
+        limit: opts.topK,
+        expansion: true,
+        expandFn: (query: string) => runWithAiGateway(
+          buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }),
+          expandQuery(query),
+        ),
+      }
       : { limit: opts.topK, expansion: false };
     results = await hybridSearch(engine, q.question, searchOpts);
   }
