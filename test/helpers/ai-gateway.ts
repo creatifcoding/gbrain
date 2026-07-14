@@ -6,6 +6,7 @@ import {
   makeAiGatewayLayer,
   type AiProviderAdapterService,
 } from '../../src/core/ai/gateway.ts';
+import { makeAiProviderAdapterLive } from '../../src/core/ai/provider-adapter-live.ts';
 import {
   BudgetTrackerService,
   makeBudgetTrackerLayer,
@@ -99,6 +100,23 @@ export function makeGatewayTestRuntimeLayer(
 ): Layer.Layer<AiGateway | AiProviderAdapter | BudgetTrackerService> {
   return makeAiGatewayLayer(makeGatewayTestConfig(options.config)).pipe(
     Layer.provideMerge(makeGatewayTestDependencies(options)),
+  );
+}
+ * Builds the production provider adapter inside an isolated layer. Use only
+ * for explicit wire-boundary tests that install their own deterministic fetch
+ * boundary; ordinary tests should use `makeGatewayTestLayer`.
+ */
+export function makeGatewaySdkTestLayer(
+  config: GatewayTestConfig,
+): Layer.Layer<AiGateway> {
+  const resolved = makeGatewayTestConfig(config);
+  return makeAiGatewayLayer(resolved).pipe(
+    Layer.provide(
+      Layer.merge(
+        makeAiProviderAdapterLive(resolved),
+        makeBudgetTrackerLayer({ label: 'gateway-sdk-test' }),
+      ),
+    ),
   );
 }
 
