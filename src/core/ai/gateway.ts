@@ -345,7 +345,17 @@ export function makeAiGatewayLayer(config: AIGatewayConfig): Layer.Layer<AiGatew
         text: string,
         options?: Omit<EmbedOpts, 'abortSignal'>,
       ) {
-        return yield* embedOne(text).pipe(Effect.mapError((error) => error), Effect.tap(() => Effect.void));
+        const vectors = yield* embed([text], { ...options, inputType: options?.inputType ?? 'query' });
+        const vector = vectors[0];
+        if (vector === undefined) {
+          return yield* Effect.fail(new AiError({
+            reason: 'invalid_response',
+            provider: providerId(config, options?.embeddingModel ?? embeddingModel),
+            operation: 'embed',
+            retryable: false,
+          }));
+        }
+        return vector;
       });
 
       const chat = Effect.fn('AiGateway.chat')(function*(options: Omit<ChatOpts, 'abortSignal'>) {
