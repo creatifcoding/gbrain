@@ -92,37 +92,38 @@ export interface ColumnDimResult {
  * column yet. Returns { exists: true, dims: null } on a brain whose
  * column type isn't `vector` (shouldn't happen but defensive).
  */
-export async function readContentChunksEmbeddingDim(engine: BrainEngine): Promise<ColumnDimResult> {
-  // Probe column existence first to avoid noisy errors on fresh brains.
-  const existsRows = await engine.executeRaw<{ exists: boolean }>(
-    `SELECT EXISTS (
-       SELECT 1 FROM information_schema.columns
-       WHERE table_schema = 'public'
-         AND table_name = 'content_chunks'
-         AND column_name = 'embedding'
-     ) AS exists`,
-  );
-  const exists = !!existsRows?.[0]?.exists;
-  if (!exists) return { exists: false, dims: null };
+export const readContentChunksEmbeddingDim = Effect.fn('EmbeddingDim.readContentChunks')(function*(engine: BrainEngine) {
+  const existsRows = yield* Effect.tryPromise({
+    try: () => engine.executeRaw<{ exists: boolean }>(
+      `SELECT EXISTS (
+         SELECT 1 FROM information_schema.columns
+         WHERE table_schema = 'public'
+           AND table_name = 'content_chunks'
+           AND column_name = 'embedding'
+       ) AS exists`,
+    ),
+    catch: (error) => error,
+  });
+  if (!existsRows?.[0]?.exists) return { exists: false, dims: null };
 
-  // pgvector stores dim in pg_type.typmod when atttypmod is set; format_type
-  // returns the human-readable `vector(N)`. We parse N out of that.
-  const formatRows = await engine.executeRaw<{ formatted: string | null }>(
-    `SELECT format_type(a.atttypid, a.atttypmod) AS formatted
-       FROM pg_attribute a
-       JOIN pg_class c ON c.oid = a.attrelid
-       JOIN pg_namespace n ON n.oid = c.relnamespace
-      WHERE n.nspname = 'public'
-        AND c.relname = 'content_chunks'
-        AND a.attname = 'embedding'
-        AND NOT a.attisdropped`,
-  );
+  const formatRows = yield* Effect.tryPromise({
+    try: () => engine.executeRaw<{ formatted: string | null }>(
+      `SELECT format_type(a.atttypid, a.atttypmod) AS formatted
+         FROM pg_attribute a
+         JOIN pg_class c ON c.oid = a.attrelid
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'public'
+          AND c.relname = 'content_chunks'
+          AND a.attname = 'embedding'
+          AND NOT a.attisdropped`,
+    ),
+    catch: (error) => error,
+  });
   const formatted = formatRows?.[0]?.formatted ?? null;
   if (!formatted) return { exists: true, dims: null };
-
-  const m = formatted.match(/vector\((\d+)\)/i);
-  return { exists: true, dims: m ? parseInt(m[1], 10) : null };
-}
+  const match = formatted.match(/vector\((\d+)\)/i);
+  return { exists: true, dims: match ? parseInt(match[1], 10) : null };
+});
 
 /**
  * Build the human-readable recipe printed when an existing brain's column
@@ -517,48 +518,42 @@ export interface FactsColumnDimResult {
  * Returns `{exists: false, dims: null, columnType: null}` on pre-v40
  * brains (facts table absent) and a fully-populated result otherwise.
  */
-export async function readFactsEmbeddingDim(engine: BrainEngine): Promise<FactsColumnDimResult> {
-  // Probe the embedding column directly. The facts table itself may
-  // exist on a partial-v40 brain but without the embedding column on
-  // very-old upgrade chains; both null branches yield exists:false.
-  const existsRows = await engine.executeRaw<{ exists: boolean }>(
-    `SELECT EXISTS (
-       SELECT 1 FROM information_schema.columns
-       WHERE table_schema = 'public'
-         AND table_name = 'facts'
-         AND column_name = 'embedding'
-     ) AS exists`,
-  );
-  const exists = !!existsRows?.[0]?.exists;
-  if (!exists) return { exists: false, dims: null, columnType: null };
+export const readFactsEmbeddingDim = Effect.fn('EmbeddingDim.readFacts')(function*(engine: BrainEngine) {
+  const existsRows = yield* Effect.tryPromise({
+    try: () => engine.executeRaw<{ exists: boolean }>(
+      `SELECT EXISTS (
+         SELECT 1 FROM information_schema.columns
+         WHERE table_schema = 'public'
+           AND table_name = 'facts'
+           AND column_name = 'embedding'
+       ) AS exists`,
+    ),
+    catch: (error) => error,
+  });
+  if (!existsRows?.[0]?.exists) return { exists: false, dims: null, columnType: null };
 
-  const formatRows = await engine.executeRaw<{ formatted: string | null }>(
-    `SELECT format_type(a.atttypid, a.atttypmod) AS formatted
-       FROM pg_attribute a
-       JOIN pg_class c ON c.oid = a.attrelid
-       JOIN pg_namespace n ON n.oid = c.relnamespace
-      WHERE n.nspname = 'public'
-        AND c.relname = 'facts'
-        AND a.attname = 'embedding'
-        AND NOT a.attisdropped`,
-  );
+  const formatRows = yield* Effect.tryPromise({
+    try: () => engine.executeRaw<{ formatted: string | null }>(
+      `SELECT format_type(a.atttypid, a.atttypmod) AS formatted
+         FROM pg_attribute a
+         JOIN pg_class c ON c.oid = a.attrelid
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'public'
+          AND c.relname = 'facts'
+          AND a.attname = 'embedding'
+          AND NOT a.attisdropped`,
+    ),
+    catch: (error) => error,
+  });
   const formatted = formatRows?.[0]?.formatted ?? null;
   if (!formatted) return { exists: true, dims: null, columnType: null };
-
-  // Order matters: try `halfvec(N)` BEFORE `vector(N)` because the
-  // half-vector regex would otherwise be shadowed by the generic
-  // `vector` match (halfvec is a separate pgvector type that also
-  // contains "vec" as a substring).
   const halfMatch = formatted.match(/halfvec\((\d+)\)/i);
-  if (halfMatch) {
-    return { exists: true, dims: parseInt(halfMatch[1], 10), columnType: 'halfvec' };
-  }
+  if (halfMatch) return { exists: true, dims: parseInt(halfMatch[1], 10), columnType: 'halfvec' as const };
   const vecMatch = formatted.match(/vector\((\d+)\)/i);
-  if (vecMatch) {
-    return { exists: true, dims: parseInt(vecMatch[1], 10), columnType: 'vector' };
-  }
-  return { exists: true, dims: null, columnType: null };
-}
+  return vecMatch
+    ? { exists: true, dims: parseInt(vecMatch[1], 10), columnType: 'vector' as const }
+    : { exists: true, dims: null, columnType: null };
+});
 
 /** Tagged error thrown by `assertFactsEmbeddingDimMatchesConfig` on drift. */
 export class FactsEmbeddingDimMismatchError extends Error {
@@ -668,10 +663,7 @@ export const assertFactsEmbeddingDimMatchesConfig = Effect.fn('EmbeddingDim.asse
     return;
   }
 
-  const col = yield* Effect.tryPromise({
-    try: () => readFactsEmbeddingDim(engine),
-    catch: (error) => error,
-  });
+  const col = yield* readFactsEmbeddingDim(engine);
   if (!col.exists || col.dims === null || col.columnType === null) {
     _factsDimCheckCache.set(engine, { ok: true });
     return;

@@ -56,7 +56,7 @@ function makeStubEngine(opts: {
 describe('readFactsEmbeddingDim', () => {
   test('returns exists=false when facts.embedding column is absent', async () => {
     const eng = makeStubEngine({ kind: 'postgres', factsExists: false });
-    const r = await readFactsEmbeddingDim(eng);
+    const r = await Effect.runPromise(readFactsEmbeddingDim(eng));
     expect(r.exists).toBe(false);
     expect(r.dims).toBeNull();
     expect(r.columnType).toBeNull();
@@ -68,7 +68,7 @@ describe('readFactsEmbeddingDim', () => {
       factsExists: true,
       factsFormatted: 'halfvec(1536)',
     });
-    const r = await readFactsEmbeddingDim(eng);
+    const r = await Effect.runPromise(readFactsEmbeddingDim(eng));
     expect(r.exists).toBe(true);
     expect(r.dims).toBe(1536);
     expect(r.columnType).toBe('halfvec');
@@ -80,7 +80,7 @@ describe('readFactsEmbeddingDim', () => {
       factsExists: true,
       factsFormatted: 'vector(1024)',
     });
-    const r = await readFactsEmbeddingDim(eng);
+    const r = await Effect.runPromise(readFactsEmbeddingDim(eng));
     expect(r.exists).toBe(true);
     expect(r.dims).toBe(1024);
     expect(r.columnType).toBe('vector');
@@ -92,7 +92,7 @@ describe('readFactsEmbeddingDim', () => {
       factsExists: true,
       factsFormatted: null,
     });
-    const r = await readFactsEmbeddingDim(eng);
+    const r = await Effect.runPromise(readFactsEmbeddingDim(eng));
     expect(r.exists).toBe(true);
     expect(r.dims).toBeNull();
     expect(r.columnType).toBeNull();
@@ -106,7 +106,7 @@ describe('readFactsEmbeddingDim', () => {
       factsExists: true,
       factsFormatted: 'halfvec(1280)',
     });
-    const r = await readFactsEmbeddingDim(eng);
+    const r = await Effect.runPromise(readFactsEmbeddingDim(eng));
     expect(r.columnType).toBe('halfvec');
     expect(r.dims).toBe(1280);
   });
