@@ -3,6 +3,7 @@ import { execSync, execFileSync } from 'child_process';
 import { existsSync, readFileSync, writeFileSync, mkdirSync, appendFileSync, realpathSync } from 'fs';
 import { basename, join, dirname, resolve } from 'path';
 import { VERSION } from '../version.ts';
+import { loadConfig } from '../core/config.ts';
 
 const GBRAIN_GITHUB_REPO = 'garrytan/gbrain';
 
@@ -520,9 +521,7 @@ export async function runPostUpgrade(args: string[] = []): Promise<void> {
         // Idempotent — `runReindex` short-circuits when no pages are pending.
         try {
           const { runPostUpgradeReembedPrompt } = await import('../core/post-upgrade-reembed.ts');
-          const { getEmbeddingModel } = await import('../core/ai/gateway.ts');
-          let modelString = 'openai:text-embedding-3-large';
-          try { modelString = getEmbeddingModel(); } catch { /* gateway not configured — keep default */ }
+          const modelString = loadConfig()?.embedding_model ?? 'openai:text-embedding-3-large';
           const promptResult = await runPostUpgradeReembedPrompt(engine, modelString);
           if (promptResult.proceeded) {
             const { runReindex } = await import('./reindex.ts');

@@ -20,8 +20,9 @@
  * rubric) shas; rubric_version field segregates trend rows by rubric epoch.
  */
 import type { BrainEngine } from '../core/engine.ts';
-import { configureGateway } from '../core/ai/gateway.ts';
-import { loadConfig } from '../core/config.ts';
+import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
+import { loadConfig, type GBrainConfig } from '../core/config.ts';
+import { runWithAiGateway } from './ai-gateway-runtime.ts';
 import { runEval, DEFAULT_MODEL_PANEL } from '../core/takes-quality-eval/runner.ts';
 import { resolveCycleDefault, cycleDefaultSuffix } from '../core/eval/cycle-default.ts';
 import { writeReceipt } from '../core/takes-quality-eval/receipt-write.ts';
@@ -125,10 +126,6 @@ export async function runReplayNoBrain(argv: string[]): Promise<number> {
  * with an open engine.
  */
 export async function runEvalTakesQuality(engine: BrainEngine, args: string[]): Promise<void> {
-  // Self-configure the AI gateway (mirrors eval-cross-modal pattern). The
-  // gateway needs config.ai_gateway + env vars; configureGateway reads both.
-  const cfg = loadConfig();
-  configureGateway({ ...cfg, ...(process.env as Record<string, string>) } as any);
 
   const { subcmd, argv, json } = parseSubcmd(args);
 
@@ -166,9 +163,12 @@ export async function runEvalTakesQuality(engine: BrainEngine, args: string[]): 
 
     let result;
     try {
-      result = await runEval(engine, { limit, cycles, models, budgetUsd, slugPrefix, source });
-    } catch (e) {
-      process.stderr.write(`run failed: ${e instanceof Error ? e.message : String(e)}\n`);
+      result = await runWithAiGateway(
+        buildGatewayConfig((loadConfig() ?? {}) as GBrainConfig),
+        runEval(engine, { limit, cycles, models, budgetUsd, slugPrefix, source }),
+      );
+    } catch (error) {
+      process.stderr.write(`run failed: ${error instanceof Error ? error.message : String(error)}\n`);
       process.exit(1);
     }
     try {

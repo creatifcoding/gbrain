@@ -27,7 +27,18 @@
  * provider billing minimums.
  */
 
+import { Effect } from 'effect';
+import { AiGateway } from '../core/ai/gateway.ts';
+import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
+import { loadConfig } from '../core/config.ts';
+import { parseModelId, resolveRecipe } from '../core/ai/model-resolver.ts';
+import {
+  supportsVoyageOutputDimension, isValidVoyageOutputDim, VOYAGE_VALID_OUTPUT_DIMS,
+  supportsZeroEntropyDimension, isValidZeroEntropyDim, ZEROENTROPY_VALID_DIMS,
+} from '../core/ai/dims.ts';
+import { runWithAiGateway } from './ai-gateway-runtime.ts';
 import type { BrainEngine } from '../core/engine.ts';
+import type { GBrainConfig } from '../core/config.ts';
 import {
   DEFAULT_ALIASES,
   TIER_DEFAULTS,
@@ -195,15 +206,9 @@ function classifyError(err: unknown): { status: ProbeStatus; message: string } {
  */
 async function probeEmbeddingConfig(): Promise<ProbeResult> {
   const start = Date.now();
-  const { getEmbeddingModel, getEmbeddingDimensions } = await import('../core/ai/gateway.ts');
-  const { parseModelId } = await import('../core/ai/model-resolver.ts');
-  const {
-    supportsVoyageOutputDimension, isValidVoyageOutputDim, VOYAGE_VALID_OUTPUT_DIMS,
-    supportsZeroEntropyDimension, isValidZeroEntropyDim, ZEROENTROPY_VALID_DIMS,
-  } = await import('../core/ai/dims.ts');
-
-  const modelStr = getEmbeddingModel();
-  const dims = getEmbeddingDimensions();
+  const config = buildGatewayConfig((loadConfig() ?? {}) as GBrainConfig);
+  const modelStr = config.embedding_model ?? 'zeroentropyai:zembed-1';
+  const dims = config.embedding_dimensions ?? 1280;
 
   try {
     const { providerId, modelId } = parseModelId(modelStr);
@@ -290,8 +295,7 @@ export async function resolveLiveRerankerModel(engine: BrainEngine): Promise<str
     const resolved = resolveSearchMode(input);
     return resolved.reranker_enabled ? resolved.reranker_model : undefined;
   } catch {
-    const { getRerankerModel } = await import('../core/ai/gateway.ts');
-    return getRerankerModel();
+    return buildGatewayConfig((loadConfig() ?? {}) as GBrainConfig).reranker_model;
   }
 }
 
@@ -426,36 +430,22 @@ async function probeRerankerReachability(engine: BrainEngine): Promise<ProbeResu
 
   const start = Date.now();
   try {
-    const { rerank } = await import('../core/ai/gateway.ts');
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(new Error(`probe timed out after ${probeTimeoutMs}ms`)), probeTimeoutMs);
-    try {
-      await rerank({
-        model: modelStr,
-        query: 'probe',
-        documents: ['probe document'],
-        signal: controller.signal,
-        timeoutMs: probeTimeoutMs,
-      });
-      return {
-        model: modelStr,
-        touchpoint: 'reranker_config',
-        status: 'ok',
-        message: 'reachable',
-        elapsed_ms: Date.now() - start,
-      };
-    } finally {
-      clearTimeout(timeoutId);
-    }
+    await runWithAiGateway(
+      buildGatewayConfig((loadConfig() ?? {}) as GBrainConfig),
+      Effect.gen(function*() {
+        const gateway = yield* AiGateway;
+        yield* gateway.rerank({
+          model: modelStr,
+          query: 'probe',
+          documents: ['probe document'],
+          timeoutMs: probeTimeoutMs,
+        }).pipe(Effect.timeout(probeTimeoutMs));
+      }),
+    );
+    return { model: modelStr, touchpoint: 'reranker_config', status: 'ok', message: 'reachable', elapsed_ms: Date.now() - start };
   } catch (err) {
     const { status, message } = classifyError(err);
-    return {
-      model: modelStr,
-      touchpoint: 'reranker_config',
-      status,
-      message,
-      elapsed_ms: Date.now() - start,
-    };
+    return { model: modelStr, touchpoint: 'reranker_config', status, message, elapsed_ms: Date.now() - start };
   }
 }
 
@@ -473,54 +463,41 @@ async function probeRerankerReachability(engine: BrainEngine): Promise<ProbeResu
  * several seconds; the 5s timeout may trip on the very first probe. Re-run if so.
  */
 async function probeEmbeddingReachability(): Promise<ProbeResult | null> {
-  const { getEmbeddingModel, embed } = await import('../core/ai/gateway.ts');
-  const modelStr = getEmbeddingModel();
+  const gatewayConfig = buildGatewayConfig((loadConfig() ?? {}) as GBrainConfig);
+  const modelStr = gatewayConfig.embedding_model;
   if (!modelStr) return null;
 
   const start = Date.now();
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(new Error('probe timed out after 5s')), 5000);
   try {
-    await embed(['probe'], { inputType: 'query', abortSignal: controller.signal });
-    return {
-      model: modelStr,
-      touchpoint: 'embedding_reachability',
-      status: 'ok',
-      message: 'reachable',
-      elapsed_ms: Date.now() - start,
-    };
+    await runWithAiGateway(
+      gatewayConfig,
+      Effect.gen(function*() {
+        const gateway = yield* AiGateway;
+        yield* gateway.embed(['probe'], { inputType: 'query' }).pipe(Effect.timeout(5000));
+      }),
+    );
+    return { model: modelStr, touchpoint: 'embedding_reachability', status: 'ok', message: 'reachable', elapsed_ms: Date.now() - start };
   } catch (err) {
     const { status, message } = classifyError(err);
-    return {
-      model: modelStr,
-      touchpoint: 'embedding_reachability',
-      status,
-      message,
-      elapsed_ms: Date.now() - start,
-    };
-  } finally {
-    clearTimeout(timeoutId);
+    return { model: modelStr, touchpoint: 'embedding_reachability', status, message, elapsed_ms: Date.now() - start };
   }
 }
 
 async function probeModel(modelStr: string, touchpoint: 'chat' | 'expansion'): Promise<ProbeResult> {
   const start = Date.now();
   try {
-    const { chat } = await import('../core/ai/gateway.ts');
-    // Use AbortController so the 5s timeout doesn't hang on a stuck network.
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(new Error('probe timed out after 5s')), 5000);
-    try {
-      await chat({
-        model: modelStr,
-        messages: [{ role: 'user', content: '.' }],
-        maxTokens: 1,
-        abortSignal: controller.signal,
-      });
-      return { model: modelStr, touchpoint, status: 'ok', message: 'reachable', elapsed_ms: Date.now() - start };
-    } finally {
-      clearTimeout(timeoutId);
-    }
+    await runWithAiGateway(
+      buildGatewayConfig((loadConfig() ?? {}) as GBrainConfig),
+      Effect.gen(function*() {
+        const gateway = yield* AiGateway;
+        yield* gateway.chat({
+          model: modelStr,
+          messages: [{ role: 'user', content: '.' }],
+          maxTokens: 1,
+        }).pipe(Effect.timeout(5000));
+      }),
+    );
+    return { model: modelStr, touchpoint, status: 'ok', message: 'reachable', elapsed_ms: Date.now() - start };
   } catch (err) {
     const { status, message } = classifyError(err);
     return { model: modelStr, touchpoint, status, message, elapsed_ms: Date.now() - start };
@@ -574,9 +551,9 @@ Tiers: utility (haiku-class) | reasoning (sonnet) | deep (opus) | subagent (Anth
   const skipArgs = args.filter(a => a.startsWith('--skip='));
   const skip = skipArgs.map(a => a.slice('--skip='.length).toLowerCase()).filter(Boolean);
 
-  const { getChatModel, getExpansionModel } = await import('../core/ai/gateway.ts');
-  const chatModel = getChatModel();
-  const expansionModel = getExpansionModel();
+  const gatewayConfig = buildGatewayConfig((loadConfig() ?? {}) as GBrainConfig);
+  const chatModel = gatewayConfig.chat_model;
+  const expansionModel = gatewayConfig.expansion_model;
 
   const results: ProbeResult[] = [];
 
@@ -591,6 +568,7 @@ Tiers: utility (haiku-class) | reasoning (sonnet) | deep (opus) | subagent (Anth
   results.push(await probeRerankerConfig(engine));
 
   for (const [modelStr, touchpoint] of [[chatModel, 'chat'], [expansionModel, 'expansion']] as const) {
+    if (!modelStr) continue;
     if (shouldSkipProvider(modelStr, skip)) {
       if (!json) process.stderr.write(`[skip] ${touchpoint}: ${modelStr} (provider in --skip)\n`);
       continue;

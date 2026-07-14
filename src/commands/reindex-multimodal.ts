@@ -25,14 +25,17 @@
  * balloon the diff. D10 is filed as a follow-up TODO.
  */
 
+import { Effect } from 'effect';
 import type { BrainEngine } from '../core/engine.ts';
 import { tryAcquireDbLock } from '../core/db-lock.ts';
 import type { DbLockHandle } from '../core/db-lock.ts';
 import { sqlQueryForEngine } from '../core/sql-query.ts';
-import { embedMultimodalSafe } from '../core/ai/gateway.ts';
+import { AiGateway } from '../core/ai/gateway.ts';
+import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
+import { loadConfig, gbrainPath, type GBrainConfig } from '../core/config.ts';
+import { runWithAiGateway } from './ai-gateway-runtime.ts';
 import { createProgress } from '../core/progress.ts';
 import { getCliOptions, cliOptsToProgressOptions } from '../core/cli-options.ts';
-import { gbrainPath } from '../core/config.ts';
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 // v0.41.15.0 (T9, D9): per-chunk UPDATE workers within each batch.
@@ -247,14 +250,20 @@ export async function runReindexMultimodal(
         continue;
       }
 
-      // D23-#7 batched: embedMultimodalSafe returns parallel arrays with
-      // failed_indices surfaced. We persist what succeeded and log what
-      // failed for the next run to retry.
+      // The gateway handles provider interruption and typed failures; this
+      // command persists only a complete returned batch.
       if (!opts.noEmbed) {
-        const result = await embedMultimodalSafe(
-          items.map(it => ({ kind: 'text' as const, text: it.text })),
-          { inputType: 'document' },
+        const embeddings = await runWithAiGateway(
+          buildGatewayConfig((loadConfig() ?? {}) as GBrainConfig),
+          Effect.gen(function*() {
+            const gateway = yield* AiGateway;
+            return yield* gateway.embedMultimodal(
+              items.map((item) => ({ kind: 'text' as const, text: item.text })),
+              { inputType: 'document' },
+            );
+          }),
         );
+        const result = { embeddings };
         // v0.41.15.0 (T9): per-chunk UPDATE loop wrapped in the sliding
         // pool. JS single-threaded event loop makes reembedded++ /
         // failed++ / completedIds.add atomic; the workers race only on

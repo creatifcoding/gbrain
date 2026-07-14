@@ -1,3 +1,7 @@
+import { Effect } from 'effect';
+import { AiGateway } from '../core/ai/gateway.ts';
+import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
+import { runWithAiGateway } from './ai-gateway-runtime.ts';
 import type { BrainEngine } from '../core/engine.ts';
 import { setCliExitVerdict } from '../core/cli-force-exit.ts';
 import * as db from '../core/db.ts';
@@ -1967,10 +1971,8 @@ export async function checkZeEmbeddingHealth(engine: BrainEngine): Promise<Check
     // The file plane is canonical post-v0.37; the DB config table is
     // schema-applied metadata. Reading DB here would skip the warning
     // when the user has a fresh install with no DB config row yet.
-    const { getEmbeddingModel } = await import('../core/ai/gateway.ts');
     const { loadConfigFileOnly } = await import('../core/config.ts');
-    let model = '';
-    try { model = getEmbeddingModel(); } catch { /* gateway unconfigured */ }
+    const model = loadConfig()?.embedding_model ?? 'zeroentropyai:zembed-1';
     if (!model.startsWith('zeroentropyai:')) {
       return {
         name: 'ze_embedding_health',
@@ -2023,19 +2025,8 @@ export async function checkEmbeddingWidthConsistency(engine: BrainEngine): Promi
     // schema-applied metadata. Reading DB here silently skipped the
     // check on fresh installs whose DB config row hadn't been written
     // yet.
-    const { getEmbeddingDimensions, getEmbeddingModel } = await import('../core/ai/gateway.ts');
-    let configDim: number;
-    let resolvedModel: string;
-    try {
-      configDim = getEmbeddingDimensions();
-      resolvedModel = getEmbeddingModel();
-    } catch {
-      return {
-        name: 'embedding_width_consistency',
-        status: 'ok',
-        message: 'gateway not configured — skipping width check.',
-      };
-    }
+    const configDim = loadConfig()?.embedding_dimensions ?? 1280;
+    const resolvedModel = loadConfig()?.embedding_model ?? 'zeroentropyai:zembed-1';
     if (!Number.isFinite(configDim) || configDim <= 0) {
       return {
         name: 'embedding_width_consistency',
@@ -2148,19 +2139,8 @@ export async function checkFactsEmbeddingWidthConsistency(engine: BrainEngine): 
       };
     }
 
-    let configDim: number;
-    let resolvedModel = 'unknown';
-    try {
-      const { getEmbeddingDimensions, getEmbeddingModel } = await import('../core/ai/gateway.ts');
-      configDim = getEmbeddingDimensions();
-      resolvedModel = getEmbeddingModel();
-    } catch {
-      return {
-        name: 'facts_embedding_width_consistency',
-        status: 'ok',
-        message: 'gateway not configured — facts.embedding width check skipped.',
-      };
-    }
+    const configDim = loadConfig()?.embedding_dimensions ?? 1280;
+    const resolvedModel = loadConfig()?.embedding_model ?? 'zeroentropyai:zembed-1';
     if (!Number.isFinite(configDim) || configDim <= 0) {
       return {
         name: 'facts_embedding_width_consistency',
@@ -5442,16 +5422,16 @@ export async function buildChecks(
   //     Verifies: correct model, API key works, dimensions match config, DB column matches.
   progress.heartbeat('embedding_provider');
   try {
-    const {
-      getEmbeddingModel,
-      getEmbeddingDimensions,
-      embedOne,
-      isAvailable,
-    } = await import('../core/ai/gateway.ts');
-
-    const configuredModel = getEmbeddingModel();
-    const configuredDims = getEmbeddingDimensions();
-    const available = isAvailable('embedding');
+    const gatewayConfig = buildGatewayConfig(loadConfig() ?? ({} as Parameters<typeof buildGatewayConfig>[0]));
+    const configuredModel = gatewayConfig.embedding_model ?? 'zeroentropyai:zembed-1';
+    const configuredDims = gatewayConfig.embedding_dimensions ?? 1280;
+    const available = await runWithAiGateway(
+      gatewayConfig,
+      Effect.gen(function*() {
+        const gateway = yield* AiGateway;
+        return yield* gateway.isAvailable('embedding');
+      }),
+    );
 
     // v0.37 (T9, codex #7 nuance): catch the v0.36 silent-default case where
     // config has no embedding_model but the schema column exists at a dim
@@ -5522,7 +5502,13 @@ export async function buildChecks(
     } else {
       // Live embed test
       const start = Date.now();
-      const vec = await embedOne('gbrain doctor embedding smoke test');
+      const vec = await runWithAiGateway(
+        gatewayConfig,
+        Effect.gen(function*() {
+          const gateway = yield* AiGateway;
+          return yield* gateway.embedOne('gbrain doctor embedding smoke test');
+        }),
+      );
       const ms = Date.now() - start;
       const actualDims = vec.length;
 
@@ -5576,8 +5562,7 @@ export async function buildChecks(
   progress.heartbeat('alternative_providers');
   try {
     const { listRecipes } = await import('../core/ai/recipes/index.ts');
-    const { getEmbeddingModel } = await import('../core/ai/gateway.ts');
-    const configuredId = (getEmbeddingModel() || '').split(':')[0];
+    const configuredId = (loadConfig()?.embedding_model ?? 'zeroentropyai:zembed-1').split(':')[0];
     const alternatives: string[] = [];
     for (const r of listRecipes()) {
       if (r.id === configuredId) continue;

@@ -188,7 +188,6 @@ export class EmbeddingDimMismatchError extends Error {
 async function preflightDimMismatch(engine: BrainEngine, dryRun: boolean): Promise<void> {
   if (dryRun) return; // dry-run never embeds, no risk
   const { readContentChunksEmbeddingDim, embeddingMismatchMessage } = await import('../core/embedding-dim-check.ts');
-  const { getEmbeddingDimensions, getEmbeddingModel } = await import('../core/ai/gateway.ts');
   let existing;
   try {
     existing = await readContentChunksEmbeddingDim(engine);
@@ -196,14 +195,9 @@ async function preflightDimMismatch(engine: BrainEngine, dryRun: boolean): Promi
     return; // probe failure shouldn't block embed; the worker pool will surface real errors
   }
   if (!existing.exists || existing.dims === null) return;
-  let resolvedDims: number;
-  let resolvedModel: string;
-  try {
-    resolvedDims = getEmbeddingDimensions();
-    resolvedModel = getEmbeddingModel();
-  } catch {
-    return; // gateway unconfigured — worker pool will error informatively
-  }
+  const config = loadConfig();
+  const resolvedDims = config?.embedding_dimensions ?? 1280;
+  const resolvedModel = config?.embedding_model ?? 'zeroentropyai:zembed-1';
   if (existing.dims === resolvedDims) return;
   const databasePath = (engine as { _savedConfig?: { database_path?: string } })._savedConfig?.database_path;
   const recipe = embeddingMismatchMessage({

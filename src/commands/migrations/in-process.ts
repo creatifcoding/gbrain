@@ -65,17 +65,8 @@ export async function runMigrateOnlyCore(opts?: { timeoutMs?: number }): Promise
     );
   }
 
-  // configureGateway BEFORE initSchema (init.ts B.3): a schema bump on a brain
-  // whose file config is missing embedding fields must not fall through to
-  // stale hardcoded fallbacks. loadConfig already merged env; propagate it.
-  const { configureGateway } = await import('../../core/ai/gateway.ts');
-  configureGateway({
-    embedding_model: config.embedding_model,
-    embedding_dimensions: config.embedding_dimensions,
-    expansion_model: config.expansion_model,
-    chat_model: config.chat_model,
-    env: { ...process.env },
-  });
+  // Schema migration is engine-only. AI is supplied by the concrete command
+  // that later performs embedding work, never through global configuration.
 
   const timeoutMs = opts?.timeoutMs ?? MIGRATE_ONLY_TIMEOUT_MS;
   const engine = await Effect.runPromise(createEngineEffect(toEngineConfig(config)));

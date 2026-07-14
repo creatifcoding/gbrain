@@ -28,6 +28,11 @@
  * if precision@HIGH < 0.75; fail PR if < 0.50.
  */
 
+import { Effect } from 'effect';
+import { AiGateway } from '../core/ai/gateway.ts';
+import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
+import { loadConfig, type GBrainConfig } from '../core/config.ts';
+import { runWithAiGateway } from './ai-gateway-runtime.ts';
 import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync, statSync } from 'fs';
 import { join, resolve } from 'path';
 import { homedir } from 'os';
@@ -164,8 +169,14 @@ export async function mineNotabilityCandidates(
       buckets[tier].push(allCandidates[i]);
     }
   } else {
-    const { isAvailable } = await import('../core/ai/gateway.ts');
-    if (!isAvailable('chat')) {
+    const available = await runWithAiGateway(
+      buildGatewayConfig((loadConfig() ?? {}) as GBrainConfig),
+      Effect.gen(function*() {
+        const gateway = yield* AiGateway;
+        return yield* gateway.isAvailable('chat');
+      }),
+    );
+    if (!available) {
       // No gateway → round-robin (same as skipLlm).
       for (let i = 0; i < allCandidates.length; i++) {
         const tier = (['high', 'medium', 'low'] as const)[i % 3];
@@ -237,7 +248,7 @@ export async function mineNotabilityCandidates(
 async function classifyBatch(paragraphs: string[]): Promise<Array<'high' | 'medium' | 'low'>> {
   if (paragraphs.length === 0) return [];
 
-  const { chat } = await import('../core/ai/gateway.ts');
+  const gatewayConfig = buildGatewayConfig((loadConfig() ?? {}) as GBrainConfig);
 
   const system = [
     'Classify each paragraph into HIGH, MEDIUM, or LOW notability for personal-knowledge memory:',
@@ -255,12 +266,18 @@ async function classifyBatch(paragraphs: string[]): Promise<Array<'high' | 'medi
     .join('\n\n');
 
   try {
-    const result = await chat({
-      model: 'anthropic:claude-haiku-4-5-20251001',
-      system,
-      messages: [{ role: 'user', content: userMsg }],
-      maxTokens: 200,
-    });
+    const result = await runWithAiGateway(
+      gatewayConfig,
+      Effect.gen(function*() {
+        const gateway = yield* AiGateway;
+        return yield* gateway.chat({
+          model: 'anthropic:claude-haiku-4-5-20251001',
+          system,
+          messages: [{ role: 'user', content: userMsg }],
+          maxTokens: 200,
+        });
+      }),
+    );
     const text = result.text.trim().replace(/^```(?:json)?\s*/, '').replace(/\s*```$/, '');
     const parsed = JSON.parse(text) as { tiers?: string[] };
     if (Array.isArray(parsed.tiers)) {

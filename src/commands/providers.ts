@@ -5,12 +5,15 @@
  * users can verify provider setup before `gbrain init`.
  */
 
+import { Effect, Redacted } from 'effect';
 import { listRecipes, getRecipe } from '../core/ai/recipes/index.ts';
-import { configureGateway, embedOne, isAvailable as gwIsAvailable, chat as gwChat } from '../core/ai/gateway.ts';
+import { AiGateway } from '../core/ai/gateway.ts';
+import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
 import { probeOllama, probeLMStudio } from '../core/ai/probes.ts';
 import { loadConfig } from '../core/config.ts';
-import { AIConfigError, AITransientError } from '../core/ai/errors.ts';
-import type { Recipe } from '../core/ai/types.ts';
+import { AiError } from '../core/effect/errors.ts';
+import type { AIGatewayConfig, Recipe } from '../core/ai/types.ts';
+import { runWithAiGateway } from './ai-gateway-runtime.ts';
 
 const SCHEMA_VERSION = 1;
 
@@ -31,17 +34,11 @@ interface ProviderOption {
   cons: string[];
 }
 
-function configureFromEnv(): void {
+function gatewayConfigFromEnv(): AIGatewayConfig {
   const config = loadConfig();
-  configureGateway({
-    embedding_model: config?.embedding_model,
-    embedding_dimensions: config?.embedding_dimensions,
-    expansion_model: config?.expansion_model,
-    chat_model: config?.chat_model,
-    chat_fallback_chain: config?.chat_fallback_chain,
-    base_urls: config?.provider_base_urls,
-    env: { ...process.env },
-  });
+  return config
+    ? buildGatewayConfig(config)
+    : { credentials: Redacted.make({ ...process.env }, { label: 'ai-provider-credentials' }) };
 }
 
 export function envReady(recipe: Recipe, env: NodeJS.ProcessEnv = process.env): boolean {
@@ -89,13 +86,13 @@ export function formatRecipeTable(recipes: Recipe[], env: NodeJS.ProcessEnv = pr
 }
 
 export async function runProviders(subcommand: string | undefined, args: string[]): Promise<void> {
-  configureFromEnv();
+  const gatewayConfig = gatewayConfigFromEnv();
 
   switch (subcommand) {
     case 'list':
       return runList(args);
     case 'test':
-      return runTest(args);
+      return runTest(gatewayConfig, args);
     case 'env':
       return runEnv(args);
     case 'explain':
@@ -139,7 +136,7 @@ function runList(_args: string[]): void {
   console.log(formatRecipeTable(listRecipes()));
 }
 
-async function runTest(args: string[]): Promise<void> {
+async function runTest(baseConfig: AIGatewayConfig, args: string[]): Promise<void> {
   const modelIdx = args.indexOf('--model');
   const modelArg = modelIdx >= 0 ? args[modelIdx + 1] : undefined;
 
@@ -151,18 +148,10 @@ async function runTest(args: string[]): Promise<void> {
     process.exit(1);
   }
 
-  // If --model passed, override gateway for this test (touchpoint-aware).
+  let gatewayConfig = baseConfig;
   if (modelArg) {
-    const [providerId, ...modelParts] = modelArg.split(':');
-    const modelId = modelParts.join(':');
+    const [providerId] = modelArg.split(':');
     const recipe = getRecipe(providerId);
-
-    // codex finding #10: when `--model` is passed, the user is probing a
-    // model in isolation. They may be misled into thinking the test result
-    // validates their brain's actual configured path. Loud stderr line names
-    // the divergence at the top of the test so the recovery experience
-    // doesn't repeat the bug-reporter's "providers test ✓ but import still
-    // broken" trap.
     try {
       const cfg = loadConfig();
       const configuredModel = tpArg === 'embedding' ? cfg?.embedding_model : cfg?.chat_model;
@@ -178,63 +167,63 @@ async function runTest(args: string[]): Promise<void> {
           `\`providers test\` does NOT verify your brain's active path.`,
         );
       }
-    } catch { /* loadConfig throws when no brain configured — first-time install path; the no-config branch above handles it. */ }
-
-    if (tpArg === 'embedding') {
-      const dims = recipe?.touchpoints.embedding?.default_dims ?? 1536;
-      configureGateway({
-        embedding_model: modelArg,
-        embedding_dimensions: dims,
-        env: { ...process.env },
-      });
-    } else {
-      configureGateway({
-        chat_model: modelArg,
-        env: { ...process.env },
-      });
+    } catch {
+      // First-time install: the explicit model is intentionally self-contained.
     }
-    void modelId; // intentionally unused but preserved for readability
+    gatewayConfig = tpArg === 'embedding'
+      ? { ...baseConfig, embedding_model: modelArg, embedding_dimensions: recipe?.touchpoints.embedding?.default_dims ?? 1536 }
+      : { ...baseConfig, chat_model: modelArg };
   }
 
-  if (!gwIsAvailable(tpArg)) {
-    console.error(`${tpArg[0]?.toUpperCase()}${tpArg.slice(1)} provider not configured or not ready. Run \`gbrain providers list\` to see status.`);
-    process.exit(1);
-  }
-
-  console.log(`Probing ${tpArg} provider...`);
   const start = Date.now();
   try {
-    if (tpArg === 'embedding') {
-      const v = await embedOne('gbrain smoke test');
-      const ms = Date.now() - start;
-      console.log(`  ✓ ${ms}ms, ${v.length} dims`);
+    const result = await runWithAiGateway(
+      gatewayConfig,
+      Effect.gen(function*() {
+        const gateway = yield* AiGateway;
+        const available = yield* gateway.isAvailable(tpArg);
+        if (!available) return yield* Effect.fail(new AiError({
+          reason: 'invalid_config',
+          provider: modelArg?.split(':', 1)[0] ?? 'unconfigured',
+          operation: tpArg === 'embedding' ? 'embed' : 'chat',
+          retryable: false,
+        }));
+        if (tpArg === 'embedding') {
+          return { kind: 'embedding' as const, vector: yield* gateway.embedOne('gbrain smoke test') };
+        }
+        return {
+          kind: 'chat' as const,
+          response: yield* gateway.chat({
+            messages: [{ role: 'user', content: 'Reply with just the word: pong' }],
+            maxTokens: 16,
+          }),
+        };
+      }),
+    );
+    const ms = Date.now() - start;
+    console.log(`Probing ${tpArg} provider...`);
+    if (result.kind === 'embedding') {
+      console.log(`  ✓ ${ms}ms, ${result.vector.length} dims`);
     } else {
-      const result = await gwChat({
-        messages: [{ role: 'user', content: 'Reply with just the word: pong' }],
-        maxTokens: 16,
-      });
-      const ms = Date.now() - start;
-      const preview = (result.text || '<empty>').replace(/\s+/g, ' ').slice(0, 80);
-      console.log(`  ✓ ${ms}ms · model=${result.model} · stop=${result.stopReason} · in=${result.usage.input_tokens}/out=${result.usage.output_tokens} · "${preview}"`);
+      const preview = (result.response.text || '<empty>').replace(/\s+/g, ' ').slice(0, 80);
+      console.log(`  ✓ ${ms}ms · model=${result.response.model} · stop=${result.response.stopReason} · in=${result.response.usage.input_tokens}/out=${result.response.usage.output_tokens} · "${preview}"`);
     }
     console.log('\nAll probes green.');
-  } catch (e) {
+  } catch (error) {
     const ms = Date.now() - start;
-    if (e instanceof AIConfigError) {
-      console.error(`  ✗ config error (${ms}ms): ${e.message}`);
-      if (e.fix) console.error(`    Fix: ${e.fix}`);
+    if (error instanceof AiError && !error.retryable) {
+      console.error(`  ✗ config error (${ms}ms): ${error.reason}`);
       process.exit(2);
-    } else if (e instanceof AITransientError) {
-      console.error(`  ✗ transient error (${ms}ms): ${e.message}`);
-      console.error(`    Retry after a moment.`);
-      process.exit(3);
-    } else {
-      console.error(`  ✗ unknown error (${ms}ms): ${e instanceof Error ? e.message : e}`);
-      process.exit(4);
     }
+    if (error instanceof AiError && error.retryable) {
+      console.error(`  ✗ transient error (${ms}ms): ${error.reason}`);
+      console.error('    Retry after a moment.');
+      process.exit(3);
+    }
+    console.error(`  ✗ unknown error (${ms}ms): ${error instanceof Error ? error.message : error}`);
+    process.exit(4);
   }
 }
-
 function runEnv(args: string[]): void {
   const id = args[0];
   if (!id) {

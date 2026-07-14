@@ -16,6 +16,11 @@
  * tells you whether the fix is max-pool/innerLimit (vector) vs title/alias.
  */
 
+import { Effect } from 'effect';
+import { AiGateway } from '../core/ai/gateway.ts';
+import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
+import { loadConfig, type GBrainConfig } from '../core/config.ts';
+import { runWithAiGateway } from './ai-gateway-runtime.ts';
 import type { BrainEngine } from '../core/engine.ts';
 import { hybridSearch } from '../core/search/hybrid.ts';
 import { normalizeAlias } from '../core/search/alias-normalize.ts';
@@ -59,21 +64,27 @@ export async function runSearchDiagnose(engine: BrainEngine, args: string[]): Pr
 
   // Vector layer (skip if no embedding provider).
   let vector: LayerProbe;
-  const { isAvailable, embedQuery } = await import('../core/ai/gateway.ts');
-  if (!isAvailable('embedding')) {
-    vector = { rank: null, score: null, top_slug: null, note: 'skipped — no embedding provider configured' };
-  } else {
-    try {
-      const qvec = await embedQuery(query);
-      const vec = await engine.searchVector(qvec, { limit, ...scope });
+  try {
+    const vectorResult = await runWithAiGateway(
+      buildGatewayConfig((loadConfig() ?? {}) as GBrainConfig),
+      Effect.gen(function*() {
+        const gateway = yield* AiGateway;
+        if (!(yield* gateway.isAvailable('embedding'))) return undefined;
+        return yield* gateway.embedQuery(query);
+      }),
+    );
+    if (!vectorResult) {
+      vector = { rank: null, score: null, top_slug: null, note: 'skipped — no embedding provider configured' };
+    } else {
+      const vec = await engine.searchVector(vectorResult, { limit, ...scope });
       vector = {
         rank: rankOf(vec.map(r => r.slug), target),
         score: vec.find(r => r.slug === target)?.score ?? null,
         top_slug: vec[0]?.slug ?? null,
       };
-    } catch (e) {
-      vector = { rank: null, score: null, top_slug: null, note: `vector probe failed: ${e instanceof Error ? e.message : String(e)}` };
     }
+  } catch (error) {
+    vector = { rank: null, score: null, top_slug: null, note: `vector probe failed: ${error instanceof Error ? error.message : String(error)}` };
   }
 
   // Alias layer.

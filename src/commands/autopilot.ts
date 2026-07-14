@@ -804,17 +804,11 @@ export async function runAutopilot(engine: BrainEngine, args: string[]) {
         // Cheap path: engine.getHealth() is a single SQL count query.
         const health = await engine.getHealth();
         const score = health.brain_score;
-        // v0.40.x: recipe-aware embedding-provider check shared with doctor.ts.
-        // Resolve the configured model (gateway → DB fallback), then pre-await
-        // the handful of hosted-key config values so the resolveKey closure
-        // passed to embeddingProviderConfigured() can stay synchronous.
-        let embeddingModel: string | undefined;
-        try {
-          const gw = await import('../core/ai/gateway.ts');
-          embeddingModel = gw.getEmbeddingModel();
-        } catch {
-          embeddingModel = (await engine.getConfig('embedding_model')) ?? undefined;
-        }
+        // Resolve the immutable command config; provider execution itself is
+        // owned by the cycle's Effect runtime.
+        const embeddingModel = loadConfig()?.embedding_model
+          ?? (await engine.getConfig('embedding_model'))
+          ?? undefined;
         const embedKeyCfg: Record<string, string | null> = {};
         for (const field of Object.values(HOSTED_EMBED_KEY_CONFIG)) {
           embedKeyCfg[field] = await engine.getConfig(field);
@@ -1027,12 +1021,10 @@ export async function runAutopilot(engine: BrainEngine, args: string[]) {
       if (probeEnabled) {
         const { runNightlyQualityProbe } = await import('../core/cycle/nightly-quality-probe.ts');
         const { runLongMemEvalForProbe, runCrossModalBatchForProbe } = await import('../core/cycle/nightly-probe-adapters.ts');
-        const { isAvailable } = await import('../core/ai/gateway.ts');
         const maxUsd = Number(cfg?.autopilot?.nightly_quality_probe?.max_usd ?? 5);
         await runNightlyQualityProbe({
           isEnabled: () => true, // already gated above; phase re-checks for defense-in-depth
-          hasEmbeddingProvider: () => isAvailable('embedding'),
-          resolveMaxUsd: () => maxUsd,
+          hasEmbeddingProvider: () => Boolean(loadConfig()?.embedding_model),
           resolveRepoRoot: () => repoPath ?? gbrainHomePath('.'),
           runLongMemEval: runLongMemEvalForProbe,
           runCrossModalBatch: runCrossModalBatchForProbe,

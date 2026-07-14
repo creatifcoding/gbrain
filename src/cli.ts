@@ -1376,25 +1376,10 @@ async function handleCliOnly(command: string, args: string[]) {
     return;
   }
 
-  // v0.28.8: longmemeval brings its own in-memory PGLite. Bypassing
-  // connectEngine here keeps `gbrain eval longmemeval --help` and benchmark
-  // runs working on machines that have no `~/.gbrain/config.json` configured.
-  //
-  // v0.35.1.1: still need to configureGateway() so the in-memory brain's
-  // import + hybridSearch can embed via the configured provider. Reads
-  // ~/.gbrain/config.json when present; falls back to env vars otherwise
-  // (GBRAIN_EMBEDDING_MODEL / GBRAIN_EMBEDDING_DIMENSIONS).
+  // v0.28.8: longmemeval brings its own in-memory PGLite and isolated AI
+  // runtime, so it works before a persistent brain is configured.
   if (command === 'eval' && args[0] === 'longmemeval') {
     const { runEvalLongMemEval } = await import('./commands/eval-longmemeval.ts');
-    if (!(args.length > 1 && (args[1] === '--help' || args[1] === '-h'))) {
-      const config = loadConfig() ?? ({
-        embedding_model: process.env.GBRAIN_EMBEDDING_MODEL,
-        embedding_dimensions: process.env.GBRAIN_EMBEDDING_DIMENSIONS
-          ? Number(process.env.GBRAIN_EMBEDDING_DIMENSIONS) : undefined,
-      } as GBrainConfig);
-      const { configureGateway } = await import('./core/ai/gateway.ts');
-      configureGateway(buildGatewayConfig(config));
-    }
     await runEvalLongMemEval(args.slice(1));
     return;
   }
@@ -2100,10 +2085,8 @@ async function connectEngine(opts?: { probeOnly?: boolean }): Promise<BrainEngin
     process.exit(1);
   }
 
-  // Configure the AI gateway BEFORE engine connect — initSchema needs embedding dims.
-  // Env is read once here; the gateway never reads process.env at call time (Codex C3).
-  const { configureGateway } = await import('./core/ai/gateway.ts');
-  configureGateway(buildGatewayConfig(config));
+  // The engine is configured from the immutable command configuration. AI
+  // capabilities are supplied only by command/runtime Effect layers.
 
   const { createEngineEffect } = await import('./core/engine-factory.ts');
   const engine = await Effect.runPromise(createEngineEffect(toEngineConfig(config)));
@@ -2173,19 +2156,9 @@ async function connectEngine(opts?: { probeOnly?: boolean }): Promise<BrainEngin
       if (merged.embedding_image_ocr_model !== undefined) {
         process.env.GBRAIN_EMBEDDING_IMAGE_OCR_MODEL = merged.embedding_image_ocr_model;
       }
-      // Always re-configure with merged values when DB merge succeeded. The
-      // trigger used to be field-name-gated (only when embedding_multimodal_model
-      // was set); that coupled the gate to the field set and would silently
-      // miss future DB-mutable gateway fields. One extra cache+shrinkState
-      // clear per startup is microseconds, no hot path.
-      configureGateway(buildGatewayConfig(merged));
+      // Database-derived settings remain engine configuration. Gateway layers
+      // are constructed by the command that actually consumes AI.
     }
-    // v0.31.12: re-resolve gateway defaults through resolveModel so
-    // `models.tier.*` and `models.default` overrides apply to expansion +
-    // chat. Per Codex F3 — configureGateway is sync; this is the async
-    // re-stamp seam after engine.connect() makes config reads possible.
-    const { reconfigureGatewayWithEngine } = await import('./core/ai/gateway.ts');
-    await reconfigureGatewayWithEngine(engine);
   } catch {
     // Non-fatal. Pre-v39 brains may not have a usable config table yet.
   }

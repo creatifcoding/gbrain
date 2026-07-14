@@ -701,51 +701,19 @@ async function initRemoteMcp(opts: {
 }
 
 /**
- * Configure the AI gateway with the merged precedence
- * `CLI flags > env > existing file > gateway internal defaults`, then read
- * back the resolved values so the caller can both print them and persist
- * them to config.json.
- *
- * v0.37 fix wave (Lane B.1/B.2/B.3): pre-fix, the gateway was only configured
- * when a flag was passed. Bare `gbrain init --pglite` left the gateway
- * unconfigured and engine.initSchema() fell through to stale OpenAI/1536
- * defaults — schema sized to 1536 while the ZE default emitted 1280. Now
- * the gateway is ALWAYS configured before initSchema; the schema matches
- * the resolved provider/dim out of the box.
+ * Resolve the persisted init choices without mutating a process-global
+ * gateway. The eventual command/runtime layer receives this same snapshot.
  */
-async function configureGatewayWithMergedPrecedence(
+async function resolveGatewayConfigWithMergedPrecedence(
   aiOpts?: { embedding_model?: string; embedding_dimensions?: number; expansion_model?: string; chat_model?: string },
 ): Promise<{ embedding_model: string; embedding_dimensions: number; expansion_model: string; chat_model: string }> {
   const existingFile = loadConfigFileOnly() ?? ({} as GBrainConfig);
-  // loadConfig() merges env on top of file — perfect for the gateway path,
-  // where env should win over a stale file. NOT used for the save path
-  // (see B.4), which uses loadConfigFileOnly so transient env state never
-  // pollutes config.json.
   const envOverlay = loadConfig() ?? ({} as GBrainConfig);
-
-  const merged = {
-    embedding_model: aiOpts?.embedding_model ?? envOverlay.embedding_model ?? existingFile.embedding_model,
-    embedding_dimensions: aiOpts?.embedding_dimensions ?? envOverlay.embedding_dimensions ?? existingFile.embedding_dimensions,
-    expansion_model: aiOpts?.expansion_model ?? envOverlay.expansion_model ?? existingFile.expansion_model,
-    chat_model: aiOpts?.chat_model ?? envOverlay.chat_model ?? existingFile.chat_model,
-  };
-
-  const { configureGateway, getEmbeddingModel, getEmbeddingDimensions, getExpansionModel, getChatModel } = await import('../core/ai/gateway.ts');
-  configureGateway({
-    embedding_model: merged.embedding_model,
-    embedding_dimensions: merged.embedding_dimensions,
-    expansion_model: merged.expansion_model,
-    chat_model: merged.chat_model,
-    env: { ...process.env },
-  });
-
-  // Read back resolved values — gateway applies internal defaults for unset
-  // fields, so these are the values that actually shaped the schema.
   return {
-    embedding_model: getEmbeddingModel(),
-    embedding_dimensions: getEmbeddingDimensions(),
-    expansion_model: getExpansionModel(),
-    chat_model: getChatModel(),
+    embedding_model: aiOpts?.embedding_model ?? envOverlay.embedding_model ?? existingFile.embedding_model ?? 'zeroentropyai:zembed-1',
+    embedding_dimensions: aiOpts?.embedding_dimensions ?? envOverlay.embedding_dimensions ?? existingFile.embedding_dimensions ?? 1280,
+    expansion_model: aiOpts?.expansion_model ?? envOverlay.expansion_model ?? existingFile.expansion_model ?? 'anthropic:claude-haiku-4-5-20251001',
+    chat_model: aiOpts?.chat_model ?? envOverlay.chat_model ?? existingFile.chat_model ?? 'anthropic:claude-sonnet-4-6',
   };
 }
 
@@ -826,19 +794,8 @@ async function initPGLite(opts: {
   // either means we have a user-passed combination the previous step accepted —
   // typically `--embedding-model` flag without env detection running.
 
-  // v0.37.10.0 T6 + v0.37.11.0 Lane B.1: ALWAYS configureGateway BEFORE
-  // initSchema. Schema substitution at pglite-schema.ts:833 and the runtime
-  // gateway share one source of truth. Resolution precedence locked in
-  // resolveAIOptions above: CLI flags > env vars > existing file > gateway
-  // defaults.
-  const { configureGateway } = await import('../core/ai/gateway.ts');
-  configureGateway({
-    embedding_model: resolvedModel ?? opts.aiOpts?.embedding_model,
-    embedding_dimensions: resolvedDim ?? opts.aiOpts?.embedding_dimensions,
-    expansion_model: opts.aiOpts?.expansion_model,
-    chat_model: opts.aiOpts?.chat_model,
-    env: { ...process.env },
-  });
+  // Schema sizing is derived from the resolved immutable config. Provider
+  // access, when needed by a later command, is provided through AiGateway.
   if (resolvedModel) console.log(`  Embedding: ${resolvedModel} (${resolvedDim}d)`);
   if (opts.aiOpts?.expansion_model) console.log(`  Expansion: ${opts.aiOpts.expansion_model}`);
   if (opts.aiOpts?.chat_model) console.log(`  Chat: ${opts.aiOpts.chat_model}`);
@@ -1045,15 +1002,8 @@ async function initPostgres(opts: {
     resolvedModel = pre.model;
   }
 
-  // T6: unconditional configureGateway BEFORE initSchema.
-  const { configureGateway } = await import('../core/ai/gateway.ts');
-  configureGateway({
-    embedding_model: resolvedModel ?? opts.aiOpts?.embedding_model,
-    embedding_dimensions: resolvedDim ?? opts.aiOpts?.embedding_dimensions,
-    expansion_model: opts.aiOpts?.expansion_model,
-    chat_model: opts.aiOpts?.chat_model,
-    env: { ...process.env },
-  });
+  // Schema sizing is derived from the resolved immutable config; no global
+  // provider lifecycle is needed during database initialization.
   if (resolvedModel) console.log(`  Embedding: ${resolvedModel} (${resolvedDim}d)`);
   if (opts.aiOpts?.expansion_model) console.log(`  Expansion: ${opts.aiOpts.expansion_model}`);
   if (opts.aiOpts?.chat_model) console.log(`  Chat: ${opts.aiOpts.chat_model}`);

@@ -21,8 +21,12 @@ import { join } from 'path';
 import { tmpdir } from 'os';
 import { createHash } from 'crypto';
 
+import { Effect, Redacted } from 'effect';
 import { gbrainPath, loadConfig } from '../core/config.ts';
-import { configureGateway, isAvailable } from '../core/ai/gateway.ts';
+import { AiGateway } from '../core/ai/gateway.ts';
+import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
+import type { AIGatewayConfig } from '../core/ai/types.ts';
+import { runWithAiGateway } from './ai-gateway-runtime.ts';
 import { runWithLimit } from '../core/worker-pool.ts';
 import { resolveCycleDefault, cycleDefaultSuffix } from '../core/eval/cycle-default.ts';
 import {
@@ -256,39 +260,12 @@ function isTTY(): boolean {
   return Boolean(process.stdout.isTTY);
 }
 
-/**
- * Configure the AI gateway from `~/.gbrain/config.json` + process.env.
- *
- * Mirrors the body of `cli.ts:connectEngine()` minus the DB connect — we call
- * this from the no-DB branch so the gateway is ready when runEval starts.
- * Returns true on success; false (and prints a hint) when no config is found.
- */
-function configureGatewayForCli(): boolean {
+/** Build the no-DB evaluator's immutable provider configuration. */
+function gatewayConfigForCli(): AIGatewayConfig {
   const config = loadConfig();
-  if (!config) {
-    // No config file is fine for the eval command — env vars alone may serve.
-    // We still call configureGateway so gateway recipes can read the env map.
-    configureGateway({
-      embedding_model: undefined,
-      embedding_dimensions: undefined,
-      expansion_model: undefined,
-      chat_model: undefined,
-      chat_fallback_chain: undefined,
-      base_urls: undefined,
-      env: { ...process.env },
-    });
-    return true;
-  }
-  configureGateway({
-    embedding_model: config.embedding_model,
-    embedding_dimensions: config.embedding_dimensions,
-    expansion_model: config.expansion_model,
-    chat_model: config.chat_model,
-    chat_fallback_chain: config.chat_fallback_chain,
-    base_urls: config.provider_base_urls,
-    env: { ...process.env },
-  });
-  return true;
+  return config
+    ? buildGatewayConfig(config)
+    : { credentials: Redacted.make({ ...process.env }, { label: 'ai-provider-credentials' }) };
 }
 
 /**
@@ -357,13 +334,15 @@ export async function runEvalCrossModal(args: string[], opts: RunCrossModalOpts 
     { id: 'C', model: parsed.slotCModel ?? DEFAULT_SLOTS[2]!.model },
   ];
 
-  // Configure the AI gateway. Without this, every chat() call throws
-  // "AI gateway is not configured" because the cli.ts no-DB branch skips
-  // connectEngine (T3=A).
-  configureGatewayForCli();
-
-  // Probe whether the gateway can serve `chat`. If not, we can't run.
-  if (!isAvailable('chat')) {
+  const gatewayConfig = gatewayConfigForCli();
+  const chatAvailable = await runWithAiGateway(
+    gatewayConfig,
+    Effect.gen(function*() {
+      const gateway = yield* AiGateway;
+      return yield* gateway.isAvailable('chat');
+    }),
+  );
+  if (!chatAvailable) {
     process.stderr.write(
       'Error: AI gateway has no usable chat provider. ' +
         'Configure one of OPENAI_API_KEY / ANTHROPIC_API_KEY / GOOGLE_GENERATIVE_AI_API_KEY ' +
@@ -668,16 +647,20 @@ async function runBatchMode(parsed: ParsedArgs, opts: RunCrossModalOpts): Promis
     return 1;
   }
 
-  // Configure gateway (same path as single-task mode). When runEval is
-  // injected (test mode), skip the gateway availability gate — the injected
-  // function handles its own backend, so requiring an API key here would
-  // make hermetic unit tests impossible.
+  // Injected test runners remain independent of provider credentials.
+  const gatewayConfig = gatewayConfigForCli();
   if (!opts.runEval) {
-    configureGatewayForCli();
-    if (!isAvailable('chat')) {
+    const chatAvailable = await runWithAiGateway(
+      gatewayConfig,
+      Effect.gen(function*() {
+        const gateway = yield* AiGateway;
+        return yield* gateway.isAvailable('chat');
+      }),
+    );
+    if (!chatAvailable) {
       process.stderr.write(
         'Error: AI gateway has no usable chat provider. ' +
-        'Configure one of OPENAI_API_KEY / ANTHROPIC_API_KEY / GOOGLE_GENERATIVE_AI_API_KEY.\n',
+          'Configure one of OPENAI_API_KEY / ANTHROPIC_API_KEY / GOOGLE_GENERATIVE_AI_API_KEY.\n',
       );
       return 1;
     }
