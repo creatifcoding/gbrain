@@ -16,6 +16,7 @@
 
 import { mkdirSync, existsSync, readFileSync, writeFileSync, rmSync, statSync } from 'fs';
 import { join } from 'path';
+import { Effect } from 'effect';
 
 const LOCK_DIR_NAME = '.gbrain-lock';
 const LOCK_FILE = 'lock';
@@ -113,7 +114,7 @@ function isProcessAlive(pid: number): boolean {
  * Returns { acquired: true } if the lock was obtained, { acquired: false } otherwise.
  * Stale locks (from dead processes) are automatically cleaned up.
  */
-export async function acquireLock(dataDir: string | undefined, opts?: { timeoutMs?: number }): Promise<LockHandle> {
+async function acquireLockAdapter(dataDir: string | undefined, opts?: { timeoutMs?: number }): Promise<LockHandle> {
   const lockDir = getLockDir(dataDir);
 
   // In-memory PGLite — no lock needed (process-scoped, can't be shared)
@@ -204,7 +205,7 @@ export async function acquireLock(dataDir: string | undefined, opts?: { timeoutM
 /**
  * Release a previously acquired lock.
  */
-export async function releaseLock(lock: LockHandle): Promise<void> {
+async function releaseLockAdapter(lock: LockHandle): Promise<void> {
   // #2058: stop the heartbeat first so it can't recreate/rewrite the lock file
   // after we remove it.
   if (lock.heartbeat) {
@@ -230,3 +231,24 @@ export async function releaseLock(lock: LockHandle): Promise<void> {
     // Lock file already removed (e.g., by stale cleanup) — that's fine
   }
 }
+
+/** Effect-native PGLite lock acquisition. */
+export const acquireLock = Effect.fn('gbrain/acquirePgliteLock')(function* (
+  dataDir: string | undefined,
+  opts?: { timeoutMs?: number },
+) {
+  return yield* Effect.tryPromise({
+    try: () => acquireLockAdapter(dataDir, opts),
+    catch: (error) => error,
+  });
+});
+
+/** Effect-native PGLite lock release. */
+export const releaseLock = Effect.fn('gbrain/releasePgliteLock')(function* (
+  lock: LockHandle,
+) {
+  return yield* Effect.tryPromise({
+    try: () => releaseLockAdapter(lock),
+    catch: (error) => error,
+  });
+});

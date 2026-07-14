@@ -2,6 +2,7 @@ import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
 import { mkdirSync, rmSync, existsSync, readFileSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
+import { Effect } from 'effect';
 import { acquireLock, releaseLock, type LockHandle } from '../src/core/pglite-lock';
 
 const TEST_DIR = join(tmpdir(), 'gbrain-lock-test-' + process.pid);
@@ -18,34 +19,34 @@ describe('pglite-lock', () => {
   });
 
   test('acquires and releases lock', async () => {
-    const lock = await acquireLock(TEST_DIR);
+    const lock = await Effect.runPromise(acquireLock(TEST_DIR));
     expect(lock.acquired).toBe(true);
     expect(existsSync(join(TEST_DIR, '.gbrain-lock'))).toBe(true);
 
-    await releaseLock(lock);
+    await Effect.runPromise(releaseLock(lock));
     expect(existsSync(join(TEST_DIR, '.gbrain-lock'))).toBe(false);
   });
 
   test('creates missing data directory before acquiring lock', async () => {
     const missingDataDir = join(TEST_DIR, 'missing-data-dir');
 
-    const lock = await acquireLock(missingDataDir);
+    const lock = await Effect.runPromise(acquireLock(missingDataDir));
     expect(lock.acquired).toBe(true);
     expect(existsSync(missingDataDir)).toBe(true);
     expect(existsSync(join(missingDataDir, '.gbrain-lock'))).toBe(true);
 
-    await releaseLock(lock);
+    await Effect.runPromise(releaseLock(lock));
     expect(existsSync(join(missingDataDir, '.gbrain-lock'))).toBe(false);
   });
 
   test('prevents concurrent lock acquisition', async () => {
-    const lock1 = await acquireLock(TEST_DIR, { timeoutMs: 2000 });
+    const lock1 = await Effect.runPromise(acquireLock(TEST_DIR, { timeoutMs: 2000 }));
     expect(lock1.acquired).toBe(true);
 
     // Second lock attempt should timeout
-    await expect(acquireLock(TEST_DIR, { timeoutMs: 1000 })).rejects.toThrow(/Timed out/);
+    await expect(Effect.runPromise(acquireLock(TEST_DIR, { timeoutMs: 1000 }))).rejects.toThrow(/Timed out/);
 
-    await releaseLock(lock1);
+    await Effect.runPromise(releaseLock(lock1));
   });
 
   test('detects and cleans stale lock from dead process', async () => {
@@ -59,44 +60,44 @@ describe('pglite-lock', () => {
     }));
 
     // Should clean up the stale lock and acquire
-    const lock = await acquireLock(TEST_DIR);
+    const lock = await Effect.runPromise(acquireLock(TEST_DIR));
     expect(lock.acquired).toBe(true);
 
-    await releaseLock(lock);
+    await Effect.runPromise(releaseLock(lock));
   });
 
   test('skips lock for in-memory (undefined dataDir)', async () => {
-    const lock = await acquireLock(undefined);
+    const lock = await Effect.runPromise(acquireLock(undefined));
     expect(lock.acquired).toBe(true);
     expect(lock.lockDir).toBe('');
 
     // Release should be a no-op
-    await releaseLock(lock);
+    await Effect.runPromise(releaseLock(lock));
   });
 
   test('lock file contains PID and command', async () => {
-    const lock = await acquireLock(TEST_DIR);
+    const lock = await Effect.runPromise(acquireLock(TEST_DIR));
     const lockData = JSON.parse(readFileSync(join(TEST_DIR, '.gbrain-lock', 'lock'), 'utf-8'));
 
     expect(lockData.pid).toBe(process.pid);
     expect(lockData.acquired_at).toBeDefined();
     expect(lockData.command).toBeDefined();
 
-    await releaseLock(lock);
+    await Effect.runPromise(releaseLock(lock));
   });
 
   test('releases lock on disconnect even if DB close fails', async () => {
-    const lock = await acquireLock(TEST_DIR);
+    const lock = await Effect.runPromise(acquireLock(TEST_DIR));
     expect(lock.acquired).toBe(true);
 
     // Simulate DB already closed
-    await releaseLock(lock);
+    await Effect.runPromise(releaseLock(lock));
     expect(existsSync(join(TEST_DIR, '.gbrain-lock'))).toBe(false);
 
     // Second acquisition should work
-    const lock2 = await acquireLock(TEST_DIR);
+    const lock2 = await Effect.runPromise(acquireLock(TEST_DIR));
     expect(lock2.acquired).toBe(true);
-    await releaseLock(lock2);
+    await Effect.runPromise(releaseLock(lock2));
   });
 });
 
@@ -127,7 +128,7 @@ describe('pglite-lock #2058 heartbeat + steal-grace', () => {
     // age. acquired 20min ago, but refreshed just now → must wait, not steal.
     writeHolder({ pid: process.pid, acquiredAgoMs: 20 * 60_000, refreshedAgoMs: 0 });
 
-    await expect(acquireLock(TEST_DIR, { timeoutMs: 1200 })).rejects.toThrow(/Timed out/);
+    await expect(Effect.runPromise(acquireLock(TEST_DIR, { timeoutMs: 1200 }))).rejects.toThrow(/Timed out/);
     // Holder's lock still present (was never stolen).
     expect(existsSync(join(TEST_DIR, '.gbrain-lock'))).toBe(true);
   });
@@ -141,7 +142,7 @@ describe('pglite-lock #2058 heartbeat + steal-grace', () => {
     // how stale its heartbeat is. Acquire must time out, not steal.
     writeHolder({ pid: process.pid, acquiredAgoMs: 25 * 60_000, refreshedAgoMs: 20 * 60_000 });
 
-    await expect(acquireLock(TEST_DIR, { timeoutMs: 1200 })).rejects.toThrow(/Timed out/);
+    await expect(Effect.runPromise(acquireLock(TEST_DIR, { timeoutMs: 1200 }))).rejects.toThrow(/Timed out/);
     // The live holder's lock is still present — never force-removed.
     expect(existsSync(join(TEST_DIR, '.gbrain-lock'))).toBe(true);
   });
@@ -151,7 +152,7 @@ describe('pglite-lock #2058 heartbeat + steal-grace', () => {
     // and now owns the lock (different pid + acquired_at). Our releaseLock must
     // NOT delete their live lock — doing so would let a third process in
     // alongside the new owner (the #2058 corruption class).
-    const lock: LockHandle = await acquireLock(TEST_DIR);
+    const lock: LockHandle = await Effect.runPromise(acquireLock(TEST_DIR));
     expect(lock.acquired).toBe(true);
     expect(lock.ownerToken).toBeDefined();
     if (lock.heartbeat) clearInterval(lock.heartbeat); // stop our heartbeat for a deterministic test
@@ -161,7 +162,7 @@ describe('pglite-lock #2058 heartbeat + steal-grace', () => {
     const bNow = Date.now() + 1;
     writeFileSync(lockFile, JSON.stringify({ pid: 999999, acquired_at: bNow, refreshed_at: bNow, command: 'process B' }));
 
-    await releaseLock(lock); // our (stale) handle
+    await Effect.runPromise(releaseLock(lock)); // our (stale) handle
 
     // B's lock survives — we did not clobber it.
     expect(existsSync(join(TEST_DIR, '.gbrain-lock'))).toBe(true);
@@ -173,14 +174,14 @@ describe('pglite-lock #2058 heartbeat + steal-grace', () => {
   });
 
   test('acquire starts a heartbeat and seeds refreshed_at; release clears it', async () => {
-    const lock: LockHandle = await acquireLock(TEST_DIR);
+    const lock: LockHandle = await Effect.runPromise(acquireLock(TEST_DIR));
     expect(lock.acquired).toBe(true);
     expect(lock.heartbeat).toBeDefined();
     const data = JSON.parse(readFileSync(join(TEST_DIR, '.gbrain-lock', 'lock'), 'utf-8'));
     expect(data.refreshed_at).toBeDefined();
     expect(typeof data.refreshed_at).toBe('number');
 
-    await releaseLock(lock);
+    await Effect.runPromise(releaseLock(lock));
     expect(lock.heartbeat).toBeUndefined();
     expect(existsSync(join(TEST_DIR, '.gbrain-lock'))).toBe(false);
   });

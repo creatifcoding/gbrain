@@ -2,6 +2,7 @@ import { PGlite } from '@electric-sql/pglite';
 import { vector } from '@electric-sql/pglite/vector';
 import { pg_trgm } from '@electric-sql/pglite/contrib/pg_trgm';
 import type { Extensions, Transaction } from '@electric-sql/pglite';
+import { Effect } from 'effect';
 import type {
   BrainEngine,
   BatchOpts,
@@ -338,7 +339,7 @@ export class PGLiteEngine implements BrainEngine {
     const dataDir = config.database_path || undefined; // undefined = in-memory
 
     // Acquire file lock to prevent concurrent PGLite access (crashes with Aborted())
-    this._lock = await acquireLock(dataDir);
+    this._lock = await Effect.runPromise(acquireLock(dataDir));
 
     if (!this._lock.acquired) {
       throw new Error('Could not acquire PGLite lock. Another gbrain process is using the database.');
@@ -410,7 +411,7 @@ export class PGLiteEngine implements BrainEngine {
       this._lock = null;
       if (lock?.acquired) {
         try {
-          await releaseLock(lock);
+          await Effect.runPromise(releaseLock(lock));
         } catch {
           // Preserve the startup failure.
         }
@@ -456,7 +457,7 @@ export class PGLiteEngine implements BrainEngine {
       if (failedFinalizer) throw failedFinalizer.reason;
     } finally {
       if (lock?.acquired) {
-        await releaseLock(lock);
+        await Effect.runPromise(releaseLock(lock));
       }
     }
   }
