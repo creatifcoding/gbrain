@@ -12,22 +12,18 @@
  */
 
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
-import { Effect, Layer } from 'effect';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { reindexCode, type ReindexCodeOpts } from '../src/commands/reindex-code.ts';
-import { buildGatewayConfig } from '../src/core/ai/build-gateway-config.ts';
-import { makeAiGatewayLiveLayer } from '../src/core/ai/provider-adapter-live.ts';
-import { makeBudgetTrackerLayer } from '../src/core/budget/budget-tracker.ts';
+import { runGatewayRuntimeTest } from './helpers/ai-gateway.ts';
 
 function runReindexCode(engine: PGLiteEngine, opts: ReindexCodeOpts) {
-  const gatewayConfig = buildGatewayConfig({
-    embedding_model: 'openai:text-embedding-3-large',
-    embedding_dimensions: 1536,
+  return runGatewayRuntimeTest(reindexCode(engine, opts), {
+    config: {
+      embedding_model: 'openai:text-embedding-3-large',
+      embedding_dimensions: 1536,
+    },
+    budget: { maxCostUsd: opts.maxCostUsd, label: 'reindex-code-test' },
   });
-  return Effect.runPromise(reindexCode(engine, opts).pipe(Effect.provide(Layer.mergeAll(
-    makeAiGatewayLiveLayer(gatewayConfig),
-    makeBudgetTrackerLayer({ maxCostUsd: opts.maxCostUsd, label: 'reindex-code-test' }),
-  ))));
 }
 describe('Layer 13 E2 — runReindexCode', () => {
   let engine: PGLiteEngine;

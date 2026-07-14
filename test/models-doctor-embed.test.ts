@@ -27,14 +27,14 @@ describe('models doctor — embedding reachability probe (v0.40.x)', () => {
     expect(src).toContain("'embedding_config'");
   });
 
-  test('probeEmbeddingReachability uses embed() with inputType query + abort signal (codex #6)', () => {
+  test('probeEmbeddingReachability uses AiGateway.embed() with query input and Effect timeout (codex #6)', () => {
     const fnIdx = src.indexOf('async function probeEmbeddingReachability');
     expect(fnIdx).toBeGreaterThan(0);
     const slice = src.slice(fnIdx, fnIdx + 1500);
-    expect(slice).toContain('embed([');
+    expect(slice).toContain('yield* gateway.embed([');
     expect(slice).toContain("inputType: 'query'");
-    expect(slice).toContain('abortSignal');
-    // Must NOT use embedQuery (no abort signal support — codex #6).
+    expect(slice).toContain('Effect.timeout(5000)');
+    // Must NOT use embedQuery: the probe owns an explicit bounded call.
     expect(slice).not.toContain('embedQuery(');
   });
 

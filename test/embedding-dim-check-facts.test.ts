@@ -25,6 +25,7 @@ import {
 import type { BrainEngine } from '../src/core/engine.ts';
 import { readFileSync } from 'fs';
 import { resolve } from 'path';
+import { makeGatewayTestLayer } from './helpers/ai-gateway.ts';
 
 /**
  * Synthetic engine satisfying the slice of BrainEngine these helpers
@@ -187,12 +188,16 @@ describe('FactsEmbeddingDimMismatchError', () => {
 describe('assertFactsEmbeddingDimMatchesConfig', () => {
   test('PGLite engines silently skip (no probe, no throw)', async () => {
     const eng = makeStubEngine({ kind: 'pglite' });
-    await Effect.runPromise(assertFactsEmbeddingDimMatchesConfig(eng));
+    await Effect.runPromise(
+      assertFactsEmbeddingDimMatchesConfig(eng).pipe(Effect.provide(makeGatewayTestLayer())),
+    );
   });
 
   test('Postgres without facts column resolves cleanly (pre-v40 path)', async () => {
     const eng = makeStubEngine({ kind: 'postgres', factsExists: false });
-    await Effect.runPromise(assertFactsEmbeddingDimMatchesConfig(eng));
+    await Effect.runPromise(
+      assertFactsEmbeddingDimMatchesConfig(eng).pipe(Effect.provide(makeGatewayTestLayer())),
+    );
   });
 });
 

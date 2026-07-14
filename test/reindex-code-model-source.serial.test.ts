@@ -18,12 +18,9 @@
  */
 
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
-import { Effect, Layer } from 'effect';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { reindexCode, type ReindexCodeOpts } from '../src/commands/reindex-code.ts';
-import { buildGatewayConfig } from '../src/core/ai/build-gateway-config.ts';
-import { makeAiGatewayLiveLayer } from '../src/core/ai/provider-adapter-live.ts';
-import { makeBudgetTrackerLayer } from '../src/core/budget/budget-tracker.ts';
+import { runGatewayRuntimeTest } from './helpers/ai-gateway.ts';
 
 function runReindexCode(
   engine: PGLiteEngine,
@@ -31,14 +28,13 @@ function runReindexCode(
   embeddingModel: string,
   embeddingDimensions: number,
 ) {
-  const gatewayConfig = buildGatewayConfig({
-    embedding_model: embeddingModel,
-    embedding_dimensions: embeddingDimensions,
+  return runGatewayRuntimeTest(reindexCode(engine, opts), {
+    config: {
+      embedding_model: embeddingModel,
+      embedding_dimensions: embeddingDimensions,
+    },
+    budget: { maxCostUsd: opts.maxCostUsd, label: 'reindex-code-test' },
   });
-  return Effect.runPromise(reindexCode(engine, opts).pipe(Effect.provide(Layer.mergeAll(
-    makeAiGatewayLiveLayer(gatewayConfig),
-    makeBudgetTrackerLayer({ maxCostUsd: opts.maxCostUsd, label: 'reindex-code-test' }),
-  ))));
 }
 describe('runReindexCode — model field reflects gateway (IRON RULE regression)', () => {
   let engine: PGLiteEngine;

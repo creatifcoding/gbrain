@@ -13,9 +13,8 @@
  * config sources mode.ts knows about.
  */
 
-import { describe, test, expect, afterEach } from 'bun:test';
+import { describe, test, expect } from 'bun:test';
 import { resolveLiveRerankerModel } from '../src/commands/models.ts';
-import { configureGateway, resetGateway } from '../src/core/ai/gateway.ts';
 
 /**
  * Minimal engine stub matching the `{ getConfig(key): Promise<string|null> }`
@@ -32,13 +31,9 @@ function makeEngineStub(configMap: Record<string, string>) {
   } as any;
 }
 
-afterEach(() => {
-  resetGateway();
-});
 
 describe('resolveLiveRerankerModel — divergence fix', () => {
   test('reads search.reranker.model from the DB plane (the path live search uses)', async () => {
-    configureGateway({ env: {} }); // gateway has NO reranker_model set
     const engine = makeEngineStub({
       'search.reranker.model': 'llama-server-reranker:qwen3-reranker-4b',
       'search.reranker.enabled': 'true',
@@ -51,14 +46,12 @@ describe('resolveLiveRerankerModel — divergence fix', () => {
     // balanced mode bundle has reranker_enabled: true + reranker_model:
     // 'zeroentropyai:zerank-2' baked in. Pre-fix this case returned
     // undefined; post-fix doctor sees what search actually uses.
-    configureGateway({ env: {} });
     const engine = makeEngineStub({});
     const resolved = await resolveLiveRerankerModel(engine);
     expect(resolved).toBe('zeroentropyai:zerank-2');
   });
 
   test('returns undefined when reranker is explicitly disabled via config', async () => {
-    configureGateway({ env: {} });
     const engine = makeEngineStub({
       'search.reranker.enabled': 'false',
     });
@@ -67,7 +60,6 @@ describe('resolveLiveRerankerModel — divergence fix', () => {
   });
 
   test('config override beats the mode default', async () => {
-    configureGateway({ env: {} });
     const engine = makeEngineStub({
       'search.mode': 'balanced',
       'search.reranker.model': 'llama-server-reranker:my-alias',
@@ -84,7 +76,6 @@ describe('resolveLiveRerankerModel — divergence fix', () => {
     // per-key getConfig errors via its internal safeGet wrapper, so the
     // mode bundle default surfaces normally — doctor reports the truth
     // about what would happen at search time.
-    configureGateway({ env: { ZEROENTROPY_API_KEY: 'sk-test' } });
     const engine = {
       async getConfig(): Promise<string | null> {
         throw new Error('DB unreachable');

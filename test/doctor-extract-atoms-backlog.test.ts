@@ -14,6 +14,7 @@
  */
 
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
+import { Effect } from 'effect';
 import { mkdtempSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -51,8 +52,8 @@ describe('countExtractAtomsBacklog (issue #1678)', () => {
     await seedArticle('article-a');
     await seedArticle('article-b');
     await seedArticle('article-c');
-    expect(await countExtractAtomsBacklog(engine)).toBe(3);
-    expect(await countExtractAtomsBacklog(engine, 'default')).toBe(3);
+    expect(await Effect.runPromise(countExtractAtomsBacklog(engine))).toBe(3);
+    expect(await Effect.runPromise(countExtractAtomsBacklog(engine, 'default'))).toBe(3);
   });
 
   it('excludes a page that already has a matching atom (NOT EXISTS)', async () => {
@@ -65,7 +66,7 @@ describe('countExtractAtomsBacklog (issue #1678)', () => {
       compiled_truth: 'an extracted nugget',
       frontmatter: { source_hash: h16 },
     });
-    expect(await countExtractAtomsBacklog(engine)).toBe(0);
+    expect(await Effect.runPromise(countExtractAtomsBacklog(engine))).toBe(0);
   });
 
   it('ignores short pages and dream-generated pages', async () => {
@@ -74,7 +75,7 @@ describe('countExtractAtomsBacklog (issue #1678)', () => {
       type: 'article', title: 'd', compiled_truth: BODY,
       frontmatter: { dream_generated: 'true' },
     });
-    expect(await countExtractAtomsBacklog(engine)).toBe(0);
+    expect(await Effect.runPromise(countExtractAtomsBacklog(engine))).toBe(0);
   });
 });
 
