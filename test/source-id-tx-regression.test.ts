@@ -33,6 +33,7 @@ import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { runSources } from '../src/commands/sources.ts';
 import { importFromContent } from '../src/core/import-file.ts';
+import { runGatewayTest } from './helpers/ai-gateway.ts';
 
 let engine: PGLiteEngine;
 
@@ -262,10 +263,10 @@ Body content; tags get reconciled inside the transaction.
 
     // No 21000, no duplicate. Pre-fix this call would have either crashed
     // mid-tx (rolling back) OR fabricated a third row at (default, slug).
-    const result = await importFromContent(engine, IMP_SLUG, md, {
+    const result = await runGatewayTest(importFromContent(engine, IMP_SLUG, md, {
       noEmbed: true,
       sourceId: 'testsrc',
-    });
+    }));
     expect(result.status).toBe('imported');
 
     const rows = await engine.executeRaw<{ source_id: string; title: string }>(
@@ -289,10 +290,10 @@ title: Imported under testsrc
 
 Body content; tags get reconciled inside the transaction.
 `;
-    const result = await importFromContent(engine, IMP_SLUG, md, {
+    const result = await runGatewayTest(importFromContent(engine, IMP_SLUG, md, {
       noEmbed: true,
       sourceId: 'testsrc',
-    });
+    }));
     expect(result.status).toBe('skipped');
   });
 });

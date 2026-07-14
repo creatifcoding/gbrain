@@ -54,6 +54,9 @@ describe('waitForCompletion Effect contract', () => {
       timeoutMs: 50,
     }).pipe(Effect.catchTag('MinionWaitError', Effect.succeed)));
     expect(error).toBeInstanceOf(MinionWaitError);
+    if (!(error instanceof MinionWaitError)) {
+      throw new Error('expected MinionWaitError');
+    }
     expect(error.reason).toBe('job_not_found');
   });
 });

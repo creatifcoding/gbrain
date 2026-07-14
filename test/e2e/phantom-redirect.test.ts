@@ -20,6 +20,7 @@ import { tmpdir } from 'os';
 import { hasDatabase, setupDB, teardownDB, getEngine } from './helpers.ts';
 import { withEnv } from '../helpers/with-env.ts';
 import { runExtractFacts } from '../../src/core/cycle/extract-facts.ts';
+import { runGatewayTest } from '../helpers/ai-gateway.ts';
 // v0.40: per-source lock id replaces the legacy bare SYNC_LOCK_ID constant.
 // Tests below hand-craft the lock row via SQL to simulate contention.
 
@@ -98,10 +99,10 @@ describeMaybe('phantom-redirect E2E (Postgres)', () => {
 
       const engine = getEngine();
       await withEnv({ GBRAIN_PHANTOM_REDIRECT_LIMIT: '50' }, async () => {
-        const result = await runExtractFacts(engine, {
+        const result = await runGatewayTest(runExtractFacts(engine, {
           sourceId: 'default',
           brainDir,
-        });
+        }));
         expect(result.phantomsScanned).toBe(50);
         expect(result.phantomsRedirected).toBe(50);
         expect(result.phantomsMorePending).toBe(true);
@@ -128,10 +129,10 @@ describeMaybe('phantom-redirect E2E (Postgres)', () => {
       writeMd(brainDir, 'companies/acme-co', '# acme-co\n');
 
       const engine = getEngine();
-      const result = await runExtractFacts(engine, {
+      const result = await runGatewayTest(runExtractFacts(engine, {
         sourceId: 'default',
         brainDir,
-      });
+      }));
       expect(result.phantomsScanned).toBe(0);
       expect(result.phantomsRedirected).toBe(0);
       expect(result.phantomsMorePending).toBe(false);
@@ -169,10 +170,10 @@ describeMaybe('phantom-redirect E2E (Postgres)', () => {
       // surfaces phantomsLockBusy=true.
       // BUT — to keep CI runtime sane, manually patch the lock to release
       // after we know the pass has tried once.
-      const passPromise = runExtractFacts(engine, {
+      const passPromise = runGatewayTest(runExtractFacts(engine, {
         sourceId: 'default',
         brainDir,
-      });
+      }));
 
       // Wait ~32s for the bounded retry to time out
       const result = await passPromise;
@@ -221,11 +222,11 @@ describeMaybe('phantom-redirect E2E (Postgres)', () => {
         [vec],
       );
 
-      const result = await runExtractFacts(engine, {
+      const result = await runGatewayTest(runExtractFacts(engine, {
         sourceId: 'default',
         brainDir,
         // No slugs → full walk so the phantom + canonical both reconcile
-      });
+      }));
       expect(result.phantomsRedirected).toBe(1);
 
       // The migrated fact should now be keyed on canonical with the

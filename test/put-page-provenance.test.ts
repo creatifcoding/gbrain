@@ -27,36 +27,13 @@ import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { operations } from '../src/core/operations.ts';
 import type { OperationContext } from '../src/core/operations.ts';
 import { OperationError } from '../src/core/operations.ts';
-import { configureGateway, resetGateway, __setEmbedTransportForTests } from '../src/core/ai/gateway.ts';
+import { runOp } from './helpers/operations.ts';
 
 const putPageOp = operations.find((o) => o.name === 'put_page')!;
 
 let engine: PGLiteEngine;
 
 beforeAll(async () => {
-  // Hermeticity guard (cross-file gateway-state leak class — see CLAUDE.md
-  // "Test-isolation lint and helpers"). put_page embeds via the gateway.
-  // A sibling file in the same shard can leave the gateway configured with
-  // a live provider/key (e.g. OpenAI + a CI placeholder `sk-test`); the
-  // weight-based shard bin-packing reshuffles which files share a process,
-  // so we cannot rely on a benign neighbor. Pin the gateway to legacy
-  // OpenAI/1536 (so initSchema builds a 1536-d column) AND stub the embed
-  // transport so put_page's embed never touches the network — these tests
-  // assert provenance columns, not embeddings. A dummy key is required in
-  // the gateway env because instantiateEmbedding builds the OpenAI client
-  // (which checks for a key) BEFORE the stubbed transport is reached; the
-  // stub then intercepts the actual call, so the key never leaves the
-  // process. Reset in afterAll so this file doesn't leak onward.
-  configureGateway({
-    embedding_model: 'openai:text-embedding-3-large',
-    embedding_dimensions: 1536,
-    env: { ...process.env, OPENAI_API_KEY: process.env.OPENAI_API_KEY || 'sk-test-stub' },
-  });
-  __setEmbedTransportForTests(async ({ values }: any) => ({
-    embeddings: values.map(() => new Array(1536).fill(0)),
-    usage: { tokens: 0 },
-  }) as any);
-
   engine = new PGLiteEngine();
   await engine.connect({});
   await engine.initSchema();
@@ -64,8 +41,6 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await engine.disconnect();
-  __setEmbedTransportForTests(null);
-  resetGateway();
 });
 
 beforeEach(async () => {
@@ -115,7 +90,7 @@ async function readProvenance(slug: string): Promise<{
 describe('put_page provenance — trusted local caller (ctx.remote === false)', () => {
   test('client params honored: source_kind / source_uri / ingested_via populate DB', async () => {
     const ctx = makeCtx({ remote: false });
-    await putPageOp.handler(ctx, {
+    await runOp(engine, putPageOp, ctx, {
       slug: 'wiki/p3a-local-write',
       content: '---\ntype: note\ntitle: Local Write\n---\n\nbody',
       source_kind: 'capture-cli',
@@ -133,7 +108,7 @@ describe('put_page provenance — trusted local caller (ctx.remote === false)', 
 
   test('omitting all provenance params leaves all 4 DB columns null', async () => {
     const ctx = makeCtx({ remote: false });
-    await putPageOp.handler(ctx, {
+    await runOp(engine, putPageOp, ctx, {
       slug: 'wiki/p3a-no-provenance',
       content: '---\ntype: note\ntitle: No Prov\n---\n\nbody',
     });
@@ -146,7 +121,7 @@ describe('put_page provenance — trusted local caller (ctx.remote === false)', 
 
   test('partial provenance (source_kind only) still triggers ingested_at stamp', async () => {
     const ctx = makeCtx({ remote: false });
-    await putPageOp.handler(ctx, {
+    await runOp(engine, putPageOp, ctx, {
       slug: 'wiki/p3a-partial',
       content: '---\ntype: note\ntitle: Partial\n---\n\nbody',
       source_kind: 'capture-cli',
@@ -162,7 +137,7 @@ describe('put_page provenance — trusted local caller (ctx.remote === false)', 
 describe('put_page provenance — CV6 spoofing guard (ctx.remote !== false)', () => {
   test('remote caller cannot claim source_kind: capture-cli', async () => {
     const ctx = makeCtx({ remote: true });
-    await putPageOp.handler(ctx, {
+    await runOp(engine, putPageOp, ctx, {
       slug: 'wiki/p3a-remote-spoof-attempt',
       content: '---\ntype: note\ntitle: Spoof\n---\n\nbody',
       source_kind: 'capture-cli', // client lies: pretends to be local CLI
@@ -188,7 +163,7 @@ describe('put_page provenance — CV6 spoofing guard (ctx.remote !== false)', ()
       remote: undefined as unknown as boolean,
       sourceId: 'default',
     };
-    await putPageOp.handler(ctx, {
+    await runOp(engine, putPageOp, ctx, {
       slug: 'wiki/p3a-undefined-trust',
       content: '---\ntype: note\ntitle: Undefined\n---\n\nbody',
       source_kind: 'capture-cli',
@@ -203,7 +178,7 @@ describe('put_page provenance — CV12 COALESCE-preserve UPDATE', () => {
     const ctx = makeCtx({ remote: false });
 
     // First write stamps capture-cli
-    await putPageOp.handler(ctx, {
+    await runOp(engine, putPageOp, ctx, {
       slug: 'wiki/p3a-preserve',
       content: '---\ntype: note\ntitle: V1\n---\n\noriginal body',
       source_kind: 'capture-cli',
@@ -215,7 +190,7 @@ describe('put_page provenance — CV12 COALESCE-preserve UPDATE', () => {
 
     // Second write — same slug, no provenance params
     await new Promise((r) => setTimeout(r, 10)); // ensure now() would tick
-    await putPageOp.handler(ctx, {
+    await runOp(engine, putPageOp, ctx, {
       slug: 'wiki/p3a-preserve',
       content: '---\ntype: note\ntitle: V2\n---\n\nedited body',
     });
@@ -231,14 +206,14 @@ describe('put_page provenance — CV12 COALESCE-preserve UPDATE', () => {
   test('second write WITH new provenance overwrites (explicit re-ingestion)', async () => {
     const ctx = makeCtx({ remote: false });
 
-    await putPageOp.handler(ctx, {
+    await runOp(engine, putPageOp, ctx, {
       slug: 'wiki/p3a-reingest',
       content: '---\ntype: note\ntitle: V1\n---\n\nbody',
       source_kind: 'capture-cli',
     });
 
     await new Promise((r) => setTimeout(r, 10));
-    await putPageOp.handler(ctx, {
+    await runOp(engine, putPageOp, ctx, {
       slug: 'wiki/p3a-reingest',
       content: '---\ntype: note\ntitle: V2\n---\n\nbody',
       source_kind: 'file-watcher', // explicit re-ingest under different kind
@@ -255,7 +230,7 @@ describe('put_page provenance — CV12 COALESCE-preserve UPDATE', () => {
   test('remote second write WITHOUT explicit provenance does NOT erase local first-write', async () => {
     // First: local CLI capture
     const localCtx = makeCtx({ remote: false });
-    await putPageOp.handler(localCtx, {
+    await runOp(engine, putPageOp, localCtx, {
       slug: 'wiki/p3a-local-then-remote',
       content: '---\ntype: note\ntitle: V1\n---\n\nbody',
       source_kind: 'capture-cli',
@@ -264,7 +239,7 @@ describe('put_page provenance — CV12 COALESCE-preserve UPDATE', () => {
 
     // Second: remote MCP edit (server stamps mcp:put_page)
     const remoteCtx = makeCtx({ remote: true });
-    await putPageOp.handler(remoteCtx, {
+    await runOp(engine, putPageOp, remoteCtx, {
       slug: 'wiki/p3a-local-then-remote',
       content: '---\ntype: note\ntitle: V2\n---\n\nremote edit',
     });
@@ -297,7 +272,7 @@ describe('put_page provenance — T2 subagent namespace regression', () => {
     // Attempt to write OUTSIDE the wiki/agents/42/ namespace WITH spoofed
     // provenance params (trying every angle to escape).
     await expect(
-      putPageOp.handler(ctx, {
+      runOp(engine, putPageOp, ctx, {
         slug: 'wiki/secret/leak',
         content: '---\ntype: note\ntitle: Leak\n---\n\nbody',
         source_kind: 'capture-cli',
@@ -314,7 +289,7 @@ describe('put_page provenance — T2 subagent namespace regression', () => {
       subagentId: 42,
     });
 
-    await putPageOp.handler(ctx, {
+    await runOp(engine, putPageOp, ctx, {
       slug: 'wiki/agents/42/scratch',
       content: '---\ntype: note\ntitle: Subagent OK\n---\n\nbody',
       source_kind: 'capture-cli', // Spoof attempt — ignored by CV6
@@ -337,7 +312,7 @@ describe('put_page provenance — T2 subagent namespace regression', () => {
     };
 
     await expect(
-      putPageOp.handler(ctx, {
+      runOp(engine, putPageOp, ctx, {
         slug: 'wiki/agents/42/anything',
         content: '---\ntype: note\n---\n\nbody',
         source_kind: 'capture-cli',

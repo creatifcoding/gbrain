@@ -16,11 +16,6 @@ import * as path from "node:path";
 import { PGLiteEngine } from "../src/core/pglite-engine.ts";
 import { createHostedWritePort } from "../src/core/hosted-write-port.ts";
 import {
-  __setEmbedTransportForTests,
-  configureGateway,
-  resetGateway,
-} from "../src/core/ai/gateway.ts";
-import {
   __resetFactsQueueForTests,
   getFactsQueue,
 } from "../src/core/facts/queue.ts";
@@ -44,13 +39,11 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await engine.disconnect();
-  resetGateway();
   __resetFactsQueueForTests();
 }, 30_000);
 
 beforeEach(async () => {
   await resetPgliteState(engine);
-  resetGateway();
   __resetFactsQueueForTests();
   tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "gbrain-hosted-write-port-"));
   brainDir = path.join(tmpRoot, "brain");
@@ -59,8 +52,6 @@ beforeEach(async () => {
 
 afterEach(() => {
   fs.rmSync(tmpRoot, { recursive: true, force: true });
-  __setEmbedTransportForTests(null);
-  resetGateway();
   __resetFactsQueueForTests();
 });
 
@@ -94,13 +85,6 @@ It refers to [a related person](people/hosted-target).
 
 
 
-function fakeEmbeddingBatch(count: number) {
-  return {
-    embeddings: Array.from({ length: count }, () =>
-      Array.from({ length: 1280 }, () => 0.1),
-    ),
-  };
-}
 
 
 describe("hosted admitted write port", () => {
@@ -315,18 +299,6 @@ describe("hosted admitted write port", () => {
         },
         { sourceId: "default" },
       );
-      let embeddingAttempts = 0;
-      configureGateway({
-        embedding_model: "openai:text-embedding-3-large",
-        embedding_dimensions: 1280,
-        env: { OPENAI_API_KEY: "synthetic-hosted-write-port-test-key" },
-      });
-      __setEmbedTransportForTests(
-        (async ({ values }: { values: readonly string[] }) => {
-          embeddingAttempts += 1;
-          return fakeEmbeddingBatch(values.length);
-        }) as never,
-      );
 
 
       const slug = "meetings/hosted-admission-record";
@@ -377,7 +349,6 @@ describe("hosted admitted write port", () => {
       );
       expect(Number(chunks[0]!.chunks)).toBeGreaterThan(0);
       expect(Number(chunks[0]!.embedded)).toBe(0);
-      expect(embeddingAttempts).toBe(0);
 
       // auto-link and auto-timeline are intentionally enabled above; remote
       // admitted content must not create either derived projection.

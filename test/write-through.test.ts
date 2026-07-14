@@ -14,11 +14,11 @@ import * as path from 'node:path';
 import * as os from 'node:os';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { resetPgliteState } from './helpers/reset-pglite.ts';
-import { resetGateway } from '../src/core/ai/gateway.ts';
 import { writePageThrough, type WriteThroughResult } from '../src/core/write-through.ts';
 import { importFromContent } from '../src/core/import-file.ts';
 import { serializePageToMarkdown } from '../src/core/markdown.ts';
 import type { BrainEngine, TransactionOptions } from '../src/core/engine.ts';
+import { runGatewayTest } from './helpers/ai-gateway.ts';
 
 let engine: PGLiteEngine;
 let tmpRoot: string;
@@ -32,12 +32,10 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await engine.disconnect();
-  resetGateway();
 });
 
 beforeEach(async () => {
   await resetPgliteState(engine);
-  resetGateway();
   tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gbrain-wt-helper-'));
   brainDir = path.join(tmpRoot, 'brain');
   fs.mkdirSync(brainDir, { recursive: true });
@@ -48,11 +46,11 @@ afterEach(() => {
 });
 
 async function seedPage(slug: string): Promise<void> {
-  await importFromContent(engine, slug, `---\ntitle: T\ntype: note\n---\n\n# Body ${slug}\n`, {
+  await runGatewayTest(importFromContent(engine, slug, `---\ntitle: T\ntype: note\n---\n\n# Body ${slug}\n`, {
     noEmbed: true,
     sourceId: 'default',
     sourcePath: `${slug}.md`,
-  });
+  }));
 }
 
 function walkFiles(dir: string): string[] {
@@ -157,11 +155,11 @@ describe('writePageThrough', () => {
     await engine.setConfig('sync.repo_path', globalDir);
 
     const slug = 'notes/alpha-thing';
-    await importFromContent(engine, slug, `---\ntitle: T\ntype: note\n---\n\n# Body\n`, {
+    await runGatewayTest(importFromContent(engine, slug, `---\ntitle: T\ntype: note\n---\n\n# Body\n`, {
       noEmbed: true,
       sourceId: 'alpha',
       sourcePath: `${slug}.md`,
-    });
+    }));
 
     const res = await writePageThrough(engine, slug, { sourceId: 'alpha' });
     const expectedPath = path.join(alphaDir, `${slug}.md`);
@@ -224,7 +222,7 @@ describe('writePageThrough', () => {
       mutation = (async () => {
         mutationStaged.resolve();
         await releaseMutation.promise;
-        await importFromContent(
+        await runGatewayTest(importFromContent(
           engine,
           slug,
           '---\ntitle: Newer saved row\ntype: note\n---\n\nThe newer row must become canonical after the snapshot receipt.\n',
@@ -233,7 +231,7 @@ describe('writePageThrough', () => {
             sourceId: 'default',
             sourcePath: `${slug}.md`,
           },
-        );
+        ));
         mutationCompleted = true;
       })();
       await mutationStaged.promise;

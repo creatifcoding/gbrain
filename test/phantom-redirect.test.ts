@@ -13,6 +13,7 @@ import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { resetPgliteState } from './helpers/reset-pglite.ts';
 import { withEnv } from './helpers/with-env.ts';
 import { runExtractFacts } from '../src/core/cycle/extract-facts.ts';
+import { runGatewayTest } from './helpers/ai-gateway.ts';
 import {
   runPhantomRedirectPass,
   tryRedirectPhantom,
@@ -384,7 +385,7 @@ I believe shipping fast is a moral imperative.
       writeMd(brainDir, 'people/alice-example', '# alice-example\n');
 
       // First cycle: redirect happens
-      const r1 = await runExtractFacts(engine, { sourceId: 'default', brainDir });
+      const r1 = await runGatewayTest(runExtractFacts(engine, { sourceId: 'default', brainDir }));
       expect(r1.phantomsRedirected).toBe(1);
 
       // Capture canonical's content_hash after first cycle
@@ -396,7 +397,7 @@ I believe shipping fast is a moral imperative.
       expect(rows1[0].compiled_truth).toContain('Founded Acme');
 
       // Second cycle: should be a no-op for phantom redirect (phantom is soft-deleted)
-      const r2 = await runExtractFacts(engine, { sourceId: 'default', brainDir });
+      const r2 = await runGatewayTest(runExtractFacts(engine, { sourceId: 'default', brainDir }));
       expect(r2.phantomsRedirected).toBe(0); // phantom gone
 
       // Hash unchanged
@@ -421,11 +422,11 @@ I believe shipping fast is a moral imperative.
       ));
 
       // Reconcile phantom's DB rows from the fence
-      await runExtractFacts(engine, {
+      await runGatewayTest(runExtractFacts(engine, {
         sourceId: 'default',
         slugs: ['alice'],
         brainDir: undefined, // skip phantom-pass; just reconcile
-      });
+      }));
       const facts1 = await engine.executeRaw<{ valid_until: Date | null; visibility: string; notability: string; confidence: number }>(
         `SELECT valid_until, visibility, notability, confidence FROM facts WHERE source_markdown_slug='alice' AND source_id='default'`,
       );
@@ -565,11 +566,11 @@ describe('runExtractFacts — phantom-redirect integration', () => {
       // opts.slugs = [phantom only]. The phantom-pass runs before the main
       // loop and handles the canonical-side reconcile via writeFactsToFence.
       // Pass it only the phantom slug to mirror autopilot's incremental mode.
-      const result = await runExtractFacts(engine, {
+      const result = await runGatewayTest(runExtractFacts(engine, {
         sourceId: 'default',
         brainDir,
         slugs: ['alice'],
-      });
+      }));
       expect(result.phantomsRedirected).toBe(1);
 
       // Canonical's DB facts present (under canonical's source_markdown_slug)
@@ -594,7 +595,7 @@ describe('runExtractFacts — phantom-redirect integration', () => {
       await putPage('alice', STUB_BODY);
       writeMd(brainDir, 'alice', STUB_BODY);
 
-      const result = await runExtractFacts(engine, { sourceId: 'default', brainDir });
+      const result = await runGatewayTest(runExtractFacts(engine, { sourceId: 'default', brainDir }));
       expect(result.guardTriggered).toBe(true);
       expect(result.phantomsRedirected).toBe(0);
       // Phantom .md still on disk (pass skipped)
@@ -616,7 +617,7 @@ describe('runExtractFacts — phantom-redirect integration', () => {
 
       // Cap at 2 per cycle
       await withEnv({ GBRAIN_PHANTOM_REDIRECT_LIMIT: '2' }, async () => {
-        const result = await runExtractFacts(engine, { sourceId: 'default', brainDir });
+        const result = await runGatewayTest(runExtractFacts(engine, { sourceId: 'default', brainDir }));
         expect(result.phantomsScanned).toBe(2);
         expect(result.phantomsRedirected).toBe(2);
         expect(result.phantomsMorePending).toBe(true);
@@ -631,7 +632,7 @@ describe('runExtractFacts — phantom-redirect integration', () => {
       await putPage('alice', STUB_BODY);
       writeMd(brainDir, 'alice', STUB_BODY);
 
-      const result = await runExtractFacts(engine, { sourceId: 'default', brainDir, dryRun: true });
+      const result = await runGatewayTest(runExtractFacts(engine, { sourceId: 'default', brainDir, dryRun: true }));
       expect(result.phantomsRedirected).toBe(1); // preview counted
       // FS state unchanged
       expect(mdExists(brainDir, 'alice')).toBe(true);

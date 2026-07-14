@@ -15,6 +15,7 @@
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { importCodeFile } from '../src/core/import-file.ts';
+import { runGatewayTest } from './helpers/ai-gateway.ts';
 
 let engine: PGLiteEngine;
 
@@ -40,10 +41,10 @@ describe('importCodeFile — incremental chunking', () => {
 }`;
 
     // First import: embedding disabled so we just check the shape.
-    const r1 = await importCodeFile(engine, filePath, src, { noEmbed: true });
+    const r1 = await runGatewayTest(importCodeFile(engine, filePath, src, { noEmbed: true }));
     expect(r1.status).toBe('imported');
     // Second import with identical content: content_hash matches, skipped.
-    const r2 = await importCodeFile(engine, filePath, src, { noEmbed: true });
+    const r2 = await runGatewayTest(importCodeFile(engine, filePath, src, { noEmbed: true }));
     expect(r2.status).toBe('skipped');
     expect(r2.chunks).toBe(0);
   });
@@ -91,14 +92,14 @@ export function gamma(p: number[], q: number[], r: number[]): number {
   if (p.length + q.length + r.length < 300) return sum;
   return sum / (p.length + q.length + r.length);
 }`;
-    await importCodeFile(engine, filePath, srcV1, { noEmbed: true });
+    await runGatewayTest(importCodeFile(engine, filePath, srcV1, { noEmbed: true }));
     const v1Slug = 'src-test-mixed-edit-ts';
     const chunksV1 = await engine.getChunks(v1Slug);
     expect(chunksV1.length).toBeGreaterThan(0);
 
     // Edit ONLY beta's inner constants — alpha and gamma chunks remain identical.
     const srcV2 = srcV1.replace('v * 2; }\n  for (const v of y) { sum += v * 4', 'v * 2; }\n  for (const v of y) { sum += v * 7');
-    await importCodeFile(engine, filePath, srcV2, { noEmbed: true });
+    await runGatewayTest(importCodeFile(engine, filePath, srcV2, { noEmbed: true }));
     const chunksV2 = await engine.getChunks(v1Slug);
     expect(chunksV2.length).toBe(chunksV1.length);
 
@@ -126,7 +127,7 @@ export function gamma(p: number[], q: number[], r: number[]): number {
   if (x > 1000) return 1000;
   return x;
 }`;
-    const r = await importCodeFile(engine, filePath, src, { noEmbed: true });
+    const r = await runGatewayTest(importCodeFile(engine, filePath, src, { noEmbed: true }));
     expect(r.status).toBe('imported');
     expect(r.chunks).toBeGreaterThan(0);
   });
