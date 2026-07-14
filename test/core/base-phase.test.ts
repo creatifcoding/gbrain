@@ -8,13 +8,18 @@
  */
 
 import { describe, test, expect } from 'bun:test';
+import { Effect, Layer } from 'effect';
+import { AiGateway, type AiGatewayService } from '../../src/core/ai/gateway.ts';
+import {
+  BudgetTrackerService,
+  makeBudgetTrackerLayer,
+  type BudgetTrackerOpts,
+  type BudgetTrackerServiceShape,
+} from '../../src/core/budget/budget-tracker.ts';
 import { BaseCyclePhase, type ScopedReadOpts, type BasePhaseOpts } from '../../src/core/cycle/base-phase.ts';
 import type { OperationContext } from '../../src/core/operations.ts';
 import type { BrainEngine } from '../../src/core/engine.ts';
 import type { CyclePhase } from '../../src/core/cycle.ts';
-
-// ─── TestPhase fixture ──────────────────────────────────────────────
-// A minimal concrete subclass we drive through run() to assert base behavior.
 
 type CapturedCall = {
   scope: ScopedReadOpts;
@@ -24,41 +29,41 @@ type CapturedCall = {
   engineKind: string;
 };
 
+type ProcessArgs = {
+  engine: BrainEngine;
+  scope: ScopedReadOpts;
+  ctx: OperationContext;
+  opts: BasePhaseOpts;
+  budget: BudgetTrackerServiceShape;
+};
+
 class TestPhase extends BaseCyclePhase {
-  // Cast to existing CyclePhase union via TS so the structural test stays
-  // valid. Use 'calibration_profile' as a stand-in once v0.36 lands; for now
-  // we just use 'lint' which is a known-good CyclePhase value.
   readonly name = 'lint' as CyclePhase;
   protected readonly budgetUsdKey = 'cycle.test_phase.budget_usd';
   protected readonly budgetUsdDefault = 1.0;
 
-  // Pluggable hook so tests can vary the inner work.
-  public onProcess: (args: {
-    engine: BrainEngine;
-    scope: ScopedReadOpts;
-    ctx: OperationContext;
-    opts: BasePhaseOpts;
-  }) => Promise<{
+  public onProcess: (args: ProcessArgs) => Effect.Effect<{
     summary: string;
     details: Record<string, unknown>;
-  }> = async ({ scope, ctx, opts }) => {
+  }, unknown, AiGateway> = ({ scope, ctx, opts }) => Effect.sync(() => {
     captured.push({
       scope,
-      ctxSourceId: (ctx as OperationContext & { sourceId?: string }).sourceId,
+      ctxSourceId: ctx.sourceId,
       ctxAllowedSources: ctx.auth?.allowedSources,
       dryRun: opts.dryRun,
       engineKind: 'mock',
     });
     return { summary: 'ok', details: { ran: true } };
-  };
+  });
 
-  protected async process(
+  protected process(
     engine: BrainEngine,
     scope: ScopedReadOpts,
     ctx: OperationContext,
     opts: BasePhaseOpts,
-  ): Promise<{ summary: string; details: Record<string, unknown> }> {
-    return this.onProcess({ engine, scope, ctx, opts });
+    budget: BudgetTrackerServiceShape,
+  ): Effect.Effect<{ summary: string; details: Record<string, unknown> }, unknown, AiGateway> {
+    return this.onProcess({ engine, scope, ctx, opts, budget });
   }
 
   protected override mapErrorCode(err: unknown): string {
@@ -70,6 +75,19 @@ class TestPhase extends BaseCyclePhase {
 }
 
 const captured: CapturedCall[] = [];
+const testAiGatewayLayer = Layer.succeed(AiGateway, {} as AiGatewayService);
+
+function runPhase<A>(
+  program: Effect.Effect<A, never, AiGateway | BudgetTrackerService>,
+  budget: Omit<BudgetTrackerOpts, 'label'> = {},
+): Promise<A> {
+  return Effect.runPromise(program.pipe(
+    Effect.provide(Layer.merge(
+      testAiGatewayLayer,
+      makeBudgetTrackerLayer({ label: 'base-phase-test', ...budget }),
+    )),
+  ));
+}
 
 function mockEngine(): BrainEngine {
   return { kind: 'pglite' } as unknown as BrainEngine;
@@ -85,9 +103,6 @@ function buildCtx(opts: {
     logger: { info() {}, warn() {}, error() {} } as never,
     dryRun: false,
     remote: false,
-    // sourceId is REQUIRED on OperationContext (v0.34 D4); default to 'default'.
-    // For the "neither sourceId nor allowedSources" test we leave it as 'default'
-    // and don't set allowedSources — that yields scalar {sourceId: 'default'}.
     sourceId: opts.sourceId ?? 'default',
   };
   if (opts.allowedSources) {
@@ -96,15 +111,12 @@ function buildCtx(opts: {
   return ctx;
 }
 
-// ─── Tests ──────────────────────────────────────────────────────────
-
 describe('BaseCyclePhase', () => {
   describe('source-scope threading', () => {
     test('passes sourceId scope when ctx has scalar sourceId', async () => {
       captured.length = 0;
       const phase = new TestPhase();
-      const ctx = buildCtx({ sourceId: 'tenant-a' });
-      const result = await phase.run(ctx);
+      const result = await runPhase(phase.run(buildCtx({ sourceId: 'tenant-a' })));
       expect(result.status).toBe('ok');
       expect(captured).toHaveLength(1);
       expect(captured[0]!.scope).toEqual({ sourceId: 'tenant-a' });
@@ -113,37 +125,28 @@ describe('BaseCyclePhase', () => {
     test('passes sourceIds federated array when ctx.auth.allowedSources is set', async () => {
       captured.length = 0;
       const phase = new TestPhase();
-      const ctx = buildCtx({ allowedSources: ['tenant-a', 'tenant-b'] });
-      await phase.run(ctx);
+      await runPhase(phase.run(buildCtx({ allowedSources: ['tenant-a', 'tenant-b'] })));
       expect(captured[0]!.scope).toEqual({ sourceIds: ['tenant-a', 'tenant-b'] });
     });
 
     test('federated array takes precedence over scalar sourceId', async () => {
       captured.length = 0;
       const phase = new TestPhase();
-      const ctx = buildCtx({ sourceId: 'tenant-a', allowedSources: ['tenant-b', 'tenant-c'] });
-      await phase.run(ctx);
+      await runPhase(phase.run(buildCtx({ sourceId: 'tenant-a', allowedSources: ['tenant-b', 'tenant-c'] })));
       expect(captured[0]!.scope).toEqual({ sourceIds: ['tenant-b', 'tenant-c'] });
     });
 
     test('empty allowedSources array does NOT widen scope (returns scalar fallback)', async () => {
-      // attacker-controlled `allowedSources: []` MUST NOT be treated as "all sources".
       captured.length = 0;
       const phase = new TestPhase();
-      const ctx = buildCtx({ sourceId: 'tenant-a', allowedSources: [] });
-      await phase.run(ctx);
+      await runPhase(phase.run(buildCtx({ sourceId: 'tenant-a', allowedSources: [] })));
       expect(captured[0]!.scope).toEqual({ sourceId: 'tenant-a' });
     });
 
     test('falls back to scalar default when neither explicit sourceId nor allowedSources is set', async () => {
-      // Note: OperationContext.sourceId is REQUIRED post-v0.34 D4. The default
-      // 'default' value is what `buildOperationContext` auto-fills for callers
-      // who don't pass an explicit sourceId. Empty scope is unreachable through
-      // the type system; verify the scalar path fires instead.
       captured.length = 0;
       const phase = new TestPhase();
-      const ctx = buildCtx({});
-      await phase.run(ctx);
+      await runPhase(phase.run(buildCtx()));
       expect(captured[0]!.scope).toEqual({ sourceId: 'default' });
     });
   });
@@ -151,8 +154,7 @@ describe('BaseCyclePhase', () => {
   describe('PhaseResult shape', () => {
     test('happy path returns status=ok with summary + details + duration_ms', async () => {
       const phase = new TestPhase();
-      const ctx = buildCtx({ sourceId: 'tenant-a' });
-      const result = await phase.run(ctx);
+      const result = await runPhase(phase.run(buildCtx({ sourceId: 'tenant-a' })));
       expect(result.phase).toBe('lint');
       expect(result.status).toBe('ok');
       expect(result.summary).toBe('ok');
@@ -162,13 +164,10 @@ describe('BaseCyclePhase', () => {
       expect(result.error).toBeUndefined();
     });
 
-    test('thrown error is caught and converted to status=fail with PhaseError envelope', async () => {
+    test('Effect failure is caught and converted to status=fail with PhaseError envelope', async () => {
       const phase = new TestPhase();
-      phase.onProcess = async () => {
-        throw new Error('TEST_CODE:GRADE_BUDGET_EXHAUSTED');
-      };
-      const ctx = buildCtx({ sourceId: 'tenant-a' });
-      const result = await phase.run(ctx);
+      phase.onProcess = () => Effect.fail(new Error('TEST_CODE:GRADE_BUDGET_EXHAUSTED'));
+      const result = await runPhase(phase.run(buildCtx({ sourceId: 'tenant-a' })));
       expect(result.status).toBe('fail');
       expect(result.error).toBeDefined();
       expect(result.error!.code).toBe('GRADE_BUDGET_EXHAUSTED');
@@ -176,14 +175,10 @@ describe('BaseCyclePhase', () => {
       expect(result.details).toEqual({ error_code: 'GRADE_BUDGET_EXHAUSTED' });
     });
 
-    test('thrown non-Error value is converted gracefully (no crash on String(...))', async () => {
+    test('Effect failure from a non-Error value is converted gracefully', async () => {
       const phase = new TestPhase();
-      phase.onProcess = async () => {
-        // eslint-disable-next-line @typescript-eslint/no-throw-literal
-        throw 'plain string failure';
-      };
-      const ctx = buildCtx({ sourceId: 'tenant-a' });
-      const result = await phase.run(ctx);
+      phase.onProcess = () => Effect.fail('plain string failure');
+      const result = await runPhase(phase.run(buildCtx({ sourceId: 'tenant-a' })));
       expect(result.status).toBe('fail');
       expect(result.error!.message).toBe('plain string failure');
     });
@@ -193,73 +188,35 @@ describe('BaseCyclePhase', () => {
     test('opts.dryRun is forwarded through to process()', async () => {
       captured.length = 0;
       const phase = new TestPhase();
-      const ctx = buildCtx({ sourceId: 'tenant-a' });
-      await phase.run(ctx, { dryRun: true });
+      await runPhase(phase.run(buildCtx({ sourceId: 'tenant-a' }), { dryRun: true }));
       expect(captured[0]!.dryRun).toBe(true);
     });
 
     test('omitting opts.dryRun leaves it undefined (not coerced)', async () => {
       captured.length = 0;
       const phase = new TestPhase();
-      const ctx = buildCtx({ sourceId: 'tenant-a' });
-      await phase.run(ctx);
+      await runPhase(phase.run(buildCtx({ sourceId: 'tenant-a' })));
       expect(captured[0]!.dryRun).toBeUndefined();
     });
   });
 
-  describe('budget meter construction', () => {
-    test('resolves explicit opts.budgetUsd override', async () => {
-      captured.length = 0;
+  describe('budget service composition', () => {
+    test('runs the phase with the explicit BudgetTracker layer cap', async () => {
       const phase = new TestPhase();
-      phase.onProcess = async ({ }) => {
-        // Inspect this.meter via untyped access (no public getter needed for the test).
-        const meter = (phase as unknown as { meter?: { check: (e: unknown) => { budgetUsd: number } } }).meter;
-        const check = meter?.check({
-          modelId: 'claude-haiku-4-5',
-          estimatedInputTokens: 1000,
-          maxOutputTokens: 100,
-        });
-        return { summary: 'ok', details: { budgetUsd: check?.budgetUsd } };
-      };
-      const ctx = buildCtx({ sourceId: 'tenant-a' });
-      const result = await phase.run(ctx, { budgetUsd: 5.0 });
+      phase.onProcess = ({ budget }) => budget.snapshot().pipe(
+        Effect.map((snapshot) => ({ summary: 'ok', details: { budgetUsd: snapshot.maxCostUsd } })),
+      );
+      const result = await runPhase(phase.run(buildCtx({ sourceId: 'tenant-a' })), { maxCostUsd: 5.0 });
       expect(result.details.budgetUsd).toBe(5.0);
     });
 
-    test('falls back to budgetUsdDefault when no override and no config key', async () => {
+    test('runs the phase with an uncapped deterministic BudgetTracker layer by default', async () => {
       const phase = new TestPhase();
-      phase.onProcess = async () => {
-        const meter = (phase as unknown as { meter?: { check: (e: unknown) => { budgetUsd: number } } }).meter;
-        const check = meter?.check({
-          modelId: 'claude-haiku-4-5',
-          estimatedInputTokens: 1000,
-          maxOutputTokens: 100,
-        });
-        return { summary: 'ok', details: { budgetUsd: check?.budgetUsd } };
-      };
-      const ctx = buildCtx({ sourceId: 'tenant-a' });
-      const result = await phase.run(ctx);
-      // budgetUsdDefault = 1.0 on TestPhase
-      expect(result.details.budgetUsd).toBe(1.0);
-    });
-
-    test('reads numeric config key when present', async () => {
-      const phase = new TestPhase();
-      phase.onProcess = async () => {
-        const meter = (phase as unknown as { meter?: { check: (e: unknown) => { budgetUsd: number } } }).meter;
-        const check = meter?.check({
-          modelId: 'claude-haiku-4-5',
-          estimatedInputTokens: 1000,
-          maxOutputTokens: 100,
-        });
-        return { summary: 'ok', details: { budgetUsd: check?.budgetUsd } };
-      };
-      const ctx = {
-        ...buildCtx({ sourceId: 'tenant-a' }),
-        config: { 'cycle.test_phase.budget_usd': 7.25 },
-      } as unknown as OperationContext;
-      const result = await phase.run(ctx);
-      expect(result.details.budgetUsd).toBe(7.25);
+      phase.onProcess = ({ budget }) => budget.snapshot().pipe(
+        Effect.map((snapshot) => ({ summary: 'ok', details: { budgetUsd: snapshot.maxCostUsd } })),
+      );
+      const result = await runPhase(phase.run(buildCtx({ sourceId: 'tenant-a' })));
+      expect(result.details.budgetUsd).toBeUndefined();
     });
   });
 });

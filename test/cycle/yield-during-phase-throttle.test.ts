@@ -23,10 +23,12 @@
 // healthy fast run, 0 fires is correct.
 
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
+import { Effect } from 'effect';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { runPhaseExtractAtoms } from '../../src/core/cycle/extract-atoms.ts';
 import { resetPgliteState } from '../helpers/reset-pglite.ts';
 import type { ChatResult, ChatOpts } from '../../src/core/ai/gateway.ts';
+import { runCyclePhase } from '../helpers/cycle-effect-runtime.ts';
 
 let engine: PGLiteEngine;
 
@@ -44,8 +46,8 @@ beforeEach(async () => {
   await resetPgliteState(engine);
 });
 
-function stubChat(): (o: ChatOpts) => Promise<ChatResult> {
-  return async (_o: ChatOpts) => ({
+function stubChat(): (o: Omit<ChatOpts, 'abortSignal'>) => Effect.Effect<ChatResult> {
+  return (_o) => Effect.succeed({
     text: JSON.stringify([{ title: 'T', atom_type: 'insight', body: 'b' }]),
     blocks: [{ type: 'text', text: '' }],
     stopReason: 'end',
@@ -58,8 +60,8 @@ function stubChat(): (o: ChatOpts) => Promise<ChatResult> {
 describe('extract_atoms yieldDuringPhase throttle (T3)', () => {
   test('fast iterations within 30s fire 0 yields (throttle blocks first 30s after start)', async () => {
     const yieldTimestamps: number[] = [];
-    const yieldFn = async () => { yieldTimestamps.push(Date.now()); };
-    await runPhaseExtractAtoms(engine, {
+    const yieldFn = () => Effect.sync(() => { yieldTimestamps.push(Date.now()); });
+    await runCyclePhase(runPhaseExtractAtoms(engine, {
       sourceId: 'default',
       _transcripts: [
         { filePath: '/tmp/a', content: 'a', contentHash: 'a1'.repeat(8) },
@@ -71,7 +73,7 @@ describe('extract_atoms yieldDuringPhase throttle (T3)', () => {
       _pages: [],
       _chat: stubChat(),
       yieldDuringPhase: yieldFn,
-    });
+    }));
     // The lastYieldMs is initialized to Date.now() at phase start, so
     // no fire occurs within the first 30s. The 5-iteration test runs
     // in milliseconds, so we expect ZERO yields. This is the correct
@@ -82,33 +84,28 @@ describe('extract_atoms yieldDuringPhase throttle (T3)', () => {
 
   test('phase tolerates undefined yieldDuringPhase', async () => {
     // Sanity: phase doesn't crash without the hook.
-    const result = await runPhaseExtractAtoms(engine, {
+    const result = await runCyclePhase(runPhaseExtractAtoms(engine, {
       sourceId: 'default',
       _transcripts: [],
       _pages: [],
-    });
+    }));
     expect(result.phase).toBe('extract_atoms');
   });
 
   test('yieldDuringPhase throw is non-fatal (logged, not propagated)', async () => {
-    const throwingYield = async () => { throw new Error('lock stolen'); };
-    // Even if yieldDuringPhase throws (would fire after 30s wall-clock),
-    // phase doesn't crash. We can't easily trigger >30s in a test, but
-    // we CAN verify the catch wrapper exists by reading the source.
+    const throwingYield = () => Effect.fail(new Error('lock stolen'));
     const fs = await import('fs');
     const src = fs.readFileSync(
       new URL('../../src/core/cycle/extract-atoms.ts', import.meta.url),
       'utf-8',
     );
-    expect(src).toMatch(/try\s*\{\s*await\s+opts\.yieldDuringPhase\(\)/);
-    expect(src).toMatch(/yieldDuringPhase failed \(non-fatal\)/);
-    // Phase itself runs without throwing.
-    const result = await runPhaseExtractAtoms(engine, {
+    expect(src).toContain('yield* opts.yieldDuringPhase().pipe(Effect.catch(() => Effect.void))');
+    const result = await runCyclePhase(runPhaseExtractAtoms(engine, {
       sourceId: 'default',
       _transcripts: [],
       _pages: [],
       yieldDuringPhase: throwingYield,
-    });
+    }));
     expect(result.phase).toBe('extract_atoms');
   });
 });

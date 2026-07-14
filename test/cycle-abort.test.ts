@@ -16,6 +16,7 @@
 
 import { describe, test, expect } from 'bun:test';
 import { Effect } from 'effect';
+import { runCyclePhase } from './helpers/cycle-effect-runtime.ts';
 
 // We can't easily import runCycle with a real engine for unit tests,
 // but we CAN test the checkAborted pattern and CycleOpts contract.
@@ -35,7 +36,7 @@ describe('CycleOpts.signal contract (v0.20.5)', () => {
 
     // Call with null engine + minimal opts — should return a report
     // (phases that need engine will be skipped)
-    const report = await Effect.runPromise(runCycle(null, {
+    const report = await runCyclePhase(runCycle(null, {
       brainDir: '/nonexistent-for-test',
       phases: [], // empty phases = no work
       signal: abort.signal,
@@ -53,7 +54,7 @@ describe('CycleOpts.signal contract (v0.20.5)', () => {
     // With a pre-aborted signal and phases that would run, it should
     // throw or return failed (depending on which phase catches it first)
     try {
-      const report = await Effect.runPromise(runCycle(null, {
+      const report = await runCyclePhase(runCycle(null, {
         brainDir: '/nonexistent-for-test',
         phases: ['lint'], // lint doesn't need engine, would normally run
         signal: abort.signal,
@@ -75,14 +76,11 @@ describe('CycleOpts.signal contract (v0.20.5)', () => {
     setTimeout(() => abort.abort(new Error('timeout')), 50);
 
     try {
-      const report = await Effect.runPromise(runCycle(null, {
+      const report = await runCyclePhase(runCycle(null, {
         brainDir: '/nonexistent-for-test',
         phases: ['lint', 'backlinks', 'orphans'],
         signal: abort.signal,
-        yieldBetweenPhases: async () => {
-          // Slow yield to give the abort time to fire
-          await new Promise(r => setTimeout(r, 100));
-        },
+        yieldBetweenPhases: () => Effect.sleep(100).pipe(Effect.asVoid),
       }));
       // If it returned cleanly, not all phases should have run
       // (abort should have prevented later phases)
@@ -162,7 +160,7 @@ describe('#1972 — complete cooperative-abort coverage', () => {
     const { runCycle } = await import('../src/core/cycle.ts');
     const abort = new AbortController();
     abort.abort(new Error('timeout'));
-    const report = await Effect.runPromise(runCycle(null, {
+    const report = await runCyclePhase(runCycle(null, {
       brainDir: '/nonexistent-for-test',
       phases: [],
       signal: abort.signal,

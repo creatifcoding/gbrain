@@ -9,6 +9,7 @@
 // is the active refresh path.
 
 import { describe, test, expect } from 'bun:test';
+import { Effect } from 'effect';
 import { buildYieldDuringPhase } from '../../src/core/cycle.ts';
 import type { LockHandle } from '../../src/core/cycle.ts';
 
@@ -38,7 +39,7 @@ describe('buildYieldDuringPhase (T3 codex fix)', () => {
   });
 
   test('returns a function when only outer is present', () => {
-    const fn = buildYieldDuringPhase(null, async () => {});
+    const fn = buildYieldDuringPhase(null, () => Effect.void);
     expect(typeof fn).toBe('function');
   });
 
@@ -46,23 +47,26 @@ describe('buildYieldDuringPhase (T3 codex fix)', () => {
     const tracker = makeMockLock();
     const fn = buildYieldDuringPhase(tracker.lock);
     expect(fn).toBeDefined();
-    await fn!();
+    await Effect.runPromise(fn!());
     expect(tracker.refreshCount).toBe(1);
-    await fn!();
+    await Effect.runPromise(fn!());
     expect(tracker.refreshCount).toBe(2);
-    await fn!();
+    await Effect.runPromise(fn!());
     expect(tracker.refreshCount).toBe(3);
   });
 
   test('each fire calls the outer hook AFTER lock.refresh', async () => {
     const tracker = makeMockLock();
     const callOrder: string[] = [];
-    const outer = async () => { callOrder.push('outer'); };
+    const outer = () => Effect.sync(() => { callOrder.push('outer'); });
     const fn = buildYieldDuringPhase({
       ...tracker.lock,
-      refresh: async () => { callOrder.push('refresh'); tracker.lock.refresh(); },
+      refresh: async () => {
+        callOrder.push('refresh');
+        await tracker.lock.refresh();
+      },
     }, outer);
-    await fn!();
+    await Effect.runPromise(fn!());
     expect(callOrder).toEqual(['refresh', 'outer']);
   });
 
@@ -72,20 +76,16 @@ describe('buildYieldDuringPhase (T3 codex fix)', () => {
       refresh: async () => { throw new Error('lock stolen'); },
       release: async () => {},
     };
-    const fn = buildYieldDuringPhase(badLock, async () => { outerCalled = true; });
-    // Must not throw.
-    await fn!();
+    const fn = buildYieldDuringPhase(badLock, () => Effect.sync(() => { outerCalled = true; }));
+    await Effect.runPromise(fn!());
     // Outer should still have run even though refresh threw.
     expect(outerCalled).toBe(true);
   });
 
   test('outer hook throw is non-fatal', async () => {
     const tracker = makeMockLock();
-    const fn = buildYieldDuringPhase(tracker.lock, async () => {
-      throw new Error('outer kaboom');
-    });
-    // Must not throw.
-    await fn!();
+    const fn = buildYieldDuringPhase(tracker.lock, () => Effect.fail(new Error('outer kaboom')));
+    await Effect.runPromise(fn!());
     // Refresh still fired despite outer failure.
     expect(tracker.refreshCount).toBe(1);
   });
@@ -93,7 +93,7 @@ describe('buildYieldDuringPhase (T3 codex fix)', () => {
   test('never calls lock.release (release stays separate from refresh)', async () => {
     const tracker = makeMockLock();
     const fn = buildYieldDuringPhase(tracker.lock);
-    for (let i = 0; i < 5; i++) await fn!();
+    for (let i = 0; i < 5; i++) await Effect.runPromise(fn!());
     expect(tracker.refreshCount).toBe(5);
     expect(tracker.releaseCount).toBe(0);
   });
