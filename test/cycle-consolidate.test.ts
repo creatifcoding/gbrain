@@ -1,3 +1,4 @@
+import { Effect } from 'effect';
 /**
  * v0.31 Phase 6 — dream-cycle `consolidate` phase tests.
  *
@@ -10,7 +11,6 @@
 
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
-import { configureGateway } from '../src/core/ai/gateway.ts';
 import { runPhaseConsolidate } from '../src/core/cycle/phases/consolidate.ts';
 
 let engine: PGLiteEngine;
@@ -18,20 +18,6 @@ let engine: PGLiteEngine;
 beforeAll(async () => {
   engine = new PGLiteEngine();
   await engine.connect({});
-  // initSchema() bakes the facts.embedding dim from the gateway's configured
-  // embedding model; the default is now 1280-d (ZE). This file's fixtures are
-  // 1536-d, so pin the legacy 1536-d OpenAI config (matching
-  // test/helpers/legacy-embedding-preload.ts) right before initSchema. The
-  // global preload sets this, but a co-sharded test that calls resetGateway()
-  // in its teardown nulls it, leaving initSchema to fall back to the 1280-d
-  // default and build a halfvec(1280) column the 1536-d inserts can't fill.
-  // Re-pinning here makes the schema deterministic regardless of shard
-  // neighbors (surfaced when #1972's new test files reshuffled the shards).
-  configureGateway({
-    embedding_model: 'openai:text-embedding-3-large',
-    embedding_dimensions: 1536,
-    env: { ...process.env },
-  });
   await engine.initSchema();
 });
 
@@ -48,7 +34,7 @@ beforeEach(async () => {
 const oldDate = () => new Date(Date.now() - 30 * 60 * 60 * 1000).toISOString();
 const recentDate = () => new Date(Date.now() - 60 * 1000).toISOString();
 function unitVec(): string {
-  const a = new Float32Array(1536);
+  const a = new Float32Array(1280);
   a[0] = 1.0;
   return '[' + Array.from(a).join(',') + ']';
 }
@@ -75,7 +61,7 @@ describe('runPhaseConsolidate', () => {
         [`fact ${i}`, oldDate(), unitVec()],
       );
     }
-    const r = await runPhaseConsolidate(engine, {});
+    const r = await Effect.runPromise(runPhaseConsolidate(engine, {}));
     expect(r.details.facts_consolidated).toBe(0);
     expect(r.details.takes_written).toBe(0);
   });
@@ -89,7 +75,7 @@ describe('runPhaseConsolidate', () => {
         [`fact ${i}`, recentDate(), unitVec()],
       );
     }
-    const r = await runPhaseConsolidate(engine, {});
+    const r = await Effect.runPromise(runPhaseConsolidate(engine, {}));
     expect(r.details.facts_consolidated).toBe(0);
     expect(r.details.buckets_skipped).toBeGreaterThanOrEqual(1);
   });
@@ -104,7 +90,7 @@ describe('runPhaseConsolidate', () => {
         [`alice fact ${i}`, oldDate(), unitVec()],
       );
     }
-    const r = await runPhaseConsolidate(engine, {});
+    const r = await Effect.runPromise(runPhaseConsolidate(engine, {}));
     expect(r.details.facts_consolidated).toBe(4);
     expect(r.details.takes_written).toBe(1);
 
@@ -138,7 +124,7 @@ describe('runPhaseConsolidate', () => {
         [`dryrun fact ${i}`, oldDate(), unitVec()],
       );
     }
-    const r = await runPhaseConsolidate(engine, { dryRun: true });
+    const r = await Effect.runPromise(runPhaseConsolidate(engine, { dryRun: true }));
     expect(r.details.dryRun).toBe(true);
     expect(r.details.facts_consolidated).toBe(3);
     expect(r.details.takes_written).toBe(1);
@@ -161,7 +147,7 @@ describe('runPhaseConsolidate', () => {
         [`orphan fact ${i}`, oldDate(), unitVec()],
       );
     }
-    const r = await runPhaseConsolidate(engine, {});
+    const r = await Effect.runPromise(runPhaseConsolidate(engine, {}));
     // Bucket processed (passes count + age gates) but cluster skipped (no page).
     expect(r.details.buckets_processed).toBeGreaterThanOrEqual(1);
     expect(r.details.facts_consolidated).toBe(0);
