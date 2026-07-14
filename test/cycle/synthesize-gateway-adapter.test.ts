@@ -74,8 +74,8 @@ describe('makeJudgeClient — construction-time provider probe', () => {
     expect(typeof judge?.create).toBe('function');
   });
 
-  test('A8: returns null when verdict model has an unknown provider prefix', () => {
-    expect(Effect.runSync(makeJudgeClient('notarealprovider:some-model'))).toBeNull();
+  test('A8: returns null when verdict model has an unknown provider prefix', async () => {
+    expect(await runWithGateway(makeJudgeClient('notarealprovider:some-model'))).toBeNull();
   });
 
   test('A9: returns a JudgeClient for non-Anthropic providers without an availability preflight', async () => {
