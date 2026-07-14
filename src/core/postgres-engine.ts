@@ -288,19 +288,10 @@ export class PostgresEngine implements BrainEngine {
       ? await this.connectionManager.ddl()
       : this.sql;
 
-    // Resolve the embedding dim/model from the gateway. v0.37 fix wave:
-    // fallbacks track the canonical defaults in `ai/defaults.ts` instead of
-    // stale v0.13 OpenAI literals, AND we store the full `provider:model`
-    // string in the DB config table — consumers like ze-switch and doctor
-    // expect the provider prefix. (Round-1 CDX-4 + A.8.)
-    let dims: number = DEFAULT_EMBEDDING_DIMENSIONS;
-    let model: string = DEFAULT_EMBEDDING_MODEL;
-    try {
-      const gw = await import('./ai/gateway.ts');
-      dims = gw.getEmbeddingDimensions();
-      model = gw.getEmbeddingModel() || model;
-    } catch { /* gateway not yet configured — use defaults */ }
-
+    // Schema sizing is selected at the engine runtime boundary. Engines are
+    // deliberately AI-agnostic: a gateway service is not process-global state.
+    const dims = this._savedConfig?.embeddingDimensions ?? DEFAULT_EMBEDDING_DIMENSIONS;
+    const model = this._savedConfig?.embeddingModel ?? DEFAULT_EMBEDDING_MODEL;
     const sqlText = getPostgresSchema(dims, model);
 
     // Advisory lock prevents concurrent initSchema() calls from deadlocking

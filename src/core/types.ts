@@ -1635,6 +1635,13 @@ export interface EngineConfig {
   engine?: 'postgres' | 'pglite';
   /** Load PGlite's live-query extension on the owning client. */
   liveQueries?: boolean;
+  /**
+   * Embedding schema metadata selected at the runtime boundary. Engines use
+   * this only while creating schema/config rows; they never inspect AI
+   * process-global state.
+   */
+  embeddingModel?: string;
+  embeddingDimensions?: number;
 }
 
 /**

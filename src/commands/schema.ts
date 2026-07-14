@@ -49,6 +49,8 @@ import {
 import type { SchemaPackManifest, PackPrimitive } from '../core/schema-pack/manifest-v1.ts';
 import { PACK_PRIMITIVES } from '../core/schema-pack/manifest-v1.ts';
 import { gbrainPath, loadConfig, configPath } from '../core/config.ts';
+import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
+import { makeAiGatewayLiveLayer } from '../core/ai/provider-adapter-live.ts';
 
 export async function runSchema(args: string[]): Promise<void> {
   const sub = args[0];
@@ -480,7 +482,12 @@ async function runDetectCmd(args: string[]): Promise<void> {
 
 async function runSuggestCmd(args: string[]): Promise<void> {
   const { json, source } = parseFlags(args);
-  const result = await withConnectedEngine((engine) => runSuggest(engine, { sourceId: source }));
+  const config = loadConfig() ?? {};
+  const result = await withConnectedEngine((engine) => Effect.runPromise(
+    runSuggest(engine, { sourceId: source }).pipe(
+      Effect.provide(makeAiGatewayLiveLayer(buildGatewayConfig(config))),
+    ),
+  ));
   if (json) {
     console.log(JSON.stringify({ schema_version: 1, ...result }, null, 2));
     return;

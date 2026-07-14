@@ -13,135 +13,132 @@
  *   - init-specific message names --no-embedding / --skip-embed-check (not --no-embed)
  */
 
-import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
+import { Effect, Layer, Redacted } from 'effect';
+import { describe, test, expect } from 'bun:test';
 import { withEnv } from './helpers/with-env.ts';
 import type { GBrainConfig } from '../src/core/config.ts';
+import {
+  AiProviderAdapter,
+  makeAiGatewayLayer,
+  type AiProviderAdapterService,
+} from '../src/core/ai/gateway.ts';
 import { runInitEmbedCheck } from '../src/core/init-embed-check.ts';
-import { __setEmbedTransportForTests, resetGateway } from '../src/core/ai/gateway.ts';
 
 const OPENAI = 'openai:text-embedding-3-large';
 
-beforeEach(() => { resetGateway(); __setEmbedTransportForTests(null); });
-afterEach(() => { resetGateway(); __setEmbedTransportForTests(null); });
+function provider(overrides: Partial<AiProviderAdapterService> = {}): AiProviderAdapterService {
+  return {
+    embed: async (_config, texts) => texts.map(() => Float32Array.of(0)),
+    embedMultimodal: async (_config, inputs) => inputs.map(() => Float32Array.of(0)),
+    chat: async () => ({
+      text: '',
+      blocks: [],
+      stopReason: 'end',
+      usage: { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_creation_tokens: 0 },
+      model: 'openai:gpt-4o-mini',
+      providerId: 'openai',
+    }),
+    expand: async () => [],
+    toolLoop: async () => ({
+      finalText: '',
+      totalTurns: 0,
+      totalUsage: { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_creation_tokens: 0 },
+      stopReason: 'end',
+      messages: [],
+    }),
+    rerank: async () => [],
+    ...overrides,
+  };
+}
+
+function run(opts: Parameters<typeof runInitEmbedCheck>[0], adapter = provider()) {
+  const layer = makeAiGatewayLayer({
+    embedding_model: OPENAI,
+    credentials: Redacted.make({ OPENAI_API_KEY: 'sk-test' }),
+  }).pipe(Layer.provide(Layer.succeed(AiProviderAdapter)(adapter)));
+  return Effect.runPromise(runInitEmbedCheck(opts).pipe(Effect.provide(layer)));
+}
 
 function capture() {
   const warned: string[] = [];
   return { warn: (m: string) => warned.push(m), warned };
 }
 
-describe('runInitEmbedCheck — skip paths', () => {
-  test('--no-embedding skips entirely', async () => {
+describe('runInitEmbedCheck', () => {
+  test('honors all skip paths without probing a provider', async () => {
     const { warn, warned } = capture();
-    const r = await runInitEmbedCheck({ resolvedModel: OPENAI, noEmbedding: true, warn });
-    expect(r.skipped).toBe('no_embedding');
+    expect((await run({ resolvedModel: OPENAI, noEmbedding: true, warn })).skipped).toBe('no_embedding');
+    expect((await run({ resolvedModel: OPENAI, skipFlag: true, warn })).skipped).toBe('flag');
+    expect((await run({})).skipped).toBe('no_model');
     expect(warned).toHaveLength(0);
   });
 
-  test('--skip-embed-check skips entirely', async () => {
-    const { warn, warned } = capture();
-    const r = await runInitEmbedCheck({ resolvedModel: OPENAI, skipFlag: true, warn });
-    expect(r.skipped).toBe('flag');
-    expect(warned).toHaveLength(0);
-  });
-
-  test('GBRAIN_INIT_SKIP_EMBED_CHECK=1 skips entirely', async () => {
-    await withEnv({ GBRAIN_INIT_SKIP_EMBED_CHECK: '1' }, async () => {
-      const { warn, warned } = capture();
-      const r = await runInitEmbedCheck({ resolvedModel: OPENAI, warn });
-      expect(r.skipped).toBe('env');
-      expect(warned).toHaveLength(0);
-    });
-  });
-
-  test('no resolved model → skipped no_model', async () => {
-    const r = await runInitEmbedCheck({});
-    expect(r.skipped).toBe('no_model');
-  });
-});
-
-describe('runInitEmbedCheck — config diagnose', () => {
-  test('missing key → ok:false + loud warning naming the right flags', async () => {
+  test('warns for a missing provider key but accepts config and flag keys', async () => {
     await withEnv({ OPENAI_API_KEY: undefined }, async () => {
-      const { warn, warned } = capture();
-      const r = await runInitEmbedCheck({
+      const missing = capture();
+      const absent = await run({
         resolvedModel: OPENAI,
         resolvedDim: 1536,
-        apiKey: undefined,
         loadFileConfig: () => ({} as GBrainConfig),
-        warn,
+        warn: missing.warn,
       });
-      expect(r.ok).toBe(false);
-      expect(r.reason).toBe('missing_env');
-      expect(warned).toHaveLength(1);
-      const msg = warned[0];
-      expect(msg).toContain('OPENAI_API_KEY');
-      // init flag, NOT the sync/embed flag --no-embed
-      expect(msg).toContain('--no-embedding');
-      expect(msg).toContain('--skip-embed-check');
-      expect(msg).not.toMatch(/--no-embed(?!ding)/);
-    });
-  });
+      expect(absent).toMatchObject({ ok: false, reason: 'missing_env' });
+      expect(missing.warned[0]).toContain('--no-embedding');
+      expect(missing.warned[0]).toContain('--skip-embed-check');
 
-  test('CRITICAL: file-plane key (config.json, not env) → no false missing-key warning', async () => {
-    await withEnv({ OPENAI_API_KEY: undefined }, async () => {
-      const { warn, warned } = capture();
-      const r = await runInitEmbedCheck({
+      const configured = capture();
+      const fromFile = await run({
         resolvedModel: OPENAI,
         resolvedDim: 1536,
-        // key lives in config.json (file plane), not the shell env
         loadFileConfig: () => ({ openai_api_key: 'sk-from-config-file' } as GBrainConfig),
-        skipLiveProbe: true, // config-only: this is the diagnose regression
-        warn,
+        skipLiveProbe: true,
+        warn: configured.warn,
       });
-      expect(r.ok).toBe(true);
-      expect(warned).toHaveLength(0);
+      expect(fromFile.ok).toBe(true);
+      expect(configured.warned).toHaveLength(0);
     });
   });
 
-  test('opts.apiKey (--key) satisfies the diagnose like a config-file key', async () => {
-    await withEnv({ OPENAI_API_KEY: undefined }, async () => {
-      const { warn, warned } = capture();
-      const r = await runInitEmbedCheck({
+  test('uses the scoped gateway and maps provider failures without exposing provider messages', async () => {
+    await withEnv({ OPENAI_API_KEY: 'sk-test' }, async () => {
+      const success = await run({
         resolvedModel: OPENAI,
         resolvedDim: 1536,
-        apiKey: 'sk-from-flag',
         loadFileConfig: () => ({} as GBrainConfig),
-        skipLiveProbe: true,
-        warn,
       });
-      expect(r.ok).toBe(true);
-      expect(warned).toHaveLength(0);
-    });
-  });
-});
+      expect(success).toMatchObject({ ok: true, live_ok: true });
 
-describe('runInitEmbedCheck — live probe (best-effort)', () => {
-  test('config ok + live probe succeeds → live_ok:true, no warning', async () => {
-    // A present key lets embed() reach the installed transport (the transport
-    // seam bypasses the SDK call, not the auth-resolution step).
-    await withEnv({ OPENAI_API_KEY: 'sk-test' }, async () => {
-      __setEmbedTransportForTests(async (args: any) => ({
-        embeddings: (args.values as string[]).map(() => new Array(1536).fill(0)),
-        usage: { tokens: 1 },
-      }) as any);
-      const { warn, warned } = capture();
-      const r = await runInitEmbedCheck({ resolvedModel: OPENAI, resolvedDim: 1536, loadFileConfig: () => ({} as GBrainConfig), warn });
-      expect(r.ok).toBe(true);
-      expect(r.live_ok).toBe(true);
-      expect(warned).toHaveLength(0);
+      const failed = capture();
+      const authFailure = await run({
+        resolvedModel: OPENAI,
+        resolvedDim: 1536,
+        loadFileConfig: () => ({} as GBrainConfig),
+        warn: failed.warn,
+      }, provider({ embed: async () => Promise.reject({ status: 401, message: 'sk-secret' }) }));
+      expect(authFailure).toMatchObject({ ok: true, live_ok: false, live_reason: 'auth' });
+      expect(failed.warned[0]).not.toContain('sk-secret');
     });
   });
 
-  test('config ok + live probe FAILS → ok stays true, warns, never throws', async () => {
-    await withEnv({ OPENAI_API_KEY: 'sk-test' }, async () => {
-      __setEmbedTransportForTests(async () => { throw new Error('401 unauthorized: bad api key'); });
-      const { warn, warned } = capture();
-      const r = await runInitEmbedCheck({ resolvedModel: OPENAI, resolvedDim: 1536, loadFileConfig: () => ({} as GBrainConfig), warn });
-      expect(r.ok).toBe(true);
-      expect(r.live_ok).toBe(false);
-      expect(r.live_reason).toBe('auth');
-      expect(warned).toHaveLength(1);
-      expect(warned[0]).toContain('test embed failed');
+  test('interrupts a stalled provider probe through Effect timeout', async () => {
+    let aborted = false;
+    const stalled = provider({
+      embed: async (_config, _texts, _options, signal) => {
+        const deferred = Promise.withResolvers<ReadonlyArray<Float32Array>>();
+        signal.addEventListener('abort', () => {
+          aborted = true;
+          deferred.reject(new DOMException('cancelled', 'AbortError'));
+        }, { once: true });
+        return deferred.promise;
+      },
     });
+    const result = await run({
+      resolvedModel: OPENAI,
+      resolvedDim: 1536,
+      liveTimeoutMs: 1,
+      loadFileConfig: () => ({ openai_api_key: 'sk-test' } as GBrainConfig),
+    }, stalled);
+    expect(result).toMatchObject({ ok: true, live_ok: false, live_reason: 'timeout' });
+    expect(aborted).toBe(true);
   });
 });

@@ -10,6 +10,8 @@
 // returns deterministic heuristic-only suggestions rather than throwing.
 // Test seam via `opts.suggestFn` lets unit tests stub the LLM entirely.
 
+import { Effect } from 'effect';
+import { AiGateway } from '../ai/gateway.ts';
 import type { BrainEngine } from '../engine.ts';
 import { runDetect, type DetectResult } from './detect.ts';
 
@@ -67,65 +69,65 @@ function heuristicSuggestions(detected: DetectResult): RawSuggestion[] {
   }));
 }
 
-export async function runSuggest(
-  engine: BrainEngine,
-  opts: SuggestOpts = {},
-): Promise<SuggestResult> {
-  const sourceId = opts.sourceId ?? 'default';
-  const maxSampleSize = opts.maxSampleSize ?? 200;
+export const runSuggest = Effect.fn('SchemaPack.runSuggest')(
+  function*(engine: BrainEngine, opts: SuggestOpts = {}) {
+    const gateway = yield* AiGateway;
+    const sourceId = opts.sourceId ?? 'default';
+    const maxSampleSize = opts.maxSampleSize ?? 200;
 
-  const detected = await runDetect(engine, { sourceId, maxTypes: 50 });
-  const notes: string[] = [];
+    const detected = yield* Effect.tryPromise({
+      try: () => runDetect(engine, { sourceId, maxTypes: 50 }),
+      catch: (cause) => cause,
+    });
+    const notes: string[] = [];
 
-  const promptInput: SuggestPromptInput = {
-    detected,
-    sampleSize: Math.min(maxSampleSize, detected.total_pages),
-  };
+    const promptInput: SuggestPromptInput = {
+      detected,
+      sampleSize: Math.min(maxSampleSize, detected.total_pages),
+    };
 
-  let raw: RawSuggestion[];
-  if (opts.suggestFn) {
-    raw = await opts.suggestFn(promptInput);
-  } else {
-    // Try the gateway; on any failure fall back to heuristic.
-    try {
-      const { isAvailable } = await import('../ai/gateway.ts');
-      if (!isAvailable('chat')) {
+    let raw: RawSuggestion[];
+    if (opts.suggestFn) {
+      raw = yield* Effect.tryPromise({
+        try: () => opts.suggestFn!(promptInput),
+        catch: (cause) => cause,
+      });
+    } else {
+      // Availability is an effectful gateway capability. The actual prompt
+      // refinement remains deliberately deferred, so every unavailable/error
+      // path preserves the deterministic heuristic fallback.
+      const chatAvailable = yield* gateway.isAvailable('chat').pipe(
+        Effect.catch(() => Effect.succeed(false)),
+      );
+      if (!chatAvailable) {
         notes.push('No LLM chat provider configured — returning heuristic-only suggestions.');
-        raw = heuristicSuggestions(detected);
       } else {
-        // Real gateway call deferred to a future wave; v0.39.0.0 ships the
-        // hermetic heuristic-by-default path and the test seam. The full
-        // LLM prompt-tuning loop is in test/eval-schema-authoring (T16)
-        // which uses the same `suggestFn` seam.
         notes.push('LLM refinement deferred to v0.39.1+; using heuristic fallback.');
-        raw = heuristicSuggestions(detected);
       }
-    } catch {
-      notes.push('Gateway unavailable — using heuristic fallback.');
       raw = heuristicSuggestions(detected);
     }
-  }
 
-  // Public reshape: clamp confidence to [0, 1], dedup by summary, sort by
-  // confidence desc.
-  const seen = new Set<string>();
-  const suggestions: Suggestion[] = [];
-  for (const r of raw) {
-    if (seen.has(r.summary)) continue;
-    seen.add(r.summary);
-    const c = Math.max(0, Math.min(1, Number.isFinite(r.confidence) ? r.confidence : 0));
-    suggestions.push({
-      kind: r.kind,
-      summary: r.summary,
-      confidence: c,
-      evidence: r.evidence ?? [],
-    });
-  }
-  suggestions.sort((a, b) => b.confidence - a.confidence);
+    // Public reshape: clamp confidence to [0, 1], dedup by summary, sort by
+    // confidence desc.
+    const seen = new Set<string>();
+    const suggestions: Suggestion[] = [];
+    for (const r of raw) {
+      if (seen.has(r.summary)) continue;
+      seen.add(r.summary);
+      const c = Math.max(0, Math.min(1, Number.isFinite(r.confidence) ? r.confidence : 0));
+      suggestions.push({
+        kind: r.kind,
+        summary: r.summary,
+        confidence: c,
+        evidence: r.evidence ?? [],
+      });
+    }
+    suggestions.sort((a, b) => b.confidence - a.confidence);
 
-  if (detected.untyped_pages > 0 && suggestions.length === 0) {
-    notes.push(`${detected.untyped_pages} untyped pages detected but no suggestions produced — run \`gbrain schema review-candidates --json\` to see the disk-derived candidate set.`);
-  }
+    if (detected.untyped_pages > 0 && suggestions.length === 0) {
+      notes.push(`${detected.untyped_pages} untyped pages detected but no suggestions produced — run \`gbrain schema review-candidates --json\` to see the disk-derived candidate set.`);
+    }
 
-  return { suggestions, notes, source_id: sourceId };
-}
+    return { suggestions, notes, source_id: sourceId };
+  },
+);

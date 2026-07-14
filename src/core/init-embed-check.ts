@@ -27,10 +27,11 @@
  * `embedding_check`.
  */
 
+import { Effect } from 'effect';
 import type { GBrainConfig } from './config.ts';
 import { loadConfigFileOnly } from './config.ts';
 import { buildGatewayConfig } from './ai/build-gateway-config.ts';
-import { diagnoseEmbedding, type EmbeddingDiagnosis } from './ai/gateway.ts';
+import { AiGateway, diagnoseEmbedding, type EmbeddingDiagnosis } from './ai/gateway.ts';
 
 export interface InitEmbedCheckResult {
   /** config-level ok: provider key present + recipe valid. */
@@ -64,39 +65,51 @@ export interface RunInitEmbedCheckOpts {
   liveTimeoutMs?: number;
 }
 
-/** Classify a live-probe error into a coarse, stable reason. */
+/** Classify a gateway probe failure into a coarse, stable reason. */
 function classifyLiveReason(err: unknown): string {
-  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
-  if (/timed out|timeout|abort/.test(msg)) return 'timeout';
-  if (/auth|unauthor|401|403|api[_-]?key|credential/.test(msg)) return 'auth';
-  if (/rate.?limit|429|too many/.test(msg)) return 'rate_limit';
-  if (/network|econn|fetch failed|enotfound|dns/.test(msg)) return 'network';
+  if (typeof err === 'object' && err !== null && '_tag' in err && typeof err._tag === 'string' && /timeout/i.test(err._tag)) {
+    return 'timeout';
+  }
+  if (typeof err === 'object' && err !== null && 'reason' in err && typeof err.reason === 'string') {
+    switch (err.reason) {
+      case 'timeout':
+      case 'authentication_failed':
+      case 'rate_limited':
+      case 'network_failure':
+        return {
+          timeout: 'timeout',
+          authentication_failed: 'auth',
+          rate_limited: 'rate_limit',
+          network_failure: 'network',
+        }[err.reason];
+    }
+  }
   return 'unknown';
 }
 
 /**
- * Best-effort live test-embed against the currently-configured gateway.
- * 1 token, 5s timeout. Never throws — returns a tagged result.
+ * Best-effort live test-embed through the scoped gateway.
  *
- * (Purpose-built rather than reusing `models.ts:probeEmbeddingReachability`,
- * which is private and returns the doctor-shaped `ProbeResult`. v0.42+ TODO:
- * unify the two onto one shared embed-probe core.)
+ * The timeout is an Effect interruption boundary, so provider cancellation is
+ * owned by the gateway adapter rather than an init-specific AbortController.
  */
-export async function liveTestEmbed(
-  opts?: { timeoutMs?: number },
-): Promise<{ ok: true } | { ok: false; reason: string; message: string }> {
-  const { embed } = await import('./ai/gateway.ts');
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(new Error('embed probe timed out')), opts?.timeoutMs ?? 5000);
-  try {
-    await embed(['probe'], { inputType: 'query', abortSignal: controller.signal });
-    return { ok: true };
-  } catch (err) {
-    return { ok: false, reason: classifyLiveReason(err), message: err instanceof Error ? err.message : String(err) };
-  } finally {
-    clearTimeout(timer);
-  }
-}
+export const liveTestEmbed = Effect.fn('InitEmbedCheck.liveTestEmbed')(
+  function*(opts?: { timeoutMs?: number }) {
+    const gateway = yield* AiGateway;
+    return yield* gateway.embed(['probe'], { inputType: 'query' }).pipe(
+      Effect.timeout(opts?.timeoutMs ?? 5000),
+      Effect.as({ ok: true } as const),
+      Effect.catch((err) => {
+        const reason = classifyLiveReason(err);
+        return Effect.succeed({
+          ok: false as const,
+          reason,
+          message: `Embedding provider probe failed (${reason}).`,
+        });
+      }),
+    );
+  },
+);
 
 /** Init-specific warning for a non-ok diagnosis. Names `--no-embedding` +
  *  `--skip-embed-check` (NOT `--no-embed`, which is the sync/embed flag). */
@@ -151,41 +164,43 @@ function formatLiveProbeWarning(p: { reason: string; message: string }, model: s
  * runs a best-effort live probe. Warns to stderr; never throws; init proceeds
  * regardless. Returns the result for the `--json` envelope.
  */
-export async function runInitEmbedCheck(opts: RunInitEmbedCheckOpts): Promise<InitEmbedCheckResult> {
-  const warn = opts.warn ?? ((m: string) => console.error(m));
+export const runInitEmbedCheck = Effect.fn('InitEmbedCheck.run')(
+  function*(opts: RunInitEmbedCheckOpts) {
+    const warn = opts.warn ?? ((m: string) => console.error(m));
 
-  if (opts.noEmbedding) return { ok: true, skipped: 'no_embedding' };
-  if (opts.skipFlag) return { ok: true, skipped: 'flag' };
-  if (process.env.GBRAIN_INIT_SKIP_EMBED_CHECK === '1') return { ok: true, skipped: 'env' };
-  // No model resolved means resolveAIOptions already fail-loud'd (or deferred);
-  // nothing to validate here.
-  if (!opts.resolvedModel) return { ok: true, skipped: 'no_model' };
+    if (opts.noEmbedding) return { ok: true, skipped: 'no_embedding' } satisfies InitEmbedCheckResult;
+    if (opts.skipFlag) return { ok: true, skipped: 'flag' } satisfies InitEmbedCheckResult;
+    if (process.env.GBRAIN_INIT_SKIP_EMBED_CHECK === '1') return { ok: true, skipped: 'env' } satisfies InitEmbedCheckResult;
+    // No model resolved means resolveAIOptions already fail-loud'd (or deferred);
+    // nothing to validate here.
+    if (!opts.resolvedModel) return { ok: true, skipped: 'no_model' } satisfies InitEmbedCheckResult;
 
-  // Build the effective gateway config the SAME way runtime does so the check
-  // sees the same keys AND provider base URLs (D1A + D7A).
-  const loadFile = opts.loadFileConfig ?? loadConfigFileOnly;
-  const fileCfg = loadFile() ?? ({} as GBrainConfig);
-  const effective: GBrainConfig = {
-    ...fileCfg,
-    embedding_model: opts.resolvedModel,
-    embedding_dimensions: opts.resolvedDim,
-    expansion_model: opts.expansionModel ?? fileCfg.expansion_model,
-    chat_model: opts.chatModel ?? fileCfg.chat_model,
-    ...(opts.apiKey ? { openai_api_key: opts.apiKey } : {}),
-  };
+    // Build the effective gateway config the SAME way runtime does so the check
+    // sees the same keys AND provider base URLs (D1A + D7A).
+    const loadFile = opts.loadFileConfig ?? loadConfigFileOnly;
+    const fileCfg = loadFile() ?? ({} as GBrainConfig);
+    const effective: GBrainConfig = {
+      ...fileCfg,
+      embedding_model: opts.resolvedModel,
+      embedding_dimensions: opts.resolvedDim,
+      expansion_model: opts.expansionModel ?? fileCfg.expansion_model,
+      chat_model: opts.chatModel ?? fileCfg.chat_model,
+      ...(opts.apiKey ? { openai_api_key: opts.apiKey } : {}),
+    };
 
-  const diag = diagnoseEmbedding(buildGatewayConfig(effective));
-  if (!diag.ok) {
-    warn(formatInitEmbedWarning(diag));
-    return { ok: false, reason: diag.reason };
-  }
+    const diag = diagnoseEmbedding(buildGatewayConfig(effective));
+    if (!diag.ok) {
+      yield* Effect.sync(() => warn(formatInitEmbedWarning(diag)));
+      return { ok: false, reason: diag.reason } satisfies InitEmbedCheckResult;
+    }
 
-  if (opts.skipLiveProbe) return { ok: true };
+    if (opts.skipLiveProbe) return { ok: true } satisfies InitEmbedCheckResult;
 
-  const probe = await liveTestEmbed({ timeoutMs: opts.liveTimeoutMs });
-  if (!probe.ok) {
-    warn(formatLiveProbeWarning(probe, opts.resolvedModel));
-    return { ok: true, live_ok: false, live_reason: probe.reason };
-  }
-  return { ok: true, live_ok: true };
-}
+    const probe = yield* liveTestEmbed({ timeoutMs: opts.liveTimeoutMs });
+    if (!probe.ok) {
+      yield* Effect.sync(() => warn(formatLiveProbeWarning(probe, opts.resolvedModel)));
+      return { ok: true, live_ok: false, live_reason: probe.reason } satisfies InitEmbedCheckResult;
+    }
+    return { ok: true, live_ok: true } satisfies InitEmbedCheckResult;
+  },
+);

@@ -494,19 +494,10 @@ export class PGLiteEngine implements BrainEngine {
     // installs and modern brains.
     await this.applyForwardReferenceBootstrap();
 
-    // Resolve embedding dim/model from gateway. v0.37 fix wave: fallbacks
-    // track the canonical defaults in `ai/defaults.ts` (zeroentropyai:zembed-1
-    // / 1280d) instead of the stale v0.13 OpenAI literals, AND we store the
-    // full `provider:model` string in the DB config table — consumers like
-    // ze-switch, doctor, and recommendation-context expect the provider
-    // prefix. (Round-1 CDX-4 + A.8.)
-    let dims: number = DEFAULT_EMBEDDING_DIMENSIONS;
-    let model: string = DEFAULT_EMBEDDING_MODEL;
-    try {
-      const gw = await import('./ai/gateway.ts');
-      dims = gw.getEmbeddingDimensions();
-      model = gw.getEmbeddingModel() || model;
-    } catch { /* gateway not configured — use defaults */ }
+    // Schema sizing is selected at the engine runtime boundary. Engines are
+    // deliberately AI-agnostic: a gateway service is not process-global state.
+    const dims = this._savedConfig?.embeddingDimensions ?? DEFAULT_EMBEDDING_DIMENSIONS;
+    const model = this._savedConfig?.embeddingModel ?? DEFAULT_EMBEDDING_MODEL;
 
     await this.db.exec(getPGLiteSchema(dims, model));
 

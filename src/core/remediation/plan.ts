@@ -3,6 +3,7 @@
 // so onboard + MCP run_onboard call the same library without parsing argv
 // or invoking console.* / process.exit.
 
+import { Effect } from 'effect';
 import type { BrainEngine } from '../engine.ts';
 import {
   computeRecommendations,
@@ -36,41 +37,43 @@ export const SYNTHETIC_CHECK_NAMES = [
  *   - gbrain onboard --check (reframes as onboarding language)
  *   - MCP run_onboard (admin scope, returns plan as JSON envelope)
  */
-export async function computeRemediationPlan(
-  engine: BrainEngine,
-  opts: RemediationPlanOpts = {},
-): Promise<RemediationPlan> {
-  const targetScore = opts.targetScore ?? 90;
+export const computeRemediationPlan = Effect.fn('Remediation.computePlan')(
+  function*(engine: BrainEngine, opts: RemediationPlanOpts = {}) {
+    const targetScore = opts.targetScore ?? 90;
 
-  // Cheap path (D7) — don't run slow doctor checks for the plan surface.
-  // The recommendation generator works from BrainHealth + context alone.
-  const health = await engine.getHealth();
-  const ctx = await loadRecommendationContext(engine);
-  const recs = computeRecommendations(health, ctx, opts.extraRemediations ?? []);
-  const syntheticChecks = SYNTHETIC_CHECK_NAMES.map((name) => ({
-    name,
-    status: 'ok' as const,
-  }));
-  const classifications = classifyChecks(syntheticChecks, ctx);
-  const ceiling = maxReachableScore(health, classifications);
+    // Cheap path (D7) — don't run slow doctor checks for the plan surface.
+    // The recommendation generator works from BrainHealth + context alone.
+    const health = yield* Effect.tryPromise({
+      try: () => engine.getHealth(),
+      catch: (cause) => cause,
+    });
+    const ctx = yield* loadRecommendationContext(engine);
+    const recs = computeRecommendations(health, ctx, opts.extraRemediations ?? []);
+    const syntheticChecks = SYNTHETIC_CHECK_NAMES.map((name) => ({
+      name,
+      status: 'ok' as const,
+    }));
+    const classifications = classifyChecks(syntheticChecks, ctx);
+    const ceiling = maxReachableScore(health, classifications);
 
-  const filteredRecs = recs.filter((r) => r.status === 'remediable');
-  const estTotalSeconds = filteredRecs.reduce((sum, r) => sum + r.est_seconds, 0);
-  const estTotalUsd = filteredRecs.reduce((sum, r) => sum + (r.est_usd_cost ?? 0), 0);
+    const filteredRecs = recs.filter((r) => r.status === 'remediable');
+    const estTotalSeconds = filteredRecs.reduce((sum, r) => sum + r.est_seconds, 0);
+    const estTotalUsd = filteredRecs.reduce((sum, r) => sum + (r.est_usd_cost ?? 0), 0);
 
-  const blocked = classifications
-    .filter((c) => c.status === 'blocked')
-    .map((c) => ({ check: c.check, reason: c.reason ?? 'prerequisite missing' }));
+    const blocked = classifications
+      .filter((c) => c.status === 'blocked')
+      .map((c) => ({ check: c.check, reason: c.reason ?? 'prerequisite missing' }));
 
-  return {
-    schema_version: 2,
-    brain_score_current: health.brain_score,
-    brain_score_target: targetScore,
-    max_reachable_score: ceiling,
-    target_unreachable: targetScore > ceiling,
-    plan: filteredRecs.map((r, i) => ({ step: i + 1, ...r })),
-    est_total_seconds: estTotalSeconds,
-    est_total_usd_cost: Number(estTotalUsd.toFixed(2)),
-    blocked,
-  };
-}
+    return {
+      schema_version: 2,
+      brain_score_current: health.brain_score,
+      brain_score_target: targetScore,
+      max_reachable_score: ceiling,
+      target_unreachable: targetScore > ceiling,
+      plan: filteredRecs.map((r, i) => ({ step: i + 1, ...r })),
+      est_total_seconds: estTotalSeconds,
+      est_total_usd_cost: Number(estTotalUsd.toFixed(2)),
+      blocked,
+    };
+  },
+);
