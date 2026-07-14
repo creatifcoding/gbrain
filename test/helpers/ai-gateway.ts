@@ -92,16 +92,6 @@ export function makeGatewayTestLayer(
 }
 
 /**
- * Retains the gateway, adapter, and one shared budget service. Use this when
- * the operation under test requires both `AiGateway` and `BudgetTrackerService`.
- */
-export function makeGatewayTestRuntimeLayer(
-  options: GatewayTestLayerOptions = {},
-): Layer.Layer<AiGateway | AiProviderAdapter | BudgetTrackerService> {
-  return makeAiGatewayLayer(makeGatewayTestConfig(options.config)).pipe(
-    Layer.provideMerge(makeGatewayTestDependencies(options)),
-  );
-}
  * Builds the production provider adapter inside an isolated layer. Use only
  * for explicit wire-boundary tests that install their own deterministic fetch
  * boundary; ordinary tests should use `makeGatewayTestLayer`.
