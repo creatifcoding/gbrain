@@ -38,9 +38,7 @@ interface McpTransportClosePort {
  * transport-local IPC resource; process signals and the BrainEngine lifetime
  * belong to commands/serve.ts' single runtime owner.
  */
-export const startMcpServer: (
-  engine: BrainEngine,
-) => Effect.Effect<McpServerHandle, McpServerFailure> = Effect.fn('McpServer.start')(
+export const startMcpServer = Effect.fn('McpServer.start')(
   function*(engine: BrainEngine) {
     const server = new Server(
       { name: 'gbrain', version: VERSION },
@@ -103,25 +101,29 @@ export const startMcpServer: (
         resolveSocket = socket;
         const defaultSource = process.env.GBRAIN_SOURCE || 'default';
         return Effect.tryPromise({
-          try: () => startResolveIpcServer(
-            socket,
-            (req) =>
-              resolveEntitiesToPointers(
-                engine,
-                req.sourceId || defaultSource,
-                req.candidates ?? [],
-                {
-                  priorContextText: req.priorContextText,
-                  maxPointers: req.maxPointers,
-                  suppression: req.suppression,
-                },
-              ),
-            (block) => logDeliveredReflexPointers(engine, block.pointers),
-          ),
+          try: () =>
+            startResolveIpcServer(
+              socket,
+              (req) =>
+                resolveEntitiesToPointers(
+                  engine,
+                  req.sourceId || defaultSource,
+                  req.candidates ?? [],
+                  {
+                    priorContextText: req.priorContextText,
+                    maxPointers: req.maxPointers,
+                    suppression: req.suppression,
+                  },
+                ),
+              (block) => logDeliveredReflexPointers(engine, block.pointers),
+            ),
           catch: () => new McpServerFailure({ operation: 'resolve_ipc' }),
-        }).pipe(Effect.tap((ipcServer) => Effect.sync(() => {
-          resolveServer = ipcServer;
-        })));
+        }).pipe(
+          Effect.tap((ipcServer) => Effect.sync(() => {
+            resolveServer = ipcServer;
+          })),
+          Effect.asVoid,
+        );
       }),
       Effect.catch(() => Effect.void),
     );
@@ -143,7 +145,9 @@ export const startMcpServer: (
       },
     } satisfies McpServerHandle;
   },
-);
+) as unknown as (
+  engine: BrainEngine,
+) => Effect.Effect<McpServerHandle, McpServerFailure>;
 
 // Backward compat: used by `gbrain call` command (trusted local path).
 // v0.31.8 (D22): accept opts.sourceId so `gbrain call --source X <op> <json>`

@@ -2,6 +2,7 @@ import { Effect, Layer, ManagedRuntime } from 'effect';
 
 import { makeAiGatewayLiveLayer } from '../ai/provider-adapter-live.ts';
 import type { AIGatewayConfig } from '../ai/types.ts';
+import { makeBudgetTrackerLayer } from '../budget/budget-tracker.ts';
 import type { BrainEngine } from '../engine.ts';
 import { BrainEngineResource } from './services.ts';
 
@@ -33,8 +34,12 @@ export function makeManagedServeRuntime(
   // The serve process has one gateway lifetime. MCP tool invocations still
   // cross the SDK callback adapter, but no module-global gateway is configured
   // or reconfigured between requests.
+  const budgetLayer = makeBudgetTrackerLayer({ label: 'serve' });
+  const gatewayLayer = makeAiGatewayLiveLayer(gatewayConfig).pipe(
+    Layer.provide(budgetLayer),
+  );
   const runtime = ManagedRuntime.make(
-    Layer.merge(engineLayer, makeAiGatewayLiveLayer(gatewayConfig)),
+    Layer.merge(engineLayer, gatewayLayer),
   );
 
   return {
