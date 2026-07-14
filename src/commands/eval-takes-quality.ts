@@ -28,6 +28,7 @@ import { resolveCycleDefault, cycleDefaultSuffix } from '../core/eval/cycle-defa
 import { writeReceipt } from '../core/takes-quality-eval/receipt-write.ts';
 import { loadReceiptFromDisk } from '../core/takes-quality-eval/replay.ts';
 import { compareReceipts } from '../core/takes-quality-eval/regress.ts';
+import type { TakesQualityReceipt } from '../core/takes-quality-eval/receipt.ts';
 import { loadTrend, renderTrendTable, type TrendRow } from '../core/takes-quality-eval/trend.ts';
 
 const HELP = `gbrain eval takes-quality — reproducible cross-modal quality eval
@@ -238,7 +239,7 @@ export async function runEvalTakesQuality(engine: BrainEngine, args: string[]): 
       // best-effort: do NOT fail the regress comparison just because we
       // couldn't persist this run's receipt
     }
-    const delta = compareReceipts(result.receipt, prior, { threshold });
+    const delta = compareReceipts(result.receipt as TakesQualityReceipt, prior, { threshold });
     if (json) {
       console.log(JSON.stringify({ schema_version: 1, current: result.receipt, prior, delta }, null, 2));
     } else {
