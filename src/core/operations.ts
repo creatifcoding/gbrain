@@ -4185,29 +4185,7 @@ const recall: Operation = {
         limit,
         visibility,
       });
-    } else if (typeof p.session_id === 'string' && p.session_id.length > 0) {
-      rows = await ctx.engine.listFactsBySession(sourceId, p.session_id, {
-        activeOnly: !includeExpired,
-        limit,
-        visibility,
-      });
-    } else if (p.since !== undefined) {
-      const since = parseSinceParam(p.since);
-      if (since) {
-        rows = await ctx.engine.listFactsSince(sourceId, since, {
-          activeOnly: !includeExpired,
-          limit,
-          visibility,
-        });
-      }
-    } else {
-      // No filter: return recent across the source.
-      rows = await ctx.engine.listFactsSince(sourceId, new Date(0), {
-        activeOnly: !includeExpired,
-        limit,
-        visibility,
-      });
-    }
+    });
 
     if (grep) rows = rows.filter(r => r.fact.toLowerCase().includes(grep));
 
