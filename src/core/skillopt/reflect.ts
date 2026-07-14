@@ -13,7 +13,7 @@
  * context so the optimizer doesn't re-propose previously-failing edits.
  */
 
-import { Effect } from 'effect';
+import { Effect, Result } from 'effect';
 import { AiGateway, type AiGatewayService } from '../ai/gateway.ts';
 import type { EditOp, ScoredRollout, Judge, RuleCheck } from './types.ts';
 import type { RejectedEntry } from './rejected-buffer.ts';
@@ -185,18 +185,18 @@ export const runOneShotRewrite = Effect.fn('Skillopt.runOneShotRewrite')(functio
     messages: [{ role: 'user', content: userMsg }],
     maxTokens: 4096,
     cacheSystem: true,
-  }).pipe(Effect.either);
-  if (result._tag === 'Left') {
-    return { newBody: '', usage, error: `one_shot_rewrite_failed: ${result.left.message}` };
+  }).pipe(Effect.result);
+  if (Result.isFailure(result)) {
+    return { newBody: '', usage, error: `one_shot_rewrite_failed: ${result.failure.message}` };
   }
-  usage.input_tokens += result.right.usage.input_tokens;
-  usage.output_tokens += result.right.usage.output_tokens;
-  usage.cache_read_tokens += result.right.usage.cache_read_tokens;
-  usage.cache_creation_tokens += result.right.usage.cache_creation_tokens;
+  usage.input_tokens += result.success.usage.input_tokens;
+  usage.output_tokens += result.success.usage.output_tokens;
+  usage.cache_read_tokens += result.success.usage.cache_read_tokens;
+  usage.cache_creation_tokens += result.success.usage.cache_creation_tokens;
   // Unwrap a fence ONLY when the model wrapped the ENTIRE response in one
   // (anchored ^```...```$). A non-anchored match would truncate a legitimate
   // body that contains a code sample down to just that first fenced block.
-  const trimmed = result.right.text.trim();
+  const trimmed = result.success.text.trim();
   const wholeFence = trimmed.match(/^```(?:markdown)?\s*\n([\s\S]*)\n```$/i);
   return { newBody: (wholeFence ? wholeFence[1]! : trimmed).trim(), usage };
 });
@@ -217,16 +217,16 @@ const callReflect = Effect.fn('Skillopt.callReflect')(function*(
     messages: [{ role: 'user', content: userMsg }],
     maxTokens: 2048,
     cacheSystem: true, // D11
-  }).pipe(Effect.either);
-  if (result._tag === 'Left') {
-    errors.push(`reflect_${mode}_failed: ${result.left.message}`);
+  }).pipe(Effect.result);
+  if (Result.isFailure(result)) {
+    errors.push(`reflect_${mode}_failed: ${result.failure.message}`);
     return [];
   }
-  cumUsage.input_tokens += result.right.usage.input_tokens;
-  cumUsage.output_tokens += result.right.usage.output_tokens;
-  cumUsage.cache_read_tokens += result.right.usage.cache_read_tokens;
-  cumUsage.cache_creation_tokens += result.right.usage.cache_creation_tokens;
-  return parseEditsResponse(result.right.text);
+  cumUsage.input_tokens += result.success.usage.input_tokens;
+  cumUsage.output_tokens += result.success.usage.output_tokens;
+  cumUsage.cache_read_tokens += result.success.usage.cache_read_tokens;
+  cumUsage.cache_creation_tokens += result.success.usage.cache_creation_tokens;
+  return parseEditsResponse(result.success.text);
 });
 
 function buildReflectUserMessage(
