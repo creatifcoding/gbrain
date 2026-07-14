@@ -1,3 +1,4 @@
+import { Effect } from 'effect';
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
 import { mkdtempSync, rmSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
@@ -15,7 +16,7 @@ let tmpDir: string;
 
 function makeStubClient(answer: string): ThinkLLMClient {
   return {
-    create: async () => ({
+    create: () => Effect.succeed({
       id: 'msg_stub',
       type: 'message',
       role: 'assistant',
@@ -47,7 +48,7 @@ beforeAll(async () => {
     { slug: 'people/alice-example', date: new Date().toISOString().slice(0, 10), source: 'crustdata', summary: 'Funding round closed' },
     { slug: 'people/alice-example', date: new Date().toISOString().slice(0, 10), source: 'meeting', summary: 'OH discussion' },
   ]);
-});
+}, 30_000);
 
 afterAll(async () => {
   await engine.disconnect();
