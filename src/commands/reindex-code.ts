@@ -25,7 +25,7 @@
 
 import { Effect, Layer } from 'effect';
 import type { BrainEngine } from '../core/engine.ts';
-import { loadConfig } from '../core/config.ts';
+import { loadConfig, type GBrainConfig } from '../core/config.ts';
 import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
 import { runWithAiGateway } from './ai-gateway-runtime.ts';
 import { importCodeFile } from '../core/import-file.ts';
@@ -42,8 +42,6 @@ import {
 } from '../core/budget/budget-tracker.ts';
 import { AiGateway, makeAiGatewayLayer } from '../core/ai/gateway.ts';
 import { makeAiProviderAdapterLive } from '../core/ai/provider-adapter-live.ts';
-import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
-import { loadConfig, type GBrainConfig } from '../core/config.ts';
 import { parseWorkers, resolveWorkersWithClamp } from '../core/sync-concurrency.ts';
 import { resolveSpendPosture } from '../core/spend-posture.ts';
 
@@ -404,17 +402,16 @@ function runReindexCodeAtCliEdge(
   opts: ReindexCodeOpts,
 ): Promise<ReindexCodeResult> {
   const gatewayConfig = buildGatewayConfig((loadConfig() ?? {}) as GBrainConfig);
-  const gatewayLayer = makeAiGatewayLayer(gatewayConfig).pipe(
-    Layer.provide(makeAiProviderAdapterLive(gatewayConfig)),
+  const budget = makeBudgetTrackerLayer({
+    maxCostUsd: opts.maxCostUsd,
+    label: 'reindex-code',
+  });
+  const gateway = makeAiGatewayLayer(gatewayConfig).pipe(
+    Layer.provide(Layer.mergeAll(makeAiProviderAdapterLive(gatewayConfig), budget)),
   );
-  const commandLayer = Layer.mergeAll(
-    gatewayLayer,
-    makeBudgetTrackerLayer({
-      maxCostUsd: opts.maxCostUsd,
-      label: 'reindex-code',
-    }),
-  );
-  return Effect.runPromise(reindexCode(engine, opts).pipe(Effect.provide(commandLayer)));
+  return Effect.runPromise(reindexCode(engine, opts).pipe(
+    Effect.provide(Layer.mergeAll(gateway, budget)),
+  ));
 }
 
 /**

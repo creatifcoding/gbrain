@@ -827,15 +827,14 @@ export const runEnrich = Effect.fn('GbrainEnrich.run')(
 
     const config = loadConfig() ?? { engine: 'pglite' };
     const gatewayConfig = buildGatewayConfig(config);
-    const layer = Layer.mergeAll(
-      makeAiGatewayLayer(gatewayConfig).pipe(
-        Layer.provide(makeAiProviderAdapterLive(gatewayConfig)),
-      ),
-      makeBudgetTrackerLayer({
-        label: 'enrich',
-        maxCostUsd: uncapped ? undefined : parsed.maxCostUsd ?? DEFAULT_MAX_COST_USD,
-      }),
+    const budget = makeBudgetTrackerLayer({
+      label: 'enrich',
+      maxCostUsd: uncapped ? undefined : parsed.maxCostUsd ?? DEFAULT_MAX_COST_USD,
+    });
+    const gateway = makeAiGatewayLayer(gatewayConfig).pipe(
+      Layer.provide(Layer.mergeAll(makeAiProviderAdapterLive(gatewayConfig), budget)),
     );
+    const layer = Layer.mergeAll(gateway, budget);
     const aggregate = emptyAgg();
     let totalSpent = 0;
     let anyBudgetExhausted = false;

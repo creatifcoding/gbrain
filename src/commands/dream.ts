@@ -34,6 +34,9 @@ import { resolveSourceId } from '../core/source-resolver.ts';
 import { fetchSource } from '../core/sources-load.ts';
 import { existsSync } from 'fs';
 import { resolve } from 'node:path';
+import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
+import { loadConfig } from '../core/config.ts';
+import { runWithAiGateway } from './ai-gateway-runtime.ts';
 
 interface DreamArgs {
   json: boolean;
@@ -583,7 +586,7 @@ export async function runDream(engine: BrainEngine | null, args: string[]): Prom
 
   const phases: CyclePhase[] | undefined = opts.phase ? [opts.phase] : undefined;
 
-  const report = await runCycle(engine, {
+  const report = await runWithAiGateway(buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }), runCycle(engine, {
     brainDir,
     dryRun: opts.dryRun,
     pull: opts.pull,
@@ -594,7 +597,7 @@ export async function runDream(engine: BrainEngine | null, args: string[]): Prom
     synthFrom: opts.from ?? undefined,
     synthTo: opts.to ?? undefined,
     synthBypassDreamGuard: opts.bypassDreamGuard,
-  });
+  }));
 
   if (opts.json) {
     console.log(JSON.stringify(report, null, 2));

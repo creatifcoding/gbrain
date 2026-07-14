@@ -133,7 +133,7 @@ async function runClear(engine: BrainEngine, args: string[]): Promise<void> {
   if (force) process.env.GBRAIN_NO_SANITY = '1';
   let result;
   try {
-    result = await runWithAiGateway(buildGatewayConfig(loadConfig() ?? {}), importFromContent(engine, slug, markdown, {
+    result = await runWithAiGateway(buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }), importFromContent(engine, slug, markdown, {
       sourceId: page.source_id,
       noEmbed,
       forceRechunk: true,
@@ -145,9 +145,10 @@ async function runClear(engine: BrainEngine, args: string[]): Promise<void> {
     }
   }
 
-  const reQuarantined = result.quarantined === true;
+  const reQuarantined = 'quarantined' in result && result.quarantined === true;
+  const flaggedResult = 'flagged' in result && result.flagged === true;
   if (json) {
-    console.log(JSON.stringify({ slug, cleared: !reQuarantined, re_quarantined: reQuarantined, flagged: result.flagged ?? false, forced: force }, null, 2));
+    console.log(JSON.stringify({ slug, cleared: !reQuarantined, re_quarantined: reQuarantined, flagged: flaggedResult, forced: force }, null, 2));
     return;
   }
   if (reQuarantined) {
@@ -159,7 +160,7 @@ async function runClear(engine: BrainEngine, args: string[]): Promise<void> {
   }
   console.log(
     `Cleared "${slug}".` +
-    (result.flagged ? ` (now flagged: ${result.flag_reason} — searchable, agent warned.)` : '') +
+    (flaggedResult ? ` (now flagged: ${'flag_reason' in result ? result.flag_reason : undefined} — searchable, agent warned.)` : '') +
     (noEmbed ? ' Embedding skipped (--no-embed); run `gbrain embed --stale` to make it searchable.' : ''),
   );
 }
@@ -231,15 +232,15 @@ async function runScan(engine: BrainEngine, args: string[]): Promise<void> {
     // --apply: re-import so the gate sets markers + (for quarantine) drops chunks.
     const tags = await engine.getTags(ref.slug, { sourceId: ref.source_id });
     const markdown = serializePageToMarkdown(page, tags);
-    const result = await runWithAiGateway(buildGatewayConfig(loadConfig() ?? {}), importFromContent(engine, ref.slug, markdown, {
+    const result = await runWithAiGateway(buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }), importFromContent(engine, ref.slug, markdown, {
       sourceId: ref.source_id,
       noEmbed,
       forceRechunk: true,
     }));
-    if (result.quarantined) {
+    if ('quarantined' in result && result.quarantined) {
       quarantined++;
       touched.push({ slug: ref.slug, outcome: 'quarantine' });
-    } else if (result.flagged) {
+    } else if ('flagged' in result && result.flagged) {
       flagged++;
       touched.push({ slug: ref.slug, outcome: 'flag' });
     }

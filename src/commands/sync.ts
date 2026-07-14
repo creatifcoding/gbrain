@@ -1471,7 +1471,7 @@ function buildPartialResult(opts: {
 }
 
 async function performSyncInner(engine: BrainEngine, opts: SyncOpts): Promise<SyncResult> {
-  const gatewayConfig = buildGatewayConfig(loadConfig() ?? {});
+  const gatewayConfig = buildGatewayConfig(loadConfig() ?? { engine: 'pglite' });
   // v0.41.8.0 (D9 / #1342): phase breadcrumbs. The #1342 reporter saw
   // ZERO stderr output before their sync hang, which made the bug
   // impossible to triage. Mirror the existing `[gbrain phase] sync.git_pull`

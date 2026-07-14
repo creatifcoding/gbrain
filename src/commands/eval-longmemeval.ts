@@ -641,7 +641,7 @@ async function runOneQuestion(
     const p = adapterPages[i];
     const date = dates[i];
     pageMeta.push({ slug: p.slug, content: p.content, date });
-    await runWithAiGateway(buildGatewayConfig(loadConfig() ?? {}), importFromContent(engine, p.slug, p.content, { noEmbed: opts.keywordOnly }));
+    await runWithAiGateway(buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }), importFromContent(engine, p.slug, p.content, { noEmbed: opts.keywordOnly }));
     // v0.40.2.0 — inline Haiku extractor populates the facts table so
     // trajectory routing has data to retrieve. Full-haystack
     // preprocessing — methodology disclosed at the envelope + stderr

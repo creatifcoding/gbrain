@@ -28,6 +28,9 @@ import {
   type ParsedTake,
 } from '../core/takes-fence.ts';
 import { withPageLock } from '../core/page-lock.ts';
+import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
+import { loadConfig } from '../core/config.ts';
+import { runWithAiGateway } from './ai-gateway-runtime.ts';
 
 // --- Helpers ---
 
@@ -623,13 +626,16 @@ async function cmdExtract(engine: BrainEngine, rest: string[]): Promise<void> {
   }
 
   const { extractTakesFromPages } = await import('../core/extract-takes-from-pages.ts');
-  const result = await extractTakesFromPages(engine, {
-    bootstrapEnabled: true,
-    dryRun,
-    sourceIdFilter,
-    maxPages,
-    holder,
-  });
+  const result = await runWithAiGateway(
+    buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }),
+    extractTakesFromPages(engine, {
+      bootstrapEnabled: true,
+      dryRun,
+      sourceIdFilter,
+      maxPages,
+      holder,
+    }),
+  );
   if (result.llm_unavailable) {
     process.stderr.write(`[takes extract] chat gateway unavailable (no API key configured).\n`);
     process.exit(2);

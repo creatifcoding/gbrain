@@ -23,6 +23,8 @@ import { runPhaseCalibrationProfile } from '../core/cycle/calibration-profile.ts
 import { sourceScopeOpts, type OperationContext } from '../core/operations.ts';
 import type { GBrainConfig } from '../core/config.ts';
 import { GBrainError } from '../core/types.ts';
+import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
+import { runWithAiGateway } from './ai-gateway-runtime.ts';
 
 export interface CalibrationProfileRow {
   id: number;
@@ -213,7 +215,10 @@ export async function runCalibration(
   if (opts.regenerate) {
     process.stderr.write(`[calibration] regenerating profile for holder=${holder}...\n`);
     const ctx = ctxFromCli(engine, config, sourceId);
-    const result = await runPhaseCalibrationProfile(ctx, { holder });
+    const result = await runWithAiGateway(
+      buildGatewayConfig(config),
+      runPhaseCalibrationProfile(ctx, { holder }),
+    );
     if (result.status === 'fail') {
       process.stderr.write(`[calibration] regenerate failed: ${result.error?.message ?? 'unknown'}\n`);
       process.exit(1);

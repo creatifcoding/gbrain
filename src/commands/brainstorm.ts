@@ -365,7 +365,7 @@ export async function persistSavedIdea(
   let dbSaved = false;
   let dbError: string | undefined;
   try {
-    await runWithAiGateway(buildGatewayConfig(loadConfig() ?? {}), importFromContent(engine, args.slug, args.content, {
+    await runWithAiGateway(buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }), importFromContent(engine, args.slug, args.content, {
       noEmbed: true,
       sourceId,
       sourcePath: `${args.slug}.md`,

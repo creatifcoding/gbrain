@@ -52,7 +52,7 @@ export async function runImport(
   const noEmbed = args.includes('--no-embed');
   const fresh = args.includes('--fresh');
   const jsonOutput = args.includes('--json');
-  const gatewayConfig = buildGatewayConfig(loadConfig() ?? {});
+  const gatewayConfig = buildGatewayConfig(loadConfig() ?? { engine: 'pglite' });
 
   // T7 (D9): refuse cleanly when init persisted the deferred-setup sentinel,
   // unless the user is explicitly skipping embedding via `--no-embed` (in

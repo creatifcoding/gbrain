@@ -21,7 +21,6 @@ import { Effect } from 'effect';
 
 import { existsSync, renameSync, statSync } from 'fs';
 import { dirname } from 'path';
-import { Effect } from 'effect';
 import { loadConfig, loadConfigFileOnly, gbrainPath } from '../core/config.ts';
 
 interface ReinitOpts {

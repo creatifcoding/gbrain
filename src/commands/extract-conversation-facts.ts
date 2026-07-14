@@ -1167,14 +1167,15 @@ const runExtractConversationFactsProgram = Effect.fn('ExtractConversationFacts.r
  */
 export const runExtractConversationFacts = (engine: BrainEngine, args: string[]) => {
   const parsed = parseArgs(args);
+  const budget = makeBudgetTrackerLayer({
+    maxCostUsd: parsed.maxCostUsd ?? DEFAULT_MAX_COST_USD,
+    label: 'extract-conversation-facts',
+  });
+  const gateway = makeAiGatewayLiveLayer(buildGatewayConfig(loadConfig() ?? { engine: 'pglite' })).pipe(
+    Layer.provide(budget),
+  );
   return runExtractConversationFactsProgram(engine, args).pipe(
-    Effect.provide(Layer.merge(
-      makeAiGatewayLiveLayer(buildGatewayConfig(loadConfig() ?? {})),
-      makeBudgetTrackerLayer({
-        maxCostUsd: parsed.maxCostUsd ?? DEFAULT_MAX_COST_USD,
-        label: 'extract-conversation-facts',
-      }),
-    )),
+    Effect.provide(Layer.merge(gateway, budget)),
   );
 };
 

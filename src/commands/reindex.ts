@@ -215,7 +215,7 @@ export async function runReindex(engine: BrainEngine, args: string[]): Promise<R
           if (row.source_path && repoPath) {
             const absPath = resolve(repoPath, row.source_path);
             if (existsSync(absPath)) {
-              await runWithAiGateway(buildGatewayConfig(loadConfig() ?? {}), importFromFile(engine, absPath, row.source_path, {
+              await runWithAiGateway(buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }), importFromFile(engine, absPath, row.source_path, {
                 noEmbed: !!opts.noEmbed,
                 sourceId: row.source_id,
                 inferFrontmatter: false,
@@ -242,7 +242,7 @@ export async function runReindex(engine: BrainEngine, args: string[]): Promise<R
             page.timeline ?? '',
             { type: page.type, title: page.title, tags },
           );
-          await runWithAiGateway(buildGatewayConfig(loadConfig() ?? {}), importFromContent(engine, row.slug, fullMarkdown, {
+          await runWithAiGateway(buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }), importFromContent(engine, row.slug, fullMarkdown, {
             sourceId: row.source_id,
             noEmbed: !!opts.noEmbed,
             forceRechunk: true,

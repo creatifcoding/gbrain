@@ -2040,7 +2040,7 @@ export async function checkEmbeddingWidthConsistency(engine: BrainEngine): Promi
     // Read the actual column width via the existing helper (shared with
     // init.ts and embed.ts dim-mismatch pre-flight). One source of truth.
     const { readContentChunksEmbeddingDim, embeddingMismatchMessage } = await import('../core/embedding-dim-check.ts');
-    const existing = await readContentChunksEmbeddingDim(engine);
+    const existing = await Effect.runPromise(readContentChunksEmbeddingDim(engine));
     if (!existing.exists) {
       return {
         name: 'embedding_width_consistency',
@@ -2125,7 +2125,7 @@ export async function checkFactsEmbeddingWidthConsistency(engine: BrainEngine): 
       buildFactsAlterRecipe,
     } = await import('../core/embedding-dim-check.ts');
 
-    const col = await readFactsEmbeddingDim(engine);
+    const col = await Effect.runPromise(readFactsEmbeddingDim(engine));
     if (!col.exists) {
       return {
         name: 'facts_embedding_width_consistency',
@@ -5451,7 +5451,7 @@ export async function buildChecks(
       if (!fileEmbeddingSet && !deferredSetup) {
         // Read column dim + chunk count
         const { readContentChunksEmbeddingDim } = await import('../core/embedding-dim-check.ts');
-        const colDim = await readContentChunksEmbeddingDim(engine);
+        const colDim = await Effect.runPromise(readContentChunksEmbeddingDim(engine));
         if (colDim.exists && colDim.dims !== null && colDim.dims !== configuredDims) {
           // Determine if the brain has any content — drift is only a real
           // user-facing problem once the user has imported anything. A
@@ -5525,7 +5525,7 @@ export async function buildChecks(
       // Postgres and PGLite via the shared dim-check helper added in v0.28.5).
       try {
         const { readContentChunksEmbeddingDim } = await import('../core/embedding-dim-check.ts');
-        const colDim = await readContentChunksEmbeddingDim(engine);
+        const colDim = await Effect.runPromise(readContentChunksEmbeddingDim(engine));
         if (colDim.exists && colDim.dims !== null && colDim.dims !== actualDims) {
           issues.push(`DB dimension mismatch: column is vector(${colDim.dims}) but provider returns ${actualDims}-dim. See docs/embedding-migrations.md for the manual ALTER recipe.`);
         }

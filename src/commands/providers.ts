@@ -38,7 +38,10 @@ function gatewayConfigFromEnv(): AIGatewayConfig {
   const config = loadConfig();
   return config
     ? buildGatewayConfig(config)
-    : { credentials: Redacted.make({ ...process.env }, { label: 'ai-provider-credentials' }) };
+    : { credentials: Redacted.make(
+      Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined)),
+      { label: 'ai-provider-credentials' },
+    ) };
 }
 
 export function envReady(recipe: Recipe, env: NodeJS.ProcessEnv = process.env): boolean {
@@ -278,7 +281,10 @@ async function runExplain(args: string[]): Promise<void> {
   };
 
   // Parallel probes for local providers (1s timeout each)
-  const [ollama, lmstudio] = await Promise.all([probeOllama(), probeLMStudio()]);
+  const [ollama, lmstudio] = await Promise.all([
+    Effect.runPromise(probeOllama(process.env.OLLAMA_BASE_URL ?? 'http://localhost:11434')),
+    Effect.runPromise(probeLMStudio(process.env.LMSTUDIO_BASE_URL ?? 'http://localhost:1234')),
+  ]);
 
   const options: ProviderOption[] = [];
   for (const r of recipes) {

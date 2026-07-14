@@ -839,7 +839,7 @@ async function initPGLite(opts: {
     // v0.37.10.0 T6's preflight.
     if (resolvedDim) {
       const { readContentChunksEmbeddingDim, embeddingMismatchMessage } = await import('../core/embedding-dim-check.ts');
-      const existing = await readContentChunksEmbeddingDim(engine);
+      const existing = await Effect.runPromise(readContentChunksEmbeddingDim(engine));
       if (existing.exists && existing.dims !== null && existing.dims !== resolvedDim) {
         console.error('\n' + embeddingMismatchMessage({
           currentDims: existing.dims,
@@ -869,7 +869,7 @@ async function initPGLite(opts: {
     // fails loud here, not at first embed.
     if (resolvedDim) {
       const { readContentChunksEmbeddingDim, embeddingMismatchMessage } = await import('../core/embedding-dim-check.ts');
-      const after = await readContentChunksEmbeddingDim(engine);
+      const after = await Effect.runPromise(readContentChunksEmbeddingDim(engine));
       if (after.exists && after.dims !== null && after.dims !== resolvedDim) {
         console.error('\nUNEXPECTED: post-initSchema invariant assertion failed.');
         console.error('  This is a bug. Please file an issue with the output of `gbrain doctor`.\n');
@@ -1093,7 +1093,7 @@ async function initPostgres(opts: {
     // covered too.
     if (resolvedDim) {
       const { readContentChunksEmbeddingDim, embeddingMismatchMessage } = await import('../core/embedding-dim-check.ts');
-      const existing = await readContentChunksEmbeddingDim(engine);
+      const existing = await Effect.runPromise(readContentChunksEmbeddingDim(engine));
       if (existing.exists && existing.dims !== null && existing.dims !== resolvedDim) {
         console.error('\n' + embeddingMismatchMessage({
           currentDims: existing.dims,
@@ -1120,7 +1120,7 @@ async function initPostgres(opts: {
     // v0.37.10.0 T6 (D11): post-initSchema invariant assertion guardrail.
     if (resolvedDim) {
       const { readContentChunksEmbeddingDim, embeddingMismatchMessage } = await import('../core/embedding-dim-check.ts');
-      const after = await readContentChunksEmbeddingDim(engine);
+      const after = await Effect.runPromise(readContentChunksEmbeddingDim(engine));
       if (after.exists && after.dims !== null && after.dims !== resolvedDim) {
         console.error('\nUNEXPECTED: post-initSchema invariant assertion failed.');
         console.error('  This is a bug. Please file an issue with the output of `gbrain doctor`.\n');
