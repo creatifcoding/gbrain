@@ -11,7 +11,7 @@ import {
 } from '../../src/core/ai/gateway.ts';
 import { providerHeaders } from '../../src/core/ai/provider-auth.ts';
 import type { AIGatewayConfig } from '../../src/core/ai/types.ts';
-import { makeBudgetTrackerLayer } from '../../src/core/budget/budget-tracker.ts';
+import { BudgetExhausted, BudgetTrackerService, makeBudgetTrackerLayer } from '../../src/core/budget/budget-tracker.ts';
 
 function gatewayConfig(token = 'sk-test-secret-12345'): AIGatewayConfig {
   return {
@@ -209,4 +209,94 @@ describe('Effect AI gateway', () => {
     );
     expect(failure).toBe(callbackFailure);
   });
+});
+
+test('reserves before chat dispatch and records actual chat usage in its scoped tracker', async () => {
+  let calls = 0;
+  const config: AIGatewayConfig = {
+    ...gatewayConfig(),
+    chat_model: 'anthropic:claude-haiku-4-5-20251001',
+    credentials: Redacted.make({ ANTHROPIC_API_KEY: 'test-key' }),
+  };
+  const provider = adapter({
+    chat: async () => {
+      calls += 1;
+      return {
+        ...result('accounted'),
+        model: 'anthropic:claude-haiku-4-5-20251001',
+        providerId: 'anthropic',
+        usage: { input_tokens: 1000, output_tokens: 500, cache_read_tokens: 0, cache_creation_tokens: 0 },
+      };
+    },
+  });
+  const gatewayLayer = makeAiGatewayLayer(config).pipe(
+    Layer.provideMerge(Layer.merge(
+      Layer.succeed(AiProviderAdapter)(provider),
+      makeBudgetTrackerLayer({ label: 'gateway-budget-accounting', maxCostUsd: 1 }),
+    )),
+  );
+
+  const snapshot = await Effect.runPromise(
+    Effect.gen(function*() {
+      const gateway = yield* AiGateway;
+      const budget = yield* BudgetTrackerService;
+      yield* gateway.chat({ messages: [{ role: 'user', content: 'account this call' }], maxTokens: 32 });
+      return yield* budget.snapshot();
+    }).pipe(Effect.provide(gatewayLayer)),
+  );
+
+  expect(calls).toBe(1);
+  expect(snapshot.callsRecorded).toBe(1);
+  expect(snapshot.cumulativeCostUsd).toBeGreaterThan(0);
+
+  const rejectingLayer = makeAiGatewayLayer({
+    ...config,
+    chat_model: 'anthropic:claude-opus-4-7',
+  }).pipe(
+    Layer.provideMerge(Layer.merge(
+      Layer.succeed(AiProviderAdapter)(provider),
+      makeBudgetTrackerLayer({ label: 'gateway-budget-preflight', maxCostUsd: 0.001 }),
+    )),
+  );
+  const failure = await Effect.runPromise(
+    Effect.flip(
+      Effect.gen(function*() {
+        const gateway = yield* AiGateway;
+        return yield* gateway.chat({
+          messages: [{ role: 'user', content: 'a'.repeat(40_000) }],
+          maxTokens: 4096,
+        });
+      }).pipe(Effect.provide(rejectingLayer)),
+    ),
+  );
+  expect(failure).toBeInstanceOf(BudgetExhausted);
+  expect(calls).toBe(1);
+
+  const overageProvider = adapter({
+    chat: async () => ({
+      ...result('over cap after provider response'),
+      model: 'anthropic:claude-haiku-4-5-20251001',
+      providerId: 'anthropic',
+      usage: { input_tokens: 1_000_000, output_tokens: 1_000_000, cache_read_tokens: 0, cache_creation_tokens: 0 },
+    }),
+  });
+  const overageLayer = makeAiGatewayLayer(config).pipe(
+    Layer.provideMerge(Layer.merge(
+      Layer.succeed(AiProviderAdapter)(overageProvider),
+      makeBudgetTrackerLayer({ label: 'gateway-budget-actual-overage', maxCostUsd: 0.005 }),
+    )),
+  );
+  const overage = await Effect.runPromise(
+    Effect.gen(function*() {
+      const gateway = yield* AiGateway;
+      const budget = yield* BudgetTrackerService;
+      const failure = yield* gateway.chat({
+        messages: [{ role: 'user', content: 'short' }],
+        maxTokens: 100,
+      }).pipe(Effect.match({ onFailure: (error) => error, onSuccess: () => null }));
+      return { failure, snapshot: yield* budget.snapshot() };
+    }).pipe(Effect.provide(overageLayer)),
+  );
+  expect(overage.failure).toBeInstanceOf(BudgetExhausted);
+  expect(overage.snapshot.callsRecorded).toBe(1);
 });
