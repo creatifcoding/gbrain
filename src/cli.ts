@@ -23,6 +23,7 @@ import {
 import { loadConfig, loadConfigFileOnly, loadConfigWithEngine, toEngineConfig, isThinClient } from './core/config.ts';
 import type { GBrainConfig } from './core/config.ts';
 import type { AIGatewayConfig } from './core/ai/types.ts';
+import { buildGatewayConfig } from './core/ai/build-gateway-config.ts';
 import { runWithAiGateway } from './commands/ai-gateway-runtime.ts';
 import type { BrainEngine } from './core/engine.ts';
 import { operations, OperationError } from './core/operations.ts';
@@ -1380,7 +1381,10 @@ async function handleCliOnly(command: string, args: string[]) {
   // runtime, so it works before a persistent brain is configured.
   if (command === 'eval' && args[0] === 'longmemeval') {
     const { runEvalLongMemEval } = await import('./commands/eval-longmemeval.ts');
-    await runEvalLongMemEval(args.slice(1));
+    await runWithAiGateway(
+      buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }),
+      runEvalLongMemEval(args.slice(1)),
+    );
     return;
   }
 
