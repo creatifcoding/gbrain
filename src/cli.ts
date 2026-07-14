@@ -1475,7 +1475,7 @@ async function handleCliOnly(command: string, args: string[]) {
   // brain. runEnrich's --help path returns before touching the engine.
   if (command === 'enrich' && (args.includes('--help') || args.includes('-h'))) {
     const { runEnrich } = await import('./commands/enrich.ts');
-    await runEnrich(null as never, args);
+    await Effect.runPromise(runEnrich(null as never, args));
     return;
   }
 
