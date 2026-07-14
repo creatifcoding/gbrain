@@ -12,6 +12,7 @@
  * LSD_PROFILE config object.
  */
 
+import { Effect } from 'effect';
 import type { BrainEngine } from '../core/engine.ts';
 import { setCliExitVerdict } from '../core/cli-force-exit.ts';
 import {
@@ -324,7 +325,7 @@ async function runBrainstormCli(
     const body = formatBrainstormMarkdown(result, { onlyPassed: false, includeMeta: true });
     const content = serializeMarkdown(fmObj, body, '', { type: 'note', title, tags: [] });
 
-    const outcome = await persistSavedIdea(engine, { slug, content, provenanceVia: profile.label });
+    const outcome = await Effect.runPromise(persistSavedIdea(engine, { slug, content, provenanceVia: profile.label }));
     const msg = formatSaveOutcome(outcome, { profileLabel: profile.label, slug });
     if (msg.stdout) console.log(msg.stdout);
     for (const line of msg.stderr) console.error(line);
@@ -360,30 +361,34 @@ export interface SaveMessage {
  * would produce — so a later sync doesn't churn it. The file is only attempted
  * when the DB write landed (it's rendered from the row).
  */
-export async function persistSavedIdea(
-  engine: BrainEngine,
-  args: { slug: string; content: string; sourceId?: string; provenanceVia: string },
-): Promise<SaveOutcome> {
-  const sourceId = args.sourceId ?? 'default';
-  let dbSaved = false;
-  let dbError: string | undefined;
-  try {
-    await runWithAiGateway(buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }), importFromContent(engine, args.slug, args.content, {
-      noEmbed: true,
-      sourceId,
-      sourcePath: `${args.slug}.md`,
-      source_kind: args.provenanceVia,
-      ingested_via: args.provenanceVia,
-    }));
-    dbSaved = true;
-  } catch (err) {
-    dbError = err instanceof Error ? err.message : String(err);
-  }
-  const writeThrough: WriteThroughResult = dbSaved
-    ? await writePageThrough(engine, args.slug, { sourceId })
-    : { written: false, skipped: 'page_not_found_after_write' };
-  return { dbSaved, dbError, writeThrough };
-}
+export const persistSavedIdea = Effect.fn('Brainstorm.persistSavedIdea')(
+  function*(engine: BrainEngine, args: { slug: string; content: string; sourceId?: string; provenanceVia: string }) {
+    return yield* Effect.tryPromise({
+      try: async () => {
+        const sourceId = args.sourceId ?? 'default';
+        let dbSaved = false;
+        let dbError: string | undefined;
+        try {
+          await runWithAiGateway(buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }), importFromContent(engine, args.slug, args.content, {
+            noEmbed: true,
+            sourceId,
+            sourcePath: `${args.slug}.md`,
+            source_kind: args.provenanceVia,
+            ingested_via: args.provenanceVia,
+          }));
+          dbSaved = true;
+        } catch (err) {
+          dbError = err instanceof Error ? err.message : String(err);
+        }
+        const writeThrough: WriteThroughResult = dbSaved
+          ? await writePageThrough(engine, args.slug, { sourceId })
+          : { written: false, skipped: 'page_not_found_after_write' };
+        return { dbSaved, dbError, writeThrough };
+      },
+      catch: (cause: unknown) => cause,
+    });
+  },
+);
 
 /**
  * Render an honest save message from the outcome. Every branch names the real
