@@ -19,7 +19,9 @@
  * gateway.__setChatTransportForTests.
  */
 
-import { chat, type ChatResult } from '../ai/gateway.ts';
+import { Effect } from 'effect';
+import { AiGateway } from '../ai/gateway.ts';
+import type { ChatOpts, ChatResult } from '../ai/gateway-contract.ts';
 import { parseSeverity, defaultSeverityForVerdict } from './severity-classify.ts';
 import type { JudgeVerdict, ResolutionKind, Verdict } from './types.ts';
 
@@ -105,10 +107,8 @@ export interface JudgeInput {
   model: string;
   /** UTF-8-safe truncation limit per pair member. C4 flag. */
   maxPairChars?: number;
-  /** Test hook: pass a stubbed chat for hermetic tests. Production passes undefined → real gateway. */
-  chatFn?: typeof chat;
-  /** Abort signal for cancellation. */
-  abortSignal?: AbortSignal;
+  /** Test hook: an Effect-native chat implementation for hermetic tests. */
+  chatFn?: (options: Omit<ChatOpts, 'abortSignal'>) => Effect.Effect<ChatResult, unknown>;
 }
 
 export interface JudgeOutput {
@@ -334,28 +334,33 @@ function isRefusalResponse(result: ChatResult): boolean {
  * C1 confidence enforcement. Throws on parse / refusal / transport errors;
  * caller wraps in try/catch and records via JudgeErrorCollector.
  */
-export async function judgeContradiction(input: JudgeInput): Promise<JudgeOutput> {
-  const maxPairChars = input.maxPairChars ?? DEFAULT_MAX_PAIR_CHARS;
-  // input.a/b carry effective_date through PairMember (Lane A1); buildJudgePrompt
-  // emits it on the Statement line or falls through to `(date unknown)`.
+export const judgeContradiction = Effect.fn('EvalContradictions.judgeContradiction')(function*(
+  input: JudgeInput,
+) {
   const prompt = buildJudgePrompt({
     query: input.query,
     a: input.a,
     b: input.b,
-    maxPairChars,
+    maxPairChars: input.maxPairChars ?? DEFAULT_MAX_PAIR_CHARS,
   });
-  const callFn = input.chatFn ?? chat;
-  const result = await callFn({
+  const call = input.chatFn ?? ((options) => Effect.gen(function*() {
+    const gateway = yield* AiGateway;
+    return yield* gateway.chat(options);
+  }));
+  const result = yield* call({
     model: input.model,
     messages: [{ role: 'user', content: prompt }],
     maxTokens: 200,
-    abortSignal: input.abortSignal,
   });
-  if (isRefusalResponse(result)) {
-    throw new Error('judge refused to answer');
-  }
-  const raw = parseJudgeJSON(result.text);
-  const verdict = normalizeVerdict(raw);
+  if (isRefusalResponse(result)) return yield* Effect.fail(new Error('judge refused to answer'));
+  const raw = yield* Effect.try({
+    try: () => parseJudgeJSON(result.text),
+    catch: (cause) => cause instanceof Error ? cause : new Error(String(cause)),
+  });
+  const verdict = yield* Effect.try({
+    try: () => normalizeVerdict(raw),
+    catch: (cause) => cause instanceof Error ? cause : new Error(String(cause)),
+  });
   return {
     verdict,
     usage: {
@@ -363,4 +368,4 @@ export async function judgeContradiction(input: JudgeInput): Promise<JudgeOutput
       outputTokens: result.usage.output_tokens ?? 0,
     },
   };
-}
+});

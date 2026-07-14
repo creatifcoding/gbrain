@@ -25,16 +25,16 @@
  * doctor integration. Pure orchestration — no filesystem, no CLI parsing.
  */
 
+import { Effect } from 'effect';
 import type { BrainEngine } from '../engine.ts';
 import { hybridSearch } from '../search/hybrid.ts';
 import type { SearchResult } from '../types.ts';
+import { BudgetTrackerService } from '../budget/budget-tracker.ts';
 import { buildCalibration } from './calibration.ts';
 import { JudgeCache } from './cache.ts';
 import { CostTracker, estimateUpperBoundCost } from './cost-tracker.ts';
 import { buildSourceTierBreakdown, classifySlugTier } from './cross-source.ts';
 import { shouldSkipForDateMismatch } from './date-filter.ts';
-import { withBudgetTracker } from '../ai/gateway.ts';
-import { BudgetTracker, BudgetExhausted } from '../budget/budget-tracker.ts';
 import { judgeContradiction, type JudgeInput, type JudgeOutput } from './judge.ts';
 import { JudgeErrorCollector } from './judge-errors.ts';
 import { buildHotPages } from './severity-classify.ts';
@@ -56,8 +56,8 @@ const DEFAULT_TOP_K = 5;
 const DEFAULT_JUDGE_MODEL = 'anthropic:claude-haiku-4-5';
 const DEFAULT_MAX_PAIR_CHARS = 1500;
 
-/** Caller-supplied judge function signature; defaults to judgeContradiction. */
-export type JudgeFn = (input: JudgeInput) => Promise<JudgeOutput>;
+/** Caller-supplied Effect-native judge function; defaults to judgeContradiction. */
+export type JudgeFn = (input: JudgeInput) => Effect.Effect<JudgeOutput, unknown>;
 
 export interface RunnerOpts {
   engine: BrainEngine;
@@ -74,9 +74,9 @@ export interface RunnerOpts {
   maxPairChars?: number;
   /** Disable the persistent cache (P2). Useful for benchmark runs. */
   noCache?: boolean;
-  /** Test hooks: override the judge and the search functions. */
+  /** Test hooks: override the Effect-native judge and search functions. */
   judgeFn?: JudgeFn;
-  searchFn?: (engine: BrainEngine, query: string, opts: { limit: number }) => Promise<SearchResult[]>;
+  searchFn?: (engine: BrainEngine, query: string, opts: { limit: number }) => Effect.Effect<SearchResult[], unknown>;
   abortSignal?: AbortSignal;
 }
 
@@ -234,35 +234,9 @@ function sortPairs(
  * the persistent cache + run-row writers); callers pass an array of query
  * strings — CLI flag parsing lives in the command file, not here.
  */
-export async function runContradictionProbe(opts: RunnerOpts): Promise<RunnerResult> {
-  // T6: wrap the entire body in withBudgetTracker so every gateway-layer
-  // chat/embed/rerank call (judge, embed-on-query) auto-records via the
-  // AsyncLocalStorage scope from src/core/ai/gateway.ts. The existing
-  // CostTracker stays for the report shape — the new BudgetTracker is a
-  // parallel record-keeper that doesn't enforce a cap on top of the
-  // existing soft ceiling. Public surface (--budget-usd, PreFlightBudgetError)
-  // is byte-identical.
-  const _outerBudgetUsd = opts.budgetUsd ?? 5.0;
-  const _runnerTracker = new BudgetTracker({
-    // Set the cap only when callers passed --budget-usd explicitly; this
-    // keeps the existing soft-ceiling semantics from CostTracker as the
-    // primary enforcement and uses the new tracker for telemetry only.
-    label: 'eval.suspected-contradictions',
-  });
-  try {
-    return await withBudgetTracker(_runnerTracker, () => _runContradictionProbeInner(opts));
-  } catch (err) {
-    // BudgetExhausted from the gateway path should bubble cleanly. With no
-    // cap set, the tracker only records; it doesn't throw, so this path
-    // is reachable only via future opt-in.
-    if (err instanceof BudgetExhausted) {
-      throw err;
-    }
-    throw err;
-  }
-}
-
-async function _runContradictionProbeInner(opts: RunnerOpts): Promise<RunnerResult> {
+export const runContradictionProbe = Effect.fn('EvalContradictions.runProbe')(function*(opts: RunnerOpts) {
+  // Explicit dependency replaces the removed AsyncLocalStorage gateway scope.
+  yield* BudgetTrackerService;
   const startedAt = Date.now();
   const judgeModel = opts.judgeModel ?? DEFAULT_JUDGE_MODEL;
   const topK = Math.max(1, opts.topK ?? DEFAULT_TOP_K);
@@ -270,16 +244,12 @@ async function _runContradictionProbeInner(opts: RunnerOpts): Promise<RunnerResu
   const budgetUsd = opts.budgetUsd ?? 5.0;
   const maxPairChars = opts.maxPairChars ?? DEFAULT_MAX_PAIR_CHARS;
   const judgeFn = opts.judgeFn ?? judgeContradiction;
-  const searchFn =
-    opts.searchFn ??
-    ((engine, query, o) => hybridSearch(engine, query, { limit: o.limit }));
+  const searchFn = opts.searchFn ?? ((engine, query, searchOpts) =>
+    hybridSearch(engine, query, { limit: searchOpts.limit }));
 
   const errs = new JudgeErrorCollector();
   const tracker = new CostTracker({ capUsd: budgetUsd });
   const cache = new JudgeCache({ engine: opts.engine, modelId: judgeModel, disabled: !!opts.noCache });
-
-  // Pre-flight: pair count = queries × min(topK*(topK-1)/2 + topK, 50).
-  // Conservative upper bound; the actual count depends on takes per page.
   const conservativePairsPerQuery = (topK * (topK - 1)) / 2 + topK * 2;
   const estimated = estimateUpperBoundCost({
     pairCount: opts.queries.length * conservativePairsPerQuery,
@@ -287,7 +257,7 @@ async function _runContradictionProbeInner(opts: RunnerOpts): Promise<RunnerResu
     judgeModel,
   });
   if (estimated > budgetUsd && !opts.yesOverride) {
-    throw new PreFlightBudgetError(estimated, budgetUsd);
+    return yield* Effect.fail(new PreFlightBudgetError(estimated, budgetUsd));
   }
 
   const perQuery: PerQueryResult[] = [];
@@ -296,155 +266,80 @@ async function _runContradictionProbeInner(opts: RunnerOpts): Promise<RunnerResu
   let capHitMidRun = false;
   let queriesWithContradiction = 0;
   let queriesWithAnyFinding = 0;
-  // v0.34 / Lane A2: per-verdict tally across every judged pair (and cache hit).
   const verdictBreakdown: VerdictBreakdown = {
-    no_contradiction: 0,
-    contradiction: 0,
-    temporal_supersession: 0,
-    temporal_regression: 0,
-    temporal_evolution: 0,
-    negation_artifact: 0,
+    no_contradiction: 0, contradiction: 0, temporal_supersession: 0,
+    temporal_regression: 0, temporal_evolution: 0, negation_artifact: 0,
   };
-  const tallyVerdict = (v: Verdict) => { verdictBreakdown[v]++; };
+  const tallyVerdict = (verdict: Verdict) => { verdictBreakdown[verdict]++; };
 
   for (const query of opts.queries) {
     if (opts.abortSignal?.aborted) break;
     if (capHitMidRun) {
-      // Emit empty per-query so denominators stay honest.
-      perQuery.push({
-        query,
-        result_count: 0,
-        contradictions: [],
-        pairs_skipped_by_date: 0,
-        pairs_cache_hit: 0,
-        pairs_judged: 0,
-      });
+      perQuery.push({ query, result_count: 0, contradictions: [], pairs_skipped_by_date: 0, pairs_cache_hit: 0, pairs_judged: 0 });
       continue;
     }
-
-    // Search.
-    const results = await searchFn(opts.engine, query, { limit: topK });
-
-    // Pairs.
+    const results = yield* searchFn(opts.engine, query, { limit: topK });
     const cross = generateCrossSlugPairs(results);
-    const intra = await generateIntraPagePairs(opts.engine, results);
+    const intra = yield* Effect.tryPromise(() => generateIntraPagePairs(opts.engine, results));
     const allPairsForQuery = [...cross, ...intra];
     allPairs.push(...allPairsForQuery);
-
-    // Date pre-filter.
-    // v0.34 / Lane B: thread page-level effective_date through so the
-    // filter's relaxation rule fires for dated pairs (judge classifies
-    // temporal supersession instead of the pair being silently skipped).
     const survivedDate: ContradictionPair[] = [];
     let skippedByDate = 0;
-    for (const p of allPairsForQuery) {
-      const decision = shouldSkipForDateMismatch({
-        textA: p.a.text,
-        textB: p.b.text,
-        effectiveDateA: p.a.effective_date,
-        effectiveDateB: p.b.effective_date,
-      });
-      if (decision.skip) {
+    for (const pair of allPairsForQuery) {
+      if (shouldSkipForDateMismatch({
+        textA: pair.a.text, textB: pair.b.text,
+        effectiveDateA: pair.a.effective_date, effectiveDateB: pair.b.effective_date,
+      }).skip) {
         skippedByDate++;
-        continue;
+      } else {
+        survivedDate.push(pair);
       }
-      survivedDate.push(p);
     }
-
-    // Sort.
-    const sorted = sortPairs(survivedDate, sampling);
-
-    // Judge each pair.
     const findings: ContradictionFinding[] = [];
     let cacheHits = 0;
     let judged = 0;
-    for (const pair of sorted) {
+    for (const pair of sortPairs(survivedDate, sampling)) {
       if (opts.abortSignal?.aborted) break;
       if (tracker.exceededCap()) {
         capHitMidRun = true;
         break;
       }
-      // Cache lookup.
-      const cached = await cache.lookup(pair.a.text, pair.b.text);
+      const cached = yield* Effect.tryPromise(() => cache.lookup(pair.a.text, pair.b.text));
       if (cached) {
         cacheHits++;
         tallyVerdict(cached.verdict);
-        // v0.34 / Lane A2: emit findings for every non-no_contradiction verdict.
-        // Without this, the new verdicts (temporal_supersession etc.) would
-        // disappear from the report and the whole wave is invisible to users.
-        if (cached.verdict !== 'no_contradiction') {
-          findings.push(pairToFinding(pair, cached));
-        }
+        if (cached.verdict !== 'no_contradiction') findings.push(pairToFinding(pair, cached));
         continue;
       }
-      // Judge call.
-      try {
-        const out = await judgeFn({
-          query,
-          a: {
-            slug: pair.a.slug,
-            text: pair.a.text,
-            source_tier: pair.a.source_tier,
-            holder: pair.a.holder,
-            effective_date: pair.a.effective_date,
-          },
-          b: {
-            slug: pair.b.slug,
-            text: pair.b.text,
-            source_tier: pair.b.source_tier,
-            holder: pair.b.holder,
-            effective_date: pair.b.effective_date,
-          },
-          model: judgeModel,
-          maxPairChars,
-          abortSignal: opts.abortSignal,
-        });
-        tracker.recordJudgeCall(judgeModel, out.usage);
-        await cache.store(pair.a.text, pair.b.text, out.verdict);
-        judged++;
-        tallyVerdict(out.verdict.verdict);
-        // v0.34 / Lane A2: same emit predicate as the cache-hit branch.
-        if (out.verdict.verdict !== 'no_contradiction') {
-          findings.push(pairToFinding(pair, out.verdict));
-        }
-      } catch (err) {
-        errs.record(pairId(pair), err);
-      }
+      const output = yield* judgeFn({
+        query,
+        a: { slug: pair.a.slug, text: pair.a.text, source_tier: pair.a.source_tier, holder: pair.a.holder, effective_date: pair.a.effective_date },
+        b: { slug: pair.b.slug, text: pair.b.text, source_tier: pair.b.source_tier, holder: pair.b.holder, effective_date: pair.b.effective_date },
+        model: judgeModel,
+        maxPairChars,
+      }).pipe(Effect.catchAll((error) => {
+        errs.record(pairId(pair), error);
+        return Effect.succeed(null);
+      }));
+      if (output === null) continue;
+      tracker.recordJudgeCall(judgeModel, output.usage);
+      yield* Effect.tryPromise(() => cache.store(pair.a.text, pair.b.text, output.verdict));
+      judged++;
+      tallyVerdict(output.verdict.verdict);
+      if (output.verdict.verdict !== 'no_contradiction') findings.push(pairToFinding(pair, output.verdict));
     }
-
-    // v0.34 / Lane A2: distinguish strict-contradiction from any-finding.
-    // The strict count drives the Wilson-CI denominator (the historic
-    // headline metric). The broad count surfaces the wave's new value:
-    // "of N queries, M had at least one temporal signal."
     if (findings.length > 0) queriesWithAnyFinding++;
-    if (findings.some((f) => f.verdict === 'contradiction')) queriesWithContradiction++;
+    if (findings.some((finding) => finding.verdict === 'contradiction')) queriesWithContradiction++;
     perQuery.push({
-      query,
-      result_count: results.length,
-      contradictions: findings,
-      pairs_skipped_by_date: skippedByDate,
-      pairs_cache_hit: cacheHits,
-      pairs_judged: judged,
+      query, result_count: results.length, contradictions: findings,
+      pairs_skipped_by_date: skippedByDate, pairs_cache_hit: cacheHits, pairs_judged: judged,
     });
     allFindings.push(...findings);
   }
 
-  // Aggregate.
-  const cacheStats = cache.stats();
-  const judgeErrors = errs.finalize();
-  const cost = tracker.finalize();
-  const calibration = buildCalibration({
-    queriesTotal: opts.queries.length,
-    queriesWithContradiction,
-  });
-  const breakdown = buildSourceTierBreakdown(allPairs);
-  const hotPages = buildHotPages(allFindings);
-  const runId = new Date(startedAt).toISOString().replace(/[:.]/g, '-').replace(/-(?=\d{3}Z$)/, '.');
-  const durationMs = Date.now() - startedAt;
-
   const report: ProbeReport = {
     schema_version: SCHEMA_VERSION,
-    run_id: runId,
+    run_id: new Date(startedAt).toISOString().replace(/[:.]/g, '-').replace(/-(?=\d{3}Z$)/, '.'),
     judge_model: judgeModel,
     prompt_version: PROMPT_VERSION,
     truncation_policy: TRUNCATION_POLICY,
@@ -455,20 +350,14 @@ async function _runContradictionProbeInner(opts: RunnerOpts): Promise<RunnerResu
     queries_with_any_finding: queriesWithAnyFinding,
     total_contradictions_flagged: allFindings.length,
     verdict_breakdown: verdictBreakdown,
-    calibration,
-    judge_errors: judgeErrors,
-    cost_usd: cost,
-    cache: cacheStats,
-    duration_ms: durationMs,
-    source_tier_breakdown: breakdown,
+    calibration: buildCalibration({ queriesTotal: opts.queries.length, queriesWithContradiction }),
+    judge_errors: errs.finalize(),
+    cost_usd: tracker.finalize(),
+    cache: cache.stats(),
+    duration_ms: Date.now() - startedAt,
+    source_tier_breakdown: buildSourceTierBreakdown(allPairs),
     per_query: perQuery,
-    hot_pages: hotPages,
+    hot_pages: buildHotPages(allFindings),
   };
-
-  return {
-    report,
-    judgeErrorRows: errs.rowsOut(),
-    capHitMidRun,
-    preFlightRefused: false,
-  };
-}
+  return { report, judgeErrorRows: errs.rowsOut(), capHitMidRun, preFlightRefused: false };
+});
