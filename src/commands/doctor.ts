@@ -3,7 +3,6 @@ import { AiGateway } from '../core/ai/gateway.ts';
 import { makeAiGatewayLiveLayer } from '../core/ai/provider-adapter-live.ts';
 import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
 import { makeBudgetTrackerLayer } from '../core/budget/budget-tracker.ts';
-import { runWithAiGateway } from './ai-gateway-runtime.ts';
 import type { BrainEngine } from '../core/engine.ts';
 import { setCliExitVerdict } from '../core/cli-force-exit.ts';
 import * as db from '../core/db.ts';
@@ -5427,12 +5426,18 @@ export async function buildChecks(
     const gatewayConfig = buildGatewayConfig(loadConfig() ?? ({} as Parameters<typeof buildGatewayConfig>[0]));
     const configuredModel = gatewayConfig.embedding_model ?? 'zeroentropyai:zembed-1';
     const configuredDims = gatewayConfig.embedding_dimensions ?? 1280;
-    const available = await runWithAiGateway(
-      gatewayConfig,
+    const available = await Effect.runPromise(
       Effect.gen(function*() {
         const gateway = yield* AiGateway;
         return yield* gateway.isAvailable('embedding');
-      }),
+      }).pipe(
+        Effect.provide(
+          Layer.provide(
+            makeAiGatewayLiveLayer(gatewayConfig),
+            makeBudgetTrackerLayer({ label: 'doctor.embedding-provider' }),
+          ),
+        ),
+      ),
     );
 
     // v0.37 (T9, codex #7 nuance): catch the v0.36 silent-default case where
@@ -5504,12 +5509,18 @@ export async function buildChecks(
     } else {
       // Live embed test
       const start = Date.now();
-      const vec = await runWithAiGateway(
-        gatewayConfig,
+      const vec = await Effect.runPromise(
         Effect.gen(function*() {
           const gateway = yield* AiGateway;
           return yield* gateway.embedOne('gbrain doctor embedding smoke test');
-        }),
+        }).pipe(
+          Effect.provide(
+            Layer.provide(
+              makeAiGatewayLiveLayer(gatewayConfig),
+              makeBudgetTrackerLayer({ label: 'doctor.embedding-provider' }),
+            ),
+          ),
+        ),
       );
       const ms = Date.now() - start;
       const actualDims = vec.length;
@@ -7734,7 +7745,12 @@ export async function runRemediationPlan(
 
   const plan = await Effect.runPromise(
     computeRemediationPlan(engine, { targetScore }).pipe(
-      Effect.provide(makeAiGatewayLiveLayer(buildGatewayConfig(loadConfig() ?? { engine: engine.kind }))),
+      Effect.provide(
+        Layer.provide(
+          makeAiGatewayLiveLayer(buildGatewayConfig(loadConfig() ?? { engine: engine.kind })),
+          makeBudgetTrackerLayer({ label: 'remediation.plan' }),
+        ),
+      ),
     ),
   );
 
@@ -7814,7 +7830,12 @@ export async function runRemediate(
   if (!skipConfirm && !dryRun && process.stdout.isTTY && !resumeMode) {
     const plan = await Effect.runPromise(
       computeRemediationPlan(engine, { targetScore }).pipe(
-        Effect.provide(makeAiGatewayLiveLayer(buildGatewayConfig(loadConfig() ?? { engine: engine.kind }))),
+        Effect.provide(
+          Layer.provide(
+            makeAiGatewayLiveLayer(buildGatewayConfig(loadConfig() ?? { engine: engine.kind })),
+            makeBudgetTrackerLayer({ label: 'remediation.plan' }),
+          ),
+        ),
       ),
     );
     if (plan.target_unreachable) {
@@ -7891,7 +7912,7 @@ export async function runRemediate(
       },
     ).pipe(
       Effect.provide(
-        Layer.merge(
+        Layer.provideMerge(
           makeAiGatewayLiveLayer(buildGatewayConfig(loadConfig() ?? { engine: engine.kind })),
           makeBudgetTrackerLayer({ label: 'remediation.run', maxCostUsd: maxUsd }),
         ),

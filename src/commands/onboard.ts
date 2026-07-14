@@ -130,7 +130,12 @@ export async function runOnboard(engine: BrainEngine, args: string[]): Promise<v
   if (check && !auto) {
     const plan = await Effect.runPromise(
       computeRemediationPlan(engine, { targetScore, extraRemediations }).pipe(
-        Effect.provide(makeAiGatewayLiveLayer(buildGatewayConfig(loadConfig() ?? { engine: engine.kind }))),
+        Effect.provide(
+          Layer.provide(
+            makeAiGatewayLiveLayer(buildGatewayConfig(loadConfig() ?? { engine: engine.kind })),
+            makeBudgetTrackerLayer({ label: 'remediation.plan' }),
+          ),
+        ),
       ),
     );
     const report = buildOnboardReport(plan);
@@ -197,7 +202,7 @@ export async function runOnboard(engine: BrainEngine, args: string[]): Promise<v
       },
     ).pipe(
       Effect.provide(
-        Layer.merge(
+        Layer.provideMerge(
           makeAiGatewayLiveLayer(buildGatewayConfig(loadConfig() ?? { engine: engine.kind })),
           makeBudgetTrackerLayer({ label: 'remediation.run', maxCostUsd: maxUsd }),
         ),

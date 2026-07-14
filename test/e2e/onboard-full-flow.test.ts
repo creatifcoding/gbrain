@@ -12,9 +12,10 @@
 // once the Minion worker test harness lands the per-handler stub seam.
 
 import { describe, expect, test, beforeAll, afterAll } from 'bun:test';
-import { Effect } from 'effect';
+import { Effect, Layer } from 'effect';
 import { buildGatewayConfig } from '../../src/core/ai/build-gateway-config.ts';
 import { makeAiGatewayLiveLayer } from '../../src/core/ai/provider-adapter-live.ts';
+import { makeBudgetTrackerLayer } from '../../src/core/budget/budget-tracker.ts';
 import { loadConfig } from '../../src/core/config.ts';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { computeRemediationPlan } from '../../src/core/remediation/index.ts';
@@ -27,7 +28,12 @@ let engine: PGLiteEngine;
 const computePlan = (opts: Parameters<typeof computeRemediationPlan>[1]) =>
   Effect.runPromise(
     computeRemediationPlan(engine, opts).pipe(
-      Effect.provide(makeAiGatewayLiveLayer(buildGatewayConfig(loadConfig() ?? { engine: engine.kind }))),
+      Effect.provide(
+        Layer.provide(
+          makeAiGatewayLiveLayer(buildGatewayConfig(loadConfig() ?? { engine: engine.kind })),
+          makeBudgetTrackerLayer({ label: 'test.remediation.plan' }),
+        ),
+      ),
     ),
   );
 
