@@ -1,4 +1,3 @@
-import { Effect } from 'effect';
 /**
  * CRITICAL regression (v0.42.7, #1696, CDX-6) — inline sync extract stamps the
  * link-extraction watermark.

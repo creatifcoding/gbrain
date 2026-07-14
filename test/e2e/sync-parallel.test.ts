@@ -1,4 +1,3 @@
-import { Effect } from 'effect';
 /**
  * E2E test for parallel sync against real Postgres.
  *

@@ -1,4 +1,3 @@
-import { Effect } from 'effect';
 /**
  * Parallel-sync regression tests (PGLite, in-memory).
  *

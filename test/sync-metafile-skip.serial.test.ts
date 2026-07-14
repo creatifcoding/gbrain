@@ -1,4 +1,3 @@
-import { Effect } from 'effect';
 /**
  * v0.41.13 (#1433) — re-sync preserves previously-indexed metafile pages.
  *
