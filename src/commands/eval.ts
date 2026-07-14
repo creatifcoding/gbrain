@@ -91,10 +91,7 @@ export async function runEvalCommand(engine: BrainEngine, args: string[]): Promi
     // the eval_contradictions_cache + _runs tables). Matches the `replay`
     // dispatch pattern.
     const { runEvalSuspectedContradictions } = await import('./eval-suspected-contradictions.ts');
-    return runWithAiGateway(
-      buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }),
-      runEvalSuspectedContradictions(engine, args.slice(1)),
-    );
+    return runEvalSuspectedContradictions(engine, args.slice(1));
   }
   if (sub === 'trajectory') {
     // v0.35.4 (T6) — chronological claim trajectory for an entity. Engine
