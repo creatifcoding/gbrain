@@ -1,4 +1,5 @@
 import { Effect } from 'effect';
+import { runWithAiGateway } from './ai-gateway-runtime.ts';
 // `gbrain schema` CLI surface.
 //
 // The active schema pack drives type inference, link verbs, expert
@@ -482,12 +483,13 @@ async function runDetectCmd(args: string[]): Promise<void> {
 
 async function runSuggestCmd(args: string[]): Promise<void> {
   const { json, source } = parseFlags(args);
-  const config = loadConfig() ?? {};
-  const result = await withConnectedEngine((engine) => Effect.runPromise(
-    runSuggest(engine, { sourceId: source }).pipe(
-      Effect.provide(makeAiGatewayLiveLayer(buildGatewayConfig(config))),
+  const config = loadConfig() ?? { engine: 'pglite' };
+  const result = await withConnectedEngine((engine) =>
+    runWithAiGateway(
+      buildGatewayConfig(config),
+      runSuggest(engine, { sourceId: source }),
     ),
-  ));
+  );
   if (json) {
     console.log(JSON.stringify({ schema_version: 1, ...result }, null, 2));
     return;
