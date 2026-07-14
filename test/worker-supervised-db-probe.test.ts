@@ -1,109 +1,65 @@
-/**
- * issue #1801 fix #2 — the worker's DB-liveness probe runs EVEN under a
- * supervisor (GBRAIN_SUPERVISED=1), so a supervised worker whose own pool dies
- * self-exits (db_dead → CLI process.exit(1) → supervisor respawns a fresh pool)
- * instead of sitting alive-but-wedged forever. Stall detection STAYS gated to
- * non-supervised (the supervisor's progress watchdog owns forward-progress).
- *
- * Behavioral: real PGLite engine with `executeRaw('SELECT 1')` monkeypatched to
- * throw, so the probe fails and emitUnhealthy('db_dead') fires after
- * dbFailExitAfter probes. Structural: pins the gating split in worker.ts so a
- * refactor can't silently re-disable the probe under supervision.
- */
+import { describe, expect, test } from 'bun:test';
+import { Effect, Fiber } from 'effect';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 
-import { describe, it, expect, beforeAll, afterAll } from 'bun:test';
-import { readFileSync } from 'fs';
-import { join } from 'path';
-import { PGLiteEngine } from '../src/core/pglite-engine.ts';
-import { MinionWorker, type UnhealthyReason } from '../src/core/minions/worker.ts';
-import { withEnv } from './helpers/with-env.ts';
+import { MinionError } from '../src/core/effect/errors.ts';
+import type { MinionQueueEffectService } from '../src/core/minions/effect-services.ts';
+import { makeMinionWorkerService, type UnhealthyReason } from '../src/core/minions/worker-effect.ts';
+import { makeGatewayTestRuntimeLayer } from './helpers/ai-gateway.ts';
 
-// No resetPgliteState/beforeEach: these tests never insert jobs (empty queue),
-// and resetPgliteState TRUNCATEs the `config` table that carries the minion
-// schema `version` key the worker's ensureSchema() reads.
-let engine: PGLiteEngine;
+const run = <A, E, R>(program: Effect.Effect<A, E, R>) =>
+  Effect.runPromise(program.pipe(Effect.provide(makeGatewayTestRuntimeLayer())) as Effect.Effect<A, E, never>);
 
-beforeAll(async () => {
-  engine = new PGLiteEngine();
-  await engine.connect({});
-  await engine.initSchema();
-});
-
-afterAll(async () => {
-  await engine.disconnect();
-});
-
-/** Make the DB-liveness probe (`SELECT 1`) throw; delegate every other query.
- *  Returns a restore fn that removes the instance override (falls back to the
- *  prototype method). */
-function breakLivenessProbe(eng: PGLiteEngine): () => void {
-  const real = eng.executeRaw.bind(eng);
-  (eng as { executeRaw: unknown }).executeRaw = async (sql: string, params?: unknown[]) => {
-    if (typeof sql === 'string' && sql.trim() === 'SELECT 1') {
-      throw new Error('probe boom (simulated dead pool)');
-    }
-    return real(sql, params as never);
-  };
-  return () => { delete (eng as { executeRaw?: unknown }).executeRaw; };
-}
+const unavailableQueue = (): MinionQueueEffectService => ({
+  ensureSchema: () => Effect.void,
+  getStats: () => Effect.fail(new MinionError({ reason: 'retryable_connection_failure', operation: 'health_probe', retryable: true })),
+  getJobs: () => Effect.succeed([]),
+  promoteDelayed: () => Effect.succeed([]),
+  claim: () => Effect.succeed(null),
+  renewLock: () => Effect.succeed(true),
+  completeJob: () => Effect.succeed(null),
+  failJob: () => Effect.succeed(null),
+  handleStalled: () => Effect.succeed({ requeued: [], dead: [] }),
+  handleTimeouts: () => Effect.succeed([]),
+  handleWallClockTimeouts: () => Effect.succeed([]),
+} as unknown as MinionQueueEffectService);
 
 async function runUntilUnhealthy(supervised: boolean): Promise<UnhealthyReason | null> {
-  const restore = breakLivenessProbe(engine);
+  const previous = process.env.GBRAIN_SUPERVISED;
+  if (supervised) process.env.GBRAIN_SUPERVISED = '1';
+  else delete process.env.GBRAIN_SUPERVISED;
   try {
-    return await withEnv(
-      supervised ? { GBRAIN_SUPERVISED: '1' } : { GBRAIN_SUPERVISED: undefined },
-      async () => {
-        const worker = new MinionWorker(engine, {
-          queue: 'default',
-          concurrency: 1,
-          pollInterval: 25,
-          maxRssMb: 0,
-          healthCheckInterval: 20,
-          dbFailExitAfter: 3,
-          dbProbeTimeoutMs: 200,
-        });
-        worker.register('noop', async () => {});
-
-        const got = new Promise<UnhealthyReason>((resolve) => {
-          worker.on('unhealthy', (i) => resolve(i));
-        });
-        const runPromise = worker.start();
-        const captured = await Promise.race([
-          got,
-          new Promise<null>((r) => setTimeout(() => r(null), 3000)),
-        ]);
-        worker.stop();
-        await runPromise;
-        return captured;
-      },
-    );
+    return await run(Effect.scoped(Effect.gen(function*() {
+      const worker = yield* makeMinionWorkerService(unavailableQueue(), {
+        pollInterval: 1,
+        healthCheckInterval: 1,
+        dbFailExitAfter: 3,
+      });
+      yield* worker.register('noop', () => Effect.void);
+      const fiber = yield* Effect.forkScoped(worker.run);
+      yield* Fiber.join(fiber);
+      return (yield* worker.health).unhealthy;
+    })));
   } finally {
-    restore();
+    if (previous === undefined) delete process.env.GBRAIN_SUPERVISED;
+    else process.env.GBRAIN_SUPERVISED = previous;
   }
 }
 
-describe('issue #1801 fix #2 — supervised DB self-defense', () => {
-  it('a SUPERVISED worker with a dead pool emits db_dead (probe runs under supervision)', async () => {
-    const info = await runUntilUnhealthy(true);
-    expect(info).not.toBeNull();
-    expect(info?.reason).toBe('db_dead');
-  }, 10_000);
+describe('supervised worker DB self-defense', () => {
+  test('a supervised worker with a failed queue probe reports db_dead', async () => {
+    expect((await runUntilUnhealthy(true))?.reason).toBe('db_dead');
+  });
 
-  it('an UNSUPERVISED worker with a dead pool also emits db_dead (back-compat)', async () => {
-    const info = await runUntilUnhealthy(false);
-    expect(info).not.toBeNull();
-    expect(info?.reason).toBe('db_dead');
-  }, 10_000);
+  test('an unsupervised worker with a failed queue probe also reports db_dead', async () => {
+    expect((await runUntilUnhealthy(false))?.reason).toBe('db_dead');
+  });
 
-  it('structural: DB probe is NOT gated on !isSupervisedChild; stall detection IS', () => {
-    const src = readFileSync(
-      join(import.meta.dir, '..', 'src', 'core', 'minions', 'worker.ts'),
-      'utf8',
-    );
-    // Outer self-health guard must NOT require non-supervised anymore.
-    expect(src).toContain('if (this.opts.healthCheckInterval > 0) {');
-    expect(src).not.toContain('if (!isSupervisedChild && this.opts.healthCheckInterval > 0)');
-    // Stall detection must still be wrapped in a non-supervised guard.
-    expect(src).toMatch(/Stall detection \(NON-supervised only\)[\s\S]*?if \(!isSupervisedChild\)/);
+  test('keeps liveness probing under supervision while reserving stall checks for unsupervised mode', () => {
+    const source = readFileSync(join(import.meta.dir, '..', 'src/core/minions/worker-effect.ts'), 'utf8');
+    expect(source).toMatch(/const dbLive = yield\* queue\.getStats/);
+    expect(source).toMatch(/if \(!dbLive\)[\s\S]*?reason: 'db_dead'/);
+    expect(source).toMatch(/if \(process\.env\.GBRAIN_SUPERVISED === '1'\) return/);
   });
 });
