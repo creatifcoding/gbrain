@@ -18,10 +18,28 @@
  */
 
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
+import { Effect, Layer } from 'effect';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
-import { runReindexCode } from '../src/commands/reindex-code.ts';
-import { configureGateway, resetGateway } from '../src/core/ai/gateway.ts';
+import { reindexCode, type ReindexCodeOpts } from '../src/commands/reindex-code.ts';
+import { buildGatewayConfig } from '../src/core/ai/build-gateway-config.ts';
+import { makeAiGatewayLiveLayer } from '../src/core/ai/provider-adapter-live.ts';
+import { makeBudgetTrackerLayer } from '../src/core/budget/budget-tracker.ts';
 
+function runReindexCode(
+  engine: PGLiteEngine,
+  opts: ReindexCodeOpts,
+  embeddingModel: string,
+  embeddingDimensions: number,
+) {
+  const gatewayConfig = buildGatewayConfig({
+    embedding_model: embeddingModel,
+    embedding_dimensions: embeddingDimensions,
+  });
+  return Effect.runPromise(reindexCode(engine, opts).pipe(Effect.provide(Layer.mergeAll(
+    makeAiGatewayLiveLayer(gatewayConfig),
+    makeBudgetTrackerLayer({ maxCostUsd: opts.maxCostUsd, label: 'reindex-code-test' }),
+  ))));
+}
 describe('runReindexCode — model field reflects gateway (IRON RULE regression)', () => {
   let engine: PGLiteEngine;
   let prevNudgeEnv: string | undefined;
@@ -47,44 +65,40 @@ describe('runReindexCode — model field reflects gateway (IRON RULE regression)
 
   afterAll(async () => {
     await engine.disconnect();
-    resetGateway();
     if (prevNudgeEnv === undefined) delete process.env.GBRAIN_NO_CODE_MODEL_NUDGE;
     else process.env.GBRAIN_NO_CODE_MODEL_NUDGE = prevNudgeEnv;
   }, 30_000);
 
   test('voyage:voyage-code-3 configured → result.model is "voyage-code-3", NOT "text-embedding-3-large"', async () => {
-    configureGateway({
-      embedding_model: 'voyage:voyage-code-3',
-      embedding_dimensions: 1024,
-      env: { VOYAGE_API_KEY: 'pa-test' },
-    });
-    const result = await runReindexCode(engine, { dryRun: true });
+    const result = await runReindexCode(
+      engine,
+      { dryRun: true },
+      'voyage:voyage-code-3',
+      1024,
+    );
     expect(result.model).toBe('voyage-code-3');
     expect(result.model).not.toBe('text-embedding-3-large');
-    resetGateway();
   });
 
   test('openai:text-embedding-3-small configured → result.model is "text-embedding-3-small"', async () => {
-    configureGateway({
-      embedding_model: 'openai:text-embedding-3-small',
-      embedding_dimensions: 1536,
-      env: { OPENAI_API_KEY: 'sk-test' },
-    });
-    const result = await runReindexCode(engine, { dryRun: true });
+    const result = await runReindexCode(
+      engine,
+      { dryRun: true },
+      'openai:text-embedding-3-small',
+      1536,
+    );
     expect(result.model).toBe('text-embedding-3-small');
-    resetGateway();
   });
 
   test('voyage:voyage-4-large configured → result.model is "voyage-4-large"', async () => {
     // Regression coverage: any provider:model the gateway accepts should
     // round-trip through the cost preview as the bare name.
-    configureGateway({
-      embedding_model: 'voyage:voyage-4-large',
-      embedding_dimensions: 2048,
-      env: { VOYAGE_API_KEY: 'pa-test' },
-    });
-    const result = await runReindexCode(engine, { dryRun: true });
+    const result = await runReindexCode(
+      engine,
+      { dryRun: true },
+      'voyage:voyage-4-large',
+      2048,
+    );
     expect(result.model).toBe('voyage-4-large');
-    resetGateway();
   });
 });

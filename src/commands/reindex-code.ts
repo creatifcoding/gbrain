@@ -23,7 +23,7 @@
  * is a no-op unless --force is passed.
  */
 
-import { Effect } from 'effect';
+import { Effect, Layer } from 'effect';
 import type { BrainEngine } from '../core/engine.ts';
 import { importCodeFile } from '../core/import-file.ts';
 import { estimateTokens } from '../core/chunkers/code.ts';
@@ -32,12 +32,17 @@ import { errorFor, serializeError } from '../core/errors.ts';
 import { createInterface } from 'readline';
 import { createProgress } from '../core/progress.ts';
 import { getCliOptions, cliOptsToProgressOptions } from '../core/cli-options.ts';
-import { BudgetTracker, BudgetExhausted } from '../core/budget/budget-tracker.ts';
-import { withBudgetTracker } from '../core/ai/gateway.ts';
-// v0.41.15.0 (T11, D9): per-batch parallel workers. BudgetExhausted
-// auto-aborts via the worker-pool's D13 bypass.
-import { runSlidingPool } from '../core/worker-pool.ts';
+import {
+  BudgetExhausted,
+  BudgetTrackerService,
+  makeBudgetTrackerLayer,
+} from '../core/budget/budget-tracker.ts';
+import { AiGateway, makeAiGatewayLayer } from '../core/ai/gateway.ts';
+import { makeAiProviderAdapterLive } from '../core/ai/provider-adapter-live.ts';
+import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
+import { loadConfig, type GBrainConfig } from '../core/config.ts';
 import { parseWorkers, resolveWorkersWithClamp } from '../core/sync-concurrency.ts';
+import { resolveSpendPosture } from '../core/spend-posture.ts';
 
 export interface ReindexCodeOpts {
   sourceId?: string;
@@ -50,11 +55,9 @@ export interface ReindexCodeOpts {
   batchSize?: number;
   /**
    * Cap embedding spend in USD. Default undefined = no cap (legacy behavior).
-   * When set, the reindex body runs inside a `withBudgetTracker` scope so
-   * every `gateway.embed()` call inside `importCodeFile` composes with the
-   * cap. Throws BudgetExhausted (reason='cost') when cumulative exceeds the
-   * cap; partial progress is preserved (already-imported pages stay
-   * imported, the throw aborts the remaining batch).
+   * The outer command layer supplies a scoped BudgetTrackerService to every
+   * invocation, so gateway-routed embedding reservations enforce the cap.
+   * BudgetExhausted preserves completed pages and aborts the remaining work.
    */
   maxCostUsd?: number;
   /**
@@ -86,10 +89,9 @@ export interface ReindexCodeResult {
  * The nudge surfaces this from `gbrain reindex --code` on dry-run AND
  * execute paths so an agent sees it before spending Anthropic/OpenAI tokens.
  *
- * Allowlist matches against the BARE model name (what getEmbeddingModelName()
- * returns — the gateway strips the provider prefix). Lives in runReindexCode
- * (not the CLI wrapper) because the CLI wrapper's dry-run branch returns
- * before the gate block.
+ * Allowlist matches against the BARE model name supplied by the scoped
+ * AiGateway. Lives in reindexCode (not the CLI wrapper) so dry-run callers
+ * receive the same nudge behavior as execute callers.
  */
 const CODE_TUNED_BARE_MODELS = new Set(['voyage-code-3']);
 
@@ -125,34 +127,23 @@ interface CodePageRow {
   frontmatter: Record<string, unknown> | null;
 }
 
-async function fetchCodePages(
-  engine: BrainEngine,
-  sourceId: string | undefined,
-  batchSize: number,
-  offset: number,
-): Promise<CodePageRow[]> {
-  // Direct SQL: listPages doesn't expose source_id filtering, and we need
-  // compiled_truth + frontmatter anyway (not just the Page shape).
-  const sourceClause = sourceId ? `AND p.source_id = '${sourceId.replace(/'/g, "''")}'` : '';
-  const rows = await engine.executeRaw<CodePageRow>(
-    `SELECT p.slug, p.compiled_truth, p.frontmatter
-     FROM pages p
-     WHERE p.type = 'code' ${sourceClause}
-     ORDER BY p.slug
-     LIMIT ${batchSize} OFFSET ${offset}`,
-  );
-  return rows;
-}
-
-async function countCodePages(engine: BrainEngine, sourceId: string | undefined): Promise<number> {
-  const sourceClause = sourceId ? `AND p.source_id = '${sourceId.replace(/'/g, "''")}'` : '';
-  const rows = await engine.executeRaw<{ n: string | number }>(
-    `SELECT COUNT(*)::text AS n FROM pages p WHERE p.type = 'code' ${sourceClause}`,
-  );
-  if (rows.length === 0) return 0;
-  const raw = rows[0]!.n;
-  return typeof raw === 'string' ? parseInt(raw, 10) : raw;
-}
+const fetchCodePages = Effect.fn('ReindexCode.fetchCodePages')(
+  function*(engine: BrainEngine, sourceId: string | undefined, batchSize: number, offset: number) {
+    // Direct SQL: listPages doesn't expose source_id filtering, and we need
+    // compiled_truth + frontmatter anyway (not just the Page shape).
+    const sourceClause = sourceId ? `AND p.source_id = '${sourceId.replace(/'/g, "''")}'` : '';
+    return yield* Effect.tryPromise({
+      try: () => engine.executeRaw<CodePageRow>(
+        `SELECT p.slug, p.compiled_truth, p.frontmatter
+         FROM pages p
+         WHERE p.type = 'code' ${sourceClause}
+         ORDER BY p.slug
+         LIMIT ${batchSize} OFFSET ${offset}`,
+      ),
+      catch: (cause) => cause,
+    });
+  },
+);
 
 /**
  * Estimate total embedding cost for a reindex. Walks every code page's
@@ -160,222 +151,207 @@ async function countCodePages(engine: BrainEngine, sourceId: string | undefined)
  * unchanged chunks (the incremental embedding cache in importCodeFile does
  * that; this estimate is the ceiling, not the floor).
  */
-async function estimateReindexCost(
-  engine: BrainEngine,
-  sourceId: string | undefined,
-  batchSize: number,
-): Promise<{ totalTokens: number; totalPages: number }> {
-  let totalTokens = 0;
-  let totalPages = 0;
-  let offset = 0;
-  while (true) {
-    const batch = await fetchCodePages(engine, sourceId, batchSize, offset);
-    if (batch.length === 0) break;
-    for (const row of batch) {
-      if (row.compiled_truth) totalTokens += estimateTokens(row.compiled_truth);
-      totalPages++;
+const estimateReindexCost = Effect.fn('ReindexCode.estimateCost')(
+  function*(engine: BrainEngine, sourceId: string | undefined, batchSize: number) {
+    let totalTokens = 0;
+    let totalPages = 0;
+    let offset = 0;
+    while (true) {
+      const batch = yield* fetchCodePages(engine, sourceId, batchSize, offset);
+      if (batch.length === 0) break;
+      for (const row of batch) {
+        if (row.compiled_truth) totalTokens += estimateTokens(row.compiled_truth);
+        totalPages++;
+      }
+      offset += batch.length;
+      if (batch.length < batchSize) break;
     }
-    offset += batch.length;
-    if (batch.length < batchSize) break;
-  }
-  return { totalTokens, totalPages };
-}
+    return { totalTokens, totalPages };
+  },
+);
 
-async function promptYesNo(question: string): Promise<boolean> {
-  return new Promise((resolve) => {
-    const rl = createInterface({ input: process.stdin, output: process.stdout });
-    rl.question(question, (answer) => {
-      rl.close();
-      const a = answer.trim().toLowerCase();
-      resolve(a === 'y' || a === 'yes');
-    });
-    rl.on('close', () => resolve(false));
+const promptYesNo = Effect.fn('ReindexCode.promptYesNo')(function*(question: string) {
+  return yield* Effect.tryPromise({
+    try: () => new Promise<boolean>((resolve) => {
+      const rl = createInterface({ input: process.stdin, output: process.stdout });
+      rl.question(question, (answer) => {
+        rl.close();
+        const normalized = answer.trim().toLowerCase();
+        resolve(normalized === 'y' || normalized === 'yes');
+      });
+      rl.on('close', () => resolve(false));
+    }),
+    catch: () => false,
   });
-}
+});
 
-export async function runReindexCode(
-  engine: BrainEngine,
-  opts: ReindexCodeOpts = {},
-): Promise<ReindexCodeResult> {
-  const batchSize = opts.batchSize ?? 100;
+/**
+ * Effect-native code reindex operation. Its explicit environment makes both
+ * embedding configuration and budget accounting lexical to one command run.
+ */
+export const reindexCode = Effect.fn('ReindexCode.run')(
+  function*(engine: BrainEngine, opts: ReindexCodeOpts = {}) {
+    // Keep service acquisition at the operation boundary: importCodeFile and
+    // embedding helpers consume the same scoped gateway and tracker below.
+    yield* AiGateway;
+    const budgetTracker = yield* BudgetTrackerService;
+    const batchSize = opts.batchSize ?? 100;
+    const { totalTokens, totalPages } = yield* estimateReindexCost(engine, opts.sourceId, batchSize);
+    const costUsd = yield* estimateEmbeddingCostUsd(totalTokens);
+    const model = yield* getEmbeddingModelName();
 
-  const { totalTokens, totalPages } = await estimateReindexCost(engine, opts.sourceId, batchSize);
-  const costUsd = estimateEmbeddingCostUsd(totalTokens);
+    // Code-model nudge: fire when there's actual work, the operator hasn't
+    // opted out, and JSON-mode isn't active. It remains in the reusable
+    // operation so dry-run callers see the same behavior as the CLI.
+    if (
+      totalPages > 0 &&
+      !opts.json &&
+      !opts.noEmbed &&
+      process.env.GBRAIN_NO_CODE_MODEL_NUDGE !== '1'
+    ) {
+      const decision = shouldNudgeCodeModel(model);
+      if (decision.shouldNudge) {
+        yield* Effect.sync(() => printCodeModelNudge(decision));
+      }
+    }
 
-  // Code-model nudge: fire when there's actual work, the operator hasn't opted
-  // out, and JSON-mode isn't active. Lives here (not in runReindexCodeCli) so
-  // dry-run paths surface it too — the CLI wrapper's dry-run branch returns
-  // before its gate block, which is where any UI placed there would be missed.
-  if (
-    totalPages > 0 &&
-    !opts.json &&
-    !opts.noEmbed &&
-    process.env.GBRAIN_NO_CODE_MODEL_NUDGE !== '1'
-  ) {
-    const decision = shouldNudgeCodeModel(getEmbeddingModelName());
-    if (decision.shouldNudge) printCodeModelNudge(decision);
-  }
+    if (opts.dryRun) {
+      return {
+        status: 'dry_run' as const,
+        codePages: totalPages,
+        reindexed: 0,
+        skipped: 0,
+        failed: 0,
+        totalTokens,
+        costUsd,
+        model,
+      };
+    }
 
-  if (opts.dryRun) {
-    return {
-      status: 'dry_run',
-      codePages: totalPages,
-      reindexed: 0,
-      skipped: 0,
-      failed: 0,
-      totalTokens,
-      costUsd,
-      model: getEmbeddingModelName(),
-    };
-  }
+    if (totalPages === 0) {
+      return {
+        status: 'ok' as const,
+        codePages: 0,
+        reindexed: 0,
+        skipped: 0,
+        failed: 0,
+        totalTokens: 0,
+        costUsd: 0,
+        model,
+      };
+    }
 
-  if (totalPages === 0) {
-    return {
-      status: 'ok',
-      codePages: 0,
-      reindexed: 0,
-      skipped: 0,
-      failed: 0,
-      totalTokens: 0,
-      costUsd: 0,
-      model: getEmbeddingModelName(),
-    };
-  }
+    // Walk every code page, re-run importCodeFile with compiled_truth as the
+    // content source. relativePath comes from frontmatter.file (set by the
+    // original importCodeFile call). Progress remains stderr-backed.
+    const reporter = yield* Effect.sync(() => {
+      const progress = createProgress(cliOptsToProgressOptions(getCliOptions()));
+      progress.start('reindex_code.pages', totalPages);
+      return progress;
+    });
+    let reindexed = 0;
+    let skipped = 0;
+    let failed = 0;
+    const failures: Array<{ slug: string; error: string }> = [];
+    let offset = 0;
+    let budgetExhausted: BudgetExhausted | undefined;
 
-  // Walk every code page, re-run importCodeFile with compiled_truth as
-  // the content source. relativePath comes from frontmatter.file (set by
-  // the original importCodeFile call). Progress via stderr reporter.
-  const reporter = createProgress(cliOptsToProgressOptions(getCliOptions()));
-  reporter.start('reindex_code.pages', totalPages);
+    const recordFailure = (slug: string, error: string) => Effect.sync(() => {
+      failed++;
+      failures.push({ slug, error });
+    });
 
-  let reindexed = 0;
-  let skipped = 0;
-  let failed = 0;
-  const failures: Array<{ slug: string; error: string }> = [];
-  let offset = 0;
-  let budgetExhausted: BudgetExhausted | null = null;
+    const reindexRow = (row: CodePageRow) => Effect.gen(function*() {
+      const frontmatter = row.frontmatter ?? {};
+      const relativePath = typeof frontmatter.file === 'string' ? frontmatter.file : undefined;
+      if (!relativePath) {
+        yield* recordFailure(row.slug, 'missing frontmatter.file');
+        yield* Effect.sync(() => reporter.tick());
+        return;
+      }
+      if (!row.compiled_truth) {
+        yield* recordFailure(row.slug, 'missing compiled_truth');
+        yield* Effect.sync(() => reporter.tick());
+        return;
+      }
 
-  // F3: when --max-cost is set, run the body inside withBudgetTracker so
-  // every gateway.embed() call inside importCodeFile composes with the cap.
-  // On BudgetExhausted, we catch + persist what's been imported so far,
-  // then surface the throw as a partial-progress result the caller can
-  // re-run. importCodeFile is idempotent (content_hash short-circuit), so
-  // a re-run picks up where the cap fired.
-  const reindexBody = async (): Promise<void> => {
-    try {
+      yield* importCodeFile(engine, relativePath, row.compiled_truth, {
+        noEmbed: opts.noEmbed,
+        force: opts.force,
+        sourceId: opts.sourceId,
+      }).pipe(
+        Effect.tap((result) => Effect.sync(() => {
+          if (result.status === 'imported') reindexed++;
+          else if (result.status === 'skipped') skipped++;
+          else {
+            failed++;
+            failures.push({ slug: row.slug, error: result.error ?? result.status });
+          }
+        })),
+        Effect.catch((error) => error instanceof BudgetExhausted
+          ? Effect.fail(error)
+          : recordFailure(row.slug, error instanceof Error ? error.message : String(error))),
+      );
+      yield* Effect.sync(() => reporter.tick());
+    });
+
+    const reindexBatches = Effect.gen(function*() {
       while (true) {
-        const batch = await fetchCodePages(engine, opts.sourceId, batchSize, offset);
+        const batch = yield* fetchCodePages(engine, opts.sourceId, batchSize, offset);
         if (batch.length === 0) break;
 
-        // v0.41.15.0 (T11): per-batch sliding pool. BudgetExhausted
-        // from any worker propagates up via the helper's D13 bypass
-        // (not caught here) so the outer catch can record partial
-        // progress unchanged.
-        const writersResolved = resolveWorkersWithClamp(
+        const workers = resolveWorkersWithClamp(
           engine,
           opts.workers,
           'reindex-code',
           batch.length,
         );
-        await runSlidingPool({
-          items: batch,
-          workers: writersResolved.workers,
-          failureLabel: (row) => row.slug,
-          onItem: async (row) => {
-            const fm = row.frontmatter ?? {};
-            const relPath = typeof fm.file === 'string' ? fm.file : null;
-            if (!relPath) {
-              failed++;
-              failures.push({ slug: row.slug, error: 'missing frontmatter.file' });
-              reporter.tick();
-              return;
-            }
-            if (!row.compiled_truth) {
-              failed++;
-              failures.push({ slug: row.slug, error: 'missing compiled_truth' });
-              reporter.tick();
-              return;
-            }
-            try {
-              const result = await Effect.runPromise(importCodeFile(engine, relPath, row.compiled_truth, {
-                noEmbed: opts.noEmbed,
-                force: opts.force,
-                sourceId: opts.sourceId,
-              }));
-              if (result.status === 'imported') reindexed++;
-              else if (result.status === 'skipped') skipped++;
-              else {
-                failed++;
-                failures.push({ slug: row.slug, error: result.error ?? result.status });
-              }
-            } catch (e: unknown) {
-              // BudgetExhausted bypasses the helper's onError and hard-
-              // aborts the pool (D13). All other errors are captured
-              // per-page so the rest of the batch completes.
-              if (e instanceof BudgetExhausted) throw e;
-              failed++;
-              failures.push({ slug: row.slug, error: e instanceof Error ? e.message : String(e) });
-            }
-            reporter.tick();
-          },
-        });
+        yield* Effect.forEach(batch, reindexRow, { concurrency: workers.workers });
 
         offset += batch.length;
         if (batch.length < batchSize) break;
       }
-    } finally {
-      reporter.finish();
-    }
-  };
+    }).pipe(Effect.ensuring(Effect.sync(() => reporter.finish())));
 
-  try {
-    if (typeof opts.maxCostUsd === 'number' && opts.maxCostUsd > 0) {
-      const tracker = new BudgetTracker({ maxCostUsd: opts.maxCostUsd, label: 'reindex-code' });
-      await withBudgetTracker(tracker, reindexBody);
-    } else {
-      await reindexBody();
-    }
-  } catch (e) {
-    if (e instanceof BudgetExhausted) {
-      budgetExhausted = e;
-    } else {
-      throw e;
-    }
-  }
+    yield* reindexBatches.pipe(
+      Effect.catch((error) => error instanceof BudgetExhausted
+        ? Effect.sync(() => {
+          budgetExhausted = error;
+        })
+        : Effect.fail(error)),
+    );
 
-  if (budgetExhausted) {
-    // Partial-progress result: surfaces what got reindexed before the cap
-    // fired. The CLI wrapper translates this into a clear user-facing
-    // message + non-zero exit; the library result lets agent callers see
-    // what happened without grep'ing stderr.
+    if (budgetExhausted) {
+      const snapshot = yield* budgetTracker.snapshot();
+      return {
+        status: 'ok' as const,
+        codePages: totalPages,
+        reindexed,
+        skipped,
+        failed,
+        totalTokens,
+        costUsd: snapshot.cumulativeCostUsd,
+        model,
+        failures: [
+          { slug: '(budget)', error: budgetExhausted.message },
+          ...(failures.length > 0 ? failures : []),
+        ],
+      };
+    }
+
     return {
-      status: 'ok',
+      status: 'ok' as const,
       codePages: totalPages,
       reindexed,
       skipped,
       failed,
       totalTokens,
-      costUsd: budgetExhausted.spent,
-      model: getEmbeddingModelName(),
-      failures: [
-        { slug: '(budget)', error: budgetExhausted.message },
-        ...(failures.length > 0 ? failures : []),
-      ],
+      costUsd,
+      model,
+      failures: failures.length > 0 ? failures : undefined,
     };
-  }
-
-  return {
-    status: 'ok',
-    codePages: totalPages,
-    reindexed,
-    skipped,
-    failed,
-    totalTokens,
-    costUsd,
-    model: getEmbeddingModelName(),
-    failures: failures.length > 0 ? failures : undefined,
-  };
-}
+  },
+);
 
 /**
  * v0.42.11.0 (#1784) — what to print when the cost gate refuses to spend
@@ -417,9 +393,31 @@ export function buildCostRefusal(opts: {
 }
 
 /**
+ * CLI entrypoint. The only Promise boundary for the reusable reindex program:
+ * each invocation creates one isolated gateway and budget layer composition.
+ */
+function runReindexCodeAtCliEdge(
+  engine: BrainEngine,
+  opts: ReindexCodeOpts,
+): Promise<ReindexCodeResult> {
+  const gatewayConfig = buildGatewayConfig((loadConfig() ?? {}) as GBrainConfig);
+  const gatewayLayer = makeAiGatewayLayer(gatewayConfig).pipe(
+    Layer.provide(makeAiProviderAdapterLive(gatewayConfig)),
+  );
+  const commandLayer = Layer.mergeAll(
+    gatewayLayer,
+    makeBudgetTrackerLayer({
+      maxCostUsd: opts.maxCostUsd,
+      label: 'reindex-code',
+    }),
+  );
+  return Effect.runPromise(reindexCode(engine, opts).pipe(Effect.provide(commandLayer)));
+}
+
+/**
  * CLI entrypoint. Parses argv, wires cost-preview gate + JSON/TTY branching,
- * delegates to runReindexCode. Exit codes: 0 on success/dry-run, 2 on
- * ConfirmationRequired (matches sync --all), 1 on runtime error.
+ * then runs the fully composed reindex effect. Exit codes: 0 on
+ * success/dry-run, 2 on ConfirmationRequired, 1 on runtime error.
  */
 export async function runReindexCodeCli(engine: BrainEngine, args: string[]): Promise<void> {
   const sourceIdx = args.indexOf('--source');
@@ -438,40 +436,38 @@ export async function runReindexCodeCli(engine: BrainEngine, args: string[]): Pr
   if (workersValIdx > 0 && workersValIdx < args.length) {
     try {
       workers = parseWorkers(args[workersValIdx]);
-    } catch (e) {
-      console.error((e as Error).message);
+    } catch (error) {
+      console.error((error as Error).message);
       process.exit(2);
     }
   }
 
   // F3: --max-cost / --max-cost-usd both accepted for symmetry with brainstorm.
-  // v0.42.42.0 (#2139): `off`/`unlimited`/`none` → no runtime cap AND an explicit
-  // "cost isn't the constraint" decision that proceeds past the confirmation gate
-  // (like --yes). Numeric must be positive; `0`/garbage is rejected.
+  // `off`/`unlimited`/`none` removes the runtime cap and declares cost
+  // informational, so the confirmation gate may proceed without --yes.
   let maxCostUsd: number | undefined;
   let maxCostOff = false;
   for (const flag of ['--max-cost', '--max-cost-usd']) {
     const idx = args.indexOf(flag);
-    if (idx >= 0) {
-      const v = args[idx + 1];
-      const t = (v ?? '').trim().toLowerCase();
-      if (['off', 'unlimited', 'none'].includes(t)) {
-        maxCostUsd = undefined; // no runtime cap (reindex skips the tracker when unset)
-        maxCostOff = true;
-        break;
-      }
-      const n = v ? parseFloat(v) : NaN;
-      if (!Number.isFinite(n) || n <= 0) {
-        console.error(`gbrain reindex --code: ${flag} requires a positive number in USD, or off/unlimited (got ${v ?? '(missing)'})`);
-        process.exit(2);
-      }
-      maxCostUsd = n;
+    if (idx < 0) continue;
+    const value = args[idx + 1];
+    const normalized = (value ?? '').trim().toLowerCase();
+    if (['off', 'unlimited', 'none'].includes(normalized)) {
+      maxCostOff = true;
       break;
     }
+    const parsed = value ? parseFloat(value) : NaN;
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+      console.error(`gbrain reindex --code: ${flag} requires a positive number in USD, or off/unlimited (got ${value ?? '(missing)'})`);
+      process.exit(2);
+    }
+    maxCostUsd = parsed;
+    break;
   }
 
+  const commandOpts = { sourceId, yes, json, force, noEmbed, maxCostUsd, workers };
   if (dryRun) {
-    const result = await runReindexCode(engine, { sourceId, dryRun: true, yes, json, force, noEmbed, maxCostUsd, workers });
+    const result = await runReindexCodeAtCliEdge(engine, { ...commandOpts, dryRun: true });
     if (json) {
       console.log(JSON.stringify(result));
     } else {
@@ -485,18 +481,31 @@ export async function runReindexCodeCli(engine: BrainEngine, args: string[]): Pr
     return;
   }
 
-  // Cost preview + gate, before touching the DB.
+  // Cost preview + gate, before touching the DB. Reuse the command operation
+  // in dry-run mode, suppressing its informational nudge until execution.
   if (!noEmbed) {
-    const preview = await estimateReindexCost(engine, sourceId, 100);
-    const costUsd = estimateEmbeddingCostUsd(preview.totalTokens);
+    const preview = await runReindexCodeAtCliEdge(engine, {
+      ...commandOpts,
+      dryRun: true,
+      json: true,
+    });
     const previewMsg =
-      `reindex-code: ${preview.totalPages} code page(s), ` +
+      `reindex-code: ${preview.codePages} code page(s), ` +
       `~${preview.totalTokens.toLocaleString()} tokens, ` +
-      `est. $${costUsd.toFixed(2)} on ${getEmbeddingModelName()}.`;
+      `est. $${preview.costUsd.toFixed(2)} on ${preview.model}.`;
 
-    if (preview.totalPages === 0) {
+    if (preview.codePages === 0) {
       if (json) {
-        console.log(JSON.stringify({ status: 'ok', codePages: 0, reindexed: 0, skipped: 0, failed: 0, totalTokens: 0, costUsd: 0, model: getEmbeddingModelName() }));
+        console.log(JSON.stringify({
+          status: 'ok',
+          codePages: 0,
+          reindexed: 0,
+          skipped: 0,
+          failed: 0,
+          totalTokens: 0,
+          costUsd: 0,
+          model: preview.model,
+        }));
       } else {
         console.log('No code pages to reindex.');
       }
@@ -504,32 +513,40 @@ export async function runReindexCodeCli(engine: BrainEngine, args: string[]): Pr
     }
 
     if (!yes) {
-      // v0.42.42.0 (#2139): spend.posture=tokenmax makes the gate informational
-      // — print the estimate and proceed (the operator declared cost isn't the
-      // constraint). The spend is still ledgered by the runtime BudgetTracker.
-      const { resolveSpendPosture } = await import('../core/spend-posture.ts');
-      const posture = await resolveSpendPosture(engine);
-      // An explicit `--max-cost off` is the same "cost isn't the constraint"
-      // signal as spend.posture=tokenmax — proceed past the confirmation gate.
+      const posture = await Effect.runPromise(Effect.tryPromise({
+        try: () => resolveSpendPosture(engine),
+        catch: (cause) => cause,
+      }));
       if (posture === 'tokenmax' || maxCostOff) {
         const gate = maxCostOff ? 'max_cost_off' : 'posture_tokenmax';
         if (json) {
-          console.log(JSON.stringify({ status: 'proceeding', gate, codePages: preview.totalPages, totalTokens: preview.totalTokens, costUsd, model: getEmbeddingModelName() }));
+          console.log(JSON.stringify({
+            status: 'proceeding',
+            gate,
+            codePages: preview.codePages,
+            totalTokens: preview.totalTokens,
+            costUsd: preview.costUsd,
+            model: preview.model,
+          }));
         } else {
           console.log(`${previewMsg} ${maxCostOff ? '--max-cost off' : 'spend.posture=tokenmax'}: proceeding (informational). docs: docs/operations/spend-controls.md`);
         }
       } else {
         const isTTY = Boolean(process.stdout.isTTY) && Boolean(process.stdin.isTTY);
         if (!isTTY || json) {
-          // Guardrail unchanged: refuse + exit 2, no spend. Only the FORMAT splits
-          // on --json now (human refusal on stderr otherwise) — #1784.
-          const refusal = buildCostRefusal({ json, previewMsg, preview, costUsd, model: getEmbeddingModelName() });
+          const refusal = buildCostRefusal({
+            json,
+            previewMsg,
+            preview,
+            costUsd: preview.costUsd,
+            model: preview.model,
+          });
           if (refusal.stdout) console.log(refusal.stdout);
           if (refusal.stderr) console.error(refusal.stderr);
           process.exit(2);
         }
         console.log(previewMsg);
-        const answer = await promptYesNo('Proceed? [y/N] ');
+        const answer = await Effect.runPromise(promptYesNo('Proceed? [y/N] '));
         if (!answer) {
           console.log('Cancelled.');
           return;
@@ -538,7 +555,7 @@ export async function runReindexCodeCli(engine: BrainEngine, args: string[]): Pr
     }
   }
 
-  const result = await runReindexCode(engine, { sourceId, yes, json, force, noEmbed, maxCostUsd, workers });
+  const result = await runReindexCodeAtCliEdge(engine, commandOpts);
   if (json) {
     console.log(JSON.stringify(result));
   } else {
@@ -549,8 +566,8 @@ export async function runReindexCodeCli(engine: BrainEngine, args: string[]): Pr
     );
     if (result.failures && result.failures.length > 0) {
       console.log(`\n${result.failures.length} failure(s):`);
-      for (const f of result.failures.slice(0, 10)) {
-        console.log(`  ${f.slug}: ${f.error}`);
+      for (const failure of result.failures.slice(0, 10)) {
+        console.log(`  ${failure.slug}: ${failure.error}`);
       }
       if (result.failures.length > 10) {
         console.log(`  ... and ${result.failures.length - 10} more`);

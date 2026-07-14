@@ -12,27 +12,32 @@
  */
 
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
+import { Effect, Layer } from 'effect';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
-import { runReindexCode } from '../src/commands/reindex-code.ts';
-import { configureGateway, resetGateway } from '../src/core/ai/gateway.ts';
+import { reindexCode, type ReindexCodeOpts } from '../src/commands/reindex-code.ts';
+import { buildGatewayConfig } from '../src/core/ai/build-gateway-config.ts';
+import { makeAiGatewayLiveLayer } from '../src/core/ai/provider-adapter-live.ts';
+import { makeBudgetTrackerLayer } from '../src/core/budget/budget-tracker.ts';
 
+function runReindexCode(engine: PGLiteEngine, opts: ReindexCodeOpts) {
+  const gatewayConfig = buildGatewayConfig({
+    embedding_model: 'openai:text-embedding-3-large',
+    embedding_dimensions: 1536,
+  });
+  return Effect.runPromise(reindexCode(engine, opts).pipe(Effect.provide(Layer.mergeAll(
+    makeAiGatewayLiveLayer(gatewayConfig),
+    makeBudgetTrackerLayer({ maxCostUsd: opts.maxCostUsd, label: 'reindex-code-test' }),
+  ))));
+}
 describe('Layer 13 E2 — runReindexCode', () => {
   let engine: PGLiteEngine;
   let prevNudgeEnv: string | undefined;
 
   beforeAll(async () => {
-    // v0.37.3 — runReindexCode now reads getEmbeddingModelName() from the
-    // gateway for both the cost-preview model field and the code-model
-    // nudge. Configure the gateway with the historical default so the
-    // existing model-name assertion stays exact, and suppress the nudge
-    // so test stderr stays clean.
+    // The command resolves model/cost through its Effect environment. Suppress
+    // the informational nudge so these traversal tests keep stderr clean.
     prevNudgeEnv = process.env.GBRAIN_NO_CODE_MODEL_NUDGE;
     process.env.GBRAIN_NO_CODE_MODEL_NUDGE = '1';
-    configureGateway({
-      embedding_model: 'openai:text-embedding-3-large',
-      embedding_dimensions: 1536,
-      env: { OPENAI_API_KEY: 'sk-test' },
-    });
 
     engine = new PGLiteEngine();
     await engine.connect({});
@@ -78,7 +83,6 @@ describe('Layer 13 E2 — runReindexCode', () => {
 
   afterAll(async () => {
     await engine.disconnect();
-    resetGateway();
     if (prevNudgeEnv === undefined) delete process.env.GBRAIN_NO_CODE_MODEL_NUDGE;
     else process.env.GBRAIN_NO_CODE_MODEL_NUDGE = prevNudgeEnv;
   }, 30_000);

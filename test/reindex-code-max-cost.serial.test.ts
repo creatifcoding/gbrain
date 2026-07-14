@@ -14,22 +14,26 @@
  */
 
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
+import { Effect, Layer } from 'effect';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
-import { runReindexCode } from '../src/commands/reindex-code.ts';
-import {
-  configureGateway,
-  resetGateway,
-  getCurrentBudgetTracker,
-} from '../src/core/ai/gateway.ts';
+import { reindexCode, type ReindexCodeOpts } from '../src/commands/reindex-code.ts';
+import { buildGatewayConfig } from '../src/core/ai/build-gateway-config.ts';
+import { makeAiGatewayLiveLayer } from '../src/core/ai/provider-adapter-live.ts';
+import { makeBudgetTrackerLayer } from '../src/core/budget/budget-tracker.ts';
 
+function runReindexCode(engine: PGLiteEngine, opts: ReindexCodeOpts) {
+  const gatewayConfig = buildGatewayConfig({
+    embedding_model: 'openai:text-embedding-3-large',
+    embedding_dimensions: 1536,
+  });
+  return Effect.runPromise(reindexCode(engine, opts).pipe(Effect.provide(Layer.mergeAll(
+    makeAiGatewayLiveLayer(gatewayConfig),
+    makeBudgetTrackerLayer({ maxCostUsd: opts.maxCostUsd, label: 'reindex-code-test' }),
+  ))));
+}
 let engine: PGLiteEngine;
 
 beforeAll(async () => {
-  configureGateway({
-    embedding_model: 'openai:text-embedding-3-large',
-    embedding_dimensions: 1536,
-    env: { OPENAI_API_KEY: 'sk-test' },
-  });
   engine = new PGLiteEngine();
   await engine.connect({});
   await engine.initSchema();
@@ -37,7 +41,6 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await engine.disconnect();
-  resetGateway();
 });
 
 describe('reindex-code --max-cost (F3)', () => {
@@ -65,13 +68,10 @@ describe('reindex-code --max-cost (F3)', () => {
     expect(result.failed).toBe(0);
   });
 
-  test('no tracker installed when maxCostUsd is unset (legacy path)', async () => {
-    // Outside any withBudgetTracker scope, getCurrentBudgetTracker() must
-    // return null both before AND after the call. This pins that the body
-    // wrap is conditional on the cap being set — agent callers who don't
-    // pass maxCostUsd see byte-stable pre-F3 behavior.
-    expect(getCurrentBudgetTracker()).toBeNull();
-    await runReindexCode(engine, { yes: true, noEmbed: true });
-    expect(getCurrentBudgetTracker()).toBeNull();
+  test('uncapped runs receive the same scoped tracker layer without a global seam', async () => {
+    const result = await runReindexCode(engine, { yes: true, noEmbed: true });
+    expect(result.status).toBe('ok');
+    expect(result.reindexed).toBe(0);
+    expect(result.failed).toBe(0);
   });
 });

@@ -14,13 +14,32 @@
  */
 
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
+import { Effect, Layer } from 'effect';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import {
   shouldNudgeCodeModel,
-  runReindexCode,
+  reindexCode,
+  type ReindexCodeOpts,
 } from '../src/commands/reindex-code.ts';
-import { configureGateway, resetGateway } from '../src/core/ai/gateway.ts';
+import { buildGatewayConfig } from '../src/core/ai/build-gateway-config.ts';
+import { makeAiGatewayLiveLayer } from '../src/core/ai/provider-adapter-live.ts';
+import { makeBudgetTrackerLayer } from '../src/core/budget/budget-tracker.ts';
 
+function runReindexCode(
+  engine: PGLiteEngine,
+  opts: ReindexCodeOpts,
+  embeddingModel: string,
+  embeddingDimensions: number,
+) {
+  const gatewayConfig = buildGatewayConfig({
+    embedding_model: embeddingModel,
+    embedding_dimensions: embeddingDimensions,
+  });
+  return Effect.runPromise(reindexCode(engine, opts).pipe(Effect.provide(Layer.mergeAll(
+    makeAiGatewayLiveLayer(gatewayConfig),
+    makeBudgetTrackerLayer({ maxCostUsd: opts.maxCostUsd, label: 'reindex-code-test' }),
+  ))));
+}
 describe('shouldNudgeCodeModel — pure function', () => {
   test('text-embedding-3-large → nudge fires', () => {
     const d = shouldNudgeCodeModel('text-embedding-3-large');
@@ -65,8 +84,11 @@ describe('runReindexCode — nudge integration (dry-run path reaches nudge)', ()
   let prevNudgeEnv: string | undefined;
   let stderrBuf: string;
   let stdoutBuf: string;
-  let origStderr: typeof process.stderr.write;
-  let origStdout: typeof process.stdout.write;
+  type CapturableStream = { write: (chunk: string | Uint8Array) => boolean };
+  const stderr = process.stderr as unknown as CapturableStream;
+  const stdout = process.stdout as unknown as CapturableStream;
+  let origStderr: CapturableStream['write'];
+  let origStdout: CapturableStream['write'];
 
   beforeAll(async () => {
     prevNudgeEnv = process.env.GBRAIN_NO_CODE_MODEL_NUDGE;
@@ -89,7 +111,6 @@ describe('runReindexCode — nudge integration (dry-run path reaches nudge)', ()
 
   afterAll(async () => {
     await engine.disconnect();
-    resetGateway();
     if (prevNudgeEnv === undefined) delete process.env.GBRAIN_NO_CODE_MODEL_NUDGE;
     else process.env.GBRAIN_NO_CODE_MODEL_NUDGE = prevNudgeEnv;
   }, 30_000);
@@ -97,36 +118,27 @@ describe('runReindexCode — nudge integration (dry-run path reaches nudge)', ()
   function captureStreams() {
     stderrBuf = '';
     stdoutBuf = '';
-    origStderr = process.stderr.write.bind(process.stderr);
-    origStdout = process.stdout.write.bind(process.stdout);
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    (process.stderr as any).write = (s: string | Uint8Array) => {
-      stderrBuf += typeof s === 'string' ? s : Buffer.from(s).toString();
+    origStderr = stderr.write.bind(stderr);
+    origStdout = stdout.write.bind(stdout);
+    stderr.write = (chunk) => {
+      stderrBuf += typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString();
       return true;
     };
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    (process.stdout as any).write = (s: string | Uint8Array) => {
-      stdoutBuf += typeof s === 'string' ? s : Buffer.from(s).toString();
+    stdout.write = (chunk) => {
+      stdoutBuf += typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString();
       return true;
     };
   }
 
   function restoreStreams() {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    (process.stderr as any).write = origStderr;
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    (process.stdout as any).write = origStdout;
+    stderr.write = origStderr;
+    stdout.write = origStdout;
   }
 
   test('non-code-tuned model + default invocation → nudge fires on stderr (NOT stdout)', async () => {
-    configureGateway({
-      embedding_model: 'openai:text-embedding-3-large',
-      embedding_dimensions: 1536,
-      env: { OPENAI_API_KEY: 'sk-test' },
-    });
     captureStreams();
     try {
-      await runReindexCode(engine, { dryRun: true });
+      await runReindexCode(engine, { dryRun: true }, 'openai:text-embedding-3-large', 1536);
     } finally {
       restoreStreams();
     }
@@ -134,74 +146,59 @@ describe('runReindexCode — nudge integration (dry-run path reaches nudge)', ()
     expect(stderrBuf).toContain('voyage:voyage-code-3');
     expect(stderrBuf).toContain('text-embedding-3-large'); // current model echoed
     expect(stdoutBuf).toBe(''); // nudge MUST NOT pollute stdout
-    resetGateway();
   });
 
   test('--no-embed (noEmbed: true) → nudge suppressed even on non-code-tuned model', async () => {
-    configureGateway({
-      embedding_model: 'openai:text-embedding-3-large',
-      embedding_dimensions: 1536,
-      env: { OPENAI_API_KEY: 'sk-test' },
-    });
     captureStreams();
     try {
-      await runReindexCode(engine, { dryRun: true, noEmbed: true });
+      await runReindexCode(
+        engine,
+        { dryRun: true, noEmbed: true },
+        'openai:text-embedding-3-large',
+        1536,
+      );
     } finally {
       restoreStreams();
     }
     expect(stderrBuf).not.toContain('[reindex-code]');
-    resetGateway();
   });
 
   test('json mode (opts.json: true) → no nudge anywhere', async () => {
-    configureGateway({
-      embedding_model: 'openai:text-embedding-3-large',
-      embedding_dimensions: 1536,
-      env: { OPENAI_API_KEY: 'sk-test' },
-    });
     captureStreams();
     try {
-      await runReindexCode(engine, { dryRun: true, json: true });
+      await runReindexCode(
+        engine,
+        { dryRun: true, json: true },
+        'openai:text-embedding-3-large',
+        1536,
+      );
     } finally {
       restoreStreams();
     }
     expect(stderrBuf).not.toContain('[reindex-code]');
-    expect(stdoutBuf).toBe(''); // runReindexCode never writes stdout itself
-    resetGateway();
+    expect(stdoutBuf).toBe(''); // reindexCode never writes stdout itself
   });
 
   test('GBRAIN_NO_CODE_MODEL_NUDGE=1 → nudge suppressed', async () => {
-    configureGateway({
-      embedding_model: 'openai:text-embedding-3-large',
-      embedding_dimensions: 1536,
-      env: { OPENAI_API_KEY: 'sk-test' },
-    });
     process.env.GBRAIN_NO_CODE_MODEL_NUDGE = '1';
     captureStreams();
     try {
-      await runReindexCode(engine, { dryRun: true });
+      await runReindexCode(engine, { dryRun: true }, 'openai:text-embedding-3-large', 1536);
     } finally {
       restoreStreams();
       delete process.env.GBRAIN_NO_CODE_MODEL_NUDGE;
     }
     expect(stderrBuf).not.toContain('[reindex-code]');
-    resetGateway();
   });
 
   test('voyage-code-3 configured (already optimal) → no nudge', async () => {
-    configureGateway({
-      embedding_model: 'voyage:voyage-code-3',
-      embedding_dimensions: 1024,
-      env: { VOYAGE_API_KEY: 'pa-test' },
-    });
     captureStreams();
     try {
-      await runReindexCode(engine, { dryRun: true });
+      await runReindexCode(engine, { dryRun: true }, 'voyage:voyage-code-3', 1024);
     } finally {
       restoreStreams();
     }
     expect(stderrBuf).not.toContain('[reindex-code]');
     expect(stderrBuf).not.toContain('Switch:');
-    resetGateway();
   });
 });
