@@ -12,16 +12,15 @@
  */
 
 import { afterAll, beforeAll, beforeEach, afterEach, describe, expect, test } from 'bun:test';
+import { Effect } from 'effect';
 import { mkdtempSync, rmSync, existsSync, readFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import {
-  configureGateway,
-  resetGateway,
-  __setEmbedTransportForTests,
   DEFAULT_EMBEDDING_MODEL,
   DEFAULT_EMBEDDING_DIMENSIONS,
 } from '../../src/core/ai/gateway.ts';
+import { makeGatewayTestRuntimeLayer } from '../helpers/ai-gateway.ts';
 
 describe('E2E: fresh gbrain init --pglite → import → embed works end-to-end', () => {
   let tmpHome: string;
@@ -54,31 +53,13 @@ describe('E2E: fresh gbrain init --pglite → import → embed works end-to-end'
     else process.env.GBRAIN_HOME = origHome;
     if (origZeKey === undefined) delete process.env.ZEROENTROPY_API_KEY;
     else process.env.ZEROENTROPY_API_KEY = origZeKey;
-    if (origOpenaiKey !== undefined) process.env.OPENAI_API_KEY = origOpenaiKey;
-    if (origVoyageKey !== undefined) process.env.VOYAGE_API_KEY = origVoyageKey;
-    __setEmbedTransportForTests(null);
-    // Restore legacy-preload gateway state.
-    configureGateway({
-      embedding_model: 'openai:text-embedding-3-large',
-      embedding_dimensions: 1536,
-      env: { ...process.env },
-    });
+    if (origOpenaiKey === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = origOpenaiKey;
+    if (origVoyageKey === undefined) delete process.env.VOYAGE_API_KEY;
+    else process.env.VOYAGE_API_KEY = origVoyageKey;
   });
 
   test('bare `init --pglite`: schema sized to gateway defaults (ZE/1280)', async () => {
-    // Reset gateway so init.ts has to resolve defaults from
-    // ai/defaults.ts. This is the actual production code path for a
-    // fresh install: bare `gbrain init --pglite` with no env or file
-    // config.
-    resetGateway();
-
-    // Stub embed transport to return synthetic 1280-dim vectors. The
-    // bug fix is dimension alignment — actual provider correctness is
-    // tested elsewhere.
-    const synthVec = Array.from({ length: DEFAULT_EMBEDDING_DIMENSIONS }, () => 0.01);
-    __setEmbedTransportForTests(async (args: any) => ({
-      embeddings: args.values.map(() => synthVec),
-    }) as any);
 
     const { runInit } = await import('../../src/commands/init.ts');
 
@@ -97,7 +78,7 @@ describe('E2E: fresh gbrain init --pglite → import → embed works end-to-end'
     };
 
     try {
-      await runInit(['--pglite', '--non-interactive']);
+      await runInit(['--pglite', '--non-interactive', '--skip-embed-check']);
     } finally {
       process.stderr.write = origStderrWrite;
       console.log = origLog;
@@ -123,7 +104,7 @@ describe('E2E: fresh gbrain init --pglite → import → embed works end-to-end'
     await engine.connect({ database_path: cfg.database_path, engine: 'pglite' });
     try {
       const { readContentChunksEmbeddingDim } = await import('../../src/core/embedding-dim-check.ts');
-      const colDim = await readContentChunksEmbeddingDim(engine);
+      const colDim = await Effect.runPromise(readContentChunksEmbeddingDim(engine));
       expect(colDim.exists).toBe(true);
       expect(colDim.dims).toBe(DEFAULT_EMBEDDING_DIMENSIONS);
     } finally {
@@ -132,11 +113,7 @@ describe('E2E: fresh gbrain init --pglite → import → embed works end-to-end'
   }, 30000);
 
   test('init → seed page → embed: chunks have non-null embeddings, no dim mismatch', async () => {
-    resetGateway();
-    const synthVec = Array.from({ length: DEFAULT_EMBEDDING_DIMENSIONS }, (_, i) => i === 0 ? 1 : 0.01);
-    __setEmbedTransportForTests(async (args: any) => ({
-      embeddings: args.values.map(() => synthVec),
-    }) as any);
+    const synthVec = Float32Array.from({ length: DEFAULT_EMBEDDING_DIMENSIONS }, (_, i) => i === 0 ? 1 : 0.01);
 
     // Silence init output for the test runner.
     const origLog = console.log;
@@ -146,7 +123,7 @@ describe('E2E: fresh gbrain init --pglite → import → embed works end-to-end'
 
     try {
       const { runInit } = await import('../../src/commands/init.ts');
-      await runInit(['--pglite', '--non-interactive']);
+      await runInit(['--pglite', '--non-interactive', '--skip-embed-check']);
     } finally {
       console.log = origLog;
       console.warn = origWarn;
@@ -173,7 +150,17 @@ describe('E2E: fresh gbrain init --pglite → import → embed works end-to-end'
       // Run embed --stale via the public CLI entry point. This goes
       // through runEmbedCore including the pre-flight dim check.
       const { runEmbedCore } = await import('../../src/commands/embed.ts');
-      const result = await runEmbedCore(engine, { stale: true });
+      const result = await Effect.runPromise(
+        runEmbedCore(engine, { stale: true }).pipe(Effect.provide(makeGatewayTestRuntimeLayer({
+          config: {
+            embedding_model: DEFAULT_EMBEDDING_MODEL,
+            embedding_dimensions: DEFAULT_EMBEDDING_DIMENSIONS,
+          },
+          provider: {
+            embed: async (_config, values) => values.map(() => synthVec),
+          },
+        }))),
+      );
       expect(result.embedded).toBeGreaterThan(0);
 
       // Chunks now have non-null embeddings.

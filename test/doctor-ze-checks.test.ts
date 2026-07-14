@@ -21,7 +21,7 @@ import { makeGatewayTestLayer } from './helpers/ai-gateway.ts';
 
 let engine: PGLiteEngine;
 const runZeCheck = (config: { embedding_model?: string; embedding_dimensions?: number }) =>
-  Effect.runPromise(checkZeEmbeddingHealth(engine).pipe(
+  Effect.runPromise(checkZeEmbeddingHealth().pipe(
     Effect.provide(makeGatewayTestLayer({ config })),
   ));
 const runWidthCheck = (config: { embedding_model?: string; embedding_dimensions?: number }) =>
