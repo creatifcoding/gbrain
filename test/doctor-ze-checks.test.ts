@@ -9,6 +9,7 @@
  */
 
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
+import { Effect } from 'effect';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { resetPgliteState } from './helpers/reset-pglite.ts';
 import { withEnv, emptyHome } from './helpers/with-env.ts';
@@ -16,9 +17,17 @@ import {
   checkZeEmbeddingHealth,
   checkEmbeddingWidthConsistency,
 } from '../src/commands/doctor.ts';
-import { configureGateway } from '../src/core/ai/gateway.ts';
+import { makeGatewayTestLayer } from './helpers/ai-gateway.ts';
 
 let engine: PGLiteEngine;
+const runZeCheck = (config: { embedding_model?: string; embedding_dimensions?: number }) =>
+  Effect.runPromise(checkZeEmbeddingHealth(engine).pipe(
+    Effect.provide(makeGatewayTestLayer({ config })),
+  ));
+const runWidthCheck = (config: { embedding_model?: string; embedding_dimensions?: number }) =>
+  Effect.runPromise(checkEmbeddingWidthConsistency(engine).pipe(
+    Effect.provide(makeGatewayTestLayer({ config })),
+  ));
 
 beforeAll(async () => {
   engine = new PGLiteEngine();
@@ -42,27 +51,17 @@ describe('checkZeEmbeddingHealth', () => {
   // rather than writing via engine.setConfig().
 
   test('not on ZE: returns ok with skip message', async () => {
-    configureGateway({
-      embedding_model: 'openai:text-embedding-3-large',
-      embedding_dimensions: 1536,
-      env: { ...process.env },
-    });
-    const check = await checkZeEmbeddingHealth(engine);
+    const check = await runZeCheck({ embedding_model: 'openai:text-embedding-3-large', embedding_dimensions: 1536 });
     expect(check.status).toBe('ok');
     expect(check.message).toContain('not ZeroEntropy');
   });
 
   test('on ZE + no key: warns with setup hint', async () => {
-    configureGateway({
-      embedding_model: 'zeroentropyai:zembed-1',
-      embedding_dimensions: 1280,
-      env: { ...process.env, ZEROENTROPY_API_KEY: undefined as any },
-    });
     // Clear the env var AND isolate GBRAIN_HOME for the no-key path: the check
     // reads ZEROENTROPY_API_KEY from env OR the gbrain config file, so a dev
     // machine whose real ~/.gbrain/config.json holds the key needs both cleared.
     await withEnv({ ZEROENTROPY_API_KEY: undefined, GBRAIN_HOME: emptyHome() }, async () => {
-      const check = await checkZeEmbeddingHealth(engine);
+      const check = await runZeCheck({ embedding_model: 'zeroentropyai:zembed-1', embedding_dimensions: 1280 });
       expect(check.status).toBe('warn');
       expect(check.message).toContain('ZEROENTROPY_API_KEY');
       expect(check.message).toContain('zeroentropy.dev');
@@ -70,13 +69,8 @@ describe('checkZeEmbeddingHealth', () => {
   });
 
   test('on ZE + env key: ok', async () => {
-    configureGateway({
-      embedding_model: 'zeroentropyai:zembed-1',
-      embedding_dimensions: 1280,
-      env: { ...process.env },
-    });
     await withEnv({ ZEROENTROPY_API_KEY: 'sk-fake-test' }, async () => {
-      const check = await checkZeEmbeddingHealth(engine);
+      const check = await runZeCheck({ embedding_model: 'zeroentropyai:zembed-1', embedding_dimensions: 1280 });
       expect(check.status).toBe('ok');
     });
   });
@@ -85,13 +79,8 @@ describe('checkZeEmbeddingHealth', () => {
   // The "config key" path here exercises the file-plane fallback that
   // checkZeEmbeddingHealth checks via loadConfigFileOnly().
   test('on ZE + env key (file-plane equivalent): ok', async () => {
-    configureGateway({
-      embedding_model: 'zeroentropyai:zembed-1',
-      embedding_dimensions: 1280,
-      env: { ...process.env },
-    });
     await withEnv({ ZEROENTROPY_API_KEY: 'sk-fake-from-env' }, async () => {
-      const check = await checkZeEmbeddingHealth(engine);
+      const check = await runZeCheck({ embedding_model: 'zeroentropyai:zembed-1', embedding_dimensions: 1280 });
       expect(check.status).toBe('ok');
     });
   });
@@ -116,12 +105,7 @@ describe('checkEmbeddingWidthConsistency', () => {
     expect(m).not.toBeNull();
     const schemaDim = parseInt(m![1], 10);
 
-    configureGateway({
-      embedding_model: 'openai:text-embedding-3-large',
-      embedding_dimensions: schemaDim,
-      env: { ...process.env },
-    });
-    const check = await checkEmbeddingWidthConsistency(engine);
+    const check = await runWidthCheck({ embedding_model: 'openai:text-embedding-3-large', embedding_dimensions: schemaDim });
     expect(check.status).toBe('ok');
     expect(check.message).toContain(`${schemaDim}d`);
   });
@@ -130,24 +114,16 @@ describe('checkEmbeddingWidthConsistency', () => {
     // Configure gateway to a dim that doesn't match the schema. With the
     // preload setting OpenAI/1536 and re-applying per-test, the schema
     // is 1536 — so 768 is guaranteed-different here.
-    configureGateway({
-      embedding_model: 'openai:text-embedding-3-small',
-      embedding_dimensions: 768,
-      env: { ...process.env },
-    });
-    const check = await checkEmbeddingWidthConsistency(engine);
+    const check = await runWidthCheck({ embedding_model: 'openai:text-embedding-3-small', embedding_dimensions: 768 });
     expect(check.status).toBe('warn');
     expect(check.message).toContain('mismatch');
     // v0.37 hint points at gbrain init (the path that works), not config set.
     expect(check.message).toContain('gbrain init');
   });
 
-  test('gateway unconfigured: skips with ok', async () => {
-    // Reset gateway so requireConfig() throws.
-    const { resetGateway } = await import('../src/core/ai/gateway.ts');
-    resetGateway();
-    const check = await checkEmbeddingWidthConsistency(engine);
+  test('gateway default dimensions match the default PGLite schema', async () => {
+    const check = await runWidthCheck({});
     expect(check.status).toBe('ok');
-    expect(check.message).toContain('gateway not configured');
+    expect(check.message).toContain('matches gateway embedding_dimensions');
   });
 });
