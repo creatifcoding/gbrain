@@ -76,11 +76,6 @@ export function resolveLeaseCap(raw: string | undefined): number {
   );
 }
 const DEFAULT_MAX_CONCURRENT = resolveLeaseCap(process.env.GBRAIN_ANTHROPIC_MAX_INFLIGHT);
-const DEFAULT_LEASE_TTL_MS = 120_000;
-// v0.41 Approach C: DEFAULT_SUBAGENT_SYSTEM lives in ./system-prompt.ts
-// so the renderer and the handler share one source of truth. Kept as
-// a re-export alias here for back-compat with any external importer.
-const DEFAULT_SYSTEM = DEFAULT_SUBAGENT_SYSTEM;
 
 // ── Injectable surfaces (for tests) ─────────────────────────
 
@@ -128,7 +123,7 @@ interface PersistedToolExec {
  * cost gate and `PROTECTED_JOB_NAMES` gates submission.
  */
 export const makeSubagentHandler = (deps: SubagentDeps): EffectMinionHandler<SubagentResult> => (ctx) => Effect.gen(function*() {
-  const data = ctx.data as SubagentHandlerData;
+  const data = ctx.data as unknown as SubagentHandlerData;
   if (!data.prompt || typeof data.prompt !== 'string') {
     return yield* Effect.fail(new MinionError({ reason: 'sql_failure', operation: 'subagent.validate', retryable: false }));
   }

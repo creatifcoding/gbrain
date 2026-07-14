@@ -44,10 +44,6 @@ import {
   reembedPageWithContextualRetrieval,
   type ReembedPageResult,
 } from '../../contextual-retrieval-service.ts';
-import {
-  acquireLease,
-  releaseLease,
-} from '../rate-leases.ts';
 import { resolveSearchMode, loadSearchModeConfig } from '../../search/mode.ts';
 
 const RATE_LEASE_KEY = 'anthropic:utility:contextual-synopsis';
@@ -91,103 +87,52 @@ export interface MakeContextualReindexHandlerOpts {
  * Build the Minion handler closure. The worker registers this via
  * `worker.register('contextual_reindex_per_chunk', handler)`.
  */
-export function makeContextualReindexHandler(
+export const makeContextualReindexHandler = (
   opts: MakeContextualReindexHandlerOpts,
-): EffectMinionHandler<{ ok: true; mode_applied: string; chunks_embedded: number }> {
-  const { engine } = opts;
-  return (ctx) => Effect.tryPromise({
-    try: () => runContextualReindexHandler(engine, {
-      ...ctx,
-      signal: new AbortController().signal,
-    }),
-    catch: () => new MinionError({ reason: 'sql_failure', operation: 'contextual_reindex', retryable: false }),
-  });
-}
-
-type ContextualHandlerContext = EffectMinionJobContext & { readonly signal: AbortSignal };
-
-async function runContextualReindexHandler(
-  engine: BrainEngine,
-  ctx: ContextualHandlerContext,
-): Promise<{ ok: true; mode_applied: string; chunks_embedded: number }> {
+): EffectMinionHandler<{ ok: true; mode_applied: string; chunks_embedded: number }> =>
+  (ctx) => Effect.fn('MinionHandler.contextualReindex')(function*(_context: EffectMinionJobContext) {
     const data = parseJobData(ctx.data);
+    const fromPromise = <A>(operation: string, task: () => Promise<A>) =>
+      Effect.tryPromise({
+        try: task,
+        catch: () => new MinionError({ reason: 'sql_failure', operation, retryable: true }),
+      });
 
-    // Load page row to derive the authoritative source_id (D27 P2-1).
-    // Without sourceId we can't do a lookup at all — fall back to
-    // 'default' for the initial lookup, then if the page isn't found
-    // there, surface as unrecoverable (the submitter should have
-    // included expected_source_id).
-    let foundPage = await tryLoadPageAcrossSources(engine, data.page_slug);
+    const foundPage = yield* fromPromise(
+      'contextual_reindex.load_page',
+      () => tryLoadPageAcrossSources(opts.engine, data.page_slug),
+    );
     if (!foundPage) {
-      throw new UnrecoverableError(
+      return yield* Effect.fail(new UnrecoverableError(
         `Page not found for slug '${data.page_slug}'. ` +
-          `Submitter should include expected_source_id or the page may have been deleted.`,
-      );
+          'Submitter should include expected_source_id or the page may have been deleted.',
+      ));
     }
-
-    // D27 P2-1: reject mismatched expected_source_id (stale payload).
     if (data.expected_source_id && data.expected_source_id !== foundPage.source_id) {
-      throw new UnrecoverableError(
+      return yield* Effect.fail(new UnrecoverableError(
         `Source id mismatch for page '${data.page_slug}': expected ` +
-          `'${data.expected_source_id}', page actually lives in ` +
-          `'${foundPage.source_id}'. Stale payload?`,
-      );
+          `'${data.expected_source_id}', page actually lives in '${foundPage.source_id}'. Stale payload?`,
+      ));
     }
 
-    // Load the resolved CR mode + kill switch via the canonical search
-    // config path. loadSearchModeConfig returns {mode, overrides} from the
-    // engine's config table; resolveSearchMode walks the per-call >
-    // per-key > mode bundle precedence chain.
-    const searchInput = await loadSearchModeConfig(engine);
+    const searchInput = yield* fromPromise(
+      'contextual_reindex.load_mode',
+      () => loadSearchModeConfig(opts.engine),
+    );
     const knobs = resolveSearchMode(searchInput);
-    const globalMode = knobs.contextual_retrieval;
-    const killSwitchDisabled = knobs.contextual_retrieval_disabled;
-
-    // Run the service with rate-leasing hooks (D26 P0-3). Each Haiku
-    // call inside the service acquires/releases a lease against the
-    // shared key across all worker processes.
-    const maxConcurrent = resolveMaxConcurrent();
-    let currentLeaseId: number | null = null;
-
-    const result: ReembedPageResult = await reembedPageWithContextualRetrieval({
-      engine,
+    const result = yield* reembedPageWithContextualRetrieval({
+      engine: opts.engine,
       pageSlug: data.page_slug,
       sourceId: foundPage.source_id,
-      globalMode,
-      killSwitchDisabled,
-      abortSignal: ctx.signal,
-      acquireSynopsisLease: async () => {
-        // Poll-acquire with brief backoff. The service's per-chunk loop
-        // is sequential within a page; this guards against the cross-
-        // worker pile-up.
-        let attempts = 0;
-        const maxAttempts = 60; // ~1 min max wait per chunk before giving up
-        while (attempts < maxAttempts) {
-          const res = await acquireLease(engine, RATE_LEASE_KEY, ctx.id, maxConcurrent, {
-            ttlMs: 60_000,
-          });
-          if (res.acquired && res.leaseId != null) {
-            currentLeaseId = res.leaseId;
-            return;
-          }
-          attempts++;
-          await new Promise((r) => setTimeout(r, 1000));
-        }
-        throw new Error(
-          `Failed to acquire ${RATE_LEASE_KEY} lease after ${maxAttempts} attempts; ` +
-            `Haiku rate limit pile-up too deep.`,
-        );
-      },
-      releaseSynopsisLease: async () => {
-        if (currentLeaseId != null) {
-          await releaseLease(engine, currentLeaseId);
-          currentLeaseId = null;
-        }
-      },
+      globalMode: knobs.contextual_retrieval,
+      killSwitchDisabled: knobs.contextual_retrieval_disabled,
     });
-
     return classifyResult(data.page_slug, result);
-}
+  })(ctx).pipe(Effect.mapError((error) =>
+    error instanceof MinionError || error instanceof UnrecoverableError
+      ? error
+      : new MinionError({ reason: 'sql_failure', operation: 'contextual_reindex', retryable: true }),
+  ));
 
 function parseJobData(raw: Record<string, unknown> | undefined): ContextualReindexJobData {
   if (!raw || typeof raw !== 'object') {

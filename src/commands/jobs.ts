@@ -6,6 +6,7 @@
 import { Effect, Layer } from 'effect';
 import { MinionError } from '../core/effect/errors.ts';
 import type { BrainEngine } from '../core/engine.ts';
+import type { GBrainConfig } from '../core/config.ts';
 import { makeMinionQueueService } from '../core/minions/effect-services.ts';
 import { makeMinionWorkerService, type MinionWorkerEffectService } from '../core/minions/worker-effect.ts';
 import type { EffectMinionHandler } from '../core/minions/types.ts';
@@ -22,6 +23,7 @@ import { shellHandler } from '../core/minions/handlers/shell.ts';
 import { makeSubagentHandler } from '../core/minions/handlers/subagent.ts';
 import { subagentAggregatorHandler } from '../core/minions/handlers/subagent-aggregator.ts';
 import { makeIngestCaptureHandler } from '../core/minions/handlers/ingest-capture.ts';
+import { makeEmbedBackfillHandler } from '../core/minions/handlers/embed-backfill.ts';
 import { runExtractConversationFactsCore } from './extract-conversation-facts.ts';
 import { runEnrichCore } from './enrich.ts';
 import { runSkillOpt } from '../core/skillopt/orchestrator.ts';
@@ -411,10 +413,11 @@ HANDLER TYPES (built in)
           if (!names.includes(name)) {
             return yield* Effect.fail(new Error(`Unknown job type '${name}'. Available types: ${names.join(', ')}`));
           }
-          yield* Effect.forkScoped(worker.run.pipe(Effect.provide(Layer.merge(
-            makeAiGatewayLiveLayer(buildGatewayConfig(loadConfig() ?? {})),
-            makeBudgetTrackerLayer({ label: `minion:${name}` }),
-          ))));
+          yield* Effect.forkScoped(worker.run.pipe(Effect.provide(
+            makeAiGatewayLiveLayer(buildGatewayConfig(loadConfig() ?? ({} as GBrainConfig))).pipe(
+              Layer.provideMerge(makeBudgetTrackerLayer({ label: `minion:${name}` })),
+            ),
+          )));
           const poll = (): Effect.Effect<MinionJob | null, never> => queue.getJob(job.id).pipe(
             Effect.catch(() => Effect.succeed(null)),
             Effect.flatMap((current) => current && ['completed', 'failed', 'dead', 'cancelled'].includes(current.status)
@@ -727,10 +730,11 @@ HANDLER TYPES (built in)
           healthCheckInterval: 0,
         });
         yield* worker.register('noop', () => Effect.sync(() => ({ ok: true, at: new Date().toISOString() })));
-        yield* Effect.forkScoped(worker.run.pipe(Effect.provide(Layer.merge(
-          makeAiGatewayLiveLayer(buildGatewayConfig(loadConfig() ?? {})),
-          makeBudgetTrackerLayer({ label: 'minion:smoke' }),
-        ))));
+        yield* Effect.forkScoped(worker.run.pipe(Effect.provide(
+          makeAiGatewayLiveLayer(buildGatewayConfig(loadConfig() ?? ({} as GBrainConfig))).pipe(
+            Layer.provideMerge(makeBudgetTrackerLayer({ label: 'minion:smoke' })),
+          ),
+        )));
         const wait = (): Effect.Effect<MinionJob | null, never> => queue.getJob(job.id).pipe(
           Effect.catch(() => Effect.succeed(null)),
           Effect.flatMap((current) => current && ['completed', 'failed', 'dead', 'cancelled'].includes(current.status)
@@ -971,10 +975,11 @@ HANDLER TYPES (built in)
       process.on('exit', () => unregisterWorker());
 
       try {
-        await Effect.runPromise(Effect.scoped(worker.run.pipe(Effect.provide(Layer.merge(
-          makeAiGatewayLiveLayer(buildGatewayConfig(loadConfig() ?? {})),
-          makeBudgetTrackerLayer({ label: `minion:${queueName}` }),
-        )))));
+        await Effect.runPromise(Effect.scoped(worker.run.pipe(Effect.provide(
+          makeAiGatewayLiveLayer(buildGatewayConfig(loadConfig() ?? ({} as GBrainConfig))).pipe(
+            Layer.provideMerge(makeBudgetTrackerLayer({ label: `minion:${queueName}` })),
+          ),
+        ))));
       } finally {
         unregisterWorker();
         // Release the DB connection pool immediately on shutdown so
@@ -1468,7 +1473,7 @@ export const registerBuiltinHandlers = (
       onProgress: (done, total, embedded) => {
         // Fire-and-forget: progress updates are best-effort and must not
         // block the worker loop.
-        job.updateProgress({ done, total, embedded, phase: 'embed.pages' }).catch(() => {});
+        Effect.runFork(job.updateProgress({ done, total, embedded, phase: 'embed.pages' }));
       },
     });
     return { embedded: true };
@@ -1576,7 +1581,6 @@ export const registerBuiltinHandlers = (
       limit: typeof job.data.limit === 'number' ? job.data.limit : undefined,
       workers: typeof job.data.workers === 'number' ? job.data.workers : undefined,
       model: typeof job.data.model === 'string' ? job.data.model : undefined,
-      maxCostUsd: typeof job.data.maxCostUsd === 'number' ? job.data.maxCostUsd : undefined,
       minContextChars: typeof job.data.minContextChars === 'number' ? job.data.minContextChars : undefined,
       thinThreshold: typeof job.data.thinThreshold === 'number' ? job.data.thinThreshold : undefined,
       reenrichAfterMs: typeof job.data.reenrichAfterMs === 'number' ? job.data.reenrichAfterMs : undefined,
@@ -1688,100 +1692,48 @@ export const registerBuiltinHandlers = (
   // derivation); the handler returns { partial, status, report } so
   // `gbrain jobs get <id>` shows the full structured report. Does NOT
   // throw on partial: a flaky phase must not block every future cycle.
-  register('autopilot-cycle', (job) => Effect.tryPromise({
-      try: async () => {
-    const { runCycle } = await import('../core/cycle.ts');
-    // v0.41.30 (T2): fall back to null (NOT cwd '.') when no repo is configured.
-    // The queued cycle is the same primitive `gbrain dream` uses; a checkout-less
-    // postgres brain should skip filesystem phases (no_brain_dir) and run the
-    // DB-only phases (resolve_symbol_edges, embed, ...) — not silently lint/sync
-    // against whatever directory the worker happens to be running in.
-    const repoPath: string | null = typeof job.data.repoPath === 'string'
+  register('autopilot-cycle', (job) => Effect.gen(function*() {
+    const { runCycle, ALL_PHASES } = yield* Effect.promise(() => import('../core/cycle.ts'));
+    const fromPromise = <A>(operation: string, task: () => Promise<A>) =>
+      Effect.tryPromise({
+        try: task,
+        catch: () => new MinionError({ reason: 'sql_failure', operation, retryable: true }),
+      });
+    const repoPath = typeof job.data.repoPath === 'string'
       ? job.data.repoPath
-      : (await engine.getConfig('sync.repo_path')) ?? null;
-
-    // v0.38 (codex r1 P1-2 + P1-5): per-source dispatch threading.
-    //   - source_id: when set, runCycle uses the per-source lock ID and
-    //     writes last_full_cycle_at on success. Validated at handler entry
-    //     so queue replays with malformed source_id dead-letter instead of
-    //     reaching cycle code.
-    //   - pull: when set, overrides the legacy hardcoded `true` so
-    //     per-source dispatch can disable pull for local-only sources.
-    //     Missing/undefined keeps the legacy `true` for back-compat.
-    //   - Archive recheck: if source_id is set but the source was
-    //     archived between fan-out and worker claim, skip cleanly.
+      : (yield* fromPromise('autopilot_cycle.repo_path', () => engine.getConfig('sync.repo_path'))) ?? null;
     const rawSourceId = job.data.source_id;
     let sourceId: string | undefined;
-    // issue #2227/#2194 (TODOS:634, codex #8): a per-source cycle must run its
-    // FILESYSTEM phases (sync/lint/extract) against the SOURCE's own checkout,
-    // not the global brain's. Pre-fix it inherited `repoPath` (the default
-    // checkout) while writing DB freshness for `source_id` — mixed scope that
-    // made cooldown/freshness attribute to the wrong source. We resolve the
-    // source's `local_path` here and use it as the cycle's brainDir below.
     let sourceLocalPath: string | null = null;
     if (rawSourceId !== undefined && rawSourceId !== null) {
       if (typeof rawSourceId !== 'string') {
-        throw new Error(`autopilot-cycle: invalid source_id (not a string): ${JSON.stringify(rawSourceId)}`);
+        return yield* Effect.fail(new MinionError({ reason: 'sql_failure', operation: 'autopilot_cycle.source_id', retryable: false }));
       }
-      const { isValidSourceId } = await import('../core/source-id.ts');
+      const { isValidSourceId } = yield* Effect.promise(() => import('../core/source-id.ts'));
       if (!isValidSourceId(rawSourceId)) {
-        // Dead-letter early — malformed source_id from queue replay shouldn't
-        // reach cycle code. TS narrowing via isValidSourceId boolean shape
-        // (assertValidSourceId would require static-import per TS2775).
-        throw new Error(`autopilot-cycle: invalid source_id (regex): ${JSON.stringify(rawSourceId)}`);
+        return yield* Effect.fail(new MinionError({ reason: 'sql_failure', operation: 'autopilot_cycle.source_id', retryable: false }));
       }
-      // Archive recheck (codex r1 P1-5): cheap pre-cycle lookup. Returns
-      // immediately if source is gone or archived; runCycle never even
-      // acquires a lock. Also fetches local_path so FS phases bind to the
-      // source's own checkout (the #2227/#2194 mixed-scope fix).
-      const rows = await engine.executeRaw<{ archived: boolean | null; local_path: string | null }>(
-        `SELECT archived, local_path FROM sources WHERE id = $1`,
-        [rawSourceId],
+      const rows = yield* fromPromise(
+        'autopilot_cycle.load_source',
+        () => engine.executeRaw<{ archived: boolean | null; local_path: string | null }>(
+          'SELECT archived, local_path FROM sources WHERE id = $1',
+          [rawSourceId],
+        ),
       );
-      if (rows.length === 0) {
+      const source = rows[0];
+      if (!source || source.archived === true) {
         return {
           partial: false,
           status: 'skipped',
-          report: { reason: 'source_not_found', source_id: rawSourceId },
-        };
-      }
-      if (rows[0].archived === true) {
-        return {
-          partial: false,
-          status: 'skipped',
-          report: { reason: 'source_archived', source_id: rawSourceId },
+          report: { reason: source ? 'source_archived' : 'source_not_found', source_id: rawSourceId },
         };
       }
       sourceId = rawSourceId;
-      sourceLocalPath = typeof rows[0].local_path === 'string' && rows[0].local_path.length > 0
-        ? rows[0].local_path
+      sourceLocalPath = typeof source.local_path === 'string' && source.local_path.length > 0
+        ? source.local_path
         : null;
-    }
-
-    // Effective checkout for FS phases. For a per-source cycle, bind to the
-    // SOURCE's local_path (or null → skip FS phases for a pure-DB source);
-    // NEVER fall through to the global repoPath, which would run sync/lint
-    // against the wrong tree. Legacy (no source_id) keeps the global repoPath.
-    const effectiveBrainDir: string | null = sourceId ? sourceLocalPath : repoPath;
-
-    // Allow callers to select phases via job data (e.g. skip embed for
-    // fast cycles). Validates against ALL_PHASES to prevent injection.
-    const { ALL_PHASES } = await import('../core/cycle.ts');
-    const validPhases = new Set(ALL_PHASES);
-    const requestedPhases = Array.isArray(job.data.phases)
-      ? (job.data.phases as string[]).filter(p => validPhases.has(p as any))
-      : undefined;
-
-    // Pull default: legacy `true` for back-compat; explicit boolean wins.
-    const pull = typeof job.data.pull === 'boolean' ? job.data.pull : true;
-
-    // #2194 fix #2 / codex #5 (D4): claim-time cooldown guard. A job already
-    // queued or retrying (max_attempts:2) can reach the worker after the
-    // dispatch gate decided to back this source off. Skip it here as a NO-OP
-    // (status 'skipped', NOT a failure — a failure would re-arm the cooldown).
-    if (sourceId) {
-      const { isSourceInCooldown } = await import('./autopilot-fanout.ts');
-      if (await isSourceInCooldown(engine, sourceId)) {
+      const { isSourceInCooldown } = yield* Effect.promise(() => import('./autopilot-fanout.ts'));
+      if (yield* fromPromise('autopilot_cycle.cooldown', () => isSourceInCooldown(engine, rawSourceId))) {
         return {
           partial: false,
           status: 'skipped',
@@ -1789,28 +1741,23 @@ export const registerBuiltinHandlers = (
         };
       }
     }
-
-    const report = await runCycle(engine, {
-      brainDir: effectiveBrainDir,
-      pull,
-      signal: job.signal, // propagate abort so cycle bails on timeout/cancel
+    const validPhases = new Set(ALL_PHASES);
+    const requestedPhases = Array.isArray(job.data.phases)
+      ? (job.data.phases as string[]).filter((phase) => validPhases.has(phase as never))
+      : undefined;
+    const report = yield* runCycle(engine, {
+      brainDir: sourceId ? sourceLocalPath : repoPath,
+      pull: typeof job.data.pull === 'boolean' ? job.data.pull : true,
       ...(sourceId ? { sourceId } : {}),
-      ...(requestedPhases && requestedPhases.length > 0 ? { phases: requestedPhases as any } : {}),
-      yieldBetweenPhases: async () => {
-        // Yield to the event loop so worker lock-renewal can fire.
-        await new Promise<void>(r => setImmediate(r));
-      },
+      ...(requestedPhases && requestedPhases.length > 0 ? { phases: requestedPhases as never } : {}),
+      yieldBetweenPhases: () => new Promise<void>((resolve) => setImmediate(resolve)),
     });
-
     return {
       partial: report.status === 'partial' || report.status === 'failed',
       status: report.status,
       report,
     };
-
-      },
-      catch: () => new MinionError({ reason: 'sql_failure', operation: 'minion_handler', retryable: false }),
-    }));
+  }));
 
   // #2194 fix #3 / #2227 bug #3 — brain-wide maintenance. Runs the `global`
   // cycle phases (embed, orphans, purge, resolve_symbol_edges, grade_takes,
@@ -1818,46 +1765,36 @@ export const registerBuiltinHandlers = (
   // of N times concurrently across per-source cycles (the 4→10GB RSS blowout).
   // No source_id → uses the legacy global cycle lock; stamps autopilot.last_global_at
   // on success so the dispatch gate backs off.
-  register('autopilot-global-maintenance', (job) => Effect.tryPromise({
-      try: async () => {
-    const { runCycle, GLOBAL_PHASES, LAST_GLOBAL_AT_KEY, ALL_PHASES } = await import('../core/cycle.ts');
-    const repoPath: string | null = typeof job.data.repoPath === 'string'
-      ? job.data.repoPath
-      : (await engine.getConfig('sync.repo_path')) ?? null;
-
-    const validPhases = new Set(ALL_PHASES);
+  register('autopilot-global-maintenance', (job) => Effect.gen(function*() {
+    const { runCycle, GLOBAL_PHASES, LAST_GLOBAL_AT_KEY, ALL_PHASES } =
+      yield* Effect.promise(() => import('../core/cycle.ts'));
+    const repoPath = (yield* Effect.tryPromise({
+      try: () => engine.getConfig('sync.repo_path'),
+      catch: () => new MinionError({ reason: 'sql_failure', operation: 'autopilot_global.repo_path', retryable: true }),
+    })) ?? null;
+    const allowed = new Set(ALL_PHASES);
     const requested = Array.isArray(job.data.phases)
-      ? (job.data.phases as string[]).filter((p) => validPhases.has(p as never))
+      ? (job.data.phases as string[]).filter((phase) => allowed.has(phase as never))
       : GLOBAL_PHASES;
-    const phases = (requested.length > 0 ? requested : GLOBAL_PHASES) as typeof GLOBAL_PHASES;
-
-    const report = await runCycle(engine, {
+    const phases = requested.length > 0 ? requested : GLOBAL_PHASES;
+    const report = yield* runCycle(engine, {
       brainDir: repoPath,
-      pull: false, // brain-wide DB/maintenance work never git-pulls
-      signal: job.signal,
-      phases,
-      yieldBetweenPhases: async () => { await new Promise<void>((r) => setImmediate(r)); },
+      pull: false,
+      phases: phases as typeof GLOBAL_PHASES,
+      yieldBetweenPhases: () => new Promise<void>((resolve) => setImmediate(resolve)),
     });
-
-    // Stamp last_global_at only on a non-failed run so a failed pass stays stale
-    // and re-dispatches next tick (self-healing retry).
     if (report.status === 'ok' || report.status === 'clean' || report.status === 'partial') {
-      try {
-        await engine.setConfig(LAST_GLOBAL_AT_KEY, new Date().toISOString());
-      } catch (e) {
-        console.warn(`[autopilot-global-maintenance] failed to stamp last_global_at: ${e instanceof Error ? e.message : String(e)}`);
-      }
+      yield* Effect.tryPromise({
+        try: () => engine.setConfig(LAST_GLOBAL_AT_KEY, new Date().toISOString()),
+        catch: () => new MinionError({ reason: 'sql_failure', operation: 'autopilot_global.stamp', retryable: true }),
+      }).pipe(Effect.ignore);
     }
-
     return {
       partial: report.status === 'partial' || report.status === 'failed',
       status: report.status,
       report,
     };
-
-      },
-      catch: () => new MinionError({ reason: 'sql_failure', operation: 'minion_handler', retryable: false }),
-    }));
+  }));
 
   // Shell handler is always registered. Runtime env guard lives inside the
   // handler so claimed jobs emit a clear rejection log on workers missing
@@ -1985,25 +1922,19 @@ export const registerBuiltinHandlers = (
   // Cycle owns the lock + abort signal + progress reporter per D10.
   // Smaller diff than full standalone phase extraction; cycle.ts remains
   // the single source of truth for phase semantics.
-  const makePhaseHandler = (phase: string) => (job: any) => Effect.tryPromise({
-    try: async () => {
-    const { runCycle } = await import('../core/cycle.ts');
-    // v0.41.38 (codex P2 review): fall back to null (NOT cwd '.') when no repo
-    // is configured, matching the autopilot-cycle handler + `gbrain dream`. On a
-    // checkout-less postgres brain a filesystem phase (synthesize/patterns/...)
-    // skips with reason 'no_brain_dir' instead of running against the worker cwd;
-    // DB-only phases (resolve_symbol_edges/embed/...) ignore brainDir either way.
-    const repoPath: string | null = typeof job.data.repoPath === 'string'
+  const makePhaseHandler = (phase: string): EffectMinionHandler => (job) => Effect.gen(function*() {
+    const { runCycle } = yield* Effect.promise(() => import('../core/cycle.ts'));
+    const repoPath = typeof job.data.repoPath === 'string'
       ? job.data.repoPath
-      : ((await engine.getConfig('sync.repo_path')) ?? null);
-    const report = await runCycle(engine, {
+      : (yield* Effect.tryPromise({
+        try: () => engine.getConfig('sync.repo_path'),
+        catch: () => new MinionError({ reason: 'sql_failure', operation: 'minion_phase_handler.repo_path', retryable: true }),
+      })) ?? null;
+    const report = yield* runCycle(engine, {
       brainDir: repoPath,
-      phases: [phase as any],
-      signal: job.signal,
+      phases: [phase as never],
     });
     return { phase, status: report.status, report };
-    },
-    catch: () => new MinionError({ reason: 'sql_failure', operation: 'minion_phase_handler', retryable: false }),
   });
 
   // PROTECTED — internally spawn subagent children
@@ -2054,14 +1985,7 @@ export const registerBuiltinHandlers = (
   // Cost-bounded via D6 ($10/job BudgetTracker) + D19 (source-level cooldown
   // + 24h rolling cap, gated at submit time). NOT in PROTECTED_JOB_NAMES —
   // embedding-only spend, no API-by-the-minute risk like subagent.
-  register('embed-backfill', (job) => Effect.tryPromise({
-      try: async () => {
-    const { makeEmbedBackfillHandler } = await import('../core/minions/handlers/embed-backfill.ts');
-    return await makeEmbedBackfillHandler(engine)(job);
-
-      },
-      catch: () => new MinionError({ reason: 'sql_failure', operation: 'minion_handler', retryable: false }),
-    }));
+  register('embed-backfill', makeEmbedBackfillHandler(engine));
 
   // v0.41.18.0 (A10, T7): extract-ner handler for the gbrain onboard
   // remediation pipeline. Wraps extractNerLinks; emits typed_ner kind
@@ -2165,7 +2089,7 @@ export const registerBuiltinHandlers = (
       apply: data.apply ?? true,
       sourceId: data.sourceId,
       onProgress: (msg: string) => {
-        job.updateProgress({ phase: 'unify-types', message: msg }).catch(() => {});
+        Effect.runFork(job.updateProgress({ phase: 'unify-types', message: msg }));
         process.stderr.write(msg + '\n');
       },
     });

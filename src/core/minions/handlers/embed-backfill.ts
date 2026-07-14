@@ -31,17 +31,15 @@
  *   - try/finally ALWAYS releases the per-source lock. Aborted runs leave
  *     the next call free to claim.
  */
+import { Effect } from 'effect';
 import { tryAcquireDbLock } from '../../db-lock.ts';
-import { BudgetTracker, BudgetExhausted } from '../../budget/budget-tracker.ts';
-import { withBudgetTracker } from '../../ai/gateway.ts';
+import { BudgetExhausted, BudgetTrackerService } from '../../budget/budget-tracker.ts';
 import { embedStaleForSource } from '../../embed-stale.ts';
 import { currentEmbeddingSignature } from '../../embedding.ts';
 import { type DbPacer, createDbPacer, createNoopPacer } from '../../db-pacer.ts';
 import { resolvePaceMode, loadPaceModeConfig, readPaceEnv } from '../../pace-mode.ts';
 import type { BrainEngine } from '../../engine.ts';
-import type { MinionJobContext } from '../types.ts';
-import { parseUsdLimit, usdLimitToCap, resolveSpendPosture } from '../../spend-posture.ts';
-
+import type { EffectMinionHandler } from '../types.ts';
 import { embedBackfillLockId, EMBED_BACKFILL_LOCK_TTL_MIN } from '../../embed-backfill-lock.ts';
 
 const DEFAULT_MAX_USD_PER_JOB = 10;
@@ -97,22 +95,6 @@ async function resolveBackfillPacer(
   }
 }
 
-/**
- * Resolve the per-job budget cap (USD) for the BudgetTracker.
- *
- * v0.42.42.0 (#2139): returns `undefined` = "no cap" (which BudgetTracker
- * treats as cap-absent) when the config is `off`/`unlimited`/`none` OR when
- * `spend.posture=tokenmax`. NEVER returns Infinity (that would pass through as
- * a real ceiling and serialize to `null` in audit rows). Spend is still
- * ledgered by the tracker either way — posture removes the ceiling, not the
- * accounting. `0`/garbage fall back to the $10 default.
- */
-async function readMaxUsd(engine: BrainEngine): Promise<number | undefined> {
-  const posture = await resolveSpendPosture(engine);
-  if (posture === 'tokenmax') return undefined;
-  const raw = await engine.getConfig('embed.backfill_max_usd');
-  return usdLimitToCap(parseUsdLimit(raw, DEFAULT_MAX_USD_PER_JOB));
-}
 
 /** Validate + extract typed job params. Throws on malformed input. */
 function parseParams(data: Record<string, unknown>): EmbedBackfillJobData {
@@ -129,16 +111,20 @@ function parseParams(data: Record<string, unknown>): EmbedBackfillJobData {
   return { sourceId, batchSize, reason };
 }
 
-export function makeEmbedBackfillHandler(engine: BrainEngine) {
-  return async function embedBackfillHandler(
-    job: MinionJobContext,
-  ): Promise<EmbedBackfillResult> {
+export const makeEmbedBackfillHandler = (
+  engine: BrainEngine,
+): EffectMinionHandler<EmbedBackfillResult> =>
+  Effect.fn('MinionHandler.embedBackfill')(function*(job) {
     const { sourceId, batchSize } = parseParams(job.data);
-
-    // D2: per-source lock at handler entry. The submit-side cooldown (D19)
-    // prevents most contention but this is the run-side safety net.
-    const lockKey = embedBackfillLockId(sourceId);
-    const lock = await tryAcquireDbLock(engine, lockKey, EMBED_BACKFILL_LOCK_TTL_MIN);
+    const fromPromise = <A>(operation: string, task: () => Promise<A>) =>
+      Effect.tryPromise({
+        try: task,
+        catch: () => new Error(`embed-backfill ${operation} failed`),
+      });
+    const lock = yield* fromPromise(
+      'acquire_lock',
+      () => tryAcquireDbLock(engine, embedBackfillLockId(sourceId), EMBED_BACKFILL_LOCK_TTL_MIN),
+    );
     if (!lock) {
       return {
         status: 'already_in_progress',
@@ -150,85 +136,50 @@ export function makeEmbedBackfillHandler(engine: BrainEngine) {
       };
     }
 
-    // D6: budget-tracked execution. Gateway calls inside withBudgetTracker
-    // auto-compose via AsyncLocalStorage; if pricing pushes cumulative spend
-    // past the cap, gateway throws BudgetExhausted BEFORE the next API call.
-    const capUsd = await readMaxUsd(engine);
-    const tracker = new BudgetTracker({
-      maxCostUsd: capUsd,
-      label: `embed-backfill:${sourceId}`,
-    });
-
-    // paced-backfill: resolve env > config > bundle (env = incident escape
-    // hatch). No-op when off. This is the prod path that originally starved
-    // the supervisor, so pacing it is the headline win.
-    const { pacer, concurrency } = await resolveBackfillPacer(engine, job.data);
-
-    try {
-      const result = await withBudgetTracker(tracker, async () =>
-        embedStaleForSource(engine, sourceId, {
-          batchSize,
-          signal: job.signal,
-          pacer,
-          ...(concurrency !== undefined && { concurrency }),
-          // v0.41.31: re-embed pages whose model signature drifted + stamp
-          // provenance as chunks land.
-          embeddingSignature: currentEmbeddingSignature(),
-          onProgress: ({ embedded, chunksProcessed, cursor }) => {
-            // Fire-and-forget; updateProgress returns a Promise but the
-            // handler is sync inside the loop.
-            void job.updateProgress({
-              embedded,
-              chunksProcessed,
-              cursor,
-              spentUsd: tracker.totalSpent,
-            });
-          },
-        }),
-      );
-
-      if (result.aborted) {
-        return {
-          status: 'aborted',
-          sourceId,
-          embedded: result.embedded,
-          chunksProcessed: result.chunksProcessed,
-          pagesProcessed: result.pagesProcessed,
-          spentUsd: tracker.totalSpent,
-        };
-      }
-      return {
-        status: 'success',
+    const { pacer, concurrency } = yield* fromPromise(
+      'resolve_pacer',
+      () => resolveBackfillPacer(engine, job.data),
+    );
+    const budget = yield* BudgetTrackerService;
+    const embeddingSignature = yield* currentEmbeddingSignature();
+    return yield* fromPromise(
+      'run',
+      () => embedStaleForSource(engine, sourceId, {
+        batchSize,
+        pacer,
+        ...(concurrency === undefined ? {} : { concurrency }),
+        embeddingSignature,
+      }),
+    ).pipe(
+      Effect.tap((result) => job.updateProgress({
+        embedded: result.embedded,
+        chunksProcessed: result.chunksProcessed,
+        cursor: result.lastCursor,
+      })),
+      Effect.flatMap((result) => budget.snapshot().pipe(Effect.map((snapshot) => ({
+        status: result.aborted ? 'aborted' as const : 'success' as const,
         sourceId,
         embedded: result.embedded,
         chunksProcessed: result.chunksProcessed,
         pagesProcessed: result.pagesProcessed,
-        spentUsd: tracker.totalSpent,
-      };
-    } catch (err) {
-      if (err instanceof BudgetExhausted) {
-        // Partial progress preserved: already-embedded chunks stay embedded;
-        // remaining stays NULL for the next run to pick up.
-        return {
-          status: 'budget_exhausted',
+        spentUsd: snapshot.cumulativeCostUsd,
+      })))),
+      Effect.catch((error) => error instanceof BudgetExhausted
+        ? budget.snapshot().pipe(Effect.map((snapshot) => ({
+          status: 'budget_exhausted' as const,
           sourceId,
-          embedded: 0, // Tracker doesn't track per-chunk count
+          embedded: 0,
           chunksProcessed: 0,
           pagesProcessed: 0,
-          spentUsd: tracker.totalSpent,
-          budgetCapUsd: capUsd,
-        };
-      }
-      throw err;
-    } finally {
-      pacer.dispose();
-      // ALWAYS release. Aborts, throws, budget-exhaust — all paths unwind here.
-      try {
-        await lock.release();
-      } catch {
-        // Lock release best-effort; TTL fallback covers the case where the
-        // row was already cleared by a parallel writer.
-      }
-    }
-  };
-}
+          spentUsd: snapshot.cumulativeCostUsd,
+          budgetCapUsd: snapshot.maxCostUsd,
+        })))
+        : Effect.fail(error),
+      ),
+      Effect.ensuring(
+        Effect.sync(() => pacer.dispose()).pipe(
+          Effect.andThen(fromPromise('release_lock', () => lock.release()).pipe(Effect.ignore)),
+        ),
+      ),
+    );
+  });

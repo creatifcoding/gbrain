@@ -117,7 +117,9 @@ export function makeIngestCaptureHandler(engine: BrainEngine): EffectMinionHandl
     const result = yield* importFromContent(engine, slug, event.content, { noEmbed });
     return {
       slug,
-      status: result.status,
+      status: result.status === 'imported' || result.status === 'skipped'
+        ? result.status
+        : 'error',
       chunks: result.chunks,
       untrusted_payload: untrustedPayload,
       source_kind: event.source_kind,

@@ -2,6 +2,8 @@ import { Context, Effect, Layer, Ref, Scope, Semaphore } from 'effect';
 import { randomUUID } from 'node:crypto';
 
 import { MinionError } from '../effect/errors.ts';
+import { AiGateway } from '../ai/gateway.ts';
+import { BudgetTrackerService } from '../budget/budget-tracker.ts';
 import type {
   EffectMinionHandler,
   EffectMinionJobContext,
@@ -13,6 +15,8 @@ import type {
 import type { MinionQueueEffectService } from './effect-services.ts';
 import { calculateBackoff } from './backoff.ts';
 import { evaluateQuietHours, type QuietHoursConfig } from './quiet-hours.ts';
+
+type WorkerRequirements = AiGateway | BudgetTrackerService;
 
 export type UnhealthyReason =
   | { readonly reason: 'db_dead'; readonly consecutiveFailures: number; readonly message: string }
@@ -32,8 +36,8 @@ export interface MinionWorkerEffectService {
   readonly health: Effect.Effect<MinionWorkerHealth>;
   /** Interrupts the claim loop; in-flight handlers receive Effect interruption. */
   readonly stop: Effect.Effect<void>;
-  /** Runs until SIGTERM/SIGINT, stop, or an unhealthy condition. Requires Scope for worker fibers. */
-  readonly run: Effect.Effect<void, MinionError, Scope.Scope>;
+  /** Runs until SIGTERM/SIGINT, stop, or an unhealthy condition. Requires scope and handler services. */
+  readonly run: Effect.Effect<void, MinionError, Scope.Scope | WorkerRequirements>;
 }
 
 export class MinionWorkerService extends Context.Service<MinionWorkerService, MinionWorkerEffectService>()(
@@ -85,7 +89,7 @@ export const makeMinionWorkerService = (
   options: MinionWorkerOpts = {},
 ): Effect.Effect<MinionWorkerEffectService> =>
   Effect.gen(function*() {
-    const handlers = yield* Ref.make(new Map<string, EffectMinionHandler>());
+    const handlers = yield* Ref.make(new Map<string, EffectMinionHandler<unknown, WorkerRequirements>>());
     const running = yield* Ref.make(0);
     const stopping = yield* Ref.make(false);
     const unhealthy = yield* Ref.make<UnhealthyReason | null>(null);
@@ -103,7 +107,7 @@ export const makeMinionWorkerService = (
     const maxStalledCount = options.maxStalledCount ?? 1;
     const getRss = options.getRss ?? (() => process.memoryUsage().rss);
 
-    const register: MinionWorkerEffectService['register'] = (name, handler) =>
+    const register: MinionWorkerEffectService['register'] = (name, handler: EffectMinionHandler<unknown, WorkerRequirements>) =>
       Ref.update(handlers, (current) => new Map(current).set(name, handler));
 
     const registeredNames = Ref.get(handlers).pipe(Effect.map((current) => [...current.keys()]));
@@ -274,7 +278,7 @@ export const makeMinionWorkerService = (
       yield* Effect.forkScoped(execute(job, lockToken, handler));
     });
 
-    const loop = (): Effect.Effect<void, MinionError> =>
+    const loop = (): Effect.Effect<void, MinionError, WorkerRequirements> =>
       Ref.get(stopping).pipe(Effect.flatMap((isStopping) => isStopping ? Effect.void : step.pipe(Effect.andThen(loop))));
 
     const run: MinionWorkerEffectService['run'] = Effect.gen(function*() {
