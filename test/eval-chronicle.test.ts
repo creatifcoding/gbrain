@@ -13,9 +13,9 @@ const gatewayLayer = makeAiGatewayLayer({
   Layer.provide(Layer.succeed(AiProviderAdapter)({
     embed: async (_config, texts) => texts.map(() => Float32Array.of(0)),
     embedMultimodal: async (_config, inputs) => inputs.map(() => Float32Array.of(0)),
-    chat: async () => ({ text: '', blocks: [], stopReason: 'end', model: 'test', providerId: 'test', usage: { input_tokens: 0, output_tokens: 0 } }),
+    chat: async () => ({ text: '', blocks: [], stopReason: 'end', model: 'test', providerId: 'test', usage: { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_creation_tokens: 0 } }),
     expand: async () => [],
-    toolLoop: async () => ({ finalText: '', totalTurns: 0, totalUsage: { input_tokens: 0, output_tokens: 0 }, stopReason: 'end', messages: [] }),
+    toolLoop: async () => ({ finalText: '', totalTurns: 0, totalUsage: { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_creation_tokens: 0 }, stopReason: 'end', messages: [] }),
     rerank: async () => [],
   } satisfies AiProviderAdapterService)),
   Layer.provide(makeBudgetTrackerLayer({ label: 'chronicle-eval-test' })),
@@ -26,7 +26,7 @@ beforeAll(async () => {
   engine = new PGLiteEngine();
   await engine.connect({ database_url: '' });
   await engine.initSchema();
-});
+}, 30_000);
 afterAll(async () => { await engine.disconnect(); });
 
 describe('runChronicleEval', () => {
