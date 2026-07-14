@@ -5,6 +5,7 @@
  * so --save and --take are honored. Reads ANTHROPIC_API_KEY from the env;
  * degrades to gather-only output with a warning if missing.
  */
+import { Effect } from 'effect';
 import type { BrainEngine } from '../core/engine.ts';
 import { runThink, persistSynthesis } from '../core/think/index.ts';
 import { loadConfig, isThinClient } from '../core/config.ts';
@@ -123,7 +124,7 @@ prints what would have been the input (exit 0).
 
       // Persist if --save (the runThink path doesn't auto-persist; CLI does it explicitly)
       if (save) {
-        const persisted = await persistSynthesis(engine, result);
+        const persisted = await Effect.runPromise(persistSynthesis(engine, result));
         savedSlug = persisted.slug || undefined;  // '' = persist-skip signal (#10)
         evidenceInserted = persisted.evidenceInserted;
         for (const w of persisted.warnings) result.warnings.push(w);

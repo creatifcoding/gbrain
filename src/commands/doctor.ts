@@ -3158,7 +3158,7 @@ export async function computeExtractAtomsBacklogCheck(
   const approx = 'page backlog only; transcript corpus not counted';
   try {
     const { countExtractAtomsBacklog } = await import('../core/cycle/extract-atoms.ts');
-    const backlog = await countExtractAtomsBacklog(engine); // brain-wide
+    const backlog = await Effect.runPromise(countExtractAtomsBacklog(engine)); // brain-wide
     if (backlog === null) {
       return { name, status: 'warn', message: 'backlog query failed (could not count eligible pages)' };
     }

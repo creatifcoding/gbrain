@@ -23,6 +23,7 @@
  * maintenance. dream is the one-shot, autopilot is the scheduler.
  */
 
+import { Effect } from 'effect';
 import type { BrainEngine } from '../core/engine.ts';
 import {
   runCycle,
@@ -462,7 +463,7 @@ async function runDrain(
 
   // Dry-run: preview the backlog without holding the lock or extracting.
   if (opts.dryRun) {
-    const remaining = await countExtractAtomsBacklog(engine, extractionSourceId);
+    const remaining = await Effect.runPromise(countExtractAtomsBacklog(engine, extractionSourceId));
     if (opts.json) {
       console.log(JSON.stringify({ phase: 'extract_atoms', status: 'ok', dry_run: true, extracted: 0, skipped: 0, remaining, batches: 0, stopped: 'window' }, null, 2));
     } else {
@@ -474,19 +475,20 @@ async function runDrain(
     if (remaining === null || remaining > 0) process.exit(EXIT_DRAIN_INCOMPLETE);
     return;
   }
-
-  let result;
+  let result: Effect.Success<ReturnType<typeof runExtractAtomsDrainForSource>>;
   try {
     // DECISION 5A: the lock/batch/count wiring lives in the shared helper so
     // the CLI path, the Minion handler, and autopilot's auto-drain can't drift.
-    result = await runExtractAtomsDrainForSource(engine, {
-      sourceId: resolvedSourceId,
-      windowSeconds: opts.windowSeconds,
-      brainDir: brainDir ?? undefined,
-      onBatch: opts.json ? undefined : ({ batch, extracted, remaining }) => {
-        process.stderr.write(`[drain] batch ${batch}: +${extracted} atom(s), ~${remaining ?? '?'} remaining\n`);
-      },
-    });
+    result = await Effect.runPromise(
+      runExtractAtomsDrainForSource(engine, {
+        sourceId: resolvedSourceId,
+        windowSeconds: opts.windowSeconds,
+        brainDir: brainDir ?? undefined,
+        onBatch: opts.json ? undefined : ({ batch, extracted, remaining }) => {
+          process.stderr.write(`[drain] batch ${batch}: +${extracted} atom(s), ~${remaining ?? '?'} remaining\n`);
+        },
+      }) as Effect.Effect<typeof result, unknown, never>,
+    );
   } catch (e) {
     if (e instanceof LockUnavailableError) {
       if (opts.json) {
@@ -586,18 +588,21 @@ export async function runDream(engine: BrainEngine | null, args: string[]): Prom
 
   const phases: CyclePhase[] | undefined = opts.phase ? [opts.phase] : undefined;
 
-  const report = await runWithAiGateway(buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }), runCycle(engine, {
-    brainDir,
-    dryRun: opts.dryRun,
-    pull: opts.pull,
-    phases,
-    sourceId: resolvedSourceId, // undefined when --source not set → legacy back-compat
-    synthInputFile: opts.inputFile ?? undefined,
-    synthDate: opts.date ?? undefined,
-    synthFrom: opts.from ?? undefined,
-    synthTo: opts.to ?? undefined,
-    synthBypassDreamGuard: opts.bypassDreamGuard,
-  }));
+  const report = await runWithAiGateway(
+    buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }),
+    runCycle(engine, {
+      brainDir,
+      dryRun: opts.dryRun,
+      pull: opts.pull,
+      phases,
+      sourceId: resolvedSourceId,
+      synthInputFile: opts.inputFile ?? undefined,
+      synthDate: opts.date ?? undefined,
+      synthFrom: opts.from ?? undefined,
+      synthTo: opts.to ?? undefined,
+      synthBypassDreamGuard: opts.bypassDreamGuard,
+    }),
+  ) as CycleReport;
 
   if (opts.json) {
     console.log(JSON.stringify(report, null, 2));

@@ -34,7 +34,11 @@
 
 import type { BrainEngine } from '../core/engine.ts';
 import { readFileSync, existsSync } from 'fs';
+import { Effect } from 'effect';
+import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
+import { runWithAiGateway } from './ai-gateway-runtime.ts';
 import { runBrainstorm, BRAINSTORM_PROFILE } from '../core/brainstorm/orchestrator.ts';
+import type { GBrainConfig } from '../core/config.ts';
 import { loadConfig } from '../core/config.ts';
 
 export interface BrainstormEvalFixture {
@@ -225,7 +229,7 @@ export function computeGroundingRate(
  */
 export function summarizeFixture(
   question: string,
-  result: Awaited<ReturnType<typeof runBrainstorm>>,
+  result: Effect.Success<ReturnType<typeof runBrainstorm>>,
   realSlugs: Set<string>
 ): PerFixtureResult {
   const passing = result.ideas.filter((i) => i.passes);
@@ -328,7 +332,7 @@ export async function runEvalBrainstorm(engine: BrainEngine, args: string[]): Pr
   };
   const slice = parsed.limit ? fixtures.slice(0, parsed.limit) : fixtures;
 
-  const config = loadConfig() ?? {};
+  const config = (loadConfig() ?? { engine: 'pglite' }) as GBrainConfig;
   const realSlugs = await loadRealSlugs(engine);
 
   const perFixture: PerFixtureResult[] = [];
@@ -338,11 +342,14 @@ export async function runEvalBrainstorm(engine: BrainEngine, args: string[]): Pr
       console.error(`[eval-brainstorm] ${idx + 1}/${slice.length}: ${fix.question.slice(0, 60)}...`);
     }
     try {
-      const result = await runBrainstorm(engine, config, {
-        question: fix.question,
-        profile: BRAINSTORM_PROFILE,
-        skipCostPreview: true,
-      });
+      const result = await runWithAiGateway(
+        buildGatewayConfig(config),
+        runBrainstorm(engine, config, {
+          question: fix.question,
+          profile: BRAINSTORM_PROFILE,
+          skipCostPreview: true,
+        }),
+      );
       const summary = summarizeFixture(fix.question, result, realSlugs);
       perFixture.push(summary);
       totalCost += summary.cost_usd;

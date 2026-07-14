@@ -23,6 +23,7 @@ import {
   type BrainstormProfile,
 } from '../core/brainstorm/orchestrator.ts';
 import { loadConfig } from '../core/config.ts';
+import type { GBrainConfig } from '../core/config.ts';
 import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
 import { runWithAiGateway } from './ai-gateway-runtime.ts';
 import { StructuredAgentError } from '../core/errors.ts';
@@ -249,7 +250,7 @@ async function runBrainstormCli(
     return;
   }
 
-  const config = loadConfig() ?? {};
+  const config = (loadConfig() ?? { engine: 'pglite' }) as GBrainConfig;
   // Honor env-var skip for scripted environments that can't easily pass --yes.
   const skipPreview = parsed.yes || process.env.GBRAIN_NO_BRAINSTORM_PREVIEW === '1';
 
@@ -268,19 +269,21 @@ async function runBrainstormCli(
   // `.hint` field that's the whole point of the orchestrator-level wrap.
   let result;
   try {
-    result = await runBrainstorm(engine, config, {
-      question: parsed.question,
-      profile: effectiveProfile,
-      skipCostPreview: skipPreview,
-      // v0.39.0.0 T10 cost-cap surface — wired in master, preserved here.
-      maxCostUsd: parsed.maxCost,
-      maxFarSet: parsed.maxFarSet,
-      strictBudget: parsed.strictBudget,
-      judgeModel: parsed.judgeModel,
-      maxIdeasPerJudgeCall: parsed.maxIdeasPerJudgeCall,
-      resumeRunId: parsed.resume,
-      forceResume: parsed.forceResume,
-    });
+    result = await runWithAiGateway(
+      buildGatewayConfig(config),
+      runBrainstorm(engine, config, {
+        question: parsed.question,
+        profile: effectiveProfile,
+        skipCostPreview: skipPreview,
+        maxCostUsd: parsed.maxCost,
+        maxFarSet: parsed.maxFarSet,
+        strictBudget: parsed.strictBudget,
+        judgeModel: parsed.judgeModel,
+        maxIdeasPerJudgeCall: parsed.maxIdeasPerJudgeCall,
+        resumeRunId: parsed.resume,
+        forceResume: parsed.forceResume,
+      }),
+    );
   } catch (err) {
     if (err instanceof StructuredAgentError) {
       if (parsed.json) {
