@@ -34,8 +34,6 @@ import type { BrainEngine } from '../engine.ts';
 import { AiGateway, type AiGatewayService, type ChatResult, type ChatOpts } from '../ai/gateway.ts';
 import { hybridSearch, hybridSearchCached } from '../search/hybrid.ts';
 import { fetchFar, type CloseRef, type FarPage } from './domain-bank.ts';
-import { StructuredAgentError } from '../errors.ts';
-import { classifyBrainstormError } from './error-classify.ts';
 import {
   runJudge,
   BRAINSTORM_JUDGE_CONFIG,
@@ -43,7 +41,6 @@ import {
   type JudgeIdea,
   type JudgeIdeaResult,
   type JudgeConfig,
-  type ChatFn,
 } from './judges.ts';
 import { canonicalLookup } from '../model-pricing.ts';
 import { ensureWellFormed } from '../text-safe.ts';
@@ -467,7 +464,7 @@ const runBrainstormImpl = Effect.fn('Brainstorm.runImpl')(function*(
     model: opts.modelOverride ?? 'anthropic:claude-sonnet-4-6',
     skip: opts.skipCostPreview === true,
     stderrWrite: stderr,
-  });
+  }));
   if (aborted) {
     return yield* Effect.fail(new Error('brainstorm: aborted before run (Ctrl-C during cost preview window)'));
   }
@@ -524,7 +521,7 @@ const runBrainstormImpl = Effect.fn('Brainstorm.runImpl')(function*(
     sourceId: opts.sourceId,
     sourceIds: opts.sourceIds,
     maxFarSet: opts.maxFarSet,
-  });
+  }));
   if (farResult.short_of_target) {
     stderr(`[${profile.label}] WARN: Only ${farResult.available_prefixes} distinct prefixes available, expected ${profile.m_far} — ideas will be drawn from a narrower domain bank than usual.\n`);
   }

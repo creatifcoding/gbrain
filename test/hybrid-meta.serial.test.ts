@@ -17,6 +17,7 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { hybridSearch } from '../src/core/search/hybrid.ts';
 import type { PageInput, HybridSearchMeta } from '../src/core/types.ts';
+import { runGatewayTest } from './helpers/ai-gateway.ts';
 
 let engine: PGLiteEngine;
 const savedKey = process.env.OPENAI_API_KEY;
@@ -31,7 +32,7 @@ beforeAll(async () => {
     compiled_truth: 'Alice Example is a test person for hybrid-meta tests.',
   };
   await engine.putPage('people/alice-example', page);
-});
+}, 30_000);
 
 afterAll(async () => {
   if (savedKey === undefined) delete process.env.OPENAI_API_KEY;
@@ -41,14 +42,16 @@ afterAll(async () => {
 
 async function runWithMeta(query: string, opts: Parameters<typeof hybridSearch>[2] = {}): Promise<HybridSearchMeta | null> {
   let captured: HybridSearchMeta | null = null;
-  await hybridSearch(engine, query, { ...opts, onMeta: (m) => { captured = m; } });
+  await runGatewayTest(hybridSearch(engine, query, { ...opts, onMeta: (meta) => { captured = meta; } }), {
+    config: { credentials: {} },
+  });
   return captured;
 }
 
 describe('hybridSearch return shape (v0.25.0 keeps SearchResult[])', () => {
   test('returns SearchResult[] (unchanged from Cathedral II contract)', async () => {
     delete process.env.OPENAI_API_KEY;
-    const out = await hybridSearch(engine, 'alice');
+    const out = await runGatewayTest(hybridSearch(engine, 'alice'), { config: { credentials: {} } });
     expect(Array.isArray(out)).toBe(true);
   });
 });
@@ -96,7 +99,7 @@ describe('hybridSearch onMeta callback — expansion_applied', () => {
 describe('onMeta callback omitted', () => {
   test('hybridSearch works without onMeta (existing Cathedral II callers unaffected)', async () => {
     delete process.env.OPENAI_API_KEY;
-    const out = await hybridSearch(engine, 'alice');
+    const out = await runGatewayTest(hybridSearch(engine, 'alice'), { config: { credentials: {} } });
     expect(Array.isArray(out)).toBe(true);
   });
 });

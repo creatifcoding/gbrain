@@ -10,8 +10,8 @@
  */
 
 import { Effect } from 'effect';
+import { AiGateway } from '../ai/gateway.ts';
 import type { BrainEngine } from '../engine.ts';
-import { embed } from '../embedding.ts';
 import { hybridSearch } from './hybrid.ts';
 import type { HybridSearchOpts } from './hybrid.ts';
 
@@ -229,7 +229,8 @@ const runQuery = Effect.fn('Search.runEvalQuery')(function*(
     return results.map((result) => result.slug);
   }
   if (strategy === 'vector') {
-    const embedding = yield* embed(query);
+    const gateway = yield* AiGateway;
+    const embedding = yield* gateway.embedQuery(query);
     const results = yield* Effect.tryPromise(() => engine.searchVector(embedding, { limit }));
     return results.map((result) => result.slug);
   }

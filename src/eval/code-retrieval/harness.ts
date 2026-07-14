@@ -19,6 +19,9 @@
  * unless --corpus points elsewhere.
  */
 
+import { execSync } from 'child_process';
+import { Effect } from 'effect';
+import type { AiGateway } from '../../core/ai/gateway.ts';
 import { readFileSync, existsSync } from 'fs';
 
 // ─────────────────────────────────────────────────────────────────
@@ -225,7 +228,10 @@ export function loadQuestions(path: string): CodeQuestionFile {
  */
 export interface RetrievalStrategy {
   readonly mode: 'baseline' | 'with-code-intel';
-  retrieve(question: CodeQuestion, k: number): Promise<{ files: string[]; latency_ms: number }>;
+  retrieve(
+    question: CodeQuestion,
+    k: number,
+  ): Effect.Effect<{ files: string[]; latency_ms: number }, unknown, AiGateway>;
 }
 
 // ─────────────────────────────────────────────────────────────────
@@ -238,40 +244,41 @@ export interface RunnerOpts {
   onProgress?: (done: number, total: number, currentQ: string) => void;
 }
 
-export async function runCodeRetrievalEval(
+export const runCodeRetrievalEval = Effect.fn('CodeRetrieval.runEval')(function*(
   questions: CodeQuestion[],
   strategy: RetrievalStrategy,
   opts: RunnerOpts,
-): Promise<EvalRunReport> {
+) {
   const results: QuestionResult[] = [];
   const startedAt = Date.now();
 
-  for (let i = 0; i < questions.length; i++) {
-    const q = questions[i];
-    const t0 = Date.now();
-    let retrieved: string[] = [];
-    let latency_ms = 0;
-    try {
-      const r = await strategy.retrieve(q, opts.k);
-      retrieved = normalizeRetrieved(r.files);
-      latency_ms = r.latency_ms;
-    } catch (err: any) {
-      // Retrieval errors are part of the eval signal — record as empty result.
-      retrieved = [];
-      latency_ms = Date.now() - t0;
-      process.stderr.write(`[eval] retrieval error on ${q.id}: ${err?.message ?? err}\n`);
+  for (let index = 0; index < questions.length; index++) {
+    const question = questions[index]!;
+    const startedQueryAt = Date.now();
+    const outcome = yield* strategy.retrieve(question, opts.k).pipe(
+      Effect.map((right) => ({ _tag: 'Right' as const, right })),
+      Effect.catch((left) => Effect.succeed({ _tag: 'Left' as const, left })),
+    );
+    const retrieved = outcome._tag === 'Right'
+      ? normalizeRetrieved(outcome.right.files)
+      : [];
+    const latency_ms = outcome._tag === 'Right'
+      ? outcome.right.latency_ms
+      : Date.now() - startedQueryAt;
+    if (outcome._tag === 'Left') {
+      const message = outcome.left instanceof Error ? outcome.left.message : String(outcome.left);
+      process.stderr.write(`[eval] retrieval error on ${question.id}: ${message}\n`);
     }
 
-    const expected = expandExpectedToRelevantSet(q.expected_files);
-    const relevantSet = new Set(retrieved.filter((f) => isFileRelevant(f, expected)));
+    const expected = expandExpectedToRelevantSet(question.expected_files);
+    const relevantSet = new Set(retrieved.filter((file) => isFileRelevant(file, expected)));
     const recall_at_k = recallAtK(Array.from(relevantSet), expected.exactFiles, opts.k);
     const precision_at_k = precisionAtK(retrieved, relevantSet, opts.k);
     const top_1 = retrieved[0] ?? null;
-    const answered = recall_at_k >= q.expected_min_recall;
-
+    const answered = recall_at_k >= question.expected_min_recall;
     results.push({
-      id: q.id,
-      kind: q.kind,
+      id: question.id,
+      kind: question.kind,
       retrieved_files: retrieved,
       top_1,
       precision_at_k,
@@ -279,22 +286,18 @@ export async function runCodeRetrievalEval(
       answered,
       latency_ms,
     });
-
-    opts.onProgress?.(i + 1, questions.length, q.id);
+    opts.onProgress?.(index + 1, questions.length, question.id);
   }
-
-  const total_latency_ms = Date.now() - startedAt;
-  const mean_precision_at_k = results.reduce((a, r) => a + r.precision_at_k, 0) / Math.max(1, results.length);
-  const answered_rate = results.filter((r) => r.answered).length / Math.max(1, results.length);
 
   let commit = 'unknown';
   try {
-    const { execSync } = await import('child_process');
     commit = execSync('git rev-parse --short HEAD', { encoding: 'utf8' }).trim();
   } catch {
     // Not in a git repo or git unavailable — leave as 'unknown'
   }
-
+  const total_latency_ms = Date.now() - startedAt;
+  const mean_precision_at_k = results.reduce((sum, result) => sum + result.precision_at_k, 0) / Math.max(1, results.length);
+  const answered_rate = results.filter((result) => result.answered).length / Math.max(1, results.length);
   return {
     mode: strategy.mode,
     schema_version: 1,
@@ -306,8 +309,8 @@ export async function runCodeRetrievalEval(
     total_latency_ms,
     captured_at: new Date().toISOString(),
     commit,
-  };
-}
+  } satisfies EvalRunReport;
+});
 
 // ─────────────────────────────────────────────────────────────────
 // Comparison — used by the v0.34 ship gate

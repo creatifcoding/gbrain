@@ -14,6 +14,7 @@
  * engine-free and unit-testable.
  */
 
+import { Effect } from 'effect';
 import type { BrainEngine } from '../../core/engine.ts';
 import { hybridSearch } from '../../core/search/hybrid.ts';
 import type { CodeQuestion, RetrievalStrategy } from './harness.ts';
@@ -27,27 +28,27 @@ export class BaselineStrategy implements RetrievalStrategy {
 
   constructor(private readonly engine: BrainEngine, private readonly sourceId: string) {}
 
-  async retrieve(q: CodeQuestion, k: number): Promise<{ files: string[]; latency_ms: number }> {
-    const t0 = Date.now();
-    // Query string is the natural-language question. hybridSearch returns
-    // chunks; we collapse to unique file paths in rank order.
-    const results = await hybridSearch(this.engine, q.query, {
-      limit: Math.max(k * 3, 10), // overshoot to get distinct files
-      strategy: 'hybrid',
-      expand: false, // deterministic; no multi-query expansion
-    } as any);
-    const latency_ms = Date.now() - t0;
-    const filesSeen = new Set<string>();
-    const files: string[] = [];
-    for (const r of results) {
-      const path = pickFilePath(r);
-      if (!path) continue;
-      if (filesSeen.has(path)) continue;
-      filesSeen.add(path);
-      files.push(path);
-      if (files.length >= k) break;
-    }
-    return { files, latency_ms };
+  retrieve(question: CodeQuestion, k: number) {
+    const engine = this.engine;
+    const sourceId = this.sourceId;
+    return Effect.fn('CodeRetrieval.BaselineStrategy.retrieve')(function*() {
+      const startedAt = Date.now();
+      const results = yield* hybridSearch(engine, question.query, {
+        limit: Math.max(k * 3, 10),
+        expansion: false,
+        sourceId,
+      });
+      const filesSeen = new Set<string>();
+      const files: string[] = [];
+      for (const result of results) {
+        const path = pickFilePath(result);
+        if (!path || filesSeen.has(path)) continue;
+        filesSeen.add(path);
+        files.push(path);
+        if (files.length >= k) break;
+      }
+      return { files, latency_ms: Date.now() - startedAt };
+    })();
   }
 }
 
@@ -64,22 +65,8 @@ export class WithCodeIntelStrategy implements RetrievalStrategy {
 
   constructor(private readonly engine: BrainEngine, private readonly sourceId: string) {}
 
-  async retrieve(q: CodeQuestion, k: number): Promise<{ files: string[]; latency_ms: number }> {
-    const t0 = Date.now();
-    // STUB: post-v0.34 W3 ships actual op handlers; until then, this strategy
-    // returns nothing. The harness records this as "answered: false" which
-    // is the honest pre-W3 baseline for this mode.
-    //
-    // When W3 lands, this method dispatches by question kind:
-    //   q.kind === 'callers' / 'blast_radius' → call code_blast op
-    //   q.kind === 'callees' / 'execution_flow' → call code_flow op
-    //   q.kind === 'definition' → call code_def op (MCP-exposed in W3)
-    //   q.kind === 'references' → call code_refs op
-    //   q.kind === 'cluster_membership' → call code_cluster_get op
-    //
-    // For now: noop.
-    const latency_ms = Date.now() - t0;
-    return { files: [], latency_ms };
+  retrieve(_question: CodeQuestion, _k: number) {
+    return Effect.succeed({ files: [], latency_ms: 0 });
   }
 }
 
@@ -91,11 +78,10 @@ export class WithCodeIntelStrategy implements RetrievalStrategy {
 // skip — the eval is about code retrieval.
 // ─────────────────────────────────────────────────────────────────
 
-function pickFilePath(result: any): string | null {
-  if (!result?.slug) return null;
-  const slug: string = result.slug;
-  if (slug.startsWith('code/')) {
-    return slug.slice('code/'.length);
+function pickFilePath(result: { readonly slug?: string }): string | null {
+  if (!result.slug) return null;
+  if (result.slug.startsWith('code/')) {
+    return result.slug.slice('code/'.length);
   }
   // Some code pages may sit under different prefixes depending on source
   // config; for now, only handle the canonical 'code/' prefix.

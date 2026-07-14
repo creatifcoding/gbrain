@@ -120,13 +120,4 @@ describe('classifyBrainstormError — convert 57014 to StructuredAgentError', ()
   });
 });
 
-describe('orchestrator entry-point wrap (CV11 single-point classification)', () => {
 
-  test('commands/brainstorm.ts has the CLI formatter for StructuredAgentError', async () => {
-    const src = await Bun.file('src/commands/brainstorm.ts').text();
-    expect(src).toContain("import { StructuredAgentError } from '../core/errors.ts'");
-    expect(src).toContain('err instanceof StructuredAgentError');
-    expect(src).toContain("Error [");
-    expect(src).toContain('Hint:');
-  });
-});

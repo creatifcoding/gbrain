@@ -9,10 +9,11 @@
  * Cosine re-score: blend 0.7*rrf + 0.3*cosine for query-specific ranking
  */
 
+import { Effect } from 'effect';
+import { AiGateway } from '../ai/gateway.ts';
 import type { BrainEngine } from '../engine.ts';
 import { MAX_SEARCH_LIMIT, clampSearchLimit } from '../engine.ts';
 import type { SearchResult, SearchOpts, HybridSearchMeta } from '../types.ts';
-import { embed, embedQuery } from '../embedding.ts';
 import { registerBackgroundWorkDrainer } from '../background-work.ts';
 import { resolveEmbeddingColumn, isCacheSafe } from './embedding-column.ts';
 import {
@@ -24,7 +25,7 @@ import {
 } from './return-policy.ts';
 import { applyAutocut, type AutocutDecision } from './autocut.ts';
 import { buildRelationalArm } from './relational-recall.ts';
-import { loadConfigWithEngine } from '../config.ts';
+import { loadConfig, loadConfigWithEngine } from '../config.ts';
 import { dedupResults } from './dedup.ts';
 import { applyReranker } from './rerank.ts';
 import { autoDetectDetail, classifyQuery, isAmbiguousModalityQuery } from './query-intent.ts';
@@ -43,6 +44,10 @@ import {
   SemanticQueryCache,
   loadCacheConfig,
 } from './query-cache.ts';
+import { loadSearchModeConfig, resolveSearchMode, knobsHash } from './mode.ts';
+import { DEFAULT_FALLBACK, DEFAULT_RECENCY_DECAY } from './recency-decay.ts';
+import { applyGraphSignals } from './graph-signals.ts';
+import { classifyModalityWithLLM } from './llm-intent.ts';
 
 export const RRF_K = 60;
 const COMPILED_TRUTH_BOOST = 2.0;
@@ -485,7 +490,6 @@ export async function runPostFusionStages(
   if (opts.recency !== 'off') {
     try {
       const dates = await engine.getEffectiveDates(refs);
-      const { DEFAULT_RECENCY_DECAY, DEFAULT_FALLBACK } = await import('./recency-decay.ts');
       applyRecencyBoost(
         results,
         dates,
@@ -525,7 +529,6 @@ export async function runPostFusionStages(
   // this level matches the per-stage non-fatal contract.
   if (opts.graphSignalsEnabled) {
     try {
-      const { applyGraphSignals } = await import('./graph-signals.ts');
       await applyGraphSignals(results, engine, {
         enabled: true,
         floorThreshold,
@@ -782,35 +785,25 @@ export function makeQueryEmbedDeadline(ms = QUERY_EMBED_TIMEOUT_MS): QueryEmbedD
  * try/catch falls back to keyword. The losing embed promise's late rejection is
  * swallowed so it never surfaces as an unhandledRejection.
  */
-export async function embedQueryBounded(
+export const embedQueryBounded = Effect.fn('Search.embedQueryBounded')(function*(
   text: string,
   embedOpts: { embeddingModel?: string; dimensions?: number } | undefined,
   dl: QueryEmbedDeadline,
-): Promise<Float32Array> {
-  const p = embedQuery(text, { ...(embedOpts ?? {}), abortSignal: dl.signal });
-  p.catch(() => { /* swallow the loser's late rejection */ });
-  // Floor the budget so a healthy embed isn't starved when the shared absolute
-  // deadline was mostly consumed by prior work (codex). Still bounded overall.
+) {
+  const gateway = yield* AiGateway;
   const remaining = Math.max(MIN_QUERY_EMBED_BUDGET_MS, dl.deadlineAt - Date.now());
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const deadline = new Promise<never>((_, reject) => {
-    timer = setTimeout(
-      () => reject(new Error(`query embed deadline ${QUERY_EMBED_TIMEOUT_MS}ms exceeded`)),
-      remaining,
-    );
-  });
-  try {
-    return await Promise.race([p, deadline]);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
-}
+  return yield* gateway.embedQuery(text, embedOpts).pipe(Effect.timeout(remaining));
+});
 
-export async function hybridSearch(
+export const hybridSearch: (
   engine: BrainEngine,
   query: string,
   opts?: HybridSearchOpts,
-): Promise<SearchResult[]> {
+) => Effect.Effect<SearchResult[], unknown, AiGateway> = Effect.fn('Search.hybridSearch')(function*(
+  engine: BrainEngine,
+  query: string,
+  opts?: HybridSearchOpts,
+) {
   // v0.32.3 search-lite mode: resolve the active mode + per-key overrides
   // once at entry. Mode supplies DEFAULTS for intentWeighting, tokenBudget,
   // expansion, and searchLimit when the caller leaves those undefined.
@@ -820,8 +813,7 @@ export async function hybridSearch(
   // because eval-replay and eval-longmemeval call bare hybridSearch — and
   // per-mode evals would not test production search if modes lived only in
   // the wrapper. See `[CDX-5+6]` in the plan.
-  const { loadSearchModeConfig, resolveSearchMode } = await import('./mode.ts');
-  const modeInput = await loadSearchModeConfig(engine);
+  const modeInput = yield* Effect.tryPromise(() => loadSearchModeConfig(engine));
   const resolvedMode = resolveSearchMode({
     // T4/D5 — per-call mode selector (e.g. `--mode tokenmax`). The op layer
     // only passes this for trusted/local callers; remote callers leave it
@@ -862,8 +854,10 @@ export async function hybridSearch(
   // Failing cfg load (pre-config brain, mid-migration, no engine.getConfig)
   // falls through to the file-plane sync loadConfig() — same shape, just
   // misses DB-plane overrides.
-  const mergedCfg = await loadConfigWithEngine(engine).catch(() => null);
-  const cfgForColumn = mergedCfg ?? ((await import('../config.ts')).loadConfig()) ?? null;
+  const mergedCfg = yield* Effect.tryPromise(() => loadConfigWithEngine(engine)).pipe(
+    Effect.catch(() => Effect.succeed(null)),
+  );
+  const cfgForColumn = mergedCfg ?? loadConfig() ?? null;
   const resolvedCol = cfgForColumn
     ? resolveEmbeddingColumn(opts, cfgForColumn)
     : resolveEmbeddingColumn(opts, { engine: 'pglite' });
@@ -966,8 +960,9 @@ export async function hybridSearch(
   const earlyModality = (opts?.crossModal && opts.crossModal !== 'auto')
     ? opts.crossModal
     : (suggestions.suggestedModality ?? 'text');
-  const keywordResults: SearchResult[] =
-    earlyModality === 'image' ? [] : await engine.searchKeyword(query, searchOpts);
+  const keywordResults: SearchResult[] = earlyModality === 'image'
+    ? []
+    : yield* Effect.tryPromise(() => engine.searchKeyword(query, searchOpts));
 
   // v0.29.1: resolve salience/recency from caller (back-compat aliases for
   // PR #618's `recencyBoost` numeric scale) or fall back to the heuristic.
@@ -1026,13 +1021,13 @@ export async function hybridSearch(
   // path; the parser only matches text-shaped relational queries anyway.)
   let relationalList: SearchResult[] = [];
   if (resolvedMode.relationalRetrieval) {
-    relationalList = await buildRelationalArm(engine, query, {
+    relationalList = yield* Effect.tryPromise(() => buildRelationalArm(engine, query, {
       sourceId: opts?.sourceId,
       sourceIds: opts?.sourceIds,
       depth: resolvedMode.relational_retrieval_depth,
       limit: opts?.limit ?? resolvedMode.searchLimit,
       onMeta: opts?.onRelationalMeta,
-    });
+    }));
   }
 
   // Skip vector search entirely if the gateway has no embedding provider configured (Codex C3).
@@ -1040,9 +1035,9 @@ export async function hybridSearch(
   // than "is the global default reachable?" — otherwise an unreachable
   // global default disables vector search even when the active column's
   // provider (Voyage, ZE) works fine.
-  const { isAvailable } = await import('../ai/gateway.ts');
+  const gateway = yield* AiGateway;
   const providerProbe = resolvedCol.embeddingModel || undefined;
-  if (!isAvailable('embedding', providerProbe)) {
+  if (!(yield* gateway.isAvailable('embedding', providerProbe))) {
     // v0.43 — fuse the relational arm with keyword so typed-edge answers
     // survive on the no-embedding-provider path (the relational win is most
     // valuable exactly when vector is unavailable).
@@ -1055,20 +1050,20 @@ export async function hybridSearch(
       );
     }
     if (noEmbedResults.length > 0) {
-      await runPostFusionStages(engine, noEmbedResults, postFusionOpts);
+      yield* Effect.tryPromise(() => runPostFusionStages(engine, noEmbedResults, postFusionOpts));
       noEmbedResults.sort((a, b) => b.score - a.score);
     }
     // T3/T4 — alias hop + evidence stamp even without an embedding provider
     // (the named-thing fix is most valuable exactly when vector is unavailable).
-    const noEmbedHopped = await applyAliasHop(engine, dedupResults(noEmbedResults), query, {
+    const noEmbedHopped = yield* Effect.tryPromise(() => applyAliasHop(engine, dedupResults(noEmbedResults), query, {
       sourceId: opts?.sourceId,
       sourceIds: opts?.sourceIds,
-    });
+    }));
     stampEvidence(noEmbedHopped);
     const noEmbedSliced = noEmbedHopped.slice(offset, offset + limit);
     // v0.32.3 search-lite: budget enforcement on the no-embedding-provider path.
     const { results: noEmbedBudgeted, meta: noEmbedBudgetMeta } = enforceTokenBudget(noEmbedSliced, resolvedMode.tokenBudget);
-    await stampContentFlags(engine, noEmbedBudgeted);
+    yield* Effect.tryPromise(() => stampContentFlags(engine, noEmbedBudgeted));
     lastResultsCount = noEmbedBudgeted.length;
     lastRank1Score = noEmbedBudgeted[0] ? (noEmbedBudgeted[0].base_score ?? noEmbedBudgeted[0].score) : undefined;
     emitMeta({
@@ -1120,12 +1115,9 @@ export async function hybridSearch(
     resolvedMode.cross_modal_llm_intent &&
     isAmbiguousModalityQuery(query)
   ) {
-    try {
-      const { classifyModalityWithLLM } = await import('./llm-intent.ts');
-      regexModality = await classifyModalityWithLLM(query, 'text');
-    } catch {
-      // Fail-open: regex result stands.
-    }
+    regexModality = yield* classifyModalityWithLLM(query, 'text').pipe(
+      Effect.catch(() => Effect.succeed(regexModality)),
+    );
   }
   const effectiveModality = regexModality;
   const unifiedRouting = resolvedMode.unified_multimodal === true;
@@ -1141,14 +1133,12 @@ export async function hybridSearch(
   let queries = [query];
   const expansionAllowed = resolvedMode.expansion && effectiveModality !== 'image';
   if (expansionAllowed && opts?.expandFn) {
-    try {
-      queries = await opts.expandFn(query);
-      if (queries.length === 0) queries = [query];
-      // "Applied" = produced variants beyond the original, not just called.
-      expansionApplied = queries.length > 1;
-    } catch {
-      // Expansion failure is non-fatal
-    }
+    queries = yield* Effect.tryPromise(() => opts.expandFn!(query)).pipe(
+      Effect.catch(() => Effect.succeed([query])),
+    );
+    if (queries.length === 0) queries = [query];
+    // "Applied" = produced variants beyond the original, not just called.
+    expansionApplied = queries.length > 1;
   }
 
   // Embed all query variants and run vector search.
@@ -1170,34 +1160,38 @@ export async function hybridSearch(
   // disables the fallback.
   let unifiedDone = false;
   if (unifiedRouting) {
-    try {
-      const { isAvailable: aiIsAvailable, embedQueryMultimodal } = await import('../ai/gateway.ts');
-      if (!aiIsAvailable('embedding')) {
-        throw new Error('gateway not configured for embedding — unified multimodal would also fail');
+    const unified = yield* Effect.gen(function*() {
+      if (!(yield* gateway.isAvailable('embedding'))) {
+        return yield* Effect.fail(new Error('gateway not configured for embedding — unified multimodal would also fail'));
       }
-      const unifiedEmbedding = await embedQueryMultimodal(query);
-      const unifiedSearchOpts: SearchOpts = {
+      const [embedding] = yield* gateway.embedMultimodal([{ kind: 'text', text: query }], { inputType: 'query' });
+      if (embedding === undefined) {
+        return yield* Effect.fail(new Error('gateway returned no unified multimodal embedding'));
+      }
+      const list = yield* Effect.tryPromise(() => engine.searchVector(embedding, {
         ...searchOpts,
         embeddingColumn: 'embedding_multimodal',
-      };
-      const unifiedList = await engine.searchVector(unifiedEmbedding, unifiedSearchOpts);
-      // D8 fail-open: zero rows + not strict-mode → fall through to dual-column.
-      if (unifiedList.length === 0 && !resolvedMode.unified_multimodal_only) {
+      }));
+      return { embedding, list };
+    }).pipe(
+      Effect.map((right) => ({ _tag: 'Right' as const, right })),
+      Effect.catch((left) => Effect.succeed({ _tag: 'Left' as const, left })),
+    );
+    if (unified._tag === 'Right') {
+      if (unified.right.list.length === 0 && !resolvedMode.unified_multimodal_only) {
         console.error(
           `[cross-modal] unified_multimodal returned zero rows for query="${query.slice(0, 60)}". ` +
           `Falling back to dual-column text path (partial coverage during reindex). ` +
           `Set search.unified_multimodal_only=true to bypass this fallback when reindex completes.`,
         );
       } else {
-        vectorLists = [unifiedList];
-        queryEmbedding = unifiedEmbedding;
+        vectorLists = [unified.right.list];
+        queryEmbedding = unified.right.embedding;
         unifiedDone = true;
       }
-    } catch (err) {
-      const reason = err instanceof Error ? err.message : String(err);
-      console.error(
-        `[cross-modal] unified_multimodal embed failed; falling back to dual-column path. reason=${reason}`,
-      );
+    } else {
+      const reason = unified.left instanceof Error ? unified.left.message : String(unified.left);
+      console.error(`[cross-modal] unified_multimodal embed failed; falling back to dual-column path. reason=${reason}`);
       crossModalFellOpen = true;
     }
   }
@@ -1205,27 +1199,28 @@ export async function hybridSearch(
   if (!unifiedDone && (effectiveModality === 'image' || effectiveModality === 'both')) {
     // Attempt image-side embedding. Fail-open: if multimodal is unconfigured
     // OR the embed throws, log a structured warning and fall through to text.
-    try {
-      const { isAvailable: aiIsAvailable, embedQueryMultimodal } = await import('../ai/gateway.ts');
-      if (!aiIsAvailable('embedding')) {
-        throw new Error('gateway not configured for embedding — multimodal would also fail');
+    const image = yield* Effect.gen(function*() {
+      if (!(yield* gateway.isAvailable('embedding'))) {
+        return yield* Effect.fail(new Error('gateway not configured for embedding — multimodal would also fail'));
       }
-      const imageEmbedding = await embedQueryMultimodal(query);
-      const imageSearchOpts: SearchOpts = {
+      const [embedding] = yield* gateway.embedMultimodal([{ kind: 'text', text: query }], { inputType: 'query' });
+      if (embedding === undefined) {
+        return yield* Effect.fail(new Error('gateway returned no image-side embedding'));
+      }
+      return yield* Effect.tryPromise(() => engine.searchVector(embedding, {
         ...searchOpts,
         embeddingColumn: 'embedding_image',
-      };
-      const imageList = await engine.searchVector(imageEmbedding, imageSearchOpts);
-      for (const r of imageList) {
-        r.modality = r.modality ?? 'image';
-      }
-      imageVectorList = imageList;
-    } catch (err) {
-      // Fail-open per behavioral invariant 2.
-      const reason = err instanceof Error ? err.message : String(err);
-      console.error(
-        `[cross-modal] image-side embed failed for modality=${effectiveModality}; falling back to text-only. reason=${reason}`,
-      );
+      }));
+    }).pipe(
+      Effect.map((right) => ({ _tag: 'Right' as const, right })),
+      Effect.catch((left) => Effect.succeed({ _tag: 'Left' as const, left })),
+    );
+    if (image._tag === 'Right') {
+      for (const result of image.right) result.modality = result.modality ?? 'image';
+      imageVectorList = image.right;
+    } else {
+      const reason = image.left instanceof Error ? image.left.message : String(image.left);
+      console.error(`[cross-modal] image-side embed failed for modality=${effectiveModality}; falling back to text-only. reason=${reason}`);
       crossModalFellOpen = true;
     }
   }
@@ -1244,32 +1239,31 @@ export async function hybridSearch(
     // the global default. Empty embeddingModel falls back to gateway
     // default — preserves pre-v0.36 behavior for the builtin 'embedding'
     // column.
-    try {
-      const embedOpts = resolvedCol.embeddingModel
-        ? { embeddingModel: resolvedCol.embeddingModel, dimensions: resolvedCol.dimensions }
-        : undefined;
-      // v0.42.20.0 (Fix 3) — bound the query embed. Reuse the shared deadline
-      // threaded from hybridSearchCached (so the cache-lookup embed + this one
-      // share one ~6s budget); direct callers get a fresh deadline. On timeout
-      // the embed throws → the catch below falls back to keyword-only.
-      const embedDl = opts?._queryEmbedDeadline ?? makeQueryEmbedDeadline();
-      const embeddings = await Promise.all(queries.map(q => embedQueryBounded(q, embedOpts, embedDl)));
-      queryEmbedding = embeddings[0];
-      const textLists = await Promise.all(
-        embeddings.map(emb => engine.searchVector(emb, searchOpts)),
-      );
+    const textSearch = yield* Effect.all(
+      queries.map((text) => embedQueryBounded(
+        text,
+        resolvedCol.embeddingModel
+          ? { embeddingModel: resolvedCol.embeddingModel, dimensions: resolvedCol.dimensions }
+          : undefined,
+        opts?._queryEmbedDeadline ?? makeQueryEmbedDeadline(),
+      )),
+    ).pipe(
+      Effect.flatMap((embeddings) => Effect.all(
+        embeddings.map((embedding) => Effect.tryPromise(() => engine.searchVector(embedding, searchOpts))),
+      ).pipe(Effect.map((lists) => ({ embeddings, lists })))),
+      Effect.map((right) => ({ _tag: 'Right' as const, right })),
+      Effect.catch((left) => Effect.succeed({ _tag: 'Left' as const, left })),
+    );
+    if (textSearch._tag === 'Right') {
+      queryEmbedding = textSearch.right.embeddings[0] ?? null;
+      const textLists = textSearch.right.lists;
       for (const list of textLists) {
-        for (const r of list) {
-          r.modality = r.modality ?? 'text';
-        }
+        for (const result of list) result.modality = result.modality ?? 'text';
       }
       vectorLists = textLists;
-      // 'both' mode: also include the image-side list as another input to RRF.
       if (effectiveModality === 'both' && imageVectorList !== null) {
         vectorLists = [...vectorLists, imageVectorList];
       }
-    } catch {
-      // Embedding failure is non-fatal, fall back to keyword-only
     }
   }
 
@@ -1289,18 +1283,18 @@ export async function hybridSearch(
       );
     }
     if (fallbackResults.length > 0) {
-      await runPostFusionStages(engine, fallbackResults, postFusionOpts);
+      yield* Effect.tryPromise(() => runPostFusionStages(engine, fallbackResults, postFusionOpts));
       fallbackResults.sort((a, b) => b.score - a.score);
     }
-    const kwHopped = await applyAliasHop(engine, dedupResults(fallbackResults), query, {
+    const kwHopped = yield* Effect.tryPromise(() => applyAliasHop(engine, dedupResults(fallbackResults), query, {
       sourceId: opts?.sourceId,
       sourceIds: opts?.sourceIds,
-    });
+    }));
     stampEvidence(kwHopped);
     const kwSliced = kwHopped.slice(offset, offset + limit);
     // v0.32.3 search-lite: budget enforcement on the keyword-fallback path too.
     const { results: kwBudgeted, meta: kwBudgetMeta } = enforceTokenBudget(kwSliced, resolvedMode.tokenBudget);
-    await stampContentFlags(engine, kwBudgeted);
+    yield* Effect.tryPromise(() => stampContentFlags(engine, kwBudgeted));
     lastResultsCount = kwBudgeted.length;
     lastRank1Score = kwBudgeted[0] ? (kwBudgeted[0].base_score ?? kwBudgeted[0].score) : undefined;
     emitMeta({
@@ -1367,7 +1361,7 @@ export async function hybridSearch(
   // in the same vector space the HNSW just ranked in. Pre-v0.36 this
   // always pulled from `embedding` and silently corrupted alt-column ranks.
   if (queryEmbedding) {
-    fused = await cosineReScore(engine, fused, queryEmbedding, resolvedCol.name);
+    fused = yield* Effect.tryPromise(() => cosineReScore(engine, fused, queryEmbedding, resolvedCol.name));
   }
 
   // v0.29.1: post-fusion stages (backlink + salience + recency) run via
@@ -1375,8 +1369,7 @@ export async function hybridSearch(
   // boost surface. Salience and recency are independent axes — either,
   // both, or neither fires depending on resolved modes.
   if (fused.length > 0) {
-    await runPostFusionStages(engine, fused, postFusionOpts);
-    // v0.32.x search-lite: intent exact-match boost (entity/event intents).
+    yield* Effect.tryPromise(() => runPostFusionStages(engine, fused, postFusionOpts));
     // No-op when boost factor is 1.0 (general intent or weighting disabled).
     if (intentWeights.exactMatchBoost !== 1.0) {
       applyExactMatchBoost(fused, query, intentWeights);
@@ -1399,32 +1392,32 @@ export async function hybridSearch(
 
   if (needsExpansion) {
     const anchorSet = fused.slice(0, Math.max(10, limit));
-    try {
-      const expanded = await expandAnchors(engine, anchorSet, {
-        walkDepth,
-        nearSymbol: opts?.nearSymbol,
-        sourceId: opts?.sourceId,
-      });
-      // Resolve new chunk IDs (not already in fused) into full rows.
+    const expanded = yield* Effect.tryPromise(() => expandAnchors(engine, anchorSet, {
+      walkDepth,
+      nearSymbol: opts?.nearSymbol,
+      sourceId: opts?.sourceId,
+    })).pipe(
+      Effect.map((right) => ({ _tag: 'Right' as const, right })),
+      Effect.catch((left) => Effect.succeed({ _tag: 'Left' as const, left })),
+    );
+    if (expanded._tag === 'Right') {
       const existingIds = new Set(fused.map(r => r.chunk_id));
-      const newIds = expanded
+      const newIds = expanded.right
         .filter(e => !existingIds.has(e.chunk_id))
         .map(e => e.chunk_id);
       if (newIds.length > 0) {
-        const hydrated = await hydrateChunks(engine, newIds);
-        const scoreById = new Map(expanded.map(e => [e.chunk_id, e.score]));
-        for (const r of hydrated) {
-          r.score = scoreById.get(r.chunk_id) ?? 0.01;
-          fused.push(r);
+        const hydrated = yield* Effect.tryPromise(() => hydrateChunks(engine, newIds)).pipe(
+          Effect.catch(() => Effect.succeed([])),
+        );
+        const scoreById = new Map(expanded.right.map(e => [e.chunk_id, e.score]));
+        for (const result of hydrated) {
+          result.score = scoreById.get(result.chunk_id) ?? 0.01;
+          fused.push(result);
         }
         fused.sort((a, b) => b.score - a.score);
       }
-      // Widen per-page dedup cap when walking.
       const capFromWalk = Math.min(10, Math.max(walkDepth * 5, 5));
       dedupOpts = { ...(dedupOpts ?? {}), maxPerPage: capFromWalk };
-    } catch {
-      // Expansion is best-effort — missing edge tables or a transient
-      // DB error must not break base hybrid retrieval.
     }
   }
 
@@ -1440,7 +1433,7 @@ export async function hybridSearch(
   // call's onMeta fires with the escalated detail_resolved; do NOT also
   // fire here (would double-emit and capture stale meta).
   if (deduped.length === 0 && opts?.detail === 'low') {
-    return hybridSearch(engine, query, { ...opts, detail: 'high' });
+    return yield* hybridSearch(engine, query, { ...opts, detail: 'high' });
   }
 
   // v0.35.0.0+: cross-encoder reranker. Slots between dedup and slice so the
@@ -1459,16 +1452,16 @@ export async function hybridSearch(
     timeoutMs: resolvedMode.reranker_timeout_ms,
   };
   const reranked = rerankerOpts.enabled
-    ? await applyReranker(query, deduped, rerankerOpts as any)
+    ? yield* applyReranker(query, deduped, rerankerOpts)
     : deduped;
 
   // T3 — free-text alias hop. Runs AFTER rerank so a query that is a page's
   // declared chosen name reliably surfaces that page regardless of how the
   // reranker scored body chunks. Fail-open on pre-v110 brains.
-  const aliasHopped = await applyAliasHop(engine, reranked, query, {
+  const aliasHopped = yield* Effect.tryPromise(() => applyAliasHop(engine, reranked, query, {
     sourceId: opts?.sourceId,
     sourceIds: opts?.sourceIds,
-  });
+  }));
 
   // T4 — stamp evidence + create_safety so the agent's don't-duplicate
   // decision keys off WHY a page matched, not a raw blended score. Stamp on
@@ -1526,7 +1519,7 @@ export async function hybridSearch(
   // hybridSearch enforces it too so eval-replay + eval-longmemeval see
   // the same budget behavior as the production query op.
   const { results: budgeted, meta: budgetMeta } = enforceTokenBudget(sliced, resolvedMode.tokenBudget);
-  await stampContentFlags(engine, budgeted);
+  yield* Effect.tryPromise(() => stampContentFlags(engine, budgeted));
   lastResultsCount = budgeted.length;
   lastRank1Score = budgeted[0] ? (budgeted[0].base_score ?? budgeted[0].score) : undefined;
   emitMeta({
@@ -1543,7 +1536,7 @@ export async function hybridSearch(
     ...(autocutDecision ? { autocut: autocutDecision } : {}),
   });
   return budgeted;
-}
+});
 
 // ----------------------------------------------------------------------
 // v0.32.x (search-lite) — cached + budgeted public wrapper
@@ -1566,17 +1559,16 @@ export async function hybridSearch(
  * skipped vector search entirely (no embedding provider configured). In
  * that case the cache is also skipped — there's no embedding to key on.
  */
-export async function hybridSearchCached(
+export const hybridSearchCached = Effect.fn('Search.hybridSearchCached')(function*(
   engine: BrainEngine,
   query: string,
   opts?: HybridSearchOpts,
-): Promise<SearchResult[]> {
+) {
   // v0.32.3 search-lite mode: resolve mode + per-key overrides once. The
   // resolved knob set drives cache enable/threshold/TTL AND the knobs_hash
   // that scopes the cache row so a tokenmax write can't be served to a
   // conservative read. See [CDX-4] in the plan.
-  const { loadSearchModeConfig, resolveSearchMode, knobsHash } = await import('./mode.ts');
-  const modeInputForCache = await loadSearchModeConfig(engine);
+  const modeInputForCache = yield* Effect.tryPromise(() => loadSearchModeConfig(engine));
   const resolvedForCache = resolveSearchMode({
     // T4/D5 — per-call mode folds into the cache key (resolved_mode is part
     // of knobsHash) so a per-call `--mode tokenmax` read can't be served a
@@ -1621,8 +1613,10 @@ export async function hybridSearchCached(
   // provider/dim. isCacheSafe compares the resolved column's full
   // embedding space (name + dim + model) against cfg and returns true
   // only when ALL match. Otherwise skip.
-  const mergedCfgCached = await loadConfigWithEngine(engine).catch(() => null);
-  const cfgCached = mergedCfgCached ?? ((await import('../config.ts')).loadConfig()) ?? { engine: 'pglite' as const };
+  const mergedCfgCached = yield* Effect.tryPromise(() => loadConfigWithEngine(engine)).pipe(
+    Effect.catch(() => Effect.succeed(null)),
+  );
+  const cfgCached = mergedCfgCached ?? loadConfig() ?? { engine: 'pglite' as const };
   const resolvedColCached = resolveEmbeddingColumn(opts, cfgCached);
   const isNonDefaultColumn = !isCacheSafe(resolvedColCached, cfgCached);
 
@@ -1636,7 +1630,7 @@ export async function hybridSearchCached(
   // Cache decision: opts.useCache (explicit) wins over global config; global
   // config wins over mode bundle default. Mode bundle is on for all 3 modes
   // today; the resolver already folded everything through.
-  const cacheCfg = await loadCacheConfig(engine);
+  const cacheCfg = yield* Effect.tryPromise(() => loadCacheConfig(engine));
   const cacheEnabled = resolvedForCache.cache_enabled;
   const cache = new SemanticQueryCache(engine, {
     ...cacheCfg,
@@ -1682,31 +1676,28 @@ export async function hybridSearchCached(
   // case ~one timeout (~6s), comfortably under the CLI 10s force-exit.
   const queryEmbedDl = makeQueryEmbedDeadline();
   if (!skipCache) {
-    try {
-      const { isAvailable } = await import('../ai/gateway.ts');
-      // v0.36 (D10): for the cache-lookup embedding, also use the resolved
-      // column's provider. The cache lookup is always against the default
-      // 'embedding' column (skipCache short-circuits non-default above),
-      // so this is the default embeddingModel — but threading it keeps
-      // the provider probe consistent with the bare hybridSearch path.
-      const providerProbeCached = resolvedColCached.embeddingModel || undefined;
-      if (isAvailable('embedding', providerProbeCached)) {
-        // v0.35.0.0+: query-side embedding (cache lookup path).
-        // v0.42.20.0 (Fix 3) — bounded by the shared deadline; on timeout this
-        // throws → caught below → cacheStatus 'disabled' → falls through to the
-        // inner hybridSearch (which reuses the same elapsed deadline).
-        queryEmbedding = await embedQueryBounded(query, undefined, queryEmbedDl);
+    const gateway = yield* AiGateway;
+    const providerProbeCached = resolvedColCached.embeddingModel || undefined;
+    if (yield* gateway.isAvailable('embedding', providerProbeCached)) {
+      const embedded = yield* embedQueryBounded(query, undefined, queryEmbedDl).pipe(
+        Effect.map((right) => ({ _tag: 'Right' as const, right })),
+        Effect.catch((left) => Effect.succeed({ _tag: 'Left' as const, left })),
+      );
+      if (embedded._tag === 'Right') {
+        queryEmbedding = embedded.right;
       } else {
         cacheStatus = 'disabled';
       }
-    } catch {
+    } else {
       cacheStatus = 'disabled';
-      queryEmbedding = null;
     }
   }
 
   if (!skipCache && queryEmbedding && cacheStatus !== 'disabled') {
-    const hit = await cache.lookup(queryEmbedding, { sourceId: cacheScopeKey(opts), knobsHash: cacheKnobsHash });
+    const hit = yield* Effect.tryPromise(() => cache.lookup(queryEmbedding!, {
+      sourceId: cacheScopeKey(opts),
+      knobsHash: cacheKnobsHash,
+    }));
     if (hit.hit && hit.results) {
       cacheStatus = 'hit';
       cacheSimilarity = hit.similarity;
@@ -1756,7 +1747,7 @@ export async function hybridSearchCached(
   // we use a single-element box to keep the type stable.
   const innerMetaBox: { current: HybridSearchMeta | null } = { current: null };
   const userOnMeta = opts?.onMeta;
-  const results = await hybridSearch(engine, query, {
+  const results = yield* hybridSearch(engine, query, {
     ...opts,
     // v0.42.20.0 (Fix 3) — share the query-embed deadline so the inner embed
     // doesn't start a fresh 6s budget after the cache-lookup already spent it.
@@ -1813,7 +1804,7 @@ export async function hybridSearchCached(
   }
 
   return budgeted;
-}
+});
 
 /**
  * RRF/dedup identity for a result row, at chunk granularity.
