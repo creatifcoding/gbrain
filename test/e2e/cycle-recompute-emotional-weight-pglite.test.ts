@@ -9,12 +9,12 @@
  */
 
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
-import { Effect } from 'effect';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { runCycle, ALL_PHASES } from '../../src/core/cycle.ts';
 import { mkdtempSync, rmSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { runGatewayRuntimeTest } from '../helpers/ai-gateway.ts';
 
 let engine: PGLiteEngine;
 let brainDir: string;
@@ -43,7 +43,7 @@ beforeAll(async () => {
     compiled_truth: 'Just a note.',
   });
   await engine.addTag('notes/random', 'product');
-});
+}, 60_000);
 
 afterAll(async () => {
   if (engine) await engine.disconnect();
@@ -63,7 +63,7 @@ describe('v0.29 — recompute_emotional_weight phase is registered', () => {
 
 describe('v0.29 — recompute_emotional_weight phase runs end-to-end', () => {
   test('--phase recompute_emotional_weight populates the column for every page (full mode)', async () => {
-    const report = await Effect.runPromise(runCycle(engine, {
+    const report = await runGatewayRuntimeTest(runCycle(engine, {
       brainDir,
       phases: ['recompute_emotional_weight'],
     }));
@@ -71,8 +71,9 @@ describe('v0.29 — recompute_emotional_weight phase runs end-to-end', () => {
     const phaseResult = report.phases.find(p => p.phase === 'recompute_emotional_weight');
     expect(phaseResult).toBeDefined();
     expect(phaseResult!.status).toBe('ok');
-    expect(phaseResult!.details.mode).toBe('full');
-    expect(Number(phaseResult!.details.pages_recomputed)).toBeGreaterThanOrEqual(2);
+    const details = phaseResult!.details as { readonly mode: string; readonly pages_recomputed: number };
+    expect(details.mode).toBe('full');
+    expect(Number(details.pages_recomputed)).toBeGreaterThanOrEqual(2);
 
     // Verify both pages got their weights populated.
     const wedding = await engine.executeRaw<{ emotional_weight: number }>(
@@ -92,7 +93,7 @@ describe('v0.29 — recompute_emotional_weight phase runs end-to-end', () => {
     // Reset weights to a sentinel so we can detect a write.
     await engine.executeRaw(`UPDATE pages SET emotional_weight = 0.99`);
 
-    const report = await Effect.runPromise(runCycle(engine, {
+    const report = await runGatewayRuntimeTest(runCycle(engine, {
       brainDir,
       phases: ['recompute_emotional_weight'],
       dryRun: true,
@@ -100,8 +101,9 @@ describe('v0.29 — recompute_emotional_weight phase runs end-to-end', () => {
     const phaseResult = report.phases.find(p => p.phase === 'recompute_emotional_weight');
     expect(phaseResult).toBeDefined();
     expect(phaseResult!.status).toBe('ok');
-    expect(phaseResult!.details.dry_run).toBe(true);
-    expect(Number(phaseResult!.details.pages_recomputed)).toBeGreaterThanOrEqual(2);
+    const details = phaseResult!.details as { readonly dry_run: boolean; readonly pages_recomputed: number };
+    expect(details.dry_run).toBe(true);
+    expect(Number(details.pages_recomputed)).toBeGreaterThanOrEqual(2);
 
     // Sentinel survives because dry-run never writes.
     const after = await engine.executeRaw<{ emotional_weight: number }>(

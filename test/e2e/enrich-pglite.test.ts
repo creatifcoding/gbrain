@@ -18,6 +18,7 @@ import {
   type SynthesizeFn,
 } from '../../src/commands/enrich.ts';
 import { makeGatewayTestRuntimeLayer } from '../helpers/ai-gateway.ts';
+import { BudgetTrackerService } from '../../src/core/budget/budget-tracker.ts';
 import { recordCompleted, loadOpCheckpoint } from '../../src/core/op-checkpoint.ts';
 import { tryAcquireDbLock } from '../../src/core/db-lock.ts';
 

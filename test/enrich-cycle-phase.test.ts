@@ -20,6 +20,11 @@ function runPhase<A, E>(effect: Effect.Effect<A, E, AiGateway | BudgetTrackerSer
   return runGatewayRuntimeTest(effect);
 }
 
+function requireEnrichmentDetails(details: unknown): Record<string, unknown> {
+  if (details === null || typeof details !== 'object') throw new Error('Expected enrichment phase details');
+  return details as Record<string, unknown>;
+}
+
 
 beforeAll(async () => {
   engine = new PGLiteEngine();
@@ -59,9 +64,12 @@ describe('runPhaseEnrichThin', () => {
     // this is deterministic regardless of whether a chat gateway is configured.
     const r = await runPhase(runPhaseEnrichThin(engine, { dryRun: true }));
     expect(r.status).toBe('ok');
-    const perSource = r.details.per_source as Record<string, { pages_enriched: number; candidates_considered: number }>;
-    expect(perSource['default'].pages_enriched).toBe(0);
-    expect(perSource['default'].candidates_considered).toBe(0);
+    const details = requireEnrichmentDetails(r.details);
+    if (details.per_source === null || typeof details.per_source !== 'object' || !('default' in details.per_source)) throw new Error('Expected default source enrichment details');
+    const source = details.per_source.default;
+    if (source === null || typeof source !== 'object' || !('pages_enriched' in source) || !('candidates_considered' in source)) throw new Error('Expected source enrichment counts');
+    expect(source.pages_enriched).toBe(0);
+    expect(source.candidates_considered).toBe(0);
   });
 
   test('enabled + dry-run respects max_pages_per_tick cap', async () => {
@@ -71,14 +79,13 @@ describe('runPhaseEnrichThin', () => {
 
     const r = await runPhase(runPhaseEnrichThin(engine, { dryRun: true }));
     expect(r.status).toBe('ok');
-    const perSource = r.details.per_source as Record<string, { candidates_considered: number; pages_enriched: number }>;
-    const def = perSource['default'];
-    expect(def).toBeTruthy();
-    // Cap of 2 applied at the SQL limit; never enumerates all 5.
-    expect(def.candidates_considered).toBeLessThanOrEqual(2);
+    const details = requireEnrichmentDetails(r.details);
+    if (details.per_source === null || typeof details.per_source !== 'object' || !('default' in details.per_source)) throw new Error('Expected default source enrichment details');
+    const source = details.per_source.default;
+    if (source === null || typeof source !== 'object' || !('candidates_considered' in source) || !('pages_enriched' in source)) throw new Error('Expected source enrichment counts');
+    expect(source.candidates_considered).toBeLessThanOrEqual(2);
     // dry-run never writes.
-    expect(def.pages_enriched).toBe(0);
-
+    expect(source.pages_enriched).toBe(0);
     // Pages remain stubs (no writes in dry-run).
     const page = await engine.getPage('people/p0-example', { sourceId: 'default' });
     expect(page!.compiled_truth.trim()).toBe('Stub page.');
@@ -89,9 +96,10 @@ describe('runPhaseEnrichThin', () => {
     await engine.setConfig('cycle.enrich_thin.order', 'updated');
     const r = await runPhase(runPhaseEnrichThin(engine, { dryRun: true }));
     expect(r.status).toBe('ok');
-    expect(r.details.order).toBe('updated');
-    expect(r.details.max_pages_per_tick).toBe(3); // default
-    expect(Array.isArray(r.details.types)).toBe(true);
+    const details = requireEnrichmentDetails(r.details);
+    expect(details.order).toBe('updated');
+    expect(details.max_pages_per_tick).toBe(3); // default
+    expect(Array.isArray(details.types)).toBe(true);
   });
 
   test('per-source max_cost_usd is read and surfaced (P2#2)', async () => {
@@ -103,7 +111,8 @@ describe('runPhaseEnrichThin', () => {
     await engine.setConfig('cycle.enrich_thin.max_cost_usd', '0.5');
     const r = await runPhase(runPhaseEnrichThin(engine, { dryRun: true }));
     expect(r.status).toBe('ok');
-    expect(r.details.max_cost_usd).toBe(0.5);
-    expect(r.details.max_total_cost_usd).toBe(5.0); // brain-wide default unchanged
+    const details = requireEnrichmentDetails(r.details);
+    expect(details.max_cost_usd).toBe(0.5);
+    expect(details.max_total_cost_usd).toBe(5.0); // brain-wide default unchanged
   });
 });

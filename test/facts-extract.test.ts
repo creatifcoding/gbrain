@@ -15,22 +15,21 @@
  * etc.) doesn't get dropped the same way.
  */
 
-import { Effect } from 'effect';
 import { describe, test, expect } from 'bun:test';
-import { AiGateway } from '../src/core/ai/gateway.ts';
 import { extractFactsFromTurn, parseExtractorJson } from '../src/core/facts/extract.ts';
+import { runGatewayTest } from './helpers/ai-gateway.ts';
 
 describe('extractFactsFromTurn', () => {
   test('empty turn returns no facts', async () => {
-    expect(await Effect.runPromise(extractFactsFromTurn({ turnText: '', source: 'test' }))).toEqual([]);
+    expect(await runGatewayTest(extractFactsFromTurn({ turnText: '', source: 'test' }))).toEqual([]);
   });
 
   test('whitespace-only after sanitize returns no facts', async () => {
-    expect(await Effect.runPromise(extractFactsFromTurn({ turnText: '   \n  ', source: 'test' }))).toEqual([]);
+    expect(await runGatewayTest(extractFactsFromTurn({ turnText: '   \n  ', source: 'test' }))).toEqual([]);
   });
 
   test('isDreamGenerated:true short-circuits', async () => {
-    expect(await Effect.runPromise(extractFactsFromTurn({
+    expect(await runGatewayTest(extractFactsFromTurn({
       turnText: 'this is real content that would normally extract',
       source: 'test',
       isDreamGenerated: true,
@@ -38,12 +37,10 @@ describe('extractFactsFromTurn', () => {
   });
 
   test('an unavailable chat service returns no facts gracefully', async () => {
-    const result = await Effect.runPromise(extractFactsFromTurn({
+    const result = await runGatewayTest(extractFactsFromTurn({
       turnText: 'I am flying to Tokyo Tuesday for a meeting with sam.',
       source: 'test',
-    }).pipe(Effect.provideService(AiGateway, {
-      isAvailable: () => Effect.succeed(false),
-    } as never)));
+    }));
     expect(result).toEqual([]);
   });
 });

@@ -9,13 +9,12 @@
  *   - 4-strategy parse fallback for malformed JSON
  */
 
-import { Effect } from 'effect';
 import { describe, test, expect } from 'bun:test';
 import {
   cosineSimilarity,
   classifyAgainstCandidates,
 } from '../src/core/facts/classify.ts';
-import { AiGateway } from '../src/core/ai/gateway.ts';
+import { runGatewayTest } from './helpers/ai-gateway.ts';
 import type { FactRow } from '../src/core/engine.ts';
 
 function makeFact(overrides: Partial<FactRow> & { id: number }): FactRow {
@@ -62,7 +61,7 @@ describe('cosineSimilarity', () => {
 
 describe('classifyAgainstCandidates', () => {
   test('empty candidates → independent', async () => {
-    const result = await Effect.runPromise(classifyAgainstCandidates(
+    const result = await runGatewayTest(classifyAgainstCandidates(
       { fact: 'new', kind: 'fact', embedding: vec(1) },
       [],
     ));
@@ -73,7 +72,7 @@ describe('classifyAgainstCandidates', () => {
   test('cheap fast-path: cosine >= 0.95 → duplicate, classifier never called', async () => {
     // Same vector → cosine 1.0 → fast-path triggers.
     const candidates = [makeFact({ id: 42, embedding: vec(1) })];
-    const result = await Effect.runPromise(classifyAgainstCandidates(
+    const result = await runGatewayTest(classifyAgainstCandidates(
       { fact: 'new', kind: 'fact', embedding: vec(1) },
       candidates,
     ));
@@ -92,12 +91,10 @@ describe('classifyAgainstCandidates', () => {
     expect(cos).toBeGreaterThan(0.92);
     expect(cos).toBeLessThan(0.95);
     const candidates = [makeFact({ id: 7, embedding: b })];
-    const result = await Effect.runPromise(classifyAgainstCandidates(
+    const result = await runGatewayTest(classifyAgainstCandidates(
       { fact: 'new', kind: 'fact', embedding: a },
       candidates,
-    ).pipe(Effect.provideService(AiGateway, {
-      isAvailable: () => Effect.succeed(false),
-    } as never)));
+    ));
     // Without API key in test env, isAvailable('chat') is false → straight to
     // cosine fallback. cos ≈ 0.93 ≥ 0.92 → duplicate.
     expect(result.decision).toBe('duplicate');
@@ -106,12 +103,10 @@ describe('classifyAgainstCandidates', () => {
 
   test('no embedding on new fact → falls through to classifier path or cosine fallback', async () => {
     const candidates = [makeFact({ id: 7, embedding: vec(1) })];
-    const result = await Effect.runPromise(classifyAgainstCandidates(
+    const result = await runGatewayTest(classifyAgainstCandidates(
       { fact: 'new', kind: 'fact', embedding: null },
       candidates,
-    ).pipe(Effect.provideService(AiGateway, {
-      isAvailable: () => Effect.succeed(false),
-    } as never)));
+    ));
     // Without API key in test env, isAvailable('chat') is false → cosine fallback path.
     // newFact has no embedding so cosine fallback can't compute → independent.
     expect(result.decision).toBe('independent');
