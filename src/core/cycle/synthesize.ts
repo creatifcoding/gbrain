@@ -30,7 +30,7 @@ import { Effect } from 'effect';
 import { readFileSync, existsSync, writeFileSync, mkdirSync } from 'node:fs';
 import { AiGateway } from '../ai/gateway.ts';
 import type { ChatMessage } from '../ai/gateway-contract.ts';
-import { resolveRecipe } from '../ai/model-resolver.ts';
+import { resolveRecipe, assertTouchpoint } from '../ai/model-resolver.ts';
 import { normalizeModelId } from '../model-id.ts';
 import { resolveModel } from '../model-config.ts';
 import { join, dirname, isAbsolute, resolve } from 'node:path';
@@ -612,7 +612,9 @@ export function makeJudgeClient(
   const model = normalizeModelId(verdictModel);
   let providerId: string;
   try {
-    providerId = resolveRecipe(model).parsed.providerId;
+    const resolved = resolveRecipe(model);
+    assertTouchpoint(resolved.recipe, 'chat', resolved.parsed.modelId);
+    providerId = resolved.parsed.providerId;
   } catch {
     return Effect.succeed(null);
   }
