@@ -45,7 +45,9 @@
 
 import { existsSync, readFileSync, writeFileSync, unlinkSync, mkdirSync, statSync } from 'fs';
 import { join } from 'path';
-import { Effect } from 'effect';
+import { Clock, Effect } from 'effect';
+import { AiGateway } from './ai/gateway.ts';
+import { BudgetTrackerService } from './budget/budget-tracker.ts';
 import { gbrainPath } from './config.ts';
 import type { BrainEngine } from './engine.ts';
 import { createProgress, type ProgressReporter } from './progress.ts';
@@ -879,77 +881,77 @@ export async function packDeclaresPhase(
   } catch {
     return false;
   }
-}
-
-async function runPhaseSync(
-  engine: BrainEngine,
-  brainDir: string,
-  dryRun: boolean,
-  pull: boolean,
-  willRunExtractPhase: boolean,
-): Promise<SyncPhaseResult> {
-  try {
-    const { performSync } = await import('../commands/sync.ts');
-    // Resolve the per-source id so sync reads source-scoped last_commit
-    // instead of the global config key. The global key can drift out of
-    // git history (force push, GC) causing a full reimport of all files.
-    const sourceId = await resolveSourceForDir(engine, brainDir);
-    const result = await Effect.runPromise(performSync(engine, {
-      repoPath: brainDir,
-      sourceId,
-      dryRun,
-      noPull: !pull,
-      noEmbed: true,                       // embed is a separate phase
-      noExtract: willRunExtractPhase,      // dedupe ONLY when cycle's extract phase will also run.
-                                           // If extract isn't scheduled (e.g. `gbrain dream --phase sync`),
-                                           // sync's inline extract still runs to preserve prior behavior.
-    }));
-    const syncedCount = result.added + result.modified;
-    return {
-      phase: 'sync',
-      status: result.status === 'blocked_by_failures' ? 'warn' : 'ok',
-      duration_ms: 0,
-      summary: dryRun
-        ? `${syncedCount} page(s) would sync, ${result.deleted} would delete`
-        : `+${result.added} added, ~${result.modified} modified, -${result.deleted} deleted`,
-      details: {
-        added: result.added,
-        modified: result.modified,
-        deleted: result.deleted,
-        renamed: result.renamed,
-        chunksCreated: result.chunksCreated,
-        failedFiles: result.failedFiles ?? 0,
-        syncStatus: result.status,
-        dryRun,
-      },
-      pagesAffected: result.pagesAffected,
-    };
-  } catch (e) {
-    // v0.42.x (#1794): a single-flight collision — another sync already holds
-    // the per-source lock — is NOT a phase failure. The other run is doing the
-    // work; surfacing 'fail' would paint a healthy cron contention red and (with
-    // the heartbeat-aware takeover) this is now the expected outcome when a long
-    // sync overruns into the next cron tick. Report it as a skip.
-    const { SyncLockBusyError } = await import('../commands/sync.ts');
-    if (e instanceof SyncLockBusyError) {
-      return {
-        phase: 'sync',
-        status: 'skipped',
-        duration_ms: 0,
-        summary: 'sync already in progress elsewhere — skipped',
-        details: { syncStatus: 'lock_busy' },
-      };
+}const runPhaseSync = Effect.fn("Cycle.runPhaseSync")(function* (engine: BrainEngine, brainDir: string, dryRun: boolean, pull: boolean, willRunExtractPhase: boolean): Effect.Effect<SyncPhaseResult, unknown, AiGateway | BudgetTrackerService> {
+    try {
+        const { performSync } = yield* Effect.tryPromise({
+            try: () => import('../commands/sync.ts'),
+            catch: cause => cause
+        });
+        // Resolve the per-source id so sync reads source-scoped last_commit
+        // instead of the global config key. The global key can drift out of
+        // git history (force push, GC) causing a full reimport of all files.
+        const sourceId = yield* Effect.tryPromise({
+            try: () => resolveSourceForDir(engine, brainDir),
+            catch: cause => cause
+        });
+        const result = yield* performSync(engine, {
+            repoPath: brainDir,
+            sourceId,
+            dryRun,
+            noPull: !pull,
+            noEmbed: true,
+            noExtract: willRunExtractPhase,
+        });
+        const syncedCount = result.added + result.modified;
+        return {
+            phase: 'sync',
+            status: result.status === 'blocked_by_failures' ? 'warn' : 'ok',
+            duration_ms: 0,
+            summary: dryRun
+                ? `${syncedCount} page(s) would sync, ${result.deleted} would delete`
+                : `+${result.added} added, ~${result.modified} modified, -${result.deleted} deleted`,
+            details: {
+                added: result.added,
+                modified: result.modified,
+                deleted: result.deleted,
+                renamed: result.renamed,
+                chunksCreated: result.chunksCreated,
+                failedFiles: result.failedFiles ?? 0,
+                syncStatus: result.status,
+                dryRun,
+            },
+            pagesAffected: result.pagesAffected,
+        };
     }
-    return {
-      phase: 'sync',
-      status: 'fail',
-      duration_ms: 0,
-      summary: 'sync phase failed',
-      details: {},
-      error: makeErrorFromException(e),
-    };
-  }
-}
+    catch (e) {
+        // v0.42.x (#1794): a single-flight collision — another sync already holds
+        // the per-source lock — is NOT a phase failure. The other run is doing the
+        // work; surfacing 'fail' would paint a healthy cron contention red and (with
+        // the heartbeat-aware takeover) this is now the expected outcome when a long
+        // sync overruns into the next cron tick. Report it as a skip.
+        const { SyncLockBusyError } = yield* Effect.tryPromise({
+            try: () => import('../commands/sync.ts'),
+            catch: cause => cause
+        });
+        if (e instanceof SyncLockBusyError) {
+            return {
+                phase: 'sync',
+                status: 'skipped',
+                duration_ms: 0,
+                summary: 'sync already in progress elsewhere — skipped',
+                details: { syncStatus: 'lock_busy' },
+            };
+        }
+        return {
+            phase: 'sync',
+            status: 'fail',
+            duration_ms: 0,
+            summary: 'sync phase failed',
+            details: {},
+            error: makeErrorFromException(e),
+        };
+    }
+});
 
 async function runPhaseExtract(
   engine: BrainEngine,
@@ -1007,101 +1009,92 @@ async function runPhaseExtract(
       error: makeErrorFromException(e),
     };
   }
-}
-
-async function runPhaseExtractFacts(
-  engine: BrainEngine,
-  brainDir: string | null,
-  sourceId: string,
-  dryRun: boolean,
-  changedSlugs?: string[],
-  signal?: AbortSignal,
-): Promise<PhaseResult> {
-  try {
-    const { runExtractFacts } = await import('./cycle/extract-facts.ts');
-    const result = await runExtractFacts(engine, {
-      slugs: changedSlugs,
-      dryRun,
-      sourceId,
-      brainDir: brainDir ?? undefined,
-      signal,
-    });
-
-    // Empty-fence guard: pre-v51 legacy rows pending the v0_32_2 backfill.
-    // Surface as 'warn' so doctor + the cycle report can see it; don't fail
-    // the cycle because the workaround is well-defined (run apply-migrations).
-    if (result.guardTriggered) {
-      return {
-        phase: 'extract_facts',
-        status: 'warn',
-        duration_ms: 0,
-        summary: `extract_facts skipped: ${result.legacyRowsPending} legacy v0.31 facts pending fence backfill`,
-        details: {
-          legacyRowsPending: result.legacyRowsPending,
-          hint: 'gbrain apply-migrations --yes',
-          warnings: result.warnings,
-        },
-      };
+}const runPhaseExtractFacts = Effect.fn("Cycle.runPhaseExtractFacts")(function* (engine: BrainEngine, brainDir: string | null, sourceId: string, dryRun: boolean, changedSlugs?: string[], signal?: AbortSignal): Effect.Effect<PhaseResult, unknown, AiGateway | BudgetTrackerService> {
+    try {
+        const { runExtractFacts } = yield* Effect.tryPromise({
+            try: () => import('./cycle/extract-facts.ts'),
+            catch: cause => cause
+        });
+        const result = yield* runExtractFacts(engine, {
+            slugs: changedSlugs,
+            dryRun,
+            sourceId,
+            brainDir: brainDir ?? undefined,
+            signal,
+        });
+        // Empty-fence guard: pre-v51 legacy rows pending the v0_32_2 backfill.
+        // Surface as 'warn' so doctor + the cycle report can see it; don't fail
+        // the cycle because the workaround is well-defined (run apply-migrations).
+        if (result.guardTriggered) {
+            return {
+                phase: 'extract_facts',
+                status: 'warn',
+                duration_ms: 0,
+                summary: `extract_facts skipped: ${result.legacyRowsPending} legacy v0.31 facts pending fence backfill`,
+                details: {
+                    legacyRowsPending: result.legacyRowsPending,
+                    hint: 'gbrain apply-migrations --yes',
+                    warnings: result.warnings,
+                },
+            };
+        }
+        // v0.35.5: phantom-redirect counters bubble up alongside the existing
+        // fact-reconcile counts. We summarize the phantom counters in the
+        // human-readable summary line when any non-zero phantom work happened
+        // so the daily cycle report makes the cleanup visible.
+        const phantomSummary = (result.phantomsRedirected
+            || result.phantomsAmbiguous
+            || result.phantomsSkippedDrift)
+            ? `, ${result.phantomsRedirected} phantom(s) redirected (${result.phantomsAmbiguous} ambiguous, ${result.phantomsSkippedDrift} drift-skipped)`
+            : '';
+        // #1928: a reconcile that deletes far more facts than it reinserts is the
+        // signature of the conversation-facts wipe (factsDeleted 1829, inserted 0
+        // read as a no-op "ok" before this guard). Surface net deletion above a
+        // floor as `warn` so the daily report and doctor make it visible instead
+        // of it reading like a clean run.
+        const NET_DELETION_WARN_FLOOR = 50;
+        const netDeleted = result.factsDeleted - result.factsInserted;
+        const netDeletionWarn = netDeleted >= NET_DELETION_WARN_FLOOR;
+        if (netDeletionWarn) {
+            result.warnings.push(`net_fact_deletion: reconcile removed ${result.factsDeleted} fact(s) and ` +
+                `reinserted ${result.factsInserted} (net -${netDeleted}). If unexpected, a ` +
+                `destructive full walk may have wiped non-fence facts (#1928).`);
+        }
+        return {
+            phase: 'extract_facts',
+            status: result.warnings.length > 0 ? 'warn' : 'ok',
+            duration_ms: 0,
+            summary: `${result.factsInserted} fact(s) reconciled across ${result.pagesScanned} page(s)${phantomSummary}` +
+                (result.warnings.length > 0 ? ` (${result.warnings.length} warning(s))` : ''),
+            details: {
+                pagesScanned: result.pagesScanned,
+                pagesWithFacts: result.pagesWithFacts,
+                factsInserted: result.factsInserted,
+                factsDeleted: result.factsDeleted,
+                warnings: result.warnings.slice(0, 5),
+                // v0.35.5: phantom counters surfaced so extractTotals() can lift
+                // them to CycleReport.totals and the daily report makes the
+                // cleanup visible.
+                phantoms_scanned: result.phantomsScanned,
+                phantoms_redirected: result.phantomsRedirected,
+                phantoms_ambiguous: result.phantomsAmbiguous,
+                phantoms_skipped_drift: result.phantomsSkippedDrift,
+                phantoms_lock_busy: result.phantomsLockBusy,
+                phantoms_more_pending: result.phantomsMorePending,
+            },
+        };
     }
-
-    // v0.35.5: phantom-redirect counters bubble up alongside the existing
-    // fact-reconcile counts. We summarize the phantom counters in the
-    // human-readable summary line when any non-zero phantom work happened
-    // so the daily cycle report makes the cleanup visible.
-    const phantomSummary = (result.phantomsRedirected
-      || result.phantomsAmbiguous
-      || result.phantomsSkippedDrift)
-      ? `, ${result.phantomsRedirected} phantom(s) redirected (${result.phantomsAmbiguous} ambiguous, ${result.phantomsSkippedDrift} drift-skipped)`
-      : '';
-    // #1928: a reconcile that deletes far more facts than it reinserts is the
-    // signature of the conversation-facts wipe (factsDeleted 1829, inserted 0
-    // read as a no-op "ok" before this guard). Surface net deletion above a
-    // floor as `warn` so the daily report and doctor make it visible instead
-    // of it reading like a clean run.
-    const NET_DELETION_WARN_FLOOR = 50;
-    const netDeleted = result.factsDeleted - result.factsInserted;
-    const netDeletionWarn = netDeleted >= NET_DELETION_WARN_FLOOR;
-    if (netDeletionWarn) {
-      result.warnings.push(
-        `net_fact_deletion: reconcile removed ${result.factsDeleted} fact(s) and ` +
-        `reinserted ${result.factsInserted} (net -${netDeleted}). If unexpected, a ` +
-        `destructive full walk may have wiped non-fence facts (#1928).`,
-      );
+    catch (e) {
+        return {
+            phase: 'extract_facts',
+            status: 'fail',
+            duration_ms: 0,
+            summary: 'extract_facts phase failed',
+            details: {},
+            error: makeErrorFromException(e),
+        };
     }
-    return {
-      phase: 'extract_facts',
-      status: result.warnings.length > 0 ? 'warn' : 'ok',
-      duration_ms: 0,
-      summary: `${result.factsInserted} fact(s) reconciled across ${result.pagesScanned} page(s)${phantomSummary}` +
-        (result.warnings.length > 0 ? ` (${result.warnings.length} warning(s))` : ''),
-      details: {
-        pagesScanned: result.pagesScanned,
-        pagesWithFacts: result.pagesWithFacts,
-        factsInserted: result.factsInserted,
-        factsDeleted: result.factsDeleted,
-        warnings: result.warnings.slice(0, 5),
-        // v0.35.5: phantom counters surfaced so extractTotals() can lift
-        // them to CycleReport.totals and the daily report makes the
-        // cleanup visible.
-        phantoms_scanned: result.phantomsScanned,
-        phantoms_redirected: result.phantomsRedirected,
-        phantoms_ambiguous: result.phantomsAmbiguous,
-        phantoms_skipped_drift: result.phantomsSkippedDrift,
-        phantoms_lock_busy: result.phantomsLockBusy,
-        phantoms_more_pending: result.phantomsMorePending,
-      },
-    };
-  } catch (e) {
-    return {
-      phase: 'extract_facts',
-      status: 'fail',
-      duration_ms: 0,
-      summary: 'extract_facts phase failed',
-      details: {},
-      error: makeErrorFromException(e),
-    };
-  }
-}
+});
 
 /**
  * v0.33.3 W0c — resolve_symbol_edges phase.
@@ -1390,971 +1383,1139 @@ async function runPhaseOrphans(engine: BrainEngine): Promise<PhaseResult> {
       error: makeErrorFromException(e),
     };
   }
-}
-
-// ─── Main ──────────────────────────────────────────────────────────
-
-/**
- * Run the brain maintenance cycle.
- *
- * Engine may be null: filesystem phases (lint, backlinks) still run;
- * DB-dependent phases skip with status='skipped', reason='no_database'.
- *
- * Acquires the cycle lock for any DB-write phase selection. Non-DB-write
- * selections (e.g., --phase lint) skip the lock as an optimization so
- * single-phase runs are always responsive even if another cycle is live.
- */
-export async function runCycle(
-  engine: BrainEngine | null,
-  opts: CycleOpts,
-): Promise<CycleReport> {
-  const start = performance.now();
-  const phases = opts.phases ?? ALL_PHASES;
-  const dryRun = !!opts.dryRun;
-  const pull = !!opts.pull;
-  const timestamp = new Date().toISOString();
-  const phaseResults: PhaseResult[] = [];
-
-  // Capture as a const so it narrows to `string` inside the `else` branches of
-  // the per-phase `if (brainDir === null)` guards, even within async closures
-  // (const bindings narrow across closures; property accesses don't).
-  const brainDir = opts.brainDir;
-
-  // Skip result for a filesystem phase when the brain has no on-disk checkout.
-  const skipNoBrainDir = (phase: CyclePhase): PhaseResult => ({
-    phase,
-    status: 'skipped',
-    duration_ms: 0,
-    summary: 'requires a local brain directory; this brain has no on-disk checkout '
-      + '(postgres/remote engine); pass --dir <path> to run filesystem phases',
-    details: { reason: 'no_brain_dir' },
-  });
-
-  // A1: canonical per-source scope for the DB-capable per-source phases
-  // (extract_facts, extract_atoms, the calibration trio). Explicit --source
-  // (opts.sourceId) wins; else derive from the resolved checkout dir. Without
-  // this, `gbrain dream --source repo-a` on a checkout-less brain would scope
-  // those phases to 'default' (resolveSourceForDir(null) → undefined) while the
-  // cycle still locks + stamps last_full_cycle_at for repo-a — a freshness
-  // stamp that lies. resolveSourceForDir returns undefined when brainDir is
-  // null, so opts.sourceId is the only signal in the no-checkout case.
-  const cycleSourceId: string | undefined = engine
-    ? (opts.sourceId ?? (await resolveSourceForDir(engine, brainDir)))
-    : opts.sourceId;
-
-  const progress = createProgress(cliOptsToProgressOptions(getCliOptions()));
-
-  // Decide if we need the cycle lock: any state-mutating phase in the selection.
-  const needsLock = phases.some(p => NEEDS_LOCK_PHASES.has(p));
-
-  let lock: LockHandle | null = null;
-  if (needsLock) {
-    if (engine) {
-      // v0.38 (codex r2 P0-C + P0-D): on PGLite, acquire the GLOBAL file
-      // lock FIRST, then the per-source DB lock. PGLite is single-writer at
-      // the process layer (PGlite WASM blocks concurrent connects to the
-      // same brain dir), but the global file lock is belt-and-braces against
-      // anything that bypasses the engine — and importantly it preserves
-      // the single-writer invariant even though per-source DB lock IDs
-      // would otherwise allow two PGLite cycles to run concurrently. The
-      // ordering invariant (file → DB; release-both-on-failure; release
-      // both on exit) is documented in section 5 of the plan.
-      //
-      // Postgres engines skip the file lock entirely — per-source DB lock
-      // IDs are the full granularity, and there's no single-writer
-      // constraint to enforce.
-      let pgliteFileLock: LockHandle | null = null;
-      if (engine.kind === 'pglite') {
-        pgliteFileLock = acquireFileLock();
-        if (pgliteFileLock === null) {
-          return {
-            schema_version: '1',
-            timestamp,
-            duration_ms: Math.round(performance.now() - start),
-            status: 'skipped',
-            reason: 'cycle_already_running',
-            brain_dir: opts.brainDir,
-            phases: [],
-            totals: emptyTotals(),
-          };
+}export const runCycle = Effect.fn("Cycle.run")(function* (engine: BrainEngine | null, opts: CycleOpts): Effect.Effect<CycleReport, unknown, AiGateway | BudgetTrackerService> {
+    const start = performance.now();
+    const phases = opts.phases ?? ALL_PHASES;
+    const dryRun = !!opts.dryRun;
+    const pull = !!opts.pull;
+    const timestamp = new Date().toISOString();
+    const phaseResults: PhaseResult[] = [];
+    // Capture as a const so it narrows to `string` inside the `else` branches of
+    // the per-phase `if (brainDir === null)` guards, even within async closures
+    // (const bindings narrow across closures; property accesses don't).
+    const brainDir = opts.brainDir;
+    // Skip result for a filesystem phase when the brain has no on-disk checkout.
+    const skipNoBrainDir = (phase: CyclePhase): PhaseResult => ({
+        phase,
+        status: 'skipped',
+        duration_ms: 0,
+        summary: 'requires a local brain directory; this brain has no on-disk checkout '
+            + '(postgres/remote engine); pass --dir <path> to run filesystem phases',
+        details: { reason: 'no_brain_dir' },
+    });
+    // A1: canonical per-source scope for the DB-capable per-source phases
+    // (extract_facts, extract_atoms, the calibration trio). Explicit --source
+    // (opts.sourceId) wins; else derive from the resolved checkout dir. Without
+    // this, `gbrain dream --source repo-a` on a checkout-less brain would scope
+    // those phases to 'default' (resolveSourceForDir(null) → undefined) while the
+    // cycle still locks + stamps last_full_cycle_at for repo-a — a freshness
+    // stamp that lies. resolveSourceForDir returns undefined when brainDir is
+    // null, so opts.sourceId is the only signal in the no-checkout case.
+    const cycleSourceId: string | undefined = engine
+        ? (opts.sourceId ?? (yield* Effect.tryPromise({
+            try: () => resolveSourceForDir(engine, brainDir),
+            catch: cause => cause
+        })))
+        : opts.sourceId;
+    const progress = createProgress(cliOptsToProgressOptions(getCliOptions()));
+    // Decide if we need the cycle lock: any state-mutating phase in the selection.
+    const needsLock = phases.some(p => NEEDS_LOCK_PHASES.has(p));
+    let lock: LockHandle | null = null;
+    if (needsLock) {
+        if (engine) {
+            // v0.38 (codex r2 P0-C + P0-D): on PGLite, acquire the GLOBAL file
+            // lock FIRST, then the per-source DB lock. PGLite is single-writer at
+            // the process layer (PGlite WASM blocks concurrent connects to the
+            // same brain dir), but the global file lock is belt-and-braces against
+            // anything that bypasses the engine — and importantly it preserves
+            // the single-writer invariant even though per-source DB lock IDs
+            // would otherwise allow two PGLite cycles to run concurrently. The
+            // ordering invariant (file → DB; release-both-on-failure; release
+            // both on exit) is documented in section 5 of the plan.
+            //
+            // Postgres engines skip the file lock entirely — per-source DB lock
+            // IDs are the full granularity, and there's no single-writer
+            // constraint to enforce.
+            let pgliteFileLock: LockHandle | null = null;
+            if (engine.kind === 'pglite') {
+                pgliteFileLock = acquireFileLock();
+                if (pgliteFileLock === null) {
+                    return {
+                        schema_version: '1',
+                        timestamp,
+                        duration_ms: Math.round(performance.now() - start),
+                        status: 'skipped',
+                        reason: 'cycle_already_running',
+                        brain_dir: opts.brainDir,
+                        phases: [],
+                        totals: emptyTotals(),
+                    };
+                }
+            }
+            let dbLock: LockHandle | null = null;
+            try {
+                // v0.38: per-source lock ID when opts.sourceId is set; legacy
+                // `gbrain-cycle` otherwise (autopilot still passes nothing).
+                // cycleLockIdFor validates the sourceId via assertValidSourceId.
+                dbLock = yield* Effect.tryPromise({
+                    try: () => acquireDbCycleLock(engine, opts.sourceId),
+                    catch: cause => cause
+                });
+            }
+            catch (e) {
+                // Lock acquisition failed catastrophically (e.g., migration missing).
+                // Release the PGLite file lock before returning so it doesn't strand
+                // the next acquirer (codex r2 P0-C cleanup guarantee).
+                if (pgliteFileLock) {
+                    try {
+                        yield* Effect.tryPromise({
+                            try: () => pgliteFileLock.release(),
+                            catch: cause => cause
+                        });
+                    }
+                    catch { /* best effort */ }
+                }
+                return {
+                    schema_version: '1',
+                    timestamp,
+                    duration_ms: Math.round(performance.now() - start),
+                    status: 'failed',
+                    reason: 'lock_acquisition_error',
+                    brain_dir: opts.brainDir,
+                    phases: [
+                        {
+                            phase: 'sync',
+                            status: 'fail',
+                            duration_ms: 0,
+                            summary: 'could not acquire cycle lock',
+                            details: {},
+                            error: makeErrorFromException(e, 'DatabaseConnection'),
+                        },
+                    ],
+                    totals: emptyTotals(),
+                };
+            }
+            if (dbLock === null) {
+                // Busy DB lock (another cycle for the same source already running).
+                // Release the file lock before returning skipped.
+                if (pgliteFileLock) {
+                    try {
+                        yield* Effect.tryPromise({
+                            try: () => pgliteFileLock.release(),
+                            catch: cause => cause
+                        });
+                    }
+                    catch { /* best effort */ }
+                }
+                return {
+                    schema_version: '1',
+                    timestamp,
+                    duration_ms: Math.round(performance.now() - start),
+                    status: 'skipped',
+                    reason: 'cycle_already_running',
+                    brain_dir: opts.brainDir,
+                    phases: [],
+                    totals: emptyTotals(),
+                };
+            }
+            // Compose the two handles into one so the existing release/refresh
+            // sites at the cycle body's finally block don't need to know about
+            // the file/DB split. Release order is reverse-of-acquire (DB first,
+            // file last) so the file lock isn't released while the DB lock is
+            // still live — preserves the single-writer invariant up to the last
+            // possible moment.
+            lock = pgliteFileLock
+                ? {
+                    refresh: async () => {
+                        await dbLock!.refresh();
+                        await pgliteFileLock!.refresh();
+                    },
+                    release: async () => {
+                        try {
+                            await dbLock!.release();
+                        }
+                        catch { /* fall through to file release */ }
+                        await pgliteFileLock!.release();
+                    },
+                }
+                : dbLock;
         }
-      }
-
-      let dbLock: LockHandle | null = null;
-      try {
-        // v0.38: per-source lock ID when opts.sourceId is set; legacy
-        // `gbrain-cycle` otherwise (autopilot still passes nothing).
-        // cycleLockIdFor validates the sourceId via assertValidSourceId.
-        dbLock = await acquireDbCycleLock(engine, opts.sourceId);
-      } catch (e) {
-        // Lock acquisition failed catastrophically (e.g., migration missing).
-        // Release the PGLite file lock before returning so it doesn't strand
-        // the next acquirer (codex r2 P0-C cleanup guarantee).
-        if (pgliteFileLock) {
-          try { await pgliteFileLock.release(); } catch { /* best effort */ }
+        else {
+            lock = acquireFileLock();
+            if (lock === null) {
+                return {
+                    schema_version: '1',
+                    timestamp,
+                    duration_ms: Math.round(performance.now() - start),
+                    status: 'skipped',
+                    reason: 'cycle_already_running',
+                    brain_dir: opts.brainDir,
+                    phases: [],
+                    totals: emptyTotals(),
+                };
+            }
         }
-        return {
-          schema_version: '1',
-          timestamp,
-          duration_ms: Math.round(performance.now() - start),
-          status: 'failed',
-          reason: 'lock_acquisition_error',
-          brain_dir: opts.brainDir,
-          phases: [
-            {
-              phase: 'sync',
-              status: 'fail',
-              duration_ms: 0,
-              summary: 'could not acquire cycle lock',
-              details: {},
-              error: makeErrorFromException(e, 'DatabaseConnection'),
-            },
-          ],
-          totals: emptyTotals(),
-        };
-      }
-
-      if (dbLock === null) {
-        // Busy DB lock (another cycle for the same source already running).
-        // Release the file lock before returning skipped.
-        if (pgliteFileLock) {
-          try { await pgliteFileLock.release(); } catch { /* best effort */ }
-        }
-        return {
-          schema_version: '1',
-          timestamp,
-          duration_ms: Math.round(performance.now() - start),
-          status: 'skipped',
-          reason: 'cycle_already_running',
-          brain_dir: opts.brainDir,
-          phases: [],
-          totals: emptyTotals(),
-        };
-      }
-
-      // Compose the two handles into one so the existing release/refresh
-      // sites at the cycle body's finally block don't need to know about
-      // the file/DB split. Release order is reverse-of-acquire (DB first,
-      // file last) so the file lock isn't released while the DB lock is
-      // still live — preserves the single-writer invariant up to the last
-      // possible moment.
-      lock = pgliteFileLock
-        ? {
-            refresh: async () => {
-              await dbLock!.refresh();
-              await pgliteFileLock!.refresh();
-            },
-            release: async () => {
-              try { await dbLock!.release(); } catch { /* fall through to file release */ }
-              await pgliteFileLock!.release();
-            },
-          }
-        : dbLock;
-    } else {
-      lock = acquireFileLock();
-      if (lock === null) {
-        return {
-          schema_version: '1',
-          timestamp,
-          duration_ms: Math.round(performance.now() - start),
-          status: 'skipped',
-          reason: 'cycle_already_running',
-          brain_dir: opts.brainDir,
-          phases: [],
-          totals: emptyTotals(),
-        };
-      }
     }
-  }
-
-  // #1972: reap dead-holder sync/cycle locks at cycle start — before the sync
-  // phase needs them — so a crashed sync's stranded lock self-heals THIS tick
-  // instead of waiting out its TTL. Best-effort, namespace-scoped + host-scoped;
-  // never touches this cycle's own (live) lock. Skipped on dry-run (no writes).
-  let reapedLocks: { reaped: number; reapedIds: string[] } | undefined;
-  if (engine && !dryRun) {
-    try {
-      const r = await reapDeadHolderLocks(engine);
-      if (r.reaped > 0) {
-        reapedLocks = r;
-        console.warn(`[cycle] reaped ${r.reaped} dead-holder lock(s): ${r.reapedIds.join(', ')}`);
-      }
-    } catch (e) {
-      // Non-fatal: reaping is a backstop, never blocks the cycle.
-      console.warn(`[cycle] dead-holder lock reap failed (non-fatal): ${e instanceof Error ? e.message : String(e)}`);
-    }
-  }
-
-  try {
-    // ── Phase 1: lint ────────────────────────────────────────────
-    if (phases.includes('lint')) {
-      checkAborted(opts.signal);
-      if (brainDir === null) {
-        phaseResults.push(skipNoBrainDir('lint'));
-      } else {
-        progress.start('cycle.lint');
-        const { result, duration_ms } = await timePhase(() => runPhaseLint(brainDir, dryRun, engine, opts.signal));
-        result.duration_ms = duration_ms;
-        phaseResults.push(result);
-        progress.finish();
-      }
-      await safeYield(opts.yieldBetweenPhases);
-    }
-
-    // ── Phase 2: backlinks ──────────────────────────────────────
-    if (phases.includes('backlinks')) {
-      checkAborted(opts.signal);
-      if (brainDir === null) {
-        phaseResults.push(skipNoBrainDir('backlinks'));
-      } else {
-        progress.start('cycle.backlinks');
-        const { result, duration_ms } = await timePhase(() => runPhaseBacklinks(brainDir, dryRun));
-        result.duration_ms = duration_ms;
-        phaseResults.push(result);
-        progress.finish();
-      }
-      await safeYield(opts.yieldBetweenPhases);
-    }
-
-    // ── Phase 3: sync ───────────────────────────────────────────
-    // Track which slugs sync touched so extract can run incrementally,
-    // and which slugs synthesize wrote so recompute_emotional_weight can
-    // pick up the union of (sync ∪ synthesize) for v0.29 incremental mode.
-    let syncPagesAffected: string[] | undefined;
-    // #1928 (codex): true ONLY when the sync phase actually RAN its work (not
-    // when it was skipped for no-engine / no-brainDir). The destructive
-    // extract_facts guard keys off this so a SKIPPED sync still allows a
-    // legitimate full reconcile — only a sync that ran and failed suppresses it.
-    let syncAttempted = false;
-    let synthesizeWrittenSlugs: string[] | undefined;
-    if (phases.includes('sync')) {
-      checkAborted(opts.signal);
-      if (!engine) {
-        phaseResults.push({
-          phase: 'sync',
-          status: 'skipped',
-          duration_ms: 0,
-          summary: 'no database connected',
-          details: { reason: 'no_database' },
-        });
-      } else if (brainDir === null) {
-        phaseResults.push(skipNoBrainDir('sync'));
-      } else {
-        progress.start('cycle.sync');
-        syncAttempted = true; // sync ran its work; undefined pagesAffected now means failure
-        const { result, duration_ms } = await timePhase(() => runPhaseSync(engine, brainDir, dryRun, pull, phases.includes('extract')));
-        result.duration_ms = duration_ms;
-        // Capture changed slugs for incremental extract.
-        syncPagesAffected = (result as SyncPhaseResult).pagesAffected;
-        phaseResults.push(result);
-        progress.finish();
-      }
-      await safeYield(opts.yieldBetweenPhases);
-    }
-
-    // ── Phase 4: synthesize (v0.23) ─────────────────────────────
-    if (phases.includes('synthesize')) {
-      if (!engine) {
-        phaseResults.push({
-          phase: 'synthesize',
-          status: 'skipped',
-          duration_ms: 0,
-          summary: 'no database connected',
-          details: { reason: 'no_database' },
-        });
-      } else if (brainDir === null) {
-        phaseResults.push(skipNoBrainDir('synthesize'));
-      } else {
-        progress.start('cycle.synthesize');
-        const { runPhaseSynthesize } = await import('./cycle/synthesize.ts');
-        const { result, duration_ms } = await timePhase(() => runPhaseSynthesize(engine, {
-          brainDir,
-          dryRun,
-          yieldDuringPhase: opts.yieldDuringPhase,
-          inputFile: opts.synthInputFile,
-          date: opts.synthDate,
-          from: opts.synthFrom,
-          to: opts.synthTo,
-          bypassDreamGuard: opts.synthBypassDreamGuard,
-        }));
-        result.duration_ms = duration_ms;
-        phaseResults.push(result);
-        // v0.29: capture synthesize-written slugs so the recompute_emotional_weight
-        // phase can union them with sync's pagesAffected for incremental mode.
-        if (result.details && Array.isArray(result.details.written_slugs)) {
-          synthesizeWrittenSlugs = result.details.written_slugs as string[];
-        }
-        progress.finish();
-      }
-      await safeYield(opts.yieldBetweenPhases);
-    }
-
-    // ── Phase 5: extract (now picks up synthesize output) ───────
-    if (phases.includes('extract')) {
-      checkAborted(opts.signal);
-      if (!engine) {
-        phaseResults.push({
-          phase: 'extract',
-          status: 'skipped',
-          duration_ms: 0,
-          summary: 'no database connected',
-          details: { reason: 'no_database' },
-        });
-      } else if (brainDir === null) {
-        phaseResults.push(skipNoBrainDir('extract'));
-      } else {
-        // Pass changed slugs from sync for incremental extract.
-        // If sync didn't run (phases exclude it) or failed, syncPagesAffected
-        // is undefined → extract falls back to full walk (safe default).
-        progress.start('cycle.extract');
-        const { result, duration_ms } = await timePhase(() => runPhaseExtract(engine, brainDir, dryRun, syncPagesAffected, opts.signal));
-        result.duration_ms = duration_ms;
-        phaseResults.push(result);
-        progress.finish();
-      }
-      await safeYield(opts.yieldBetweenPhases);
-    }
-
-    // ── Phase 5b: extract_facts (v0.32.2) ───────────────────────
-    // Reconcile DB facts index from the `## Facts` fence on every
-    // affected entity page. Runs AFTER extract (link/timeline
-    // materialization) and BEFORE patterns/recompute_emotional_weight
-    // so downstream phases see fresh DB facts. Empty-fence guard
-    // refuses to run while v0.31 legacy facts are pending the
-    // v0_32_2 backfill (Codex R2-#7).
-    if (phases.includes('extract_facts')) {
-      checkAborted(opts.signal);
-      if (!engine) {
-        phaseResults.push({
-          phase: 'extract_facts',
-          status: 'skipped',
-          duration_ms: 0,
-          summary: 'no database connected',
-          details: { reason: 'no_database' },
-        });
-      } else {
-        progress.start('cycle.extract_facts');
-        // v0.35.5 (codex #10): thread sourceId so multi-source brains route
-        // the phantom-redirect pass to the right source, and brainDir so
-        // the redirect handler can read/write disk fences. brainDir is the
-        // already-resolved cycle scope; sourceId defaults to 'default' when
-        // the sources table doesn't recognize this brainDir (pre-multi-
-        // source installs).
-        const xfSourceId = cycleSourceId ?? 'default';
-        // #1928: extract_facts is DESTRUCTIVE (wipe-and-reinsert per page). It
-        // must NOT inherit the "sync failed ⇒ undefined ⇒ full walk" fallback
-        // that's safe for link/timeline extract. When the sync phase RAN but
-        // failed, syncPagesAffected is undefined (a successful no-op sync
-        // returns []). In that case pass [] (no-op) so a lock-contention or
-        // transient sync failure can't escalate into a brain-wide fact wipe.
-        // undefined still reaches here (intended full reconcile) when the sync
-        // phase was absent OR skipped (no engine / no brainDir — extract_facts
-        // supports no-brainDir DB reconciliation). Only a sync that actually
-        // RAN and came back with undefined pagesAffected is a real failure
-        // (#1928, codex: keying off phases.includes('sync') wrongly suppressed
-        // the skipped-sync full reconcile).
-        const syncRanButFailed = syncAttempted && syncPagesAffected === undefined;
-        const xfSlugs = syncRanButFailed ? [] : syncPagesAffected;
-        const { result, duration_ms } = await timePhase(() =>
-          runPhaseExtractFacts(engine, brainDir, xfSourceId, dryRun, xfSlugs, opts.signal));
-        result.duration_ms = duration_ms;
-        phaseResults.push(result);
-        progress.finish();
-      }
-      await safeYield(opts.yieldBetweenPhases);
-    }
-
-    // ── v0.41 T9: extract_atoms (per-source, pack-gated) ──────────
-    // Orchestrator-level pack gate: consults the active pack's `phases:`
-    // declaration. When the active pack does NOT declare extract_atoms
-    // (e.g. user is on gbrain-base or gbrain-investor), this phase is a
-    // no-op with reason='not_in_active_pack'. When the pack does declare
-    // it (gbrain-creator, gbrain-everything), dispatches to the
-    // extract-atoms.ts module (real body in T5; stub for now).
-    //
-    // borrow_from does NOT borrow phases — each pack declares phase
-    // participation explicitly. The packDeclaresPhase helper walks the
-    // resolved active pack's `phases:` list ONLY; not the extends chain
-    // or borrow_from targets.
-    if (phases.includes('extract_atoms')) {
-      checkAborted(opts.signal);
-      if (!engine) {
-        phaseResults.push({
-          phase: 'extract_atoms',
-          status: 'skipped',
-          duration_ms: 0,
-          summary: 'no database connected',
-          details: { reason: 'no_database' },
-        });
-      } else if (!(await packDeclaresPhase(engine, 'extract_atoms'))) {
-        // issue #1678: the routine cycle skip stays cheap (no per-tick backlog
-        // count), but the detail is greppable — `pack_gated: true` lets the
-        // `extract_atoms_backlog` doctor check / log scrapers tell a
-        // deliberately-off phase apart from a phase that ran with no work. The
-        // backlog signal itself lives in doctor (one count, on demand).
-        phaseResults.push({
-          phase: 'extract_atoms',
-          status: 'skipped',
-          duration_ms: 0,
-          summary: 'extract_atoms: active pack does not declare this phase (run `gbrain dream --phase extract_atoms --drain` to drain a backlog)',
-          details: { reason: 'not_in_active_pack', pack_gated: true },
-        });
-      } else {
-        progress.start('cycle.extract_atoms');
-        const { runPhaseExtractAtoms } = await import('./cycle/extract-atoms.ts');
-        const xaSourceId = cycleSourceId ?? 'default';
-        // v0.41.2.1 (D9 #5): union sync + synthesize affected slugs so the
-        // incremental discovery path doesn't miss pages just-written by the
-        // synthesize phase that ran earlier in the same cycle.
-        const xaAffectedSlugs =
-          syncPagesAffected || synthesizeWrittenSlugs
-            ? [
-                ...(syncPagesAffected ?? []),
-                ...(synthesizeWrittenSlugs ?? []),
-              ]
-            : undefined;
-        const { result, duration_ms } = await timePhase(() => runPhaseExtractAtoms(engine, {
-          brainDir: brainDir ?? undefined,
-          sourceId: xaSourceId,
-          dryRun,
-          affectedSlugs: xaAffectedSlugs,
-          // v0.41.19.0 (T3): closure refreshes cycle lock + fires outer hook.
-          yieldDuringPhase: buildYieldDuringPhase(lock, opts.yieldDuringPhase),
-          // v0.41.19.0 (T4): pass same reporter (not a child — cycle.ts
-          // owns start/finish; phase only ticks).
-          progress,
-        }));
-        result.duration_ms = duration_ms;
-        phaseResults.push(result);
-        progress.finish();
-      }
-      await safeYield(opts.yieldBetweenPhases);
-    }
-
-    // ── v0.33.3 W0c: resolve_symbol_edges (between extract_facts + patterns) ──
-    // Walks chunks whose edges_backfilled_at is null/stale. Resumable
-    // across cycles via the watermark. Quick-cycle compatible — caps at
-    // BATCH_SIZE * 10 chunks per invocation so a 60s watchdog tick stays
-    // responsive even on a 100K-chunk brain.
-    if (phases.includes('resolve_symbol_edges')) {
-      checkAborted(opts.signal);
-      if (!engine) {
-        phaseResults.push({
-          phase: 'resolve_symbol_edges',
-          status: 'skipped',
-          duration_ms: 0,
-          summary: 'no database connected',
-          details: { reason: 'no_database' },
-        });
-      } else {
-        progress.start('cycle.resolve_symbol_edges');
-        const { result, duration_ms } = await timePhase(() => runPhaseResolveSymbolEdges(engine, dryRun));
-        result.duration_ms = duration_ms;
-        phaseResults.push(result);
-        progress.finish();
-      }
-      await safeYield(opts.yieldBetweenPhases);
-    }
-
-    // ── Phase 6: patterns (v0.23) ───────────────────────────────
-    // MUST run after extract so the graph state reads fresh — subagent
-    // put_page calls in synthesize set ctx.remote=true, so auto-link
-    // only fires for trusted-workspace writes (allow-listed). extract
-    // is the canonical materialization step.
-    if (phases.includes('patterns')) {
-      if (!engine) {
-        phaseResults.push({
-          phase: 'patterns',
-          status: 'skipped',
-          duration_ms: 0,
-          summary: 'no database connected',
-          details: { reason: 'no_database' },
-        });
-      } else if (brainDir === null) {
-        phaseResults.push(skipNoBrainDir('patterns'));
-      } else {
-        progress.start('cycle.patterns');
-        const { runPhasePatterns } = await import('./cycle/patterns.ts');
-        const { result, duration_ms } = await timePhase(() => runPhasePatterns(engine, {
-          brainDir,
-          dryRun,
-          yieldDuringPhase: opts.yieldDuringPhase,
-        }));
-        result.duration_ms = duration_ms;
-        phaseResults.push(result);
-        progress.finish();
-      }
-      await safeYield(opts.yieldBetweenPhases);
-    }
-
-    // ── v0.41 T9: synthesize_concepts (global, pack-gated) ───────
-    // Same pack-gate model as extract_atoms. Reads `phases:` from the
-    // resolved active pack manifest; no-op when this phase isn't
-    // declared. Real body in T6 — synthesize-concepts.ts is a stub today.
-    if (phases.includes('synthesize_concepts')) {
-      checkAborted(opts.signal);
-      if (!engine) {
-        phaseResults.push({
-          phase: 'synthesize_concepts',
-          status: 'skipped',
-          duration_ms: 0,
-          summary: 'no database connected',
-          details: { reason: 'no_database' },
-        });
-      } else if (!(await packDeclaresPhase(engine, 'synthesize_concepts'))) {
-        // issue #1678: same greppable marker as extract_atoms. (No doctor
-        // backlog check for synthesize_concepts this wave — Codex #12: that
-        // phase has no real eligibility predicate yet, so a check would be a
-        // fake signal. Filed as a follow-up.)
-        phaseResults.push({
-          phase: 'synthesize_concepts',
-          status: 'skipped',
-          duration_ms: 0,
-          summary: 'synthesize_concepts: active pack does not declare this phase',
-          details: { reason: 'not_in_active_pack', pack_gated: true },
-        });
-      } else {
-        progress.start('cycle.synthesize_concepts');
-        const { runPhaseSynthesizeConcepts } = await import('./cycle/synthesize-concepts.ts');
-        const { result, duration_ms } = await timePhase(() => runPhaseSynthesizeConcepts(engine, {
-          brainDir: brainDir ?? undefined,
-          dryRun,
-          // v0.41.19.0 (T3): closure refreshes cycle lock + fires outer hook.
-          yieldDuringPhase: buildYieldDuringPhase(lock, opts.yieldDuringPhase),
-          // v0.41.19.0 (T4): pass same reporter (not a child).
-          progress,
-        }));
-        result.duration_ms = duration_ms;
-        phaseResults.push(result);
-        progress.finish();
-      }
-      await safeYield(opts.yieldBetweenPhases);
-    }
-
-    // ── Phase 7: recompute_emotional_weight (v0.29) ─────────────
-    // Runs AFTER extract + synthesize so it sees fresh tags + takes for
-    // every page touched in this cycle. Incremental mode uses union(sync,
-    // synthesize); full mode walks every page in the brain.
-    if (phases.includes('recompute_emotional_weight')) {
-      checkAborted(opts.signal);
-      if (!engine) {
-        phaseResults.push({
-          phase: 'recompute_emotional_weight',
-          status: 'skipped',
-          duration_ms: 0,
-          summary: 'no database connected',
-          details: { reason: 'no_database' },
-        });
-      } else {
-        progress.start('cycle.recompute_emotional_weight');
-        const { runPhaseRecomputeEmotionalWeight } = await import('./cycle/recompute-emotional-weight.ts');
-        // Determine incremental vs full mode. If sync OR synthesize ran in this
-        // cycle, do incremental over their union. If neither phase ran (e.g.,
-        // user passed `--phase recompute_emotional_weight`), do full walk.
-        const incremental: string[] | undefined =
-          (syncPagesAffected || synthesizeWrittenSlugs)
-            ? Array.from(new Set([
-                ...(syncPagesAffected ?? []),
-                ...(synthesizeWrittenSlugs ?? []),
-              ]))
-            : undefined;
-        const { result, duration_ms } = await timePhase(() =>
-          runPhaseRecomputeEmotionalWeight(engine, {
-            dryRun,
-            affectedSlugs: incremental,
-          }),
-        );
-        result.duration_ms = duration_ms;
-        phaseResults.push(result);
-        progress.finish();
-      }
-      await safeYield(opts.yieldBetweenPhases);
-    }
-
-    // ── Phase 8 (v0.31): consolidate facts → takes ──────────────
-    // Cluster unconsolidated facts per entity, Sonnet-synthesize one take
-    // per cluster, INSERT into takes(kind='fact'), mark facts as
-    // consolidated_into. Never DELETE — facts are the audit trail.
-    if (phases.includes('consolidate')) {
-      checkAborted(opts.signal);
-      if (!engine) {
-        phaseResults.push({
-          phase: 'consolidate',
-          status: 'skipped',
-          duration_ms: 0,
-          summary: 'no database connected',
-          details: { reason: 'no_database' },
-        });
-      } else {
-        progress.start('cycle.consolidate');
-        const { runPhaseConsolidate } = await import('./cycle/phases/consolidate.ts');
-        const { result, duration_ms } = await timePhase(() => runPhaseConsolidate(engine, {
-          dryRun,
-          yieldDuringPhase: opts.yieldDuringPhase,
-          signal: opts.signal,
-        }));
-        result.duration_ms = duration_ms;
-        phaseResults.push(result);
-        progress.finish();
-      }
-      await safeYield(opts.yieldBetweenPhases);
-    }
-
-    // ── v0.36.1.0 calibration phases (propose_takes → grade_takes →
-    //    calibration_profile). These run AFTER consolidate so the proposal
-    //    LLM sees newly-promoted facts, AFTER any take resolutions made
-    //    earlier in the cycle, and BEFORE embed so the calibration
-    //    narrative is available for downstream surfaces.
-    //
-    //    The three phases construct an OperationContext on the fly. The
-    //    cycle is a trusted-workspace caller (operator CLI / autopilot
-    //    daemon), so `remote: false` is the correct trust tier. sourceId
-    //    is resolved via the same `resolveSourceForDir` helper sync uses.
-    if (phases.includes('propose_takes') ||
-        phases.includes('grade_takes') ||
-        phases.includes('calibration_profile')) {
-      if (engine) {
-        const cfgMod = await import('./config.ts');
-        const calibrationConfig = cfgMod.loadConfig() ?? ({} as ReturnType<typeof cfgMod.loadConfig> & object);
-        const calibrationSourceId = cycleSourceId;
-        const calibrationCtx = {
-          engine,
-          config: calibrationConfig,
-          logger: { info() {}, warn() {}, error() {} } as never,
-          dryRun,
-          remote: false as const,
-          sourceId: calibrationSourceId,
-        } as never;
-
-        if (phases.includes('propose_takes')) {
-          checkAborted(opts.signal);
-          progress.start('cycle.propose_takes');
-          const { runPhaseProposeTakes } = await import('./cycle/propose-takes.ts');
-          const { result, duration_ms } = await timePhase(() => runPhaseProposeTakes(calibrationCtx, { repoPath: brainDir ?? undefined }) as Promise<PhaseResult>);
-          result.duration_ms = duration_ms;
-          phaseResults.push(result);
-          progress.finish();
-          await safeYield(opts.yieldBetweenPhases);
-        }
-
-        if (phases.includes('grade_takes')) {
-          checkAborted(opts.signal);
-          progress.start('cycle.grade_takes');
-          const { runPhaseGradeTakes } = await import('./cycle/grade-takes.ts');
-          const { result, duration_ms } = await timePhase(() => runPhaseGradeTakes(calibrationCtx, {}) as Promise<PhaseResult>);
-          result.duration_ms = duration_ms;
-          phaseResults.push(result);
-          progress.finish();
-          await safeYield(opts.yieldBetweenPhases);
-        }
-
-        if (phases.includes('calibration_profile')) {
-          checkAborted(opts.signal);
-          progress.start('cycle.calibration_profile');
-          const { runPhaseCalibrationProfile } = await import('./cycle/calibration-profile.ts');
-          const { result, duration_ms } = await timePhase(() => runPhaseCalibrationProfile(calibrationCtx, {}) as Promise<PhaseResult>);
-          result.duration_ms = duration_ms;
-          phaseResults.push(result);
-          progress.finish();
-          await safeYield(opts.yieldBetweenPhases);
-        }
-      } else {
-        for (const p of (['propose_takes', 'grade_takes', 'calibration_profile'] as const)) {
-          if (phases.includes(p)) {
-            phaseResults.push({
-              phase: p,
-              status: 'skipped',
-              duration_ms: 0,
-              summary: 'no database connected',
-              details: { reason: 'no_database' },
-            });
-          }
-        }
-      }
-    }
-
-    // ── v0.41.11.0: conversation_facts_backfill ─────────────────
-    // Opt-in (default OFF). Walks long-form conversation/meeting/slack/
-    // email pages, segments by 30-min gap, runs facts extractor with a
-    // topical/temporal header, writes facts + per-page TERMINAL audit
-    // row. Per-source + brain-wide cost AND walltime caps; budget
-    // tracker passed in from the phase wrapper (NOT nested-wrapped in
-    // core — would REPLACE not stack).
-    if (phases.includes('conversation_facts_backfill')) {
-      checkAborted(opts.signal);
-      if (!engine) {
-        phaseResults.push({
-          phase: 'conversation_facts_backfill',
-          status: 'skipped',
-          duration_ms: 0,
-          summary: 'no database connected',
-          details: { reason: 'no_database' },
-        });
-      } else {
-        progress.start('cycle.conversation_facts_backfill');
-        const { runPhaseConversationFactsBackfill } = await import('./cycle/conversation-facts-backfill.ts');
-        const { result, duration_ms } = await timePhase(() =>
-          runPhaseConversationFactsBackfill(engine, { dryRun, signal: opts.signal }),
-        );
-        result.duration_ms = duration_ms;
-        phaseResults.push(result);
-        progress.finish();
-      }
-      await safeYield(opts.yieldBetweenPhases);
-    }
-
-    // ── v0.41.39 (#1700): enrich_thin ───────────────────────────
-    // Opt-in (default OFF). Develops a few thin (stub) pages per source per
-    // tick via brain-internal grounded synthesis. Per-source + brain-wide
-    // cost AND walltime caps; budget tracker created in the phase wrapper and
-    // passed into the core (NOT nested-wrapped — would REPLACE not stack).
-    if (phases.includes('enrich_thin')) {
-      checkAborted(opts.signal);
-      if (!engine) {
-        phaseResults.push({
-          phase: 'enrich_thin',
-          status: 'skipped',
-          duration_ms: 0,
-          summary: 'no database connected',
-          details: { reason: 'no_database' },
-        });
-      } else {
-        progress.start('cycle.enrich_thin');
-        const { runPhaseEnrichThin } = await import('./cycle/enrich-thin.ts');
-        const { result, duration_ms } = await timePhase(() =>
-          runPhaseEnrichThin(engine, { dryRun, signal: opts.signal }),
-        );
-        result.duration_ms = duration_ms;
-        phaseResults.push(result);
-        progress.finish();
-      }
-      await safeYield(opts.yieldBetweenPhases);
-    }
-
-    // ── v0.41.20.0: SkillOpt phase (default OFF, opt-in). ──────────
-    // Walks skills with skillopt-benchmark.jsonl AND stale last_run_at
-    // (>7d). Per-skill cap $0.50; brain-wide cap $2.00. Bundled-skill
-    // safety (D16): the phase ALWAYS runs in --no-mutate mode — proposed
-    // bests land at skills/<name>/skillopt/best.md for review.
-    if (phases.includes('skillopt')) {
-      checkAborted(opts.signal);
-      if (!engine) {
-        phaseResults.push({
-          phase: 'skillopt' as never,
-          status: 'skipped',
-          duration_ms: 0,
-          summary: 'no database connected',
-          details: { reason: 'no_database' },
-        });
-      } else {
-        progress.start('cycle.skillopt');
-        const { runPhaseSkillopt } = await import('./skillopt/cycle-phase.ts');
-        const { result, duration_ms } = await timePhase(() =>
-          runPhaseSkillopt({
-            engine,
-            dryRun,
-            ...(opts.signal ? { signal: opts.signal } : {}),
-          }),
-        );
-        result.duration_ms = duration_ms;
-        phaseResults.push(result as never);
-        progress.finish();
-      }
-      await safeYield(opts.yieldBetweenPhases);
-    }
-
-    // ── Phase 8: embed ──────────────────────────────────────────
-    if (phases.includes('embed')) {
-      checkAborted(opts.signal);
-      if (!engine) {
-        phaseResults.push({
-          phase: 'embed',
-          status: 'skipped',
-          duration_ms: 0,
-          summary: 'no database connected',
-          details: { reason: 'no_database' },
-        });
-      } else {
-        progress.start('cycle.embed');
-        const { result, duration_ms } = await timePhase(() => runPhaseEmbed(engine, dryRun, opts.signal));
-        result.duration_ms = duration_ms;
-        phaseResults.push(result);
-        progress.finish();
-      }
-      await safeYield(opts.yieldBetweenPhases);
-    }
-
-    // ── Phase 9: orphans ────────────────────────────────────────
-    if (phases.includes('orphans')) {
-      checkAborted(opts.signal);
-      if (!engine) {
-        phaseResults.push({
-          phase: 'orphans',
-          status: 'skipped',
-          duration_ms: 0,
-          summary: 'no database connected',
-          details: { reason: 'no_database' },
-        });
-      } else {
-        progress.start('cycle.orphans');
-        const { result, duration_ms } = await timePhase(() => runPhaseOrphans(engine));
-        result.duration_ms = duration_ms;
-        phaseResults.push(result);
-        progress.finish();
-      }
-      await safeYield(opts.yieldBetweenPhases);
-    }
-
-    // ── v0.39 T12: schema-suggest ───────────────────────────────
-    // Passive trigger of the runSuggest() library (D3 + D4 plan-eng-review).
-    // Best-effort: phase failure does not abort the cycle. Writes nothing
-    // to user data — output goes to ~/.gbrain/audit/schema-events-*.jsonl
-    // (T15) and the disk-derived candidate set surfaced by `gbrain schema
-    // review-candidates`.
-    if (phases.includes('schema-suggest')) {
-      checkAborted(opts.signal);
-      if (!engine) {
-        phaseResults.push({
-          phase: 'schema-suggest',
-          status: 'skipped',
-          duration_ms: 0,
-          summary: 'no database connected',
-          details: { reason: 'no_database' },
-        });
-      } else {
-        progress.start('cycle.schema_suggest');
+    // #1972: reap dead-holder sync/cycle locks at cycle start — before the sync
+    // phase needs them — so a crashed sync's stranded lock self-heals THIS tick
+    // instead of waiting out its TTL. Best-effort, namespace-scoped + host-scoped;
+    // never touches this cycle's own (live) lock. Skipped on dry-run (no writes).
+    let reapedLocks: {
+        reaped: number;
+        reapedIds: string[];
+    } | undefined;
+    if (engine && !dryRun) {
         try {
-          const { runSchemaSuggestPhase } = await import('./cycle/schema-suggest.ts');
-          const { result, duration_ms } = await timePhase(async () => {
-            const r = await runSchemaSuggestPhase(engine, { dryRun: !!opts.dryRun });
-            return {
-              phase: 'schema-suggest' as const,
-              status: (r.skipped ? 'skipped' : 'ok') as PhaseStatus,
-              duration_ms: 0,
-              summary: r.skipped ? `skipped: ${r.reason ?? 'unknown'}` : `${r.suggestions_emitted} suggestions emitted`,
-              details: { ...r },
-            };
-          });
-          result.duration_ms = duration_ms;
-          phaseResults.push(result);
-        } catch (e) {
-          phaseResults.push({
-            phase: 'schema-suggest',
-            status: 'fail',
-            duration_ms: 0,
-            summary: `error: ${(e as Error).message}`,
-            details: { error: (e as Error).message },
-          });
+            const r = yield* Effect.tryPromise({
+                try: () => reapDeadHolderLocks(engine),
+                catch: cause => cause
+            });
+            if (r.reaped > 0) {
+                reapedLocks = r;
+                console.warn(`[cycle] reaped ${r.reaped} dead-holder lock(s): ${r.reapedIds.join(', ')}`);
+            }
         }
-        progress.finish();
-      }
-      await safeYield(opts.yieldBetweenPhases);
+        catch (e) {
+            // Non-fatal: reaping is a backstop, never blocks the cycle.
+            console.warn(`[cycle] dead-holder lock reap failed (non-fatal): ${e instanceof Error ? e.message : String(e)}`);
+        }
     }
-
-    // ── Phase 9: purge (v0.26.5) ────────────────────────────────
-    // Hard-delete soft-deleted pages and expired archived sources past the
-    // 72h recovery window. Runs last so the rest of the cycle sees the
-    // recoverable set; the purge then drops what's truly expired.
-    if (phases.includes('purge')) {
-      checkAborted(opts.signal);
-      if (!engine) {
-        phaseResults.push({
-          phase: 'purge',
-          status: 'skipped',
-          duration_ms: 0,
-          summary: 'no database connected',
-          details: { reason: 'no_database' },
-        });
-      } else {
-        progress.start('cycle.purge');
-        const { result, duration_ms } = await timePhase(() => runPhasePurge(engine, dryRun));
-        result.duration_ms = duration_ms;
-        phaseResults.push(result);
-        progress.finish();
-      }
-      await safeYield(opts.yieldBetweenPhases);
-    }
-  } finally {
-    if (lock) {
-      try { await lock.release(); } catch { /* best-effort */ }
-    }
-  }
-
-  const duration_ms = Math.round(performance.now() - start);
-  const totals = extractTotals(phaseResults);
-  const status = deriveStatus(phaseResults, totals);
-
-  // #1972 (Codex #9): a phase that breaks on abort returns status 'ok' with
-  // partial counts. If the abort fired during the LAST selected phase, no
-  // between-phase checkAborted ran afterward, so without this guard runCycle
-  // would compute an ok/partial status AND stamp last_full_cycle_at — marking
-  // a cancelled run as a completed full cycle, which makes the next tick skip
-  // work it never actually did. Treat an aborted signal as a non-success run:
-  // skip the freshness stamp and report status 'partial' with reason 'aborted'.
-  const aborted = opts.signal?.aborted === true;
-
-  // #1972 (Decision 7A gating): attribute force-evicts. The minion worker
-  // force-evicts a job 30s after abort and logs "handler ignored abort signal";
-  // that log doesn't say WHICH phase blocked. Any phase whose wall-clock exceeds
-  // that deadline is a force-evict suspect (e.g. a synchronous lint/backlinks on
-  // a huge brain). Name it here so the next production pull tells us whether the
-  // remaining gap is backlinks (still uninstrumented per Decision 7A) or already
-  // covered. Mirrors the 30s grace timer in src/core/minions/worker.ts (the
-  // setTimeout that logs "handler ignored abort signal (force-evicted)").
-  const FORCE_EVICT_DEADLINE_MS = 30_000;
-  for (const pr of phaseResults) {
-    if (pr.duration_ms > FORCE_EVICT_DEADLINE_MS) {
-      console.warn(
-        `[cycle] phase '${pr.phase}' ran ${Math.round(pr.duration_ms / 1000)}s, exceeding the ` +
-        `${FORCE_EVICT_DEADLINE_MS / 1000}s worker force-evict deadline — if this cycle is ` +
-        `force-evicted on abort, '${pr.phase}' is the likely cause (#1972).`,
-      );
-    }
-  }
-
-  // v0.38 (codex r1 P0-5): persist per-source cycle completion timestamp
-  // when the cycle ran successfully against an explicit source. Read by
-  // autopilot's per-source freshness gate next tick. Skipped when:
-  //   - opts.sourceId is unset (legacy callers — autopilot still here)
-  //   - engine is null (no-DB path)
-  //   - status is 'failed' or 'skipped' (don't mark a non-run as fresh)
-  //   - dryRun (writes are out of scope)
-  //
-  // Best-effort: a write failure does NOT change the CycleReport status.
-  // The cost of writing the wrong timestamp post-failure is higher than
-  // the cost of missing a successful write (next cycle will redo work).
-  if (opts.sourceId && engine && !dryRun && !aborted && (status === 'ok' || status === 'clean' || status === 'partial')) {
     try {
-      const nowIso = new Date().toISOString();
-      // #2194 fix #3 (the cycle split): `last_source_cycle_at` is the NEW gate
-      // for per-source dispatch (source-scoped phases done). We ALSO keep
-      // `last_full_cycle_at` current so doctor's cycle-freshness check and any
-      // legacy reader stay valid — it's no longer a *gate* for the brain-wide
-      // phases (those gate on autopilot.last_global_at), so writing it on a
-      // source-only cycle does not re-introduce the freshness poisoning codex
-      // flagged in the rejected skip-based design.
-      await engine.updateSourceConfig(opts.sourceId, {
-        last_source_cycle_at: nowIso,
-        last_full_cycle_at: nowIso,
-      });
-    } catch (e) {
-      // Best-effort; cycle already succeeded by the time we get here.
-      console.warn(`[cycle] failed to write last_source_cycle_at for source ${opts.sourceId}: ${e instanceof Error ? e.message : String(e)}`);
+        // ── Phase 1: lint ────────────────────────────────────────────
+        if (phases.includes('lint')) {
+            checkAborted(opts.signal);
+            if (brainDir === null) {
+                phaseResults.push(skipNoBrainDir('lint'));
+            }
+            else {
+                progress.start('cycle.lint');
+                const { result, duration_ms } = yield* Effect.tryPromise({
+                    try: () => timePhase(() => runPhaseLint(brainDir, dryRun, engine, opts.signal)),
+                    catch: cause => cause
+                });
+                result.duration_ms = duration_ms;
+                phaseResults.push(result);
+                progress.finish();
+            }
+            yield* Effect.tryPromise({
+                try: () => safeYield(opts.yieldBetweenPhases),
+                catch: cause => cause
+            });
+        }
+        // ── Phase 2: backlinks ──────────────────────────────────────
+        if (phases.includes('backlinks')) {
+            checkAborted(opts.signal);
+            if (brainDir === null) {
+                phaseResults.push(skipNoBrainDir('backlinks'));
+            }
+            else {
+                progress.start('cycle.backlinks');
+                const { result, duration_ms } = yield* Effect.tryPromise({
+                    try: () => timePhase(() => runPhaseBacklinks(brainDir, dryRun)),
+                    catch: cause => cause
+                });
+                result.duration_ms = duration_ms;
+                phaseResults.push(result);
+                progress.finish();
+            }
+            yield* Effect.tryPromise({
+                try: () => safeYield(opts.yieldBetweenPhases),
+                catch: cause => cause
+            });
+        }
+        // ── Phase 3: sync ───────────────────────────────────────────
+        // Track which slugs sync touched so extract can run incrementally,
+        // and which slugs synthesize wrote so recompute_emotional_weight can
+        // pick up the union of (sync ∪ synthesize) for v0.29 incremental mode.
+        let syncPagesAffected: string[] | undefined;
+        // #1928 (codex): true ONLY when the sync phase actually RAN its work (not
+        // when it was skipped for no-engine / no-brainDir). The destructive
+        // extract_facts guard keys off this so a SKIPPED sync still allows a
+        // legitimate full reconcile — only a sync that ran and failed suppresses it.
+        let syncAttempted = false;
+        let synthesizeWrittenSlugs: string[] | undefined;
+        if (phases.includes('sync')) {
+            checkAborted(opts.signal);
+            if (!engine) {
+                phaseResults.push({
+                    phase: 'sync',
+                    status: 'skipped',
+                    duration_ms: 0,
+                    summary: 'no database connected',
+                    details: { reason: 'no_database' },
+                });
+            }
+            else if (brainDir === null) {
+                phaseResults.push(skipNoBrainDir('sync'));
+            }
+            else {
+                progress.start('cycle.sync');
+                syncAttempted = true; // sync ran its work; undefined pagesAffected now means failure
+                const startedAt = yield* Clock.currentTimeMillis;
+                const result = yield* runPhaseSync(engine, brainDir, dryRun, pull, phases.includes('extract'));
+                const duration_ms = (yield* Clock.currentTimeMillis) - startedAt;
+                result.duration_ms = duration_ms;
+                // Capture changed slugs for incremental extract.
+                syncPagesAffected = (result as SyncPhaseResult).pagesAffected;
+                phaseResults.push(result);
+                progress.finish();
+            }
+            yield* Effect.tryPromise({
+                try: () => safeYield(opts.yieldBetweenPhases),
+                catch: cause => cause
+            });
+        }
+        // ── Phase 4: synthesize (v0.23) ─────────────────────────────
+        if (phases.includes('synthesize')) {
+            if (!engine) {
+                phaseResults.push({
+                    phase: 'synthesize',
+                    status: 'skipped',
+                    duration_ms: 0,
+                    summary: 'no database connected',
+                    details: { reason: 'no_database' },
+                });
+            }
+            else if (brainDir === null) {
+                phaseResults.push(skipNoBrainDir('synthesize'));
+            }
+            else {
+                progress.start('cycle.synthesize');
+                const { runPhaseSynthesize } = yield* Effect.tryPromise({
+                    try: () => import('./cycle/synthesize.ts'),
+                    catch: cause => cause
+                });
+                const startedAt = yield* Clock.currentTimeMillis;
+                const result = yield* runPhaseSynthesize(engine, {
+                    brainDir,
+                    dryRun,
+                    yieldDuringPhase: opts.yieldDuringPhase,
+                    inputFile: opts.synthInputFile,
+                    date: opts.synthDate,
+                    from: opts.synthFrom,
+                    to: opts.synthTo,
+                    bypassDreamGuard: opts.synthBypassDreamGuard,
+                });
+                const duration_ms = (yield* Clock.currentTimeMillis) - startedAt;
+                result.duration_ms = duration_ms;
+                phaseResults.push(result);
+                // v0.29: capture synthesize-written slugs so the recompute_emotional_weight
+                // phase can union them with sync's pagesAffected for incremental mode.
+                if (result.details && Array.isArray(result.details.written_slugs)) {
+                    synthesizeWrittenSlugs = result.details.written_slugs as string[];
+                }
+                progress.finish();
+            }
+            yield* Effect.tryPromise({
+                try: () => safeYield(opts.yieldBetweenPhases),
+                catch: cause => cause
+            });
+        }
+        // ── Phase 5: extract (now picks up synthesize output) ───────
+        if (phases.includes('extract')) {
+            checkAborted(opts.signal);
+            if (!engine) {
+                phaseResults.push({
+                    phase: 'extract',
+                    status: 'skipped',
+                    duration_ms: 0,
+                    summary: 'no database connected',
+                    details: { reason: 'no_database' },
+                });
+            }
+            else if (brainDir === null) {
+                phaseResults.push(skipNoBrainDir('extract'));
+            }
+            else {
+                // Pass changed slugs from sync for incremental extract.
+                // If sync didn't run (phases exclude it) or failed, syncPagesAffected
+                // is undefined → extract falls back to full walk (safe default).
+                progress.start('cycle.extract');
+                const { result, duration_ms } = yield* Effect.tryPromise({
+                    try: () => timePhase(() => runPhaseExtract(engine, brainDir, dryRun, syncPagesAffected, opts.signal)),
+                    catch: cause => cause
+                });
+                result.duration_ms = duration_ms;
+                phaseResults.push(result);
+                progress.finish();
+            }
+            yield* Effect.tryPromise({
+                try: () => safeYield(opts.yieldBetweenPhases),
+                catch: cause => cause
+            });
+        }
+        // ── Phase 5b: extract_facts (v0.32.2) ───────────────────────
+        // Reconcile DB facts index from the `## Facts` fence on every
+        // affected entity page. Runs AFTER extract (link/timeline
+        // materialization) and BEFORE patterns/recompute_emotional_weight
+        // so downstream phases see fresh DB facts. Empty-fence guard
+        // refuses to run while v0.31 legacy facts are pending the
+        // v0_32_2 backfill (Codex R2-#7).
+        if (phases.includes('extract_facts')) {
+            checkAborted(opts.signal);
+            if (!engine) {
+                phaseResults.push({
+                    phase: 'extract_facts',
+                    status: 'skipped',
+                    duration_ms: 0,
+                    summary: 'no database connected',
+                    details: { reason: 'no_database' },
+                });
+            }
+            else {
+                progress.start('cycle.extract_facts');
+                // v0.35.5 (codex #10): thread sourceId so multi-source brains route
+                // the phantom-redirect pass to the right source, and brainDir so
+                // the redirect handler can read/write disk fences. brainDir is the
+                // already-resolved cycle scope; sourceId defaults to 'default' when
+                // the sources table doesn't recognize this brainDir (pre-multi-
+                // source installs).
+                const xfSourceId = cycleSourceId ?? 'default';
+                // #1928: extract_facts is DESTRUCTIVE (wipe-and-reinsert per page). It
+                // must NOT inherit the "sync failed ⇒ undefined ⇒ full walk" fallback
+                // that's safe for link/timeline extract. When the sync phase RAN but
+                // failed, syncPagesAffected is undefined (a successful no-op sync
+                // returns []). In that case pass [] (no-op) so a lock-contention or
+                // transient sync failure can't escalate into a brain-wide fact wipe.
+                // undefined still reaches here (intended full reconcile) when the sync
+                // phase was absent OR skipped (no engine / no brainDir — extract_facts
+                // supports no-brainDir DB reconciliation). Only a sync that actually
+                // RAN and came back with undefined pagesAffected is a real failure
+                // (#1928, codex: keying off phases.includes('sync') wrongly suppressed
+                // the skipped-sync full reconcile).
+                const syncRanButFailed = syncAttempted && syncPagesAffected === undefined;
+                const xfSlugs = syncRanButFailed ? [] : syncPagesAffected;
+                const startedAt = yield* Clock.currentTimeMillis;
+                const result = yield* runPhaseExtractFacts(engine, brainDir, xfSourceId, dryRun, xfSlugs, opts.signal);
+                const duration_ms = (yield* Clock.currentTimeMillis) - startedAt;
+                result.duration_ms = duration_ms;
+                phaseResults.push(result);
+                progress.finish();
+            }
+            yield* Effect.tryPromise({
+                try: () => safeYield(opts.yieldBetweenPhases),
+                catch: cause => cause
+            });
+        }
+        // ── v0.41 T9: extract_atoms (per-source, pack-gated) ──────────
+        // Orchestrator-level pack gate: consults the active pack's `phases:`
+        // declaration. When the active pack does NOT declare extract_atoms
+        // (e.g. user is on gbrain-base or gbrain-investor), this phase is a
+        // no-op with reason='not_in_active_pack'. When the pack does declare
+        // it (gbrain-creator, gbrain-everything), dispatches to the
+        // extract-atoms.ts module (real body in T5; stub for now).
+        //
+        // borrow_from does NOT borrow phases — each pack declares phase
+        // participation explicitly. The packDeclaresPhase helper walks the
+        // resolved active pack's `phases:` list ONLY; not the extends chain
+        // or borrow_from targets.
+        if (phases.includes('extract_atoms')) {
+            checkAborted(opts.signal);
+            if (!engine) {
+                phaseResults.push({
+                    phase: 'extract_atoms',
+                    status: 'skipped',
+                    duration_ms: 0,
+                    summary: 'no database connected',
+                    details: { reason: 'no_database' },
+                });
+            }
+            else if (!(yield* Effect.tryPromise({
+                try: () => packDeclaresPhase(engine, 'extract_atoms'),
+                catch: cause => cause
+            }))) {
+                // issue #1678: the routine cycle skip stays cheap (no per-tick backlog
+                // count), but the detail is greppable — `pack_gated: true` lets the
+                // `extract_atoms_backlog` doctor check / log scrapers tell a
+                // deliberately-off phase apart from a phase that ran with no work. The
+                // backlog signal itself lives in doctor (one count, on demand).
+                phaseResults.push({
+                    phase: 'extract_atoms',
+                    status: 'skipped',
+                    duration_ms: 0,
+                    summary: 'extract_atoms: active pack does not declare this phase (run `gbrain dream --phase extract_atoms --drain` to drain a backlog)',
+                    details: { reason: 'not_in_active_pack', pack_gated: true },
+                });
+            }
+            else {
+                progress.start('cycle.extract_atoms');
+                const { runPhaseExtractAtoms } = yield* Effect.tryPromise({
+                    try: () => import('./cycle/extract-atoms.ts'),
+                    catch: cause => cause
+                });
+                const xaSourceId = cycleSourceId ?? 'default';
+                // v0.41.2.1 (D9 #5): union sync + synthesize affected slugs so the
+                // incremental discovery path doesn't miss pages just-written by the
+                // synthesize phase that ran earlier in the same cycle.
+                const xaAffectedSlugs = syncPagesAffected || synthesizeWrittenSlugs
+                    ? [
+                        ...(syncPagesAffected ?? []),
+                        ...(synthesizeWrittenSlugs ?? []),
+                    ]
+                    : undefined;
+                const { result, duration_ms } = yield* Effect.tryPromise({
+                    try: () => timePhase(() => runPhaseExtractAtoms(engine, {
+                        brainDir: brainDir ?? undefined,
+                        sourceId: xaSourceId,
+                        dryRun,
+                        affectedSlugs: xaAffectedSlugs,
+                        // v0.41.19.0 (T3): closure refreshes cycle lock + fires outer hook.
+                        yieldDuringPhase: buildYieldDuringPhase(lock, opts.yieldDuringPhase),
+                        // v0.41.19.0 (T4): pass same reporter (not a child — cycle.ts
+                        // owns start/finish; phase only ticks).
+                        progress,
+                    })),
+                    catch: cause => cause
+                });
+                result.duration_ms = duration_ms;
+                phaseResults.push(result);
+                progress.finish();
+            }
+            yield* Effect.tryPromise({
+                try: () => safeYield(opts.yieldBetweenPhases),
+                catch: cause => cause
+            });
+        }
+        // ── v0.33.3 W0c: resolve_symbol_edges (between extract_facts + patterns) ──
+        // Walks chunks whose edges_backfilled_at is null/stale. Resumable
+        // across cycles via the watermark. Quick-cycle compatible — caps at
+        // BATCH_SIZE * 10 chunks per invocation so a 60s watchdog tick stays
+        // responsive even on a 100K-chunk brain.
+        if (phases.includes('resolve_symbol_edges')) {
+            checkAborted(opts.signal);
+            if (!engine) {
+                phaseResults.push({
+                    phase: 'resolve_symbol_edges',
+                    status: 'skipped',
+                    duration_ms: 0,
+                    summary: 'no database connected',
+                    details: { reason: 'no_database' },
+                });
+            }
+            else {
+                progress.start('cycle.resolve_symbol_edges');
+                const { result, duration_ms } = yield* Effect.tryPromise({
+                    try: () => timePhase(() => runPhaseResolveSymbolEdges(engine, dryRun)),
+                    catch: cause => cause
+                });
+                result.duration_ms = duration_ms;
+                phaseResults.push(result);
+                progress.finish();
+            }
+            yield* Effect.tryPromise({
+                try: () => safeYield(opts.yieldBetweenPhases),
+                catch: cause => cause
+            });
+        }
+        // ── Phase 6: patterns (v0.23) ───────────────────────────────
+        // MUST run after extract so the graph state reads fresh — subagent
+        // put_page calls in synthesize set ctx.remote=true, so auto-link
+        // only fires for trusted-workspace writes (allow-listed). extract
+        // is the canonical materialization step.
+        if (phases.includes('patterns')) {
+            if (!engine) {
+                phaseResults.push({
+                    phase: 'patterns',
+                    status: 'skipped',
+                    duration_ms: 0,
+                    summary: 'no database connected',
+                    details: { reason: 'no_database' },
+                });
+            }
+            else if (brainDir === null) {
+                phaseResults.push(skipNoBrainDir('patterns'));
+            }
+            else {
+                progress.start('cycle.patterns');
+                const { runPhasePatterns } = yield* Effect.tryPromise({
+                    try: () => import('./cycle/patterns.ts'),
+                    catch: cause => cause
+                });
+                const { result, duration_ms } = yield* Effect.tryPromise({
+                    try: () => timePhase(() => runPhasePatterns(engine, {
+                        brainDir,
+                        dryRun,
+                        yieldDuringPhase: opts.yieldDuringPhase,
+                    })),
+                    catch: cause => cause
+                });
+                result.duration_ms = duration_ms;
+                phaseResults.push(result);
+                progress.finish();
+            }
+            yield* Effect.tryPromise({
+                try: () => safeYield(opts.yieldBetweenPhases),
+                catch: cause => cause
+            });
+        }
+        // ── v0.41 T9: synthesize_concepts (global, pack-gated) ───────
+        // Same pack-gate model as extract_atoms. Reads `phases:` from the
+        // resolved active pack manifest; no-op when this phase isn't
+        // declared. Real body in T6 — synthesize-concepts.ts is a stub today.
+        if (phases.includes('synthesize_concepts')) {
+            checkAborted(opts.signal);
+            if (!engine) {
+                phaseResults.push({
+                    phase: 'synthesize_concepts',
+                    status: 'skipped',
+                    duration_ms: 0,
+                    summary: 'no database connected',
+                    details: { reason: 'no_database' },
+                });
+            }
+            else if (!(yield* Effect.tryPromise({
+                try: () => packDeclaresPhase(engine, 'synthesize_concepts'),
+                catch: cause => cause
+            }))) {
+                // issue #1678: same greppable marker as extract_atoms. (No doctor
+                // backlog check for synthesize_concepts this wave — Codex #12: that
+                // phase has no real eligibility predicate yet, so a check would be a
+                // fake signal. Filed as a follow-up.)
+                phaseResults.push({
+                    phase: 'synthesize_concepts',
+                    status: 'skipped',
+                    duration_ms: 0,
+                    summary: 'synthesize_concepts: active pack does not declare this phase',
+                    details: { reason: 'not_in_active_pack', pack_gated: true },
+                });
+            }
+            else {
+                progress.start('cycle.synthesize_concepts');
+                const { runPhaseSynthesizeConcepts } = yield* Effect.tryPromise({
+                    try: () => import('./cycle/synthesize-concepts.ts'),
+                    catch: cause => cause
+                });
+                const startedAt = yield* Clock.currentTimeMillis;
+                const result = yield* runPhaseSynthesizeConcepts(engine, {
+                    brainDir: brainDir ?? undefined,
+                    dryRun,
+                    yieldDuringPhase: buildYieldDuringPhase(lock, opts.yieldDuringPhase),
+                    progress,
+                });
+                const duration_ms = (yield* Clock.currentTimeMillis) - startedAt;
+                result.duration_ms = duration_ms;
+                phaseResults.push(result);
+                progress.finish();
+            }
+            yield* Effect.tryPromise({
+                try: () => safeYield(opts.yieldBetweenPhases),
+                catch: cause => cause
+            });
+        }
+        // ── Phase 7: recompute_emotional_weight (v0.29) ─────────────
+        // Runs AFTER extract + synthesize so it sees fresh tags + takes for
+        // every page touched in this cycle. Incremental mode uses union(sync,
+        // synthesize); full mode walks every page in the brain.
+        if (phases.includes('recompute_emotional_weight')) {
+            checkAborted(opts.signal);
+            if (!engine) {
+                phaseResults.push({
+                    phase: 'recompute_emotional_weight',
+                    status: 'skipped',
+                    duration_ms: 0,
+                    summary: 'no database connected',
+                    details: { reason: 'no_database' },
+                });
+            }
+            else {
+                progress.start('cycle.recompute_emotional_weight');
+                const { runPhaseRecomputeEmotionalWeight } = yield* Effect.tryPromise({
+                    try: () => import('./cycle/recompute-emotional-weight.ts'),
+                    catch: cause => cause
+                });
+                // Determine incremental vs full mode. If sync OR synthesize ran in this
+                // cycle, do incremental over their union. If neither phase ran (e.g.,
+                // user passed `--phase recompute_emotional_weight`), do full walk.
+                const incremental: string[] | undefined = (syncPagesAffected || synthesizeWrittenSlugs)
+                    ? Array.from(new Set([
+                        ...(syncPagesAffected ?? []),
+                        ...(synthesizeWrittenSlugs ?? []),
+                    ]))
+                    : undefined;
+                const { result, duration_ms } = yield* Effect.tryPromise({
+                    try: () => timePhase(() => runPhaseRecomputeEmotionalWeight(engine, {
+                        dryRun,
+                        affectedSlugs: incremental,
+                    })),
+                    catch: cause => cause
+                });
+                result.duration_ms = duration_ms;
+                phaseResults.push(result);
+                progress.finish();
+            }
+            yield* Effect.tryPromise({
+                try: () => safeYield(opts.yieldBetweenPhases),
+                catch: cause => cause
+            });
+        }
+        // ── Phase 8 (v0.31): consolidate facts → takes ──────────────
+        // Cluster unconsolidated facts per entity, Sonnet-synthesize one take
+        // per cluster, INSERT into takes(kind='fact'), mark facts as
+        // consolidated_into. Never DELETE — facts are the audit trail.
+        if (phases.includes('consolidate')) {
+            checkAborted(opts.signal);
+            if (!engine) {
+                phaseResults.push({
+                    phase: 'consolidate',
+                    status: 'skipped',
+                    duration_ms: 0,
+                    summary: 'no database connected',
+                    details: { reason: 'no_database' },
+                });
+            }
+            else {
+                progress.start('cycle.consolidate');
+                const { runPhaseConsolidate } = yield* Effect.tryPromise({
+                    try: () => import('./cycle/phases/consolidate.ts'),
+                    catch: cause => cause
+                });
+                const { result, duration_ms } = yield* Effect.tryPromise({
+                    try: () => timePhase(() => runPhaseConsolidate(engine, {
+                        dryRun,
+                        yieldDuringPhase: opts.yieldDuringPhase,
+                        signal: opts.signal,
+                    })),
+                    catch: cause => cause
+                });
+                result.duration_ms = duration_ms;
+                phaseResults.push(result);
+                progress.finish();
+            }
+            yield* Effect.tryPromise({
+                try: () => safeYield(opts.yieldBetweenPhases),
+                catch: cause => cause
+            });
+        }
+        // ── v0.36.1.0 calibration phases (propose_takes → grade_takes →
+        //    calibration_profile). These run AFTER consolidate so the proposal
+        //    LLM sees newly-promoted facts, AFTER any take resolutions made
+        //    earlier in the cycle, and BEFORE embed so the calibration
+        //    narrative is available for downstream surfaces.
+        //
+        //    The three phases construct an OperationContext on the fly. The
+        //    cycle is a trusted-workspace caller (operator CLI / autopilot
+        //    daemon), so `remote: false` is the correct trust tier. sourceId
+        //    is resolved via the same `resolveSourceForDir` helper sync uses.
+        if (phases.includes('propose_takes') ||
+            phases.includes('grade_takes') ||
+            phases.includes('calibration_profile')) {
+            if (engine) {
+                const cfgMod = yield* Effect.tryPromise({
+                    try: () => import('./config.ts'),
+                    catch: cause => cause
+                });
+                const calibrationConfig = cfgMod.loadConfig() ?? ({} as ReturnType<typeof cfgMod.loadConfig> & object);
+                const calibrationSourceId = cycleSourceId;
+                const calibrationCtx = {
+                    engine,
+                    config: calibrationConfig,
+                    logger: { info() { }, warn() { }, error() { } } as never,
+                    dryRun,
+                    remote: false as const,
+                    sourceId: calibrationSourceId,
+                } as never;
+                if (phases.includes('propose_takes')) {
+                    checkAborted(opts.signal);
+                    progress.start('cycle.propose_takes');
+                    const { runPhaseProposeTakes } = yield* Effect.tryPromise({
+                        try: () => import('./cycle/propose-takes.ts'),
+                        catch: cause => cause
+                    });
+                    const startedAt = yield* Clock.currentTimeMillis;
+                    const result = yield* runPhaseProposeTakes(calibrationCtx, { repoPath: brainDir ?? undefined });
+                    const duration_ms = (yield* Clock.currentTimeMillis) - startedAt;
+                    result.duration_ms = duration_ms;
+                    phaseResults.push(result);
+                    progress.finish();
+                    yield* Effect.tryPromise({
+                        try: () => safeYield(opts.yieldBetweenPhases),
+                        catch: cause => cause
+                    });
+                }
+                if (phases.includes('grade_takes')) {
+                    checkAborted(opts.signal);
+                    progress.start('cycle.grade_takes');
+                    const { runPhaseGradeTakes } = yield* Effect.tryPromise({
+                        try: () => import('./cycle/grade-takes.ts'),
+                        catch: cause => cause
+                    });
+                    const startedAt = yield* Clock.currentTimeMillis;
+                    const result = yield* runPhaseGradeTakes(calibrationCtx, {});
+                    const duration_ms = (yield* Clock.currentTimeMillis) - startedAt;
+                    result.duration_ms = duration_ms;
+                    phaseResults.push(result);
+                    progress.finish();
+                    yield* Effect.tryPromise({
+                        try: () => safeYield(opts.yieldBetweenPhases),
+                        catch: cause => cause
+                    });
+                }
+                if (phases.includes('calibration_profile')) {
+                    checkAborted(opts.signal);
+                    progress.start('cycle.calibration_profile');
+                    const { runPhaseCalibrationProfile } = yield* Effect.tryPromise({
+                        try: () => import('./cycle/calibration-profile.ts'),
+                        catch: cause => cause
+                    });
+                    const startedAt = yield* Clock.currentTimeMillis;
+                    const result = yield* runPhaseCalibrationProfile(calibrationCtx, {});
+                    const duration_ms = (yield* Clock.currentTimeMillis) - startedAt;
+                    result.duration_ms = duration_ms;
+                    phaseResults.push(result);
+                    progress.finish();
+                    yield* Effect.tryPromise({
+                        try: () => safeYield(opts.yieldBetweenPhases),
+                        catch: cause => cause
+                    });
+                }
+            }
+            else {
+                for (const p of (['propose_takes', 'grade_takes', 'calibration_profile'] as const)) {
+                    if (phases.includes(p)) {
+                        phaseResults.push({
+                            phase: p,
+                            status: 'skipped',
+                            duration_ms: 0,
+                            summary: 'no database connected',
+                            details: { reason: 'no_database' },
+                        });
+                    }
+                }
+            }
+        }
+        // ── v0.41.11.0: conversation_facts_backfill ─────────────────
+        // Opt-in (default OFF). Walks long-form conversation/meeting/slack/
+        // email pages, segments by 30-min gap, runs facts extractor with a
+        // topical/temporal header, writes facts + per-page TERMINAL audit
+        // row. Per-source + brain-wide cost AND walltime caps; budget
+        // tracker passed in from the phase wrapper (NOT nested-wrapped in
+        // core — would REPLACE not stack).
+        if (phases.includes('conversation_facts_backfill')) {
+            checkAborted(opts.signal);
+            if (!engine) {
+                phaseResults.push({
+                    phase: 'conversation_facts_backfill',
+                    status: 'skipped',
+                    duration_ms: 0,
+                    summary: 'no database connected',
+                    details: { reason: 'no_database' },
+                });
+            }
+            else {
+                progress.start('cycle.conversation_facts_backfill');
+                const { runPhaseConversationFactsBackfill } = yield* Effect.tryPromise({
+                    try: () => import('./cycle/conversation-facts-backfill.ts'),
+                    catch: cause => cause
+                });
+                const { result, duration_ms } = yield* Effect.tryPromise({
+                    try: () => timePhase(() => runPhaseConversationFactsBackfill(engine, { dryRun, signal: opts.signal })),
+                    catch: cause => cause
+                });
+                result.duration_ms = duration_ms;
+                phaseResults.push(result);
+                progress.finish();
+            }
+            yield* Effect.tryPromise({
+                try: () => safeYield(opts.yieldBetweenPhases),
+                catch: cause => cause
+            });
+        }
+        // ── v0.41.39 (#1700): enrich_thin ───────────────────────────
+        // Opt-in (default OFF). Develops a few thin (stub) pages per source per
+        // tick via brain-internal grounded synthesis. Per-source + brain-wide
+        // cost AND walltime caps; budget tracker created in the phase wrapper and
+        // passed into the core (NOT nested-wrapped — would REPLACE not stack).
+        if (phases.includes('enrich_thin')) {
+            checkAborted(opts.signal);
+            if (!engine) {
+                phaseResults.push({
+                    phase: 'enrich_thin',
+                    status: 'skipped',
+                    duration_ms: 0,
+                    summary: 'no database connected',
+                    details: { reason: 'no_database' },
+                });
+            }
+            else {
+                progress.start('cycle.enrich_thin');
+                const { runPhaseEnrichThin } = yield* Effect.tryPromise({
+                    try: () => import('./cycle/enrich-thin.ts'),
+                    catch: cause => cause
+                });
+                const { result, duration_ms } = yield* Effect.tryPromise({
+                    try: () => timePhase(() => runPhaseEnrichThin(engine, { dryRun, signal: opts.signal })),
+                    catch: cause => cause
+                });
+                result.duration_ms = duration_ms;
+                phaseResults.push(result);
+                progress.finish();
+            }
+            yield* Effect.tryPromise({
+                try: () => safeYield(opts.yieldBetweenPhases),
+                catch: cause => cause
+            });
+        }
+        // ── v0.41.20.0: SkillOpt phase (default OFF, opt-in). ──────────
+        // Walks skills with skillopt-benchmark.jsonl AND stale last_run_at
+        // (>7d). Per-skill cap $0.50; brain-wide cap $2.00. Bundled-skill
+        // safety (D16): the phase ALWAYS runs in --no-mutate mode — proposed
+        // bests land at skills/<name>/skillopt/best.md for review.
+        if (phases.includes('skillopt')) {
+            checkAborted(opts.signal);
+            if (!engine) {
+                phaseResults.push({
+                    phase: 'skillopt' as never,
+                    status: 'skipped',
+                    duration_ms: 0,
+                    summary: 'no database connected',
+                    details: { reason: 'no_database' },
+                });
+            }
+            else {
+                progress.start('cycle.skillopt');
+                const { runPhaseSkillopt } = yield* Effect.tryPromise({
+                    try: () => import('./skillopt/cycle-phase.ts'),
+                    catch: cause => cause
+                });
+                const { result, duration_ms } = yield* Effect.tryPromise({
+                    try: () => timePhase(() => runPhaseSkillopt({
+                        engine,
+                        dryRun,
+                        ...(opts.signal ? { signal: opts.signal } : {}),
+                    })),
+                    catch: cause => cause
+                });
+                result.duration_ms = duration_ms;
+                phaseResults.push(result as never);
+                progress.finish();
+            }
+            yield* Effect.tryPromise({
+                try: () => safeYield(opts.yieldBetweenPhases),
+                catch: cause => cause
+            });
+        }
+        // ── Phase 8: embed ──────────────────────────────────────────
+        if (phases.includes('embed')) {
+            checkAborted(opts.signal);
+            if (!engine) {
+                phaseResults.push({
+                    phase: 'embed',
+                    status: 'skipped',
+                    duration_ms: 0,
+                    summary: 'no database connected',
+                    details: { reason: 'no_database' },
+                });
+            }
+            else {
+                progress.start('cycle.embed');
+                const { result, duration_ms } = yield* Effect.tryPromise({
+                    try: () => timePhase(() => runPhaseEmbed(engine, dryRun, opts.signal)),
+                    catch: cause => cause
+                });
+                result.duration_ms = duration_ms;
+                phaseResults.push(result);
+                progress.finish();
+            }
+            yield* Effect.tryPromise({
+                try: () => safeYield(opts.yieldBetweenPhases),
+                catch: cause => cause
+            });
+        }
+        // ── Phase 9: orphans ────────────────────────────────────────
+        if (phases.includes('orphans')) {
+            checkAborted(opts.signal);
+            if (!engine) {
+                phaseResults.push({
+                    phase: 'orphans',
+                    status: 'skipped',
+                    duration_ms: 0,
+                    summary: 'no database connected',
+                    details: { reason: 'no_database' },
+                });
+            }
+            else {
+                progress.start('cycle.orphans');
+                const { result, duration_ms } = yield* Effect.tryPromise({
+                    try: () => timePhase(() => runPhaseOrphans(engine)),
+                    catch: cause => cause
+                });
+                result.duration_ms = duration_ms;
+                phaseResults.push(result);
+                progress.finish();
+            }
+            yield* Effect.tryPromise({
+                try: () => safeYield(opts.yieldBetweenPhases),
+                catch: cause => cause
+            });
+        }
+        // ── v0.39 T12: schema-suggest ───────────────────────────────
+        // Passive trigger of the runSuggest() library (D3 + D4 plan-eng-review).
+        // Best-effort: phase failure does not abort the cycle. Writes nothing
+        // to user data — output goes to ~/.gbrain/audit/schema-events-*.jsonl
+        // (T15) and the disk-derived candidate set surfaced by `gbrain schema
+        // review-candidates`.
+        if (phases.includes('schema-suggest')) {
+            checkAborted(opts.signal);
+            if (!engine) {
+                phaseResults.push({
+                    phase: 'schema-suggest',
+                    status: 'skipped',
+                    duration_ms: 0,
+                    summary: 'no database connected',
+                    details: { reason: 'no_database' },
+                });
+            }
+            else {
+                progress.start('cycle.schema_suggest');
+                try {
+                    const { runSchemaSuggestPhase } = yield* Effect.tryPromise({
+                        try: () => import('./cycle/schema-suggest.ts'),
+                        catch: cause => cause
+                    });
+                    const startedAt = yield* Clock.currentTimeMillis;
+                    const r = yield* runSchemaSuggestPhase(engine, { dryRun: !!opts.dryRun });
+                    const duration_ms = (yield* Clock.currentTimeMillis) - startedAt;
+                    const result = {
+                        phase: 'schema-suggest' as const,
+                        status: (r.skipped ? 'skipped' : 'ok') as PhaseStatus,
+                        duration_ms,
+                        summary: r.skipped ? `skipped: ${r.reason ?? 'unknown'}` : `${r.suggestions_emitted} suggestions emitted`,
+                        details: { ...r },
+                    };
+                    result.duration_ms = duration_ms;
+                    phaseResults.push(result);
+                }
+                catch (e) {
+                    phaseResults.push({
+                        phase: 'schema-suggest',
+                        status: 'fail',
+                        duration_ms: 0,
+                        summary: `error: ${(e as Error).message}`,
+                        details: { error: (e as Error).message },
+                    });
+                }
+                progress.finish();
+            }
+            yield* Effect.tryPromise({
+                try: () => safeYield(opts.yieldBetweenPhases),
+                catch: cause => cause
+            });
+        }
+        // ── Phase 9: purge (v0.26.5) ────────────────────────────────
+        // Hard-delete soft-deleted pages and expired archived sources past the
+        // 72h recovery window. Runs last so the rest of the cycle sees the
+        // recoverable set; the purge then drops what's truly expired.
+        if (phases.includes('purge')) {
+            checkAborted(opts.signal);
+            if (!engine) {
+                phaseResults.push({
+                    phase: 'purge',
+                    status: 'skipped',
+                    duration_ms: 0,
+                    summary: 'no database connected',
+                    details: { reason: 'no_database' },
+                });
+            }
+            else {
+                progress.start('cycle.purge');
+                const { result, duration_ms } = yield* Effect.tryPromise({
+                    try: () => timePhase(() => runPhasePurge(engine, dryRun)),
+                    catch: cause => cause
+                });
+                result.duration_ms = duration_ms;
+                phaseResults.push(result);
+                progress.finish();
+            }
+            yield* Effect.tryPromise({
+                try: () => safeYield(opts.yieldBetweenPhases),
+                catch: cause => cause
+            });
+        }
     }
-  }
-
-  return {
-    schema_version: '1',
-    timestamp,
-    duration_ms,
-    status: aborted ? 'partial' : status,
-    ...(aborted ? { reason: 'aborted' } : {}),
-    ...(reapedLocks ? { reaped_dead_holder_locks: reapedLocks } : {}),
-    brain_dir: opts.brainDir,
-    phases: phaseResults,
-    totals,
-  };
-}
+    finally {
+        if (lock) {
+            try {
+                yield* Effect.tryPromise({
+                    try: () => lock.release(),
+                    catch: cause => cause
+                });
+            }
+            catch { /* best-effort */ }
+        }
+    }
+    const duration_ms = Math.round(performance.now() - start);
+    const totals = extractTotals(phaseResults);
+    const status = deriveStatus(phaseResults, totals);
+    // #1972 (Codex #9): a phase that breaks on abort returns status 'ok' with
+    // partial counts. If the abort fired during the LAST selected phase, no
+    // between-phase checkAborted ran afterward, so without this guard runCycle
+    // would compute an ok/partial status AND stamp last_full_cycle_at — marking
+    // a cancelled run as a completed full cycle, which makes the next tick skip
+    // work it never actually did. Treat an aborted signal as a non-success run:
+    // skip the freshness stamp and report status 'partial' with reason 'aborted'.
+    const aborted = opts.signal?.aborted === true;
+    // #1972 (Decision 7A gating): attribute force-evicts. The minion worker
+    // force-evicts a job 30s after abort and logs "handler ignored abort signal";
+    // that log doesn't say WHICH phase blocked. Any phase whose wall-clock exceeds
+    // that deadline is a force-evict suspect (e.g. a synchronous lint/backlinks on
+    // a huge brain). Name it here so the next production pull tells us whether the
+    // remaining gap is backlinks (still uninstrumented per Decision 7A) or already
+    // covered. Mirrors the 30s grace timer in src/core/minions/worker.ts (the
+    // setTimeout that logs "handler ignored abort signal (force-evicted)").
+    const FORCE_EVICT_DEADLINE_MS = 30000;
+    for (const pr of phaseResults) {
+        if (pr.duration_ms > FORCE_EVICT_DEADLINE_MS) {
+            console.warn(`[cycle] phase '${pr.phase}' ran ${Math.round(pr.duration_ms / 1000)}s, exceeding the ` +
+                `${FORCE_EVICT_DEADLINE_MS / 1000}s worker force-evict deadline — if this cycle is ` +
+                `force-evicted on abort, '${pr.phase}' is the likely cause (#1972).`);
+        }
+    }
+    // v0.38 (codex r1 P0-5): persist per-source cycle completion timestamp
+    // when the cycle ran successfully against an explicit source. Read by
+    // autopilot's per-source freshness gate next tick. Skipped when:
+    //   - opts.sourceId is unset (legacy callers — autopilot still here)
+    //   - engine is null (no-DB path)
+    //   - status is 'failed' or 'skipped' (don't mark a non-run as fresh)
+    //   - dryRun (writes are out of scope)
+    //
+    // Best-effort: a write failure does NOT change the CycleReport status.
+    // The cost of writing the wrong timestamp post-failure is higher than
+    // the cost of missing a successful write (next cycle will redo work).
+    if (opts.sourceId && engine && !dryRun && !aborted && (status === 'ok' || status === 'clean' || status === 'partial')) {
+        try {
+            const nowIso = new Date().toISOString();
+            // #2194 fix #3 (the cycle split): `last_source_cycle_at` is the NEW gate
+            // for per-source dispatch (source-scoped phases done). We ALSO keep
+            // `last_full_cycle_at` current so doctor's cycle-freshness check and any
+            // legacy reader stay valid — it's no longer a *gate* for the brain-wide
+            // phases (those gate on autopilot.last_global_at), so writing it on a
+            // source-only cycle does not re-introduce the freshness poisoning codex
+            // flagged in the rejected skip-based design.
+            yield* Effect.tryPromise({
+                try: () => engine.updateSourceConfig(opts.sourceId, {
+                    last_source_cycle_at: nowIso,
+                    last_full_cycle_at: nowIso,
+                }),
+                catch: cause => cause
+            });
+        }
+        catch (e) {
+            // Best-effort; cycle already succeeded by the time we get here.
+            console.warn(`[cycle] failed to write last_source_cycle_at for source ${opts.sourceId}: ${e instanceof Error ? e.message : String(e)}`);
+        }
+    }
+    return {
+        schema_version: '1',
+        timestamp,
+        duration_ms,
+        status: aborted ? 'partial' : status,
+        ...(aborted ? { reason: 'aborted' } : {}),
+        ...(reapedLocks ? { reaped_dead_holder_locks: reapedLocks } : {}),
+        brain_dir: opts.brainDir,
+        phases: phaseResults,
+        totals,
+    };
+});
 
 // ─── Totals + status derivation ────────────────────────────────────
 
