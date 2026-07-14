@@ -1,80 +1,73 @@
-/**
- * issue #1678 — worker-side RSS watchdog behavior.
- *
- * Pins that:
- *  1. Crossing the cap sets `rssWatchdogTriggered` (the flag the CLI reads to
- *     exit with WORKER_EXIT_RSS_WATCHDOG) and drains the worker.
- *  2. The 80%-of-cap soft warn fires BEFORE the kill, once per crossing,
- *     carrying the peak + in-flight job kinds — and does NOT drain.
- *
- * Uses a real in-memory PGLite engine (canonical block per CLAUDE.md R3+R4)
- * + a stubbed `getRss` so the test is deterministic and hermetic.
- */
+import { describe, expect, test } from 'bun:test';
+import { Effect, Fiber } from 'effect';
 
-import { describe, it, expect, beforeAll, afterAll } from 'bun:test';
-import { PGLiteEngine } from '../src/core/pglite-engine.ts';
-import { MinionWorker } from '../src/core/minions/worker.ts';
+import type { MinionQueueEffectService } from '../src/core/minions/effect-services.ts';
+import { makeMinionWorkerService } from '../src/core/minions/worker-effect.ts';
+import { makeGatewayTestRuntimeLayer } from './helpers/ai-gateway.ts';
 
 const MB = 1024 * 1024;
+const run = <A, E, R>(program: Effect.Effect<A, E, R>) =>
+  Effect.runPromise(program.pipe(Effect.provide(makeGatewayTestRuntimeLayer())) as Effect.Effect<A, E, never>);
 
-let engine: PGLiteEngine;
+const idleQueue = (): MinionQueueEffectService => ({
+  ensureSchema: () => Effect.void,
+  promoteDelayed: () => Effect.succeed([]),
+  claim: () => Effect.succeed(null),
+  renewLock: () => Effect.succeed(true),
+  completeJob: () => Effect.succeed(null),
+  failJob: () => Effect.succeed(null),
+  getStats: () => Effect.succeed({}),
+  getJobs: () => Effect.succeed([]),
+  handleStalled: () => Effect.succeed({ requeued: [], dead: [] }),
+  handleTimeouts: () => Effect.succeed([]),
+  handleWallClockTimeouts: () => Effect.succeed([]),
+} as unknown as MinionQueueEffectService);
 
-beforeAll(async () => {
-  engine = new PGLiteEngine();
-  await engine.connect({});
-  await engine.initSchema();
-});
-
-afterAll(async () => {
-  await engine.disconnect();
-});
-
-describe('worker RSS watchdog (issue #1678)', () => {
-  it('crossing the cap sets rssWatchdogTriggered and drains', async () => {
-    const worker = new MinionWorker(engine, {
-      queue: 'default',
-      concurrency: 1,
-      maxRssMb: 100,
-      getRss: () => 500 * MB, // 5x the cap
-      rssCheckInterval: 25,
-      healthCheckInterval: 0, // no self-health timer in this test
-      pollInterval: 25,
-    });
-    worker.register('noop', async () => {});
-
-    // start() resolves on its own: the periodic check trips the watchdog,
-    // gracefulShutdown sets running=false, the loop exits.
-    await worker.start();
-    expect(worker.rssWatchdogTriggered).toBe(true);
+describe('Effect worker RSS watchdog', () => {
+  test('crossing the cap marks the watchdog and drains the scoped worker', async () => {
+    const health = await run(Effect.scoped(Effect.gen(function*() {
+      const worker = yield* makeMinionWorkerService(idleQueue(), {
+        maxRssMb: 100,
+        getRss: () => 500 * MB,
+        rssCheckInterval: 1,
+        healthCheckInterval: 0,
+        pollInterval: 1,
+      });
+      yield* worker.register('noop', () => Effect.void);
+      const fiber = yield* Effect.forkScoped(worker.run);
+      yield* Fiber.join(fiber);
+      return yield* worker.health;
+    })));
+    expect(health.rssWatchdogTriggered).toBe(true);
+    expect(health.stopping).toBe(true);
   });
 
-  it('80% soft-warn fires before the kill and does not drain', async () => {
-    const warns: string[] = [];
-    const origWarn = console.warn;
-    console.warn = (...a: unknown[]) => { warns.push(a.join(' ')); };
-
-    const worker = new MinionWorker(engine, {
-      queue: 'default',
-      concurrency: 1,
-      maxRssMb: 100,
-      getRss: () => 85 * MB, // 85% — above soft line, below cap
-      rssCheckInterval: 25,
-      healthCheckInterval: 0,
-      pollInterval: 25,
-    });
-    worker.register('noop', async () => {});
-
-    const runPromise = worker.start();
-    // Let a couple of periodic checks fire.
-    await new Promise((r) => setTimeout(r, 120));
-    worker.stop();
-    await runPromise;
-    console.warn = origWarn;
-
-    const softWarn = warns.find((w) => w.includes('approaching cap'));
-    expect(softWarn).toBeDefined();
-    expect(softWarn).toContain('85%');
-    // Soft warn must NOT have drained the worker.
-    expect(worker.rssWatchdogTriggered).toBe(false);
+  test('a soft-cap crossing warns once and does not drain', async () => {
+    const warnings: string[] = [];
+    const originalWarn = console.warn;
+    console.warn = (...values: unknown[]) => { warnings.push(values.join(' ')); };
+    try {
+      const health = await run(Effect.scoped(Effect.gen(function*() {
+        const worker = yield* makeMinionWorkerService(idleQueue(), {
+          maxRssMb: 100,
+          getRss: () => 85 * MB,
+          rssCheckInterval: 1,
+          healthCheckInterval: 0,
+          pollInterval: 1,
+        });
+        yield* worker.register('noop', () => Effect.void);
+        const fiber = yield* Effect.forkScoped(worker.run);
+        yield* Effect.sleep(10);
+        const value = yield* worker.health;
+        yield* worker.stop;
+        yield* Fiber.join(fiber);
+        return value;
+      })));
+      expect(warnings.filter((warning) => warning.includes('approaching cap')).length).toBe(1);
+      expect(warnings.join(' ')).toContain('85%');
+      expect(health.rssWatchdogTriggered).toBe(false);
+    } finally {
+      console.warn = originalWarn;
+    }
   });
 });
