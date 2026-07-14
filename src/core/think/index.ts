@@ -18,22 +18,22 @@
  */
 
 import type Anthropic from '@anthropic-ai/sdk';
+import { Effect } from 'effect';
 import type { BrainEngine, SynthesisEvidenceInput } from '../engine.ts';
 import { runGather, renderPagesBlock, takesHitToTakeForPrompt } from './gather.ts';
 import { renderTakesBlock } from './sanitize.ts';
 import { buildThinkSystemPrompt, buildThinkUserMessage } from './prompt.ts';
 import { resolveCitations, type ParsedCitation } from './cite-render.ts';
 import { resolveModel } from '../model-config.ts';
-import { chat as gatewayChat, probeChatModel, type ChatResult } from '../ai/gateway.ts';
-import { AIConfigError } from '../ai/errors.ts';
+import { AiGateway, type ChatResult } from '../ai/gateway.ts';
 import { normalizeModelId } from '../model-id.ts';
-import { hasAnthropicKey } from '../ai/anthropic-key.ts';
 
-/** Anthropic Messages client interface — same shape used by subagent.ts so test stubs can be shared. */
+/** Effect-native LLM boundary. Production calls are supplied by AiGateway; tests provide a layer-safe client. */
 export interface ThinkLLMClient {
-  create(params: Anthropic.MessageCreateParamsNonStreaming, opts?: { signal?: AbortSignal }): Promise<Anthropic.Message>;
+  create: (
+    params: Anthropic.MessageCreateParamsNonStreaming,
+  ) => Effect.Effect<Anthropic.Message, unknown>;
 }
-
 export interface RunThinkOpts {
   question: string;
   /** Anchor entity slug. Activates the graph stream + entity-focused prompt. */
@@ -61,9 +61,8 @@ export interface RunThinkOpts {
   takesHoldersAllowList?: string[];
   /** Inject an LLM client (for tests). Defaults to a fresh Anthropic SDK client. */
   client?: ThinkLLMClient;
-  /** Inject a question-embedding function. When omitted, vector takes search is skipped. */
-  embedQuestion?: (q: string) => Promise<Float32Array | null>;
-  /** Pure-test escape: return synthesized payload without calling any LLM. */
+  /** Inject a question embedding Effect. When omitted, vector takes search is skipped. */
+  embedQuestion?: (q: string) => Effect.Effect<Float32Array | null, unknown>;
   stubResponse?: ThinkResponse;
   /**
    * v0.36.1.0 (E1, D22) — when true, retrieve the active calibration profile
@@ -182,321 +181,152 @@ function tryParseJSON(text: string): unknown {
  * (synthesis_evidence is a take→synthesis FK; page-level citations live in
  * the answer body's [slug] markers only).
  */
-async function persistCitations(
+const persistCitations = Effect.fn('Think.persistCitations')(function*(
   engine: BrainEngine,
   synthesisPageId: number,
   citations: ParsedCitation[],
-): Promise<{ inserted: number; warnings: string[] }> {
+) {
   const warnings: string[] = [];
-  // Resolve unique slugs to page_ids
   const slugToPageId = new Map<string, number>();
-  for (const c of citations) {
-    if (c.row_num === null) continue;  // page-level, skip
-    if (slugToPageId.has(c.page_slug)) continue;
-    const rows = await engine.executeRaw<{ id: number }>(
-      `SELECT id FROM pages WHERE slug = $1 LIMIT 1`,
-      [c.page_slug],
-    );
-    if (rows[0]) slugToPageId.set(c.page_slug, rows[0].id);
+  for (const citation of citations) {
+    if (citation.row_num === null || slugToPageId.has(citation.page_slug)) continue;
+    const rows = yield* Effect.tryPromise(() => engine.executeRaw<{ id: number }>(
+      'SELECT id FROM pages WHERE slug = $1 LIMIT 1',
+      [citation.page_slug],
+    ));
+    if (rows[0]) slugToPageId.set(citation.page_slug, rows[0].id);
   }
   const evidenceInputs: SynthesisEvidenceInput[] = [];
-  for (const c of citations) {
-    if (c.row_num === null) continue;
-    const pageId = slugToPageId.get(c.page_slug);
+  for (const citation of citations) {
+    if (citation.row_num === null) continue;
+    const pageId = slugToPageId.get(citation.page_slug);
     if (!pageId) {
-      warnings.push(`CITATION_PAGE_NOT_IN_BRAIN: ${c.page_slug}#${c.row_num}`);
+      warnings.push(`CITATION_PAGE_NOT_IN_BRAIN: ${citation.page_slug}#${citation.row_num}`);
       continue;
     }
     evidenceInputs.push({
       synthesis_page_id: synthesisPageId,
       take_page_id: pageId,
-      take_row_num: c.row_num,
-      citation_index: c.citation_index,
+      take_row_num: citation.row_num,
+      citation_index: citation.citation_index,
     });
   }
   if (evidenceInputs.length === 0) return { inserted: 0, warnings };
-  const inserted = await engine.addSynthesisEvidence(evidenceInputs);
+  const inserted = yield* Effect.tryPromise(() => engine.addSynthesisEvidence(evidenceInputs));
   return { inserted, warnings };
-}
+});
 
 /**
- * Run the think pipeline. Returns a ThinkResult — caller decides whether
- * to print, persist as synthesis page, or surface as MCP response.
+ * Run the think pipeline. All provider work is a scoped Effect: callers supply
+ * `AiGateway` (and test clients are Effects too), so interruption reaches the
+ * gateway request rather than leaving a detached SDK promise behind.
  */
-export async function runThink(
-  engine: BrainEngine,
-  opts: RunThinkOpts,
-): Promise<ThinkResult> {
+export const runThink = Effect.fn('Think.runThink')(function*(engine: BrainEngine, opts: RunThinkOpts) {
+  const gateway = yield* AiGateway;
   const rounds = Math.max(1, opts.rounds ?? 1);
   const warnings: string[] = [];
-
-  // Resolve the model through the 6-tier chain.
-  const modelUsed = await resolveModel(engine, {
+  const modelUsed = yield* Effect.tryPromise(() => resolveModel(engine, {
     cliFlag: opts.model,
     configKey: 'models.think',
     tier: 'deep',
-    fallback: 'opus',  // think is the high-stakes synthesis op; opus is the right default
-  });
+    fallback: 'opus',
+  }));
+  const model = normalizeModelId(modelUsed);
 
-  // #1698: fail fast on an unresolvable EXPLICIT model (CLI --model, or the MCP op's
-  // model param) BEFORE gather, so we don't waste retrieval per failure (the 200-call
-  // batch case). The default/configured-model path is unaffected (modelExplicit false →
-  // it keeps the graceful no-LLM-stub degrade). Test/injected client + stub bypass.
   if (opts.modelExplicit && !opts.client && !opts.stubResponse) {
-    const probe = probeChatModel(normalizeModelId(modelUsed));
-    if (!probe.ok) {
-      throw new Error(
-        `think: --model "${opts.model}" is not usable (${probe.reason}): ${probe.detail}. ` +
-        `Refusing to run synthesis with no model — fix the model id or omit --model.` +
-        (probe.fix ? ` Fix: ${probe.fix}` : ''),
-      );
+    const available = yield* gateway.isAvailable('chat', model);
+    if (!available) {
+      return yield* Effect.fail(new Error(
+        `think: --model "${opts.model}" is not usable. Refusing to run synthesis with no model — fix the model id or omit --model.`,
+      ));
     }
   }
 
-  // Optional question embedding — caller decides whether to pay the embedder.
   let questionEmbedding: Float32Array | undefined;
   if (opts.embedQuestion) {
-    try {
-      const e = await opts.embedQuestion(opts.question);
-      if (e) questionEmbedding = e;
-    } catch (e) {
-      warnings.push(`QUESTION_EMBED_FAILED: ${(e as Error).message}`);
+    const embedded = yield* opts.embedQuestion(opts.question).pipe(Effect.either);
+    if (embedded._tag === 'Right' && embedded.right) {
+      questionEmbedding = embedded.right;
+    } else if (embedded._tag === 'Left') {
+      warnings.push(`QUESTION_EMBED_FAILED: ${errorMessage(embedded.left)}`);
     }
   }
 
-  // GATHER
-  const gather = await runGather(engine, {
+  const gather = yield* Effect.tryPromise(() => runGather(engine, {
     question: opts.question,
     anchor: opts.anchor,
     questionEmbedding,
     takesHoldersAllowList: opts.takesHoldersAllowList,
-  });
-
-  // Render evidence blocks for the prompt
+  }));
   const pagesBlock = renderPagesBlock(gather.pages);
-  const takesForPrompt = gather.takes.map(takesHitToTakeForPrompt);
-  const { rendered: takesBlock, sanitizedCount } = renderTakesBlock(takesForPrompt);
-  if (sanitizedCount > 0) {
-    warnings.push(`SANITIZED_${sanitizedCount}_TAKE_CLAIMS`);
-  }
+  const { rendered: takesBlock, sanitizedCount } = renderTakesBlock(gather.takes.map(takesHitToTakeForPrompt));
+  if (sanitizedCount > 0) warnings.push(`SANITIZED_${sanitizedCount}_TAKE_CLAIMS`);
   const graphBlock = gather.graphSlugs.length > 0
     ? `<anchor>${opts.anchor}</anchor>\nReachable: ${gather.graphSlugs.slice(0, 30).join(', ')}`
     : undefined;
 
-  // v0.36.1.0 (E1) — optional calibration profile retrieval. When enabled
-  // and a profile exists, inject it per D22 (after retrieval, before question).
-  // When enabled and no profile, fall back to baseline + warn.
-  let calibrationBlockOpts:
-    | { holder: string; patternStatements: string[]; activeBiasTags: string[]; brier?: number | null }
-    | undefined;
-  if (opts.withCalibration) {
-    try {
-      const { getLatestProfile } = await import('../../commands/calibration.ts');
-      const profile = await getLatestProfile(engine, {
-        holder: opts.calibrationHolder ?? 'garry',
-      });
-      if (profile) {
-        calibrationBlockOpts = {
-          holder: profile.holder,
-          patternStatements: profile.pattern_statements,
-          activeBiasTags: profile.active_bias_tags,
-          brier: profile.brier,
-        };
-      } else {
-        warnings.push('NO_CALIBRATION_PROFILE');
-      }
-    } catch (err) {
-      warnings.push(
-        `CALIBRATION_FETCH_FAILED: ${err instanceof Error ? err.message : 'unknown'}`,
-      );
-    }
+  const optional = yield* Effect.tryPromise(() => loadThinkOptionalContext(engine, opts, gather.pages.map((page) => page.slug)));
+  warnings.push(...optional.warnings);
+  if (optional.trajectoryPointsCount > 0) {
+    warnings.push(`TRAJECTORY_INJECTED_${optional.trajectoryPointsCount}_POINTS`);
   }
 
-  // v0.40.2.0 — trajectory injection for temporal / knowledge_update
-  // intents. Default ON (Eng D1). `think.trajectory_enabled` config flag
-  // is the kill switch. `withTrajectory: false` caller opt also bypasses.
-  // `other` intent short-circuits before any SQL fires.
-  let trajectoryBlock = '';
-  let trajectoryPointsCount = 0;
-  const trajectoryEnabledConfig = await readThinkTrajectoryEnabled(engine);
-  const trajectoryEnabledOpt = opts.withTrajectory !== false; // default true
-  if (trajectoryEnabledConfig && trajectoryEnabledOpt) {
-    try {
-      const { classifyIntent } = await import('./intent.ts');
-      const trajIntent = classifyIntent(opts.question);
-      if (trajIntent === 'temporal' || trajIntent === 'knowledge_update') {
-        const { extractCandidateEntities } = await import('./entity-extract.ts');
-        const retrievedSlugs = gather.pages.map(p => p.slug);
-        const candidates = extractCandidateEntities(opts.question, retrievedSlugs);
-        if (candidates.length > 0) {
-          const { resolveEntitySlugWithSource } = await import('../entities/resolve.ts');
-          const { formatTrajectoryBlock } = await import('../trajectory-format.ts');
-          const sourceIdScalar = opts.sourceId ?? 'default';
-          // Per-candidate trajectory fetch. Concurrency cap = 3; each call
-          // has its own 5s timeout via Promise.race. allSettled prevents
-          // one error from killing the others (Codex Problem 13: timeout
-          // bounds latency, not just failure propagation).
-          const allBlocks: string[] = [];
-          const seenSlugs = new Set<string>();
-          let totalPoints = 0;
-          const candidateQueue = [...candidates];
-          while (candidateQueue.length > 0) {
-            const batch = candidateQueue.splice(0, 3);
-            const settled = await Promise.allSettled(
-              batch.map(async (cand) => {
-                const resolved = await resolveEntitySlugWithSource(engine, sourceIdScalar, cand.raw);
-                if (!resolved) return null;
-                if (resolved.source === 'fallback_slugify') return null;
-                if (seenSlugs.has(resolved.slug)) return null;
-                seenSlugs.add(resolved.slug);
-                // 5s per-candidate timeout. Promise.race resolves with the
-                // first to land; the timeout returns [] (empty trajectory).
-                const points = await Promise.race([
-                  engine.findTrajectory({
-                    entitySlug: resolved.slug,
-                    ...(opts.sourceId !== undefined ? { sourceId: opts.sourceId } : {}),
-                    ...(opts.allowedSources !== undefined ? { sourceIds: opts.allowedSources } : {}),
-                    ...(opts.remote !== undefined ? { remote: opts.remote } : {}),
-                    kind: 'all',
-                    limit: 100,
-                  }),
-                  new Promise<import('../engine.ts').TrajectoryPoint[]>(resolve => {
-                    setTimeout(() => resolve([]), 5000);
-                  }),
-                ]);
-                if (points.length === 0) return null;
-                const fmt = formatTrajectoryBlock(points, resolved.slug, {
-                  intent: trajIntent,
-                });
-                if (fmt.rendered.length === 0) return null;
-                return { rendered: fmt.rendered, points: fmt.emittedPoints };
-              }),
-            );
-            for (const s of settled) {
-              if (s.status !== 'fulfilled' || s.value === null) continue;
-              allBlocks.push(s.value.rendered);
-              totalPoints += s.value.points;
-            }
-          }
-          if (allBlocks.length > 0) {
-            trajectoryBlock = allBlocks.join('\n\n');
-            trajectoryPointsCount = totalPoints;
-          }
-        }
-      }
-    } catch (err) {
-      // Defensive: trajectory injection is best-effort. Any unexpected
-      // error degrades to "no trajectory block" + a warning. The think
-      // call itself never fails because of trajectory wiring.
-      warnings.push(
-        `TRAJECTORY_INJECTION_FAILED: ${err instanceof Error ? err.message : 'unknown'}`,
-      );
-    }
-  }
-  if (trajectoryPointsCount > 0) {
-    warnings.push(`TRAJECTORY_INJECTED_${trajectoryPointsCount}_POINTS`);
-  }
-
-  // SYNTHESIZE
-  const intent = inferIntent(opts.question, opts.anchor);
   const systemPrompt = buildThinkSystemPrompt({
-    intent,
+    intent: inferIntent(opts.question, opts.anchor),
     ...(opts.anchor !== undefined ? { anchor: opts.anchor } : {}),
     ...(opts.since !== undefined ? { since: opts.since } : {}),
     ...(opts.until !== undefined ? { until: opts.until } : {}),
     willSave: opts.save,
-    withCalibration: !!calibrationBlockOpts,
+    withCalibration: optional.calibration !== undefined,
   });
   const userMessage = buildThinkUserMessage({
     question: opts.question,
     pagesBlock,
     takesBlock,
     ...(graphBlock !== undefined ? { graphBlock } : {}),
-    ...(calibrationBlockOpts !== undefined ? { calibration: calibrationBlockOpts } : {}),
-    ...(trajectoryBlock.length > 0 ? { trajectoryBlock } : {}),
+    ...(optional.calibration !== undefined ? { calibration: optional.calibration } : {}),
+    ...(optional.trajectoryBlock.length > 0 ? { trajectoryBlock: optional.trajectoryBlock } : {}),
   });
 
-  // #1698: true only when an actual synthesis produced a non-empty answer. Set false
-  // on the not-JSON branch (covers malformed output AND the buildGracefulMessage
-  // sentinel, which is non-JSON) and on the no-client early return below; the final
-  // return ANDs it with a non-empty-answer check (catches valid-but-empty JSON).
   let synthesisOk = true;
   let response: ThinkResponse;
   if (opts.stubResponse) {
     response = opts.stubResponse;
   } else {
-    // Build a ThinkLLMClient. Three sources, in priority order:
-    //   1. opts.client (test injection — preserved as test seam)
-    //   2. Gateway adapter (routes through gateway.chat() — picks up
-    //      anthropic_api_key from gbrain config OR env, gateway rate-leases,
-    //      retry, prompt caching, the canonical seam per CLAUDE.md)
-    //   3. Graceful fallback ("no LLM available" stub) — when gateway is
-    //      unconfigured AND no env var is set, return without throwing.
-    //
-    // Pre-v0.36, this code path constructed `new Anthropic()` directly.
-    // That bypassed gateway config (gbrain config set anthropic_api_key)
-    // because the Anthropic SDK only reads process.env.ANTHROPIC_API_KEY.
-    // Closes #952 (think over MCP returns "no LLM available").
-    const client = opts.client ?? await tryBuildGatewayClient(modelUsed, { explicitModel: opts.modelExplicit });
-    if (!client) {
-      warnings.push('NO_ANTHROPIC_API_KEY');
-      // Degrade gracefully: return the gather without synthesis. Better than throwing.
-      return {
-        question: opts.question,
-        answer: '(no LLM available — set ANTHROPIC_API_KEY or pass `client`)',
-        citations: [],
-        gaps: ['no LLM available; gather succeeded but synthesis skipped'],
-        pagesGathered: gather.pages.length,
-        takesGathered: gather.takes.length,
-        graphHits: gather.graphSlugs.length,
-        modelUsed,
-        rounds: 0,
-        warnings,
-        synthesisOk: false,  // #1698: no LLM ran — never persist this
-        diagnostics: {
-          pagesFromHybrid: gather.diagnostics.pagesFromHybrid,
-          takesFromKeyword: gather.diagnostics.takesFromKeyword,
-          takesFromVector: gather.diagnostics.takesFromVector,
-          graphHits: gather.diagnostics.graphHits,
-        },
-      };
-    }
-    const result = await client.create({
+    const client = opts.client ?? makeGatewayThinkClient(gateway, model);
+    const result = yield* client.create({
       model: modelUsed,
       max_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
       system: systemPrompt,
       messages: [{ role: 'user', content: userMessage }],
-    });
-    const block = result.content.find(b => b.type === 'text');
+    }).pipe(Effect.either);
+
+    if (result._tag === 'Left') {
+      if (opts.modelExplicit) return yield* Effect.fail(result.left);
+      warnings.push('NO_ANTHROPIC_API_KEY');
+      return thinkUnavailable(opts.question, gather, modelUsed, warnings);
+    }
+
+    const block = result.right.content.find((entry) => entry.type === 'text');
     const text = block && 'text' in block ? block.text : '';
     const parsed = tryParseJSON(text);
     if (!parsed || typeof parsed !== 'object') {
       warnings.push('LLM_OUTPUT_NOT_JSON');
-      synthesisOk = false;  // #1698: malformed output (and the non-JSON graceful sentinel)
+      synthesisOk = false;
       response = { answer: text, citations: [], gaps: [] };
     } else {
-      const r = parsed as Partial<ThinkResponse>;
+      const parsedResponse = parsed as Partial<ThinkResponse>;
       response = {
-        answer: typeof r.answer === 'string' ? r.answer : '',
-        citations: Array.isArray(r.citations) ? (r.citations as ThinkResponse['citations']) : [],
-        gaps: Array.isArray(r.gaps) ? (r.gaps as string[]).filter(g => typeof g === 'string') : [],
+        answer: typeof parsedResponse.answer === 'string' ? parsedResponse.answer : '',
+        citations: Array.isArray(parsedResponse.citations) ? parsedResponse.citations as ThinkResponse['citations'] : [],
+        gaps: Array.isArray(parsedResponse.gaps) ? parsedResponse.gaps.filter((gap): gap is string => typeof gap === 'string') : [],
       };
     }
   }
 
-  // Resolve citations: prefer structured, fall back to inline-marker regex scan.
   const resolved = resolveCitations(response.citations, response.answer);
-  if (resolved.warnings.length > 0) {
-    for (const w of resolved.warnings) warnings.push(w);
-  }
-
-  // Round-loop scaffolding (rounds > 1 currently re-runs without gap-driven retrieval).
-  // The loop is in place so the v0.29 gap-fill heuristic doesn't change the call site.
-  for (let r = 1; r < rounds; r++) {
-    warnings.push(`ROUNDS_GT_1_NOT_GAP_DRIVEN_IN_V028`);
-    break;  // v0.28: single-pass only
-  }
-
+  warnings.push(...resolved.warnings);
+  if (rounds > 1) warnings.push('ROUNDS_GT_1_NOT_GAP_DRIVEN_IN_V028');
   return {
     question: opts.question,
     answer: response.answer,
@@ -508,8 +338,6 @@ export async function runThink(
     modelUsed,
     rounds: 1,
     warnings,
-    // #1698: persistable only when a real synthesis produced a non-empty answer.
-    // ANDs the not-JSON/sentinel flag with a content check (catches valid-but-empty JSON).
     synthesisOk: synthesisOk && response.answer.trim().length > 0,
     diagnostics: {
       pagesFromHybrid: gather.diagnostics.pagesFromHybrid,
@@ -517,8 +345,8 @@ export async function runThink(
       takesFromVector: gather.diagnostics.takesFromVector,
       graphHits: gather.diagnostics.graphHits,
     },
-  };
-}
+  } satisfies ThinkResult;
+});
 
 /**
  * Persist a synthesis page + its evidence. Returns the saved slug.
