@@ -20,7 +20,8 @@
  * reproducible.
  */
 
-import type { MinionJobContext, ChildDoneMessage, ChildOutcome } from '../types.ts';
+import { Effect } from 'effect';
+import type { EffectMinionHandler, ChildDoneMessage, ChildOutcome } from '../types.ts';
 import { isChildOutcome } from '../types.ts';
 import type { AggregatorHandlerData } from '../types.ts';
 
@@ -40,8 +41,8 @@ export interface AggregatorResult {
   markdown: string;
 }
 
-/** v0.15 aggregator: synchronous read from inbox, no LLM call. */
-export async function subagentAggregatorHandler(ctx: MinionJobContext): Promise<AggregatorResult> {
+/** v0.15 aggregator: deterministic queue-only Effect handler. */
+export const subagentAggregatorHandler: EffectMinionHandler<AggregatorResult> = (ctx) => Effect.gen(function*() {
   const data = (ctx.data ?? {}) as unknown as AggregatorHandlerData;
   const expectedIds = Array.isArray(data.children_ids) ? data.children_ids : [];
 
@@ -57,7 +58,7 @@ export async function subagentAggregatorHandler(ctx: MinionJobContext): Promise<
   // we're claimed, the queue layer has posted one per child terminal
   // transition. The `readInbox` method marks messages as read so future
   // claims don't re-process them.
-  const messages = await ctx.readInbox();
+  const messages = yield* ctx.readInbox();
   const childDoneByChildId = new Map<number, ChildDoneMessage>();
   for (const m of messages) {
     const payload = parseChildDone(m.payload);
@@ -94,11 +95,11 @@ export async function subagentAggregatorHandler(ctx: MinionJobContext): Promise<
 
   const markdown = renderMarkdown(children, summary, data.aggregate_prompt_template);
 
-  await ctx.updateProgress({ total: expectedIds.length, summary });
-  await ctx.log(`aggregated ${expectedIds.length} children — ${formatSummary(summary)}`);
+  yield* ctx.updateProgress({ total: expectedIds.length, summary });
+  yield* ctx.log(`aggregated ${expectedIds.length} children — ${formatSummary(summary)}`);
 
   return { children, summary, markdown };
-}
+});
 
 // ── internal ────────────────────────────────────────────────
 

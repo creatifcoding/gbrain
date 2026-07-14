@@ -1,16 +1,8 @@
 /**
  * Minions — BullMQ-inspired Postgres-native job queue for GBrain.
  *
- * Usage:
- *   const queue = new MinionQueue(engine);
- *   const job = await queue.add('sync', { full: true });
- *
- *   const worker = new MinionWorker(engine);
- *   worker.register('sync', async (job) => {
- *     await runSync(engine, job.data);
- *     return { pages_synced: 42 };
- *   });
- *   await worker.start();
+ * Effect worker handlers return named Effects. The worker runtime owns their
+ * scope, lock renewal, timeout, and interruption lifecycle.
  */
 import type { Effect } from 'effect';
 import type { MinionError } from '../effect/errors.ts';
@@ -216,9 +208,9 @@ export interface EffectMinionJobContext {
   readonly readInbox: () => Effect.Effect<Array<InboxMessage>, MinionError>;
 }
 
-export type EffectMinionHandler<Result = unknown> = (
+export type EffectMinionHandler<Result = unknown, Requirements = any> = (
   job: EffectMinionJobContext,
-) => Effect.Effect<Result, MinionError>;
+) => Effect.Effect<Result, unknown, Requirements>;
 
 // --- Inbox Message ---
 

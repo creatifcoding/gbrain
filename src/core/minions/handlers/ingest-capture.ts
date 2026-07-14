@@ -30,7 +30,7 @@
  */
 
 import { Effect } from 'effect';
-import type { MinionJobContext } from '../types.ts';
+import type { EffectMinionHandler } from '../types.ts';
 import type { BrainEngine } from '../../engine.ts';
 import type { IngestionEvent } from '../../ingestion/types.ts';
 import { validateIngestionEvent } from '../../ingestion/types.ts';
@@ -54,8 +54,8 @@ export function defaultSlugForEvent(event: IngestionEvent, now: Date = new Date(
   return `inbox/${y}-${m}-${d}-${hashPrefix}`;
 }
 
-export function makeIngestCaptureHandler(engine: BrainEngine) {
-  return async function ingestCaptureHandler(job: MinionJobContext): Promise<IngestCaptureResult> {
+export function makeIngestCaptureHandler(engine: BrainEngine): EffectMinionHandler<IngestCaptureResult> {
+  return (job) => Effect.gen(function*() {
     const data = job.data as { event?: unknown; slug?: unknown };
     const event = data.event as IngestionEvent | undefined;
     if (!event) {
@@ -114,9 +114,7 @@ export function makeIngestCaptureHandler(engine: BrainEngine) {
     // by passing { noEmbed: false } in job.data.
     const noEmbed = (data as { noEmbed?: unknown }).noEmbed !== false;
 
-    const result = await Effect.runPromise(
-      importFromContent(engine, slug, event.content, { noEmbed }),
-    );
+    const result = yield* importFromContent(engine, slug, event.content, { noEmbed });
     return {
       slug,
       status: result.status,
@@ -125,5 +123,5 @@ export function makeIngestCaptureHandler(engine: BrainEngine) {
       source_kind: event.source_kind,
       source_uri: event.source_uri,
     };
-  };
+  });
 }

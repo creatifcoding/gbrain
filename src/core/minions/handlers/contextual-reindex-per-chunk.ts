@@ -35,7 +35,9 @@
  * local callers (CLI, autopilot, doctor --remediate) can.
  */
 
-import type { MinionJobContext } from '../types.ts';
+import { Effect } from 'effect';
+import type { EffectMinionHandler, EffectMinionJobContext } from '../types.ts';
+import { MinionError } from '../../effect/errors.ts';
 import { UnrecoverableError } from '../types.ts';
 import type { BrainEngine } from '../../engine.ts';
 import {
@@ -89,12 +91,25 @@ export interface MakeContextualReindexHandlerOpts {
  * Build the Minion handler closure. The worker registers this via
  * `worker.register('contextual_reindex_per_chunk', handler)`.
  */
-export function makeContextualReindexHandler(opts: MakeContextualReindexHandlerOpts) {
+export function makeContextualReindexHandler(
+  opts: MakeContextualReindexHandlerOpts,
+): EffectMinionHandler<{ ok: true; mode_applied: string; chunks_embedded: number }> {
   const { engine } = opts;
+  return (ctx) => Effect.tryPromise({
+    try: () => runContextualReindexHandler(engine, {
+      ...ctx,
+      signal: new AbortController().signal,
+    }),
+    catch: () => new MinionError({ reason: 'sql_failure', operation: 'contextual_reindex', retryable: false }),
+  });
+}
 
-  return async function contextualReindexHandler(
-    ctx: MinionJobContext,
-  ): Promise<{ ok: true; mode_applied: string; chunks_embedded: number }> {
+type ContextualHandlerContext = EffectMinionJobContext & { readonly signal: AbortSignal };
+
+async function runContextualReindexHandler(
+  engine: BrainEngine,
+  ctx: ContextualHandlerContext,
+): Promise<{ ok: true; mode_applied: string; chunks_embedded: number }> {
     const data = parseJobData(ctx.data);
 
     // Load page row to derive the authoritative source_id (D27 P2-1).
@@ -172,7 +187,6 @@ export function makeContextualReindexHandler(opts: MakeContextualReindexHandlerO
     });
 
     return classifyResult(data.page_slug, result);
-  };
 }
 
 function parseJobData(raw: Record<string, unknown> | undefined): ContextualReindexJobData {

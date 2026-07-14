@@ -1,25 +1,85 @@
 import { Context, Effect, Layer, Ref, Scope, Semaphore } from 'effect';
 import { randomUUID } from 'node:crypto';
 
-import type { MinionError } from '../effect/errors.ts';
-import type { MinionWorkerOpts, EffectMinionHandler, EffectMinionJobContext, TokenUpdate, TranscriptEntry } from './types.ts';
+import { MinionError } from '../effect/errors.ts';
+import type {
+  EffectMinionHandler,
+  EffectMinionJobContext,
+  MinionJob,
+  MinionWorkerOpts,
+  TokenUpdate,
+  TranscriptEntry,
+} from './types.ts';
 import type { MinionQueueEffectService } from './effect-services.ts';
+import { calculateBackoff } from './backoff.ts';
+import { evaluateQuietHours, type QuietHoursConfig } from './quiet-hours.ts';
+
+export type UnhealthyReason =
+  | { readonly reason: 'db_dead'; readonly consecutiveFailures: number; readonly message: string }
+  | { readonly reason: 'stalled'; readonly waitingCount: number; readonly idleMinutes: number };
 
 export interface MinionWorkerHealth {
   readonly registered: number;
   readonly running: number;
+  readonly stopping: boolean;
+  readonly rssWatchdogTriggered: boolean;
+  readonly unhealthy: UnhealthyReason | null;
 }
 
 export interface MinionWorkerEffectService {
   readonly register: (name: string, handler: EffectMinionHandler) => Effect.Effect<void>;
+  readonly registeredNames: Effect.Effect<ReadonlyArray<string>>;
   readonly health: Effect.Effect<MinionWorkerHealth>;
-  readonly run: Effect.Effect<never, MinionError, Scope.Scope>;
+  /** Interrupts the claim loop; in-flight handlers receive Effect interruption. */
+  readonly stop: Effect.Effect<void>;
+  /** Runs until SIGTERM/SIGINT, stop, or an unhealthy condition. Requires Scope for worker fibers. */
+  readonly run: Effect.Effect<void, MinionError, Scope.Scope>;
 }
 
 export class MinionWorkerService extends Context.Service<MinionWorkerService, MinionWorkerEffectService>()(
   '@gbrain/core/minions/MinionWorkerService',
 ) {}
 
+const quietHoursConfig = (job: MinionJob): QuietHoursConfig | null => {
+  const value = job.quiet_hours;
+  if (!value || typeof value !== 'object') return null;
+  const candidate = value as Record<string, unknown>;
+  if (
+    typeof candidate.start !== 'number' ||
+    typeof candidate.end !== 'number' ||
+    typeof candidate.tz !== 'string' ||
+    (candidate.policy !== undefined && candidate.policy !== 'defer' && candidate.policy !== 'skip')
+  ) return null;
+  return {
+    start: candidate.start,
+    end: candidate.end,
+    tz: candidate.tz,
+    ...(candidate.policy === undefined ? {} : { policy: candidate.policy }),
+  };
+};
+
+const message = (error: unknown): string => error instanceof Error ? error.message : String(error);
+
+const asResult = (result: unknown): Record<string, unknown> | undefined => {
+  if (result === undefined || result === null) return undefined;
+  return typeof result === 'object' ? result as Record<string, unknown> : { value: result };
+};
+
+const processSignal = Effect.callback<void>((resume) => {
+  const stop = () => resume(Effect.void);
+  process.once('SIGTERM', stop);
+  process.once('SIGINT', stop);
+  return Effect.sync(() => {
+    process.removeListener('SIGTERM', stop);
+    process.removeListener('SIGINT', stop);
+  });
+});
+
+/**
+ * A scoped, Effect-native Minion worker. Queue SQL remains behind
+ * MinionQueueEffectService; process signals are captured only at this runtime
+ * edge. Individual handlers never evaluate Effects themselves.
+ */
 export const makeMinionWorkerService = (
   queue: MinionQueueEffectService,
   options: MinionWorkerOpts = {},
@@ -27,62 +87,209 @@ export const makeMinionWorkerService = (
   Effect.gen(function*() {
     const handlers = yield* Ref.make(new Map<string, EffectMinionHandler>());
     const running = yield* Ref.make(0);
-    const concurrency = Math.max(1, options.concurrency ?? 1);
-    const semaphore = yield* Semaphore.make(concurrency);
+    const stopping = yield* Ref.make(false);
+    const unhealthy = yield* Ref.make<UnhealthyReason | null>(null);
+    const rssWatchdogTriggered = yield* Ref.make(false);
+    const completed = yield* Ref.make(0);
+    const lastCompletion = yield* Ref.make(Date.now());
+    const semaphore = yield* Semaphore.make(Math.max(1, options.concurrency ?? 1));
+
     const queueName = options.queue ?? 'default';
     const lockDuration = options.lockDuration ?? 30_000;
     const pollInterval = options.pollInterval ?? 5_000;
+    const stalledInterval = options.stalledInterval ?? 30_000;
+    const healthInterval = options.healthCheckInterval ?? 60_000;
+    const maxRssMb = options.maxRssMb ?? 0;
+    const maxStalledCount = options.maxStalledCount ?? 1;
+    const getRss = options.getRss ?? (() => process.memoryUsage().rss);
 
     const register: MinionWorkerEffectService['register'] = (name, handler) =>
       Ref.update(handlers, (current) => new Map(current).set(name, handler));
 
-    const health = Effect.gen(function*() {
-      const registered = (yield* Ref.get(handlers)).size;
-      return { registered, running: yield* Ref.get(running) };
+    const registeredNames = Ref.get(handlers).pipe(Effect.map((current) => [...current.keys()]));
+
+    const health: MinionWorkerEffectService['health'] = Effect.gen(function*() {
+      const current = yield* Ref.get(handlers);
+      return {
+        registered: current.size,
+        running: yield* Ref.get(running),
+        stopping: yield* Ref.get(stopping),
+        rssWatchdogTriggered: yield* Ref.get(rssWatchdogTriggered),
+        unhealthy: yield* Ref.get(unhealthy),
+      };
     });
 
-    const execute = (job: { readonly id: number; readonly name: string; readonly data: Record<string, unknown>; readonly attempts_made: number }, lockToken: string, handler: EffectMinionHandler) => {
-      const context: EffectMinionJobContext = {
-        id: job.id,
-        name: job.name,
-        data: job.data,
-        attempts_made: job.attempts_made,
-        updateProgress: (progress) => queue.updateProgress(job.id, lockToken, progress).pipe(Effect.asVoid),
-        updateTokens: (tokens: TokenUpdate) => queue.updateTokens(job.id, lockToken, tokens).pipe(Effect.asVoid),
-        // Structured logs remain part of the terminal result/error until the queue exposes a log-row primitive.
-        log: (_message: string | TranscriptEntry) => Effect.void,
-        isActive: () => queue.getJob(job.id).pipe(Effect.map((current) => current?.status === 'active' && current.lock_token === lockToken)),
-        readInbox: () => queue.readInbox(job.id, lockToken),
-      };
-      return handler(context).pipe(
-        Effect.flatMap((result) => queue.completeJob(job.id, lockToken, result as Record<string, unknown>).pipe(Effect.asVoid)),
-        Effect.catch((error) => queue.failJob(job.id, lockToken, error instanceof Error ? error.message : String(error), 'failed').pipe(Effect.asVoid)),
-        Effect.ensuring(Ref.update(running, (count) => count - 1)),
-        Effect.ensuring(semaphore.release(1)),
+    const stop = Ref.set(stopping, true);
+
+    const renewal = (job: MinionJob, lockToken: string) =>
+      Effect.sleep(Math.max(1, Math.floor(lockDuration / 2))).pipe(
+        Effect.andThen(queue.renewLock(job.id, lockToken, lockDuration)),
+        Effect.flatMap((renewed) => renewed
+          ? Effect.void
+          : Effect.fail(new MinionError({ reason: 'lease_lost', operation: 'renew_lock', retryable: true }))),
+        Effect.forever,
       );
+
+    const contextFor = (job: MinionJob, lockToken: string): EffectMinionJobContext => ({
+      id: job.id,
+      name: job.name,
+      data: job.data,
+      attempts_made: job.attempts_made,
+      updateProgress: (progress) => queue.updateProgress(job.id, lockToken, progress).pipe(Effect.asVoid),
+      updateTokens: (tokens: TokenUpdate) => queue.updateTokens(job.id, lockToken, tokens).pipe(Effect.asVoid),
+      log: (entry: string | TranscriptEntry) => queue.logJob(
+        job.id,
+        lockToken,
+        typeof entry === 'string' ? entry : JSON.stringify(entry),
+      ).pipe(Effect.asVoid),
+      isActive: () => queue.getJob(job.id).pipe(
+        Effect.map((current) => current?.status === 'active' && current.lock_token === lockToken),
+      ),
+      readInbox: () => queue.readInbox(job.id, lockToken),
+    });
+
+    const fail = (job: MinionJob, lockToken: string, error: unknown) => {
+      const isUnrecoverable = error instanceof Error && error.name === 'UnrecoverableError';
+      const exhausted = job.attempts_made + 1 >= job.max_attempts;
+      const status: 'failed' | 'dead' = isUnrecoverable || exhausted ? 'dead' : 'failed';
+      const backoffMs = status === 'failed'
+        ? calculateBackoff({
+          backoff_type: job.backoff_type,
+          backoff_delay: job.backoff_delay,
+          backoff_jitter: job.backoff_jitter,
+          attempts_made: job.attempts_made + 1,
+        })
+        : 0;
+      return queue.failJob(job.id, lockToken, message(error), status, backoffMs).pipe(Effect.asVoid);
     };
 
-    const run: MinionWorkerEffectService['run'] = Effect.gen(function*() {
-      const registered = yield* Ref.get(handlers);
-      if (registered.size === 0) return yield* Effect.sleep(pollInterval);
+    const execute = (job: MinionJob, lockToken: string, handler: EffectMinionHandler) =>
+      Effect.scoped(
+        Effect.gen(function*() {
+          const handlerEffect = handler(contextFor(job, lockToken));
+          const timed = job.timeout_ms === null
+            ? handlerEffect
+            : handlerEffect.pipe(Effect.timeoutOrElse({
+              duration: job.timeout_ms,
+              orElse: () => Effect.fail(new MinionError({
+                reason: 'timeout_dead_lettered',
+                operation: 'minion_handler',
+                retryable: false,
+              })),
+            }));
+          const result = yield* Effect.raceFirst(timed, renewal(job, lockToken));
+          yield* queue.completeJob(job.id, lockToken, asResult(result)).pipe(Effect.asVoid);
+        }).pipe(
+          Effect.catch((error) => error instanceof MinionError && error.reason === 'lease_lost'
+            ? Effect.void
+            : fail(job, lockToken, error),
+        ),
+      ).pipe(
+        Effect.ensuring(Ref.update(running, (count) => Math.max(0, count - 1))),
+        Effect.ensuring(Ref.update(completed, (count) => count + 1)),
+        Effect.ensuring(Ref.set(lastCompletion, Date.now())),
+        Effect.ensuring(semaphore.release(1)),
+      ));
+
+    const monitorQueue = Effect.gen(function*() {
+      yield* Effect.sleep(stalledInterval);
+      if (yield* Ref.get(stopping)) return;
+      yield* queue.handleStalled().pipe(Effect.catch(() => Effect.succeed({ requeued: [], dead: [] })));
+      yield* queue.handleTimeouts().pipe(Effect.catch(() => Effect.succeed([])));
+      yield* queue.handleWallClockTimeouts(lockDuration).pipe(Effect.catch(() => Effect.succeed([])));
+    }).pipe(Effect.forever);
+
+    const monitorHealth = Effect.gen(function*() {
+      if (healthInterval <= 0) return;
+      yield* Effect.sleep(healthInterval);
+      if (yield* Ref.get(stopping)) return;
+      const names = yield* registeredNames;
+      const dbLive = yield* queue.getStats({ queue: queueName }).pipe(Effect.as(true), Effect.catch(() => Effect.succeed(false)));
+      if (!dbLive) {
+        yield* Ref.set(unhealthy, {
+          reason: 'db_dead',
+          consecutiveFailures: options.dbFailExitAfter ?? 1,
+          message: 'queue stats probe failed',
+        });
+        return yield* stop;
+      }
+      if (process.env.GBRAIN_SUPERVISED === '1') return;
+      const active = yield* Ref.get(running);
+      const idleMs = Date.now() - (yield* Ref.get(lastCompletion));
+      if (active !== 0 || idleMs < (options.stallExitAfterMs ?? 600_000) || names.length === 0) return;
+      const waiting = yield* Effect.forEach(names, (name) => queue.getJobs({ status: 'waiting', queue: queueName, name, limit: 1 }).pipe(Effect.map((jobs) => jobs.length))).pipe(
+        Effect.map((counts) => counts.reduce((sum, count) => sum + count, 0)),
+        Effect.catch(() => Effect.succeed(0)),
+      );
+      if (waiting > 0) {
+        yield* Ref.set(unhealthy, {
+          reason: 'stalled',
+          waitingCount: waiting,
+          idleMinutes: Math.round(idleMs / 60_000),
+        });
+        yield* stop;
+      }
+    }).pipe(Effect.forever);
+
+    const monitorRss = Effect.gen(function*() {
+      if (maxRssMb <= 0) return;
+      yield* Effect.sleep(options.rssCheckInterval ?? 60_000);
+      if (yield* Ref.get(stopping)) return;
+      const rssMb = Math.round(getRss() / (1024 * 1024));
+      if (rssMb >= maxRssMb) {
+        yield* Ref.set(rssWatchdogTriggered, true);
+        yield* stop;
+      }
+    }).pipe(Effect.forever);
+
+    const step = Effect.gen(function*() {
+      if (yield* Ref.get(stopping)) return;
+      const current = yield* Ref.get(handlers);
+      if (current.size === 0) return yield* Effect.sleep(pollInterval);
+      yield* queue.promoteDelayed().pipe(Effect.catch(() => Effect.succeed([])));
       yield* semaphore.take(1);
       const lockToken = yield* Effect.sync(randomUUID);
-      const job = yield* queue.claim(lockToken, lockDuration, queueName, [...registered.keys()]);
+      const job = yield* queue.claim(lockToken, lockDuration, queueName, [...current.keys()]).pipe(
+        Effect.catch((error) => semaphore.release(1).pipe(Effect.andThen(Effect.fail(error))),
+      ));
       if (job === null) {
         yield* semaphore.release(1);
         return yield* Effect.sleep(pollInterval);
       }
-      const handler = registered.get(job.name);
-      if (handler === undefined) {
+      const handler = current.get(job.name);
+      if (!handler) {
         yield* queue.failJob(job.id, lockToken, `No Effect handler registered for ${job.name}`, 'dead');
-        yield* semaphore.release(1);
-        return;
+        return yield* semaphore.release(1);
+      }
+      const quiet = evaluateQuietHours(quietHoursConfig(job));
+      if (quiet === 'skip') {
+        yield* queue.cancelJob(job.id);
+        return yield* semaphore.release(1);
+      }
+      if (quiet === 'defer') {
+        yield* queue.deferJob(job.id, lockToken, 15 * 60_000);
+        return yield* semaphore.release(1);
       }
       yield* Ref.update(running, (count) => count + 1);
       yield* Effect.forkScoped(execute(job, lockToken, handler));
-    }).pipe(Effect.forever);
+    });
 
-    return MinionWorkerService.of({ register, health, run });
+    const loop = (): Effect.Effect<void, MinionError> =>
+      Ref.get(stopping).pipe(Effect.flatMap((isStopping) => isStopping ? Effect.void : step.pipe(Effect.andThen(loop))));
+
+    const run: MinionWorkerEffectService['run'] = Effect.gen(function*() {
+      if ((yield* Ref.get(handlers)).size === 0) {
+        return yield* Effect.fail(new MinionError({ reason: 'job_not_found', operation: 'worker.run', retryable: false }));
+      }
+      yield* queue.ensureSchema();
+      yield* Effect.forkScoped(processSignal.pipe(Effect.andThen(stop)));
+      yield* Effect.forkScoped(monitorQueue);
+      if (healthInterval > 0) yield* Effect.forkScoped(monitorHealth);
+      if (maxRssMb > 0) yield* Effect.forkScoped(monitorRss);
+      yield* loop();
+    });
+
+    return MinionWorkerService.of({ register, registeredNames, health, stop, run });
   });
 
 export const makeMinionWorkerLayer = (queue: MinionQueueEffectService, options?: MinionWorkerOpts) =>

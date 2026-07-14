@@ -28,7 +28,9 @@
 
 import { spawn, type ChildProcess } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
-import type { MinionJobContext } from '../types.ts';
+import { Effect } from 'effect';
+import type { EffectMinionHandler, EffectMinionJobContext } from '../types.ts';
+import { MinionError } from '../../effect/errors.ts';
 import { UnrecoverableError } from '../types.ts';
 import { deriveEnvKey, resolveInheritValue } from './shell-inherit.ts';
 import { validateShellJobParams } from './shell-validate.ts';
@@ -202,8 +204,12 @@ class TailBuffer {
   }
 }
 
-/** The shell handler itself. */
-export async function shellHandler(ctx: MinionJobContext): Promise<ShellJobResult> {
+type ShellHandlerContext = EffectMinionJobContext & {
+  readonly signal: AbortSignal;
+  readonly shutdownSignal: AbortSignal;
+};
+
+async function runShellHandler(ctx: ShellHandlerContext): Promise<ShellJobResult> {
   if (process.env.GBRAIN_ALLOW_SHELL_JOBS !== '1') {
     const warning =
       `[shell] Job #${ctx.id} rejected: GBRAIN_ALLOW_SHELL_JOBS=1 not set on this worker.\n` +
@@ -348,3 +354,13 @@ export async function shellHandler(ctx: MinionJobContext): Promise<ShellJobResul
 
   return { exit_code: exitCode, stdout_tail, stderr_tail, duration_ms, pid };
 }
+
+/** Process execution is isolated at this adapter boundary; worker lifecycle stays Effect-native. */
+export const shellHandler: EffectMinionHandler<ShellJobResult> = (ctx) =>
+  Effect.tryPromise({
+    try: () => {
+      const signal = new AbortController().signal;
+      return runShellHandler({ ...ctx, signal, shutdownSignal: signal });
+    },
+    catch: () => new MinionError({ reason: 'sql_failure', operation: 'shell_handler', retryable: false }),
+  });

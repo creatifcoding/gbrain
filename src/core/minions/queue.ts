@@ -1135,6 +1135,35 @@ export class MinionQueue {
     return rows.length > 0;
   }
 
+  /** Append an auditable stacktrace entry while the worker still owns the lock. */
+  async logJob(id: number, lockToken: string, message: string): Promise<boolean> {
+    const rows = await this.engine.executeRaw<Record<string, unknown>>(
+      `UPDATE minion_jobs
+       SET stacktrace = COALESCE(stacktrace, '[]'::jsonb) || to_jsonb($1::text),
+           updated_at = now()
+       WHERE id = $2 AND status = 'active' AND lock_token = $3
+       RETURNING id`,
+      [message, id, lockToken],
+    );
+    return rows.length > 0;
+  }
+
+  /** Release an active quiet-hours job until the next promotion sweep. */
+  async deferJob(id: number, lockToken: string, delayMs: number): Promise<boolean> {
+    const rows = await this.engine.executeRaw<Record<string, unknown>>(
+      `UPDATE minion_jobs
+       SET status = 'delayed',
+           lock_token = NULL,
+           lock_until = NULL,
+           delay_until = now() + ($1::double precision * interval '1 millisecond'),
+           updated_at = now()
+       WHERE id = $2 AND status = 'active' AND lock_token = $3
+       RETURNING id`,
+      [delayMs, id, lockToken],
+    );
+    return rows.length > 0;
+  }
+
   /** Renew lock (token-fenced). Returns false if token mismatch (job was reclaimed). */
   async renewLock(id: number, lockToken: string, lockDurationMs: number): Promise<boolean> {
     // Direct (session-mode) pool — see claim(). The heartbeat that keeps a job

@@ -79,6 +79,8 @@ export interface MinionQueueEffectService {
   readonly handleTimeouts: () => Effect.Effect<Array<MinionJob>, MinionError>;
   readonly handleWallClockTimeouts: (defaultTimeoutMs: number) => Effect.Effect<Array<MinionJob>, MinionError>;
   readonly updateProgress: (id: number, lockToken: string, progress: unknown) => Effect.Effect<boolean, MinionError>;
+  readonly logJob: (id: number, lockToken: string, message: string) => Effect.Effect<boolean, MinionError>;
+  readonly deferJob: (id: number, lockToken: string, delayMs: number) => Effect.Effect<boolean, MinionError>;
   readonly updateTokens: (id: number, lockToken: string, update: TokenUpdate) => Effect.Effect<boolean, MinionError>;
   readonly readInbox: (id: number, lockToken: string) => Effect.Effect<Array<InboxMessage>, MinionError>;
   readonly sendMessage: (id: number, payload: unknown, sender: string) => Effect.Effect<InboxMessage | null, MinionError>;
@@ -115,6 +117,8 @@ export const makeMinionQueueService = (engine: BrainEngine): MinionQueueEffectSe
     handleTimeouts: () => queueAdapter('handle_timeouts', () => queue.handleTimeouts()),
     handleWallClockTimeouts: (defaultTimeoutMs) => queueAdapter('handle_wall_clock_timeouts', () => queue.handleWallClockTimeouts(defaultTimeoutMs)),
     updateProgress: (id, token, progress) => queueAdapter('update_progress', () => queue.updateProgress(id, token, progress)),
+    logJob: (id, token, message) => queueAdapter('log_job', () => queue.logJob(id, token, message)),
+    deferJob: (id, token, delayMs) => queueAdapter('defer_job', () => queue.deferJob(id, token, delayMs)),
     updateTokens: (id, token, update) => queueAdapter('update_tokens', () => queue.updateTokens(id, token, update)),
     readInbox: (id, token) => queueAdapter('read_inbox', () => queue.readInbox(id, token)),
     sendMessage: (id, payload, sender) => queueAdapter('send_message', () => queue.sendMessage(id, payload, sender)),

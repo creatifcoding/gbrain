@@ -4,14 +4,24 @@
  */
 
 import { Effect } from 'effect';
+import { MinionError } from '../core/effect/errors.ts';
 import type { BrainEngine } from '../core/engine.ts';
 import { makeMinionQueueService } from '../core/minions/effect-services.ts';
-import { MinionWorker } from '../core/minions/worker.ts';
+import { makeMinionWorkerService, type MinionWorkerEffectService } from '../core/minions/worker-effect.ts';
+import type { EffectMinionHandler } from '../core/minions/types.ts';
 import { WORKER_EXIT_RSS_WATCHDOG } from '../core/minions/worker-exit-codes.ts';
 import type { MinionJob, MinionJobStatus } from '../core/minions/types.ts';
 import type { PaceKeyOverrides } from '../core/pace-mode.ts';
 import { loadConfig, isThinClient } from '../core/config.ts';
 import { callRemoteTool, unpackToolResult } from '../core/mcp-client.ts';
+import { loadPluginsFromEnv } from '../core/minions/plugin-loader.ts';
+import { BRAIN_TOOL_ALLOWLIST } from '../core/minions/tools/brain-allowlist.ts';
+import { registerWorker } from '../core/minions/worker-registry.ts';
+import { makeContextualReindexHandler } from '../core/minions/handlers/contextual-reindex-per-chunk.ts';
+import { shellHandler } from '../core/minions/handlers/shell.ts';
+import { makeSubagentHandler } from '../core/minions/handlers/subagent.ts';
+import { subagentAggregatorHandler } from '../core/minions/handlers/subagent-aggregator.ts';
+import { makeIngestCaptureHandler } from '../core/minions/handlers/ingest-capture.ts';
 import { parseNiceValue, applyNiceness, getEffectiveNiceness, formatNice } from '../core/minions/niceness.ts';
 
 function parseFlag(args: string[], flag: string): string | undefined {
@@ -379,35 +389,30 @@ HANDLER TYPES (built in)
         // 'unhealthy' listener, a DB blip would trip emitUnhealthy's
         // no-listener fallback and call process.exit(1) from inside the
         // library, killing the user's CLI session.
-        const worker = new MinionWorker(engine, {
-          queue: queueName, pollInterval: 100, healthCheckInterval: 0,
-        });
 
-        // Register built-in handlers
-        await registerBuiltinHandlers(worker, engine);
-
-        if (!worker.registeredNames.includes(name)) {
-          console.error(`Error: Unknown job type '${name}'.`);
-          console.error(`Available types: ${worker.registeredNames.join(', ')}`);
-          console.error(`Register custom types with worker.register('${name}', handler).`);
-          process.exit(1);
-        }
-
-        // Run worker for one job then stop
         const startTime = Date.now();
-        const workerPromise = worker.start();
-        // Poll until this job completes
-        const pollInterval = setInterval(async () => {
-          const updated = await Effect.runPromise(queue.getJob(job.id));
-          if (updated && ['completed', 'failed', 'dead', 'cancelled'].includes(updated.status)) {
-            worker.stop();
-            clearInterval(pollInterval);
+        const final = await Effect.runPromise(Effect.scoped(Effect.gen(function*() {
+          const worker = yield* makeMinionWorkerService(queue, {
+            queue: queueName,
+            pollInterval: 100,
+            healthCheckInterval: 0,
+          });
+          yield* registerBuiltinHandlers(worker, engine);
+          const names = yield* worker.registeredNames;
+          if (!names.includes(name)) {
+            return yield* Effect.fail(new Error(`Unknown job type '${name}'. Available types: ${names.join(', ')}`));
           }
-        }, 200);
-        await workerPromise;
-        clearInterval(pollInterval);
-
-        const final = await Effect.runPromise(queue.getJob(job.id));
+          yield* Effect.forkScoped(worker.run);
+          const poll = (): Effect.Effect<MinionJob | null, never> => queue.getJob(job.id).pipe(
+            Effect.catch(() => Effect.succeed(null)),
+            Effect.flatMap((current) => current && ['completed', 'failed', 'dead', 'cancelled'].includes(current.status)
+              ? Effect.succeed(current)
+              : Effect.sleep(200).pipe(Effect.andThen(poll))),
+          );
+          const completed = yield* poll();
+          yield* worker.stop;
+          return completed;
+        })));
         const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
         if (final?.status === 'completed') {
           console.log(`Job #${job.id} completed in ${elapsed}s`);
@@ -701,25 +706,26 @@ HANDLER TYPES (built in)
       const sigkillRescue = hasFlag(args, '--sigkill-rescue');
       const wedgeRescue = hasFlag(args, '--wedge-rescue');
 
-      // Smoke harness is short-lived and has no listener — disable the health
-      // timer so the no-listener fallback can't trip process.exit(1) mid-test.
-      const worker = new MinionWorker(engine, {
-        queue: 'smoke', pollInterval: 100, healthCheckInterval: 0,
-      });
-      worker.register('noop', async () => ({ ok: true, at: new Date().toISOString() }));
-
+      // Smoke harness is short-lived; it owns a scoped Effect worker.
       const job = await Effect.runPromise(queue.add('noop', {}, { queue: 'smoke', max_attempts: 1 }));
-      const workerPromise = worker.start();
-
-      const timeoutMs = 15000;
-      let final: MinionJob | null = null;
-      for (let elapsed = 0; elapsed < timeoutMs; elapsed += 100) {
-        await new Promise(r => setTimeout(r, 100));
-        final = await Effect.runPromise(queue.getJob(job.id));
-        if (final && ['completed', 'failed', 'dead', 'cancelled'].includes(final.status)) break;
-      }
-      worker.stop();
-      await workerPromise;
+      const final = await Effect.runPromise(Effect.scoped(Effect.gen(function*() {
+        const worker = yield* makeMinionWorkerService(queue, {
+          queue: 'smoke',
+          pollInterval: 100,
+          healthCheckInterval: 0,
+        });
+        yield* worker.register('noop', () => Effect.sync(() => ({ ok: true, at: new Date().toISOString() })));
+        yield* Effect.forkScoped(worker.run);
+        const wait = (): Effect.Effect<MinionJob | null, never> => queue.getJob(job.id).pipe(
+          Effect.catch(() => Effect.succeed(null)),
+          Effect.flatMap((current) => current && ['completed', 'failed', 'dead', 'cancelled'].includes(current.status)
+            ? Effect.succeed(current)
+            : Effect.sleep(100).pipe(Effect.andThen(wait))),
+        );
+        const completed = yield* wait();
+        yield* worker.stop;
+        return completed;
+      })));
 
       const elapsedSec = ((Date.now() - startTime) / 1000).toFixed(2);
       if (final?.status !== 'completed') {
@@ -906,29 +912,14 @@ HANDLER TYPES (built in)
       try { await Effect.runPromise(queue.ensureSchema()); }
       catch (e) { console.error(e instanceof Error ? e.message : String(e)); process.exit(1); }
 
-      const worker = new MinionWorker(engine, {
-        queue: queueName, concurrency, maxRssMb, healthCheckInterval,
-      });
-      await registerBuiltinHandlers(worker, engine);
-
-      // Subscribe to self-health failures emitted by the worker. Library code
-      // (worker.ts) never calls process.exit directly so it stays embeddable;
-      // this CLI layer is the right place to terminate the process and let
-      // the external PM (systemd, Docker, cron watchdog) restart cleanly.
-      worker.on('unhealthy', (info) => {
-        if (info.reason === 'db_dead') {
-          console.error(
-            `[health] FATAL: DB unreachable after ${info.consecutiveFailures} probes (${info.message}). ` +
-            `Exiting for process-manager restart.`,
-          );
-        } else {
-          console.error(
-            `[health] FATAL: Worker stalled — ${info.waitingCount} waiting job(s) for ` +
-            `registered handlers, ${info.idleMinutes}m idle. Exiting for process-manager restart.`,
-          );
-        }
-        process.exit(1);
-      });
+      const worker = await Effect.runPromise(makeMinionWorkerService(queue, {
+        queue: queueName,
+        concurrency,
+        maxRssMb,
+        healthCheckInterval,
+      }));
+      await Effect.runPromise(registerBuiltinHandlers(worker, engine));
+      const handlerNames = await Effect.runPromise(worker.registeredNames);
 
       const isSupervisedChild = process.env.GBRAIN_SUPERVISED === '1';
       let watchdogNote = '';
@@ -949,13 +940,12 @@ HANDLER TYPES (built in)
         : '';
       const niceNote = niceResult ? `, nice: ${formatNice(niceResult.effective ?? niceVal!)}` : '';
       console.log(`Minion worker started (queue: ${queueName}, concurrency: ${concurrency}${watchdogNote}${healthNote}${niceNote})`);
-      console.log(`Registered handlers: ${worker.registeredNames.join(', ')}`);
+      console.log(`Registered handlers: ${handlerNames.join(', ')}`);
 
       // Register in the live worker registry (issue #1815) so jobs stats / doctor
       // can report this worker's effective niceness. Cleanup runs on BOTH the
       // finally below AND process.on('exit') — the unhealthy handler's
       // process.exit(1) bypasses the awaited finally (Codex #10).
-      const { registerWorker } = await import('../core/minions/worker-registry.ts');
       const unregisterWorker = registerWorker({
         pid: process.pid,
         queue: queueName,
@@ -966,7 +956,7 @@ HANDLER TYPES (built in)
       process.on('exit', () => unregisterWorker());
 
       try {
-        await worker.start();
+        await Effect.runPromise(Effect.scoped(worker.run));
       } finally {
         unregisterWorker();
         // Release the DB connection pool immediately on shutdown so
@@ -989,7 +979,8 @@ HANDLER TYPES (built in)
         // engine-disconnect above). Explicit process.exit also guarantees the
         // code even if a lingering handle would otherwise keep the process
         // alive past natural exit (issue #1678, Codex #7).
-        if (worker.rssWatchdogTriggered) {
+        const workerHealth = await Effect.runPromise(worker.health);
+        if (workerHealth.rssWatchdogTriggered) {
           process.exit(WORKER_EXIT_RSS_WATCHDOG);
         }
       }
@@ -1310,18 +1301,23 @@ HANDLER TYPES (built in)
  *
  * Per the v0.11.1 plan (Codex architecture #5 — tension 3).
  */
-export async function registerBuiltinHandlers(
-  worker: MinionWorker,
+export const registerBuiltinHandlers = (
+  worker: MinionWorkerEffectService,
   engine: BrainEngine,
   opts?: { quiet?: boolean },
-): Promise<void> {
+): Effect.Effect<void, MinionError> => {
+  const registrations: Array<Effect.Effect<void, MinionError>> = [];
+  const register = (name: string, handler: EffectMinionHandler) => {
+    registrations.push(worker.register(name, handler));
+  };
   // `quiet` suppresses the informational startup stderr lines. The supervisor
   // (issue #1801) runs this against a throwaway worker purely to read
   // `registeredNames` for wedge name-scoping — it must not spam the operator's
   // terminal with "shell handler registered…" lines. The real `jobs work` path
   // omits opts and prints as before.
   const quiet = opts?.quiet === true;
-  worker.register('sync', async (job) => {
+  register('sync', (job) => Effect.tryPromise({
+      try: async () => {
     const { performSync } = await import('./sync.ts');
     const repoPath = typeof job.data.repoPath === 'string' ? job.data.repoPath : undefined;
     const noPull = !!job.data.noPull;
@@ -1422,9 +1418,13 @@ export async function registerBuiltinHandlers(
     }
 
     return { ...result, embed_job_id: embedJobId, embed_skip_reason: embedSkipReason };
-  });
 
-  worker.register('embed', async (job) => {
+      },
+      catch: () => new MinionError({ reason: 'sql_failure', operation: 'minion_handler', retryable: false }),
+    }));
+
+  register('embed', (job) => Effect.tryPromise({
+      try: async () => {
     const { runEmbedCore } = await import('./embed.ts');
     // Primary Minion progress channel is job.updateProgress (DB-backed,
     // readable via `gbrain jobs get <id>`). Stderr from the worker daemon
@@ -1454,16 +1454,23 @@ export async function registerBuiltinHandlers(
       },
     });
     return { embedded: true };
-  });
 
-  worker.register('lint', async (job) => {
+      },
+      catch: () => new MinionError({ reason: 'sql_failure', operation: 'minion_handler', retryable: false }),
+    }));
+
+  register('lint', (job) => Effect.tryPromise({
+      try: async () => {
     const { runLintCore } = await import('./lint.ts');
     const target = typeof job.data.dir === 'string' ? job.data.dir : '.';
     // issue #1678: reuse the worker's live engine for lint's content-sanity
     // DB lift so it doesn't create + disconnect a competing engine.
     const result = await runLintCore({ target, fix: !!job.data.fix, dryRun: !!job.data.dryRun, engine });
     return result;
-  });
+
+      },
+      catch: () => new MinionError({ reason: 'sql_failure', operation: 'minion_handler', retryable: false }),
+    }));
 
   // v0.41.11.0 — extract-conversation-facts. NOT in PROTECTED_JOB_NAMES
   // because per-call cost is bounded by `data.max_cost_usd` (default
@@ -1471,7 +1478,8 @@ export async function registerBuiltinHandlers(
   // BudgetTracker inside its own process. BudgetExhausted is caught at
   // the core level and returned as `result.budget_exhausted: true` (NOT
   // a job failure) so the user can resume with a higher cap.
-  worker.register('extract-conversation-facts', async (job) => {
+  register('extract-conversation-facts', (job) => Effect.tryPromise({
+      try: async () => {
     const { runExtractConversationFactsCore } = await import('./extract-conversation-facts.ts');
     const sourceId = typeof job.data.sourceId === 'string' ? job.data.sourceId : undefined;
     if (!sourceId) {
@@ -1503,13 +1511,17 @@ export async function registerBuiltinHandlers(
       workers: typeof job.data.workers === 'number' ? job.data.workers : undefined,
     });
     return result;
-  });
+
+      },
+      catch: () => new MinionError({ reason: 'sql_failure', operation: 'minion_handler', retryable: false }),
+    }));
 
   // v0.42.x (#2390) — Life Chronicle event extraction. NOT protected (bounded
   // LLM spend per page; no shell). Enqueued by the put_page chronicle backstop
   // and by `gbrain chronicle backfill`. Idempotent (content-addressed event
   // slugs + projection upsert), so a retry re-runs to the same state.
-  worker.register('chronicle_extract', async (job) => {
+  register('chronicle_extract', (job) => Effect.tryPromise({
+      try: async () => {
     const slug = typeof job.data.slug === 'string' ? job.data.slug : undefined;
     if (!slug) throw new Error('chronicle_extract job requires data.slug');
     const sourceId = typeof job.data.sourceId === 'string' ? job.data.sourceId : undefined;
@@ -1522,7 +1534,10 @@ export async function registerBuiltinHandlers(
       tz,
       signal: (job as { signal?: AbortSignal }).signal,
     });
-  });
+
+      },
+      catch: () => new MinionError({ reason: 'sql_failure', operation: 'minion_handler', retryable: false }),
+    }));
 
   // v0.41.39 (#1700) — enrich. NOT in PROTECTED_JOB_NAMES: per-call cost is
   // bounded by data.maxCostUsd (default DEFAULT_MAX_COST_USD) and the handler
@@ -1530,7 +1545,8 @@ export async function registerBuiltinHandlers(
   // at the core level and returned as result.budget_exhausted (NOT a failure).
   // Strict per-source: the CLI fans out one job per source when --source is
   // omitted, so a job ALWAYS carries data.sourceId.
-  worker.register('enrich', async (job) => {
+  register('enrich', (job) => Effect.tryPromise({
+      try: async () => {
     const { runEnrichCore } = await import('./enrich.ts');
     const sourceId = typeof job.data.sourceId === 'string' ? job.data.sourceId : undefined;
     if (!sourceId) {
@@ -1555,32 +1571,48 @@ export async function registerBuiltinHandlers(
       force: !!job.data.force,
     });
     return result;
-  });
+
+      },
+      catch: () => new MinionError({ reason: 'sql_failure', operation: 'minion_handler', retryable: false }),
+    }));
 
   // v0.40.3.0 T8b: RemediationStep consumer handlers. Thin wrappers
   // around already-shipping CLI commands so doctor --remediate can
   // submit them as Minion jobs. NOT in PROTECTED_JOB_NAMES (no shell
   // exec, no cost spike, MCP-safe).
-  worker.register('lint-fix', async (job) => {
+  register('lint-fix', (job) => Effect.tryPromise({
+      try: async () => {
     const { runLintCore } = await import('./lint.ts');
     const target = typeof job.data.dir === 'string' ? job.data.dir : '.';
     // issue #1678: reuse the worker's live engine (see 'lint' handler).
     return await runLintCore({ target, fix: true, dryRun: false, engine });
-  });
 
-  worker.register('integrity-auto', async () => {
+      },
+      catch: () => new MinionError({ reason: 'sql_failure', operation: 'minion_handler', retryable: false }),
+    }));
+
+  register('integrity-auto', () => Effect.tryPromise({
+      try: async () => {
     const { runIntegrity } = await import('./integrity.ts');
     await runIntegrity(['auto']);
     return { ok: true };
-  });
 
-  worker.register('sync-retry-failed', async () => {
+      },
+      catch: () => new MinionError({ reason: 'sql_failure', operation: 'minion_handler', retryable: false }),
+    }));
+
+  register('sync-retry-failed', () => Effect.tryPromise({
+      try: async () => {
     const { runSync } = await import('./sync.ts');
     await Effect.runPromise(runSync(engine, ['--retry-failed']));
     return { ok: true };
-  });
 
-  worker.register('import', async (job) => {
+      },
+      catch: () => new MinionError({ reason: 'sql_failure', operation: 'minion_handler', retryable: false }),
+    }));
+
+  register('import', (job) => Effect.tryPromise({
+      try: async () => {
     // import.ts Core extraction deferred to v0.12.0 (import has parallel
     // workers + checkpointing). Keep the CLI wrapper call but note the
     // worker-kill risk is bounded: import's only process.exit fires on
@@ -1591,9 +1623,13 @@ export async function registerBuiltinHandlers(
     if (job.data.noEmbed) importArgs.push('--no-embed');
     await runImport(engine, importArgs);
     return { imported: true };
-  });
 
-  worker.register('extract', async (job) => {
+      },
+      catch: () => new MinionError({ reason: 'sql_failure', operation: 'minion_handler', retryable: false }),
+    }));
+
+  register('extract', (job) => Effect.tryPromise({
+      try: async () => {
     const { runExtractCore } = await import('./extract.ts');
     const mode = (typeof job.data.mode === 'string' && ['links', 'timeline', 'all'].includes(job.data.mode))
       ? (job.data.mode as 'links' | 'timeline' | 'all')
@@ -1602,16 +1638,23 @@ export async function registerBuiltinHandlers(
       ? job.data.dir
       : (await engine.getConfig('sync.repo_path')) ?? '.';
     return await runExtractCore(engine, { mode, dir, dryRun: !!job.data.dryRun });
-  });
 
-  worker.register('backlinks', async (job) => {
+      },
+      catch: () => new MinionError({ reason: 'sql_failure', operation: 'minion_handler', retryable: false }),
+    }));
+
+  register('backlinks', (job) => Effect.tryPromise({
+      try: async () => {
     const { runBacklinksCore } = await import('./backlinks.ts');
     const action: 'check' | 'fix' = job.data.action === 'check' ? 'check' : 'fix';
     const dir = typeof job.data.dir === 'string'
       ? job.data.dir
       : (await engine.getConfig('sync.repo_path')) ?? '.';
     return await runBacklinksCore({ action, dir, dryRun: !!job.data.dryRun });
-  });
+
+      },
+      catch: () => new MinionError({ reason: 'sql_failure', operation: 'minion_handler', retryable: false }),
+    }));
 
   // Autopilot-cycle handler: delegates to runCycle. Shares the exact same
   // phase set and ordering as `gbrain dream` and autopilot's inline path —
@@ -1630,16 +1673,14 @@ export async function registerBuiltinHandlers(
   // leaser per D26 P0-3 + delegates to contextual-retrieval-service.ts
   // for the two-phase build.
   {
-    const { makeContextualReindexHandler } = await import(
-      '../core/minions/handlers/contextual-reindex-per-chunk.ts'
-    );
-    worker.register('contextual_reindex_per_chunk', makeContextualReindexHandler({ engine }));
+    register('contextual_reindex_per_chunk', makeContextualReindexHandler({ engine }));
   }
 
   // derivation); the handler returns { partial, status, report } so
   // `gbrain jobs get <id>` shows the full structured report. Does NOT
   // throw on partial: a flaky phase must not block every future cycle.
-  worker.register('autopilot-cycle', async (job) => {
+  register('autopilot-cycle', (job) => Effect.tryPromise({
+      try: async () => {
     const { runCycle } = await import('../core/cycle.ts');
     // v0.41.30 (T2): fall back to null (NOT cwd '.') when no repo is configured.
     // The queued cycle is the same primitive `gbrain dream` uses; a checkout-less
@@ -1757,7 +1798,10 @@ export async function registerBuiltinHandlers(
       status: report.status,
       report,
     };
-  });
+
+      },
+      catch: () => new MinionError({ reason: 'sql_failure', operation: 'minion_handler', retryable: false }),
+    }));
 
   // #2194 fix #3 / #2227 bug #3 — brain-wide maintenance. Runs the `global`
   // cycle phases (embed, orphans, purge, resolve_symbol_edges, grade_takes,
@@ -1765,7 +1809,8 @@ export async function registerBuiltinHandlers(
   // of N times concurrently across per-source cycles (the 4→10GB RSS blowout).
   // No source_id → uses the legacy global cycle lock; stamps autopilot.last_global_at
   // on success so the dispatch gate backs off.
-  worker.register('autopilot-global-maintenance', async (job) => {
+  register('autopilot-global-maintenance', (job) => Effect.tryPromise({
+      try: async () => {
     const { runCycle, GLOBAL_PHASES, LAST_GLOBAL_AT_KEY, ALL_PHASES } = await import('../core/cycle.ts');
     const repoPath: string | null = typeof job.data.repoPath === 'string'
       ? job.data.repoPath
@@ -1800,14 +1845,16 @@ export async function registerBuiltinHandlers(
       status: report.status,
       report,
     };
-  });
+
+      },
+      catch: () => new MinionError({ reason: 'sql_failure', operation: 'minion_handler', retryable: false }),
+    }));
 
   // Shell handler is always registered. Runtime env guard lives inside the
   // handler so claimed jobs emit a clear rejection log on workers missing
   // GBRAIN_ALLOW_SHELL_JOBS=1.
   {
-    const { shellHandler } = await import('../core/minions/handlers/shell.ts');
-    worker.register('shell', shellHandler);
+    register('shell', shellHandler);
     if (!quiet) {
       if (process.env.GBRAIN_ALLOW_SHELL_JOBS === '1') {
         process.stderr.write('[minion worker] shell handler enabled (GBRAIN_ALLOW_SHELL_JOBS=1)\n');
@@ -1824,10 +1871,8 @@ export async function registerBuiltinHandlers(
   // PROTECTED_JOB_NAMES + TrustedSubmitOpts (MCP can't submit subagent
   // jobs; only the CLI path with allowProtectedSubmit can). No separate
   // cost-ceremony env flag needed.
-  const { makeSubagentHandler } = await import('../core/minions/handlers/subagent.ts');
-  const { subagentAggregatorHandler } = await import('../core/minions/handlers/subagent-aggregator.ts');
-  worker.register('subagent', makeSubagentHandler({ engine }));
-  worker.register('subagent_aggregator', subagentAggregatorHandler);
+  register('subagent', makeSubagentHandler({ engine }));
+  register('subagent_aggregator', subagentAggregatorHandler);
   process.stderr.write('[minion worker] subagent handlers enabled\n');
 
   // ============================================================
@@ -1838,8 +1883,7 @@ export async function registerBuiltinHandlers(
   // to land as a brain page under inbox/YYYY-MM-DD-<hash6> (or the
   // caller-provided slug).
   // ============================================================
-  const { makeIngestCaptureHandler } = await import('../core/minions/handlers/ingest-capture.ts');
-  worker.register('ingest_capture', makeIngestCaptureHandler(engine));
+  register('ingest_capture', makeIngestCaptureHandler(engine));
 
   // ============================================================
   // v0.36+ brain-health-100 wave: 11 new handlers for autonomous
@@ -1853,7 +1897,8 @@ export async function registerBuiltinHandlers(
   // recompute_emotional_weight.
   // ============================================================
 
-  worker.register('reindex', async (job) => {
+  register('reindex', (job) => Effect.tryPromise({
+      try: async () => {
     const { runReindex } = await import('./reindex.ts');
     const args: string[] = ['--markdown'];
     if (typeof job.data.limit === 'number') args.push('--limit', String(job.data.limit));
@@ -1862,21 +1907,33 @@ export async function registerBuiltinHandlers(
     if (typeof job.data.repoPath === 'string') args.push('--repo', job.data.repoPath);
     const result = await runReindex(engine, args);
     return { ...result, ran: 'reindex' };
-  });
 
-  worker.register('repair-jsonb', async (job) => {
+      },
+      catch: () => new MinionError({ reason: 'sql_failure', operation: 'minion_handler', retryable: false }),
+    }));
+
+  register('repair-jsonb', (job) => Effect.tryPromise({
+      try: async () => {
     const { repairJsonb } = await import('./repair-jsonb.ts');
     const dryRun = !!job.data.dryRun;
     const result = await repairJsonb({ dryRun });
     return result;
-  });
 
-  worker.register('orphans', async (_job) => {
+      },
+      catch: () => new MinionError({ reason: 'sql_failure', operation: 'minion_handler', retryable: false }),
+    }));
+
+  register('orphans', (_job) => Effect.tryPromise({
+      try: async () => {
     const result = await engine.findOrphanPages();
     return { count: result.length, orphans: result };
-  });
 
-  worker.register('integrity', async (job) => {
+      },
+      catch: () => new MinionError({ reason: 'sql_failure', operation: 'minion_handler', retryable: false }),
+    }));
+
+  register('integrity', (job) => Effect.tryPromise({
+      try: async () => {
     const { runIntegrity } = await import('./integrity.ts');
     const args: string[] = [];
     args.push(job.data.mode === 'auto' ? 'auto' : 'check');
@@ -1884,9 +1941,13 @@ export async function registerBuiltinHandlers(
     if (job.data.dryRun) args.push('--dry-run');
     await runIntegrity(args);
     return { ran: 'integrity', mode: args[0] };
-  });
 
-  worker.register('purge', async (job) => {
+      },
+      catch: () => new MinionError({ reason: 'sql_failure', operation: 'minion_handler', retryable: false }),
+    }));
+
+  register('purge', (job) => Effect.tryPromise({
+      try: async () => {
     const scope = (typeof job.data.scope === 'string' && ['pages', 'sources', 'all'].includes(job.data.scope))
       ? (job.data.scope as 'pages' | 'sources' | 'all')
       : 'all';
@@ -1906,13 +1967,17 @@ export async function registerBuiltinHandlers(
     const { purgeStaleCheckpoints } = await import('../core/op-checkpoint.ts');
     const checkpointsPurged = await purgeStaleCheckpoints(engine, 7);
     return { pagesPurged, sourcesPurged, checkpointsPurged, dryRun };
-  });
+
+      },
+      catch: () => new MinionError({ reason: 'sql_failure', operation: 'minion_handler', retryable: false }),
+    }));
 
   // Phase-wrapper handlers — each delegates to runCycle({ phases: [name] }).
   // Cycle owns the lock + abort signal + progress reporter per D10.
   // Smaller diff than full standalone phase extraction; cycle.ts remains
   // the single source of truth for phase semantics.
-  const makePhaseHandler = (phase: string) => async (job: any) => {
+  const makePhaseHandler = (phase: string) => (job: any) => Effect.tryPromise({
+    try: async () => {
     const { runCycle } = await import('../core/cycle.ts');
     // v0.41.38 (codex P2 review): fall back to null (NOT cwd '.') when no repo
     // is configured, matching the autopilot-cycle handler + `gbrain dream`. On a
@@ -1928,17 +1993,19 @@ export async function registerBuiltinHandlers(
       signal: job.signal,
     });
     return { phase, status: report.status, report };
-  };
+    },
+    catch: () => new MinionError({ reason: 'sql_failure', operation: 'minion_phase_handler', retryable: false }),
+  });
 
   // PROTECTED — internally spawn subagent children
-  worker.register('synthesize', makePhaseHandler('synthesize'));
-  worker.register('patterns', makePhaseHandler('patterns'));
-  worker.register('consolidate', makePhaseHandler('consolidate'));
+  register('synthesize', makePhaseHandler('synthesize'));
+  register('patterns', makePhaseHandler('patterns'));
+  register('consolidate', makePhaseHandler('consolidate'));
 
   // Open — DB writes only, no LLM spend
-  worker.register('extract_facts', makePhaseHandler('extract_facts'));
-  worker.register('resolve_symbol_edges', makePhaseHandler('resolve_symbol_edges'));
-  worker.register('recompute_emotional_weight', makePhaseHandler('recompute_emotional_weight'));
+  register('extract_facts', makePhaseHandler('extract_facts'));
+  register('resolve_symbol_edges', makePhaseHandler('resolve_symbol_edges'));
+  register('recompute_emotional_weight', makePhaseHandler('recompute_emotional_weight'));
 
   // v0.42.x (#1685 GAP D) — PROTECTED bounded extract_atoms backlog drain.
   // Thin wrapper over the shared helper (DECISION 5A) so the CLI `--drain`
@@ -1946,7 +2013,8 @@ export async function registerBuiltinHandlers(
   // window / defer behavior. On LockUnavailableError (the routine cycle holds
   // the per-source lock) the job completes `{ deferred: true }` and retries
   // next tick instead of failing — cooperative interleave (CODEX accepted).
-  worker.register('extract-atoms-drain', async (job) => {
+  register('extract-atoms-drain', (job) => Effect.tryPromise({
+      try: async () => {
     const { runExtractAtomsDrainForSource } = await import('../core/cycle/extract-atoms-drain.ts');
     const { LockUnavailableError } = await import('../core/db-lock.ts');
     const sourceId = typeof job.data.sourceId === 'string' ? job.data.sourceId : undefined;
@@ -1968,34 +2036,46 @@ export async function registerBuiltinHandlers(
       }
       throw e;
     }
-  });
+
+      },
+      catch: () => new MinionError({ reason: 'sql_failure', operation: 'minion_handler', retryable: false }),
+    }));
 
   // v0.40 Federated Sync v2 — embed-backfill: per-source decoupled embed.
   // Cost-bounded via D6 ($10/job BudgetTracker) + D19 (source-level cooldown
   // + 24h rolling cap, gated at submit time). NOT in PROTECTED_JOB_NAMES —
   // embedding-only spend, no API-by-the-minute risk like subagent.
-  worker.register('embed-backfill', async (job) => {
+  register('embed-backfill', (job) => Effect.tryPromise({
+      try: async () => {
     const { makeEmbedBackfillHandler } = await import('../core/minions/handlers/embed-backfill.ts');
     return await makeEmbedBackfillHandler(engine)(job);
-  });
+
+      },
+      catch: () => new MinionError({ reason: 'sql_failure', operation: 'minion_handler', retryable: false }),
+    }));
 
   // v0.41.18.0 (A10, T7): extract-ner handler for the gbrain onboard
   // remediation pipeline. Wraps extractNerLinks; emits typed_ner kind
   // alongside the by-mention 'plain' kind. NOT in PROTECTED_JOB_NAMES
   // (regex-only, no LLM spend).
-  worker.register('extract-ner', async (job) => {
+  register('extract-ner', (job) => Effect.tryPromise({
+      try: async () => {
     const { extractNerLinks } = await import('../core/extract-ner.ts');
     const data = (job.data ?? {}) as { sourceId?: string };
     return await extractNerLinks(engine, {
       sourceIdFilter: data.sourceId,
     });
-  });
+
+      },
+      catch: () => new MinionError({ reason: 'sql_failure', operation: 'minion_handler', retryable: false }),
+    }));
 
   // v0.41.18.0 (A12, T9): extract-takes-from-pages handler. PROTECTED
   // (LLM-bearing). Two-gate consent enforced at the handler boundary:
   // refuses to run unless takes.bootstrap_enabled config is true, even
   // when allowProtectedSubmit was set at queue.add time.
-  worker.register('extract-takes-from-pages', async (job) => {
+  register('extract-takes-from-pages', (job) => Effect.tryPromise({
+      try: async () => {
     const { extractTakesFromPages } = await import('../core/extract-takes-from-pages.ts');
     const data = (job.data ?? {}) as { sourceId?: string; maxPages?: number };
     const bootstrapCfg = await engine.getConfig('takes.bootstrap_enabled');
@@ -2005,24 +2085,32 @@ export async function registerBuiltinHandlers(
       sourceIdFilter: data.sourceId,
       maxPages: data.maxPages,
     });
-  });
+
+      },
+      catch: () => new MinionError({ reason: 'sql_failure', operation: 'minion_handler', retryable: false }),
+    }));
 
   // v0.41.18.0 (A11, T8): extract-timeline-from-meetings handler. Wraps
   // extractTimelineFromMeetings. NOT in PROTECTED_JOB_NAMES (pure SQL + string
   // scan, no LLM spend).
-  worker.register('extract-timeline-from-meetings', async (job) => {
+  register('extract-timeline-from-meetings', (job) => Effect.tryPromise({
+      try: async () => {
     const { extractTimelineFromMeetings } = await import('../core/extract-timeline-from-meetings.ts');
     const data = (job.data ?? {}) as { sourceId?: string };
     return await extractTimelineFromMeetings(engine, {
       sourceIdFilter: data.sourceId,
     });
-  });
+
+      },
+      catch: () => new MinionError({ reason: 'sql_failure', operation: 'minion_handler', retryable: false }),
+    }));
 
   // v0.41.18.0 (A13): embed-catch-up handler for the gbrain onboard
   // remediation pipeline. Wraps runEmbedCore with stale + catchUp + the
   // priority/batchSize the recommendation supplies. NOT in
   // PROTECTED_JOB_NAMES (embedding spend only).
-  worker.register('embed-catch-up', async (job) => {
+  register('embed-catch-up', (job) => Effect.tryPromise({
+      try: async () => {
     const { runEmbedCore } = await import('./embed.ts');
     const data = (job.data ?? {}) as {
       sourceId?: string;
@@ -2036,7 +2124,10 @@ export async function registerBuiltinHandlers(
       priority: data.priority,
       sourceId: data.sourceId,
     });
-  });
+
+      },
+      catch: () => new MinionError({ reason: 'sql_failure', operation: 'minion_handler', retryable: false }),
+    }));
 
   // v0.42 type-unification (T10): unify-types PROTECTED handler. Pack-upgrade
   // migration that retypes 25K+ pages, creates alias rows, converts edge-
@@ -2044,7 +2135,8 @@ export async function registerBuiltinHandlers(
   // manual_only via src/core/onboard/render.ts:MANUAL_ONLY_PROTECTED_JOBS.
   // Operator path: `gbrain jobs submit unify-types --allow-protected --params
   // '{"target_pack":"gbrain-base-v2"}'`.
-  worker.register('unify-types', async (job) => {
+  register('unify-types', (job) => Effect.tryPromise({
+      try: async () => {
     const { runUnifyTypes } = await import('../core/schema-pack/unify-types-handler.ts');
     const data = (job.data ?? {}) as {
       target_pack?: string;
@@ -2068,12 +2160,16 @@ export async function registerBuiltinHandlers(
         process.stderr.write(msg + '\n');
       },
     });
-  });
+
+      },
+      catch: () => new MinionError({ reason: 'sql_failure', operation: 'minion_handler', retryable: false }),
+    }));
 
   // v0.42.0.0 SkillOpt Minion handler — for --background CLI invocations.
   // PROTECTED by name so MCP submission rejects (only trusted CLI can
   // submit). Threaded SkillOptOpts JSON in job.data.
-  worker.register('skillopt', async (job) => {
+  register('skillopt', (job) => Effect.tryPromise({
+      try: async () => {
     const { runSkillOpt } = await import('../core/skillopt/orchestrator.ts');
     const data = (job.data ?? {}) as Record<string, unknown>;
     const skillsDir = String(data.skills_dir ?? '');
@@ -2112,27 +2208,23 @@ export async function registerBuiltinHandlers(
       mutated_skill_file: result.mutatedSkillFile,
       proposed_path: result.proposedPath,
     };
-  });
+
+      },
+      catch: () => new MinionError({ reason: 'sql_failure', operation: 'minion_handler', retryable: false }),
+    }));
 
   process.stderr.write('[minion worker] brain-health-100 handlers registered (12 ops, 4 protected) + embed-backfill (v0.40) + embed-catch-up (v0.42) + unify-types (v0.42) + skillopt (v0.42.0.0, protected)\n');
 
-  // Plugin discovery — one line per discovered plugin (mirrors the
-  // openclaw-seam startup line convention from v0.11+). Loaded
-  // unconditionally; empty GBRAIN_PLUGIN_PATH is a no-op.
-  try {
-    const { loadPluginsFromEnv } = await import('../core/minions/plugin-loader.ts');
-    const { BRAIN_TOOL_ALLOWLIST } = await import('../core/minions/tools/brain-allowlist.ts');
+  const loadPlugins = Effect.sync(() => {
     const validNames = new Set<string>();
-    for (const n of BRAIN_TOOL_ALLOWLIST) validNames.add(`brain_${n}`);
+    for (const name of BRAIN_TOOL_ALLOWLIST) validNames.add(`brain_${name}`);
     const loaded = loadPluginsFromEnv({ validAgentToolNames: validNames });
-    for (const w of loaded.warnings) process.stderr.write(w + '\n');
-    for (const p of loaded.plugins) {
+    for (const warning of loaded.warnings) process.stderr.write(warning + '\n');
+    for (const plugin of loaded.plugins) {
       process.stderr.write(
-        `[plugin-loader] loaded '${p.manifest.name}' v${p.manifest.version} (${p.subagents.length} subagents)\n`,
+        `[plugin-loader] loaded '${plugin.manifest.name}' v${plugin.manifest.version} (${plugin.subagents.length} subagents)\n`,
       );
     }
-  } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
-    process.stderr.write(`[plugin-loader] discovery failed: ${msg}\n`);
-  }
+  }).pipe(Effect.catch(() => Effect.void));
+  return Effect.all(registrations).pipe(Effect.andThen(loadPlugins), Effect.asVoid);
 }

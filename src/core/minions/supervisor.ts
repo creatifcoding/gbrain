@@ -46,6 +46,9 @@ import { dirname } from 'path';
 import type { BrainEngine } from '../engine.ts';
 import { tryAcquireDbLock, type DbLockHandle } from '../db-lock.ts';
 import { currentBrainId } from './worker-registry.ts';
+import { Effect } from 'effect';
+import { makeMinionQueueService } from './effect-services.ts';
+import { makeMinionWorkerService } from './worker-effect.ts';
 
 export type SupervisorEvent =
   | 'started'
@@ -608,19 +611,16 @@ export class MinionSupervisor {
    */
   private async deriveHandlerNames(): Promise<void> {
     try {
-      const [{ MinionWorker }, { registerBuiltinHandlers }] = await Promise.all([
-        import('./worker.ts'),
-        import('../../commands/jobs.ts'),
-      ]);
-      const probe = new MinionWorker(this.engine, {
+      // jobs.ts imports supervisor.ts for the CLI command. This lazy boundary is
+      // intentional: deriving handler names is process-start work, not domain load.
+      const { registerBuiltinHandlers } = await import('../../commands/jobs.ts');
+      const queue = makeMinionQueueService(this.engine);
+      const probe = await Effect.runPromise(makeMinionWorkerService(queue, {
         queue: this.opts.queue,
         healthCheckInterval: 0,
-      });
-      // `shell` is always registered regardless of allowShellJobs (the env only
-      // gates execution), so registeredNames is a static set — `quiet` just
-      // suppresses the informational startup lines during derivation.
-      await registerBuiltinHandlers(probe, this.engine, { quiet: true });
-      this.handlerNames = [...probe.registeredNames];
+      }));
+      await Effect.runPromise(registerBuiltinHandlers(probe, this.engine, { quiet: true }));
+      this.handlerNames = [...await Effect.runPromise(probe.registeredNames)];
     } catch (e) {
       this.handlerNames = [];
       this.emit('health_warn', {
