@@ -15,6 +15,7 @@
  */
 
 import { describe, test, expect } from 'bun:test';
+import { Effect } from 'effect';
 
 // We can't easily import runCycle with a real engine for unit tests,
 // but we CAN test the checkAborted pattern and CycleOpts contract.
@@ -34,11 +35,11 @@ describe('CycleOpts.signal contract (v0.20.5)', () => {
 
     // Call with null engine + minimal opts — should return a report
     // (phases that need engine will be skipped)
-    const report = await runCycle(null, {
+    const report = await Effect.runPromise(runCycle(null, {
       brainDir: '/nonexistent-for-test',
       phases: [], // empty phases = no work
       signal: abort.signal,
-    });
+    }));
 
     expect(report.schema_version).toBe('1');
     expect(report.status).toBeDefined();
@@ -52,11 +53,11 @@ describe('CycleOpts.signal contract (v0.20.5)', () => {
     // With a pre-aborted signal and phases that would run, it should
     // throw or return failed (depending on which phase catches it first)
     try {
-      const report = await runCycle(null, {
+      const report = await Effect.runPromise(runCycle(null, {
         brainDir: '/nonexistent-for-test',
         phases: ['lint'], // lint doesn't need engine, would normally run
         signal: abort.signal,
-      });
+      }));
       // If it returns instead of throwing, status should reflect the abort
       expect(['failed', 'partial']).toContain(report.status);
     } catch (err) {
@@ -74,7 +75,7 @@ describe('CycleOpts.signal contract (v0.20.5)', () => {
     setTimeout(() => abort.abort(new Error('timeout')), 50);
 
     try {
-      const report = await runCycle(null, {
+      const report = await Effect.runPromise(runCycle(null, {
         brainDir: '/nonexistent-for-test',
         phases: ['lint', 'backlinks', 'orphans'],
         signal: abort.signal,
@@ -82,7 +83,7 @@ describe('CycleOpts.signal contract (v0.20.5)', () => {
           // Slow yield to give the abort time to fire
           await new Promise(r => setTimeout(r, 100));
         },
-      });
+      }));
       // If it returned cleanly, not all phases should have run
       // (abort should have prevented later phases)
       const completedPhases = report.phases.length;
@@ -144,7 +145,7 @@ describe('autopilot-cycle handler contract (v0.20.5)', () => {
 
     // Count checkAborted calls in the runCycle function body
     const runCycleBody = cycleSource.slice(
-      cycleSource.indexOf('export async function runCycle'),
+      cycleSource.indexOf('export const runCycle = Effect.fn("Cycle.run")'),
     );
     const checkCalls = (runCycleBody.match(/checkAborted\(opts\.signal\)/g) || []).length;
 
@@ -161,11 +162,11 @@ describe('#1972 — complete cooperative-abort coverage', () => {
     const { runCycle } = await import('../src/core/cycle.ts');
     const abort = new AbortController();
     abort.abort(new Error('timeout'));
-    const report = await runCycle(null, {
+    const report = await Effect.runPromise(runCycle(null, {
       brainDir: '/nonexistent-for-test',
       phases: [],
       signal: abort.signal,
-    });
+    }));
     expect(report.status).toBe('partial');
     expect(report.reason).toBe('aborted');
   });
@@ -173,7 +174,7 @@ describe('#1972 — complete cooperative-abort coverage', () => {
   test('cycle.ts threads opts.signal into every long phase + guards the success stamp', async () => {
     const fs = await import('fs');
     const src = fs.readFileSync(new URL('../src/core/cycle.ts', import.meta.url), 'utf8');
-    const body = src.slice(src.indexOf('export async function runCycle'));
+    const body = src.slice(src.indexOf('export const runCycle = Effect.fn("Cycle.run")'));
     // Each long phase receives the signal.
     expect(body).toContain('runPhaseExtract(engine, brainDir, dryRun, syncPagesAffected, opts.signal)');
     expect(body).toMatch(/runPhaseExtractFacts\([^)]*opts\.signal\)/);
