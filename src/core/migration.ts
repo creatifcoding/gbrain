@@ -1,6 +1,7 @@
 import { createHash } from 'crypto';
 import { realpathSync, statSync } from 'fs';
 import { resolve } from 'path';
+import { Effect, Schema } from 'effect';
 import { performSync } from '../commands/sync.ts';
 import type { SyncResult } from '../commands/sync.ts';
 import type { BrainEngine } from './engine.ts';
@@ -52,33 +53,39 @@ export interface GBrainMigrationRebuildResult {
   inventory: GBrainMigrationInventory;
 }
 
-/** A safe error surface for invalid migration configuration. */
-export class GBrainMigrationStorageConfigError extends Error {
-  constructor(message = 'Migration storage configuration is invalid.') {
-    super(message);
-    this.name = 'GBrainMigrationStorageConfigError';
-  }
-}
+/** A safe typed error surface for invalid migration configuration. */
+export class GBrainMigrationStorageConfigError extends Schema.TaggedErrorClass<GBrainMigrationStorageConfigError>(
+  '@gbrain/core/migration/GBrainMigrationStorageConfigError',
+)('GBrainMigrationStorageConfigError', {
+  message: Schema.String,
+}) {}
 
-/** A safe error surface for inventory rows and read failures. */
-export class GBrainMigrationInventoryError extends Error {
-  constructor(message = 'Migration inventory could not be read.') {
-    super(message);
-    this.name = 'GBrainMigrationInventoryError';
-  }
-}
+/** A safe typed error surface for inventory rows and read failures. */
+export class GBrainMigrationInventoryError extends Schema.TaggedErrorClass<GBrainMigrationInventoryError>(
+  '@gbrain/core/migration/GBrainMigrationInventoryError',
+)('GBrainMigrationInventoryError', {
+  message: Schema.String,
+}) {}
 
-/** A safe error surface for a failed disposable projection rebuild. */
-export class GBrainMigrationRebuildError extends Error {
-  constructor() {
-    super('Migration projection rebuild failed.');
-    this.name = 'GBrainMigrationRebuildError';
-  }
-}
+/** A safe typed error surface for a failed disposable projection rebuild. */
+export class GBrainMigrationRebuildError extends Schema.TaggedErrorClass<GBrainMigrationRebuildError>(
+  '@gbrain/core/migration/GBrainMigrationRebuildError',
+)('GBrainMigrationRebuildError', {
+  message: Schema.String,
+}) {}
+
+const storageConfigError = (message = 'Migration storage configuration is invalid.') =>
+  new GBrainMigrationStorageConfigError({ message });
+
+const inventoryError = (message = 'Migration inventory could not be read.') =>
+  new GBrainMigrationInventoryError({ message });
+
+const rebuildError = () =>
+  new GBrainMigrationRebuildError({ message: 'Migration projection rebuild failed.' });
 
 function canonicalMigrationRepoPath(repoPath: string): string {
   if (typeof repoPath !== 'string' || repoPath.trim().length === 0) {
-    throw new GBrainMigrationStorageConfigError('An explicit repository path is required.');
+    throw storageConfigError('An explicit repository path is required.');
   }
 
   try {
@@ -88,7 +95,7 @@ function canonicalMigrationRepoPath(repoPath: string): string {
     }
     return canonicalPath;
   } catch {
-    throw new GBrainMigrationStorageConfigError('Repository path must name an existing directory.');
+    throw storageConfigError('Repository path must name an existing directory.');
   }
 }
 
@@ -98,7 +105,7 @@ function assertMigrationPageRef(sourceId: string, slug: string): void {
     assertValidSourceId(sourceId);
     validateSlug(slug);
   } catch {
-    throw new GBrainMigrationInventoryError('Migration inventory contains an invalid page reference.');
+    throw inventoryError('Migration inventory contains an invalid page reference.');
   }
 }
 
@@ -128,12 +135,12 @@ export function loadMigrationStorageConfig(repoPath: string): GBrainMigrationSto
   try {
     const loaded = loadStorageConfig(canonicalRepoPath, { emitWarnings: false });
     if (!loaded || (loaded.db_tracked.length === 0 && loaded.db_only.length === 0)) {
-      throw new GBrainMigrationStorageConfigError('Migration storage configuration is required.');
+      throw storageConfigError('Migration storage configuration is required.');
     }
     return normalizeAndValidateStorageConfig(loaded);
   } catch (error) {
     if (error instanceof GBrainMigrationStorageConfigError) throw error;
-    throw new GBrainMigrationStorageConfigError();
+    throw storageConfigError();
   }
 }
 
@@ -145,7 +152,7 @@ export function classifyMigrationStorageTier(
   try {
     return getStorageTier(validateSlug(slug), config);
   } catch {
-    throw new GBrainMigrationStorageConfigError('Migration storage configuration is invalid.');
+    throw storageConfigError('Migration storage configuration is invalid.');
   }
 }
 
@@ -153,85 +160,98 @@ export function classifyMigrationStorageTier(
  * Build a deterministic non-deleted page inventory from gbrain's canonical
  * page/tag projection. The engine ref enumeration excludes soft-deleted pages.
  */
-export async function inventoryMigrationProjection(
-  engine: BrainEngine,
-  config: GBrainMigrationStorageConfig,
-): Promise<GBrainMigrationInventory> {
-  let refs: Array<{ source_id: string; slug: string }>;
-  try {
-    refs = await engine.listAllPageRefs();
-  } catch {
-    throw new GBrainMigrationInventoryError();
-  }
+export const inventoryMigrationProjection = Effect.fn('GbrainMigration.inventoryProjection')(
+  function*(engine: BrainEngine, config: GBrainMigrationStorageConfig) {
+    const refs = yield* Effect.tryPromise({
+      try: () => engine.listAllPageRefs(),
+      catch: () => inventoryError(),
+    });
 
-  refs.sort((left, right) => {
-    if (left.source_id !== right.source_id) {
-      return left.source_id < right.source_id ? -1 : 1;
-    }
-    if (left.slug !== right.slug) {
-      return left.slug < right.slug ? -1 : 1;
-    }
-    return 0;
-  });
+    refs.sort((left, right) => {
+      if (left.source_id !== right.source_id) {
+        return left.source_id < right.source_id ? -1 : 1;
+      }
+      if (left.slug !== right.slug) {
+        return left.slug < right.slug ? -1 : 1;
+      }
+      return 0;
+    });
 
-  const entries: GBrainMigrationInventoryEntry[] = [];
-  for (const { source_id: sourceId, slug } of refs) {
-    assertMigrationPageRef(sourceId, slug);
+    const entries: GBrainMigrationInventoryEntry[] = [];
+    for (const { source_id: sourceId, slug } of refs) {
+      yield* Effect.try({
+        try: () => assertMigrationPageRef(sourceId, slug),
+        catch: () => inventoryError('Migration inventory contains an invalid page reference.'),
+      });
 
-    try {
-      const page = await engine.getPage(slug, { sourceId });
+      const page = yield* Effect.tryPromise({
+        try: () => engine.getPage(slug, { sourceId }),
+        catch: () => inventoryError(),
+      });
       if (!page || page.source_id !== sourceId || page.slug !== slug) {
-        throw new GBrainMigrationInventoryError('Migration page reference could not be resolved.');
+        return yield* Effect.fail(inventoryError('Migration page reference could not be resolved.'));
       }
 
-      const tags = [...await engine.getTags(slug, { sourceId })].sort();
-      const canonicalMarkdown = textEncoder.encode(serializePageToMarkdown(page, tags));
+      const tags = yield* Effect.tryPromise({
+        try: () => engine.getTags(slug, { sourceId }),
+        catch: () => inventoryError(),
+      });
+      let tier: GBrainMigrationTier;
+      try {
+        tier = classifyMigrationStorageTier(slug, config);
+      } catch (cause) {
+        return yield* Effect.fail(
+          cause instanceof GBrainMigrationStorageConfigError
+            ? cause
+            : storageConfigError(),
+        );
+      }
+      const canonicalMarkdown = textEncoder.encode(serializePageToMarkdown(page, [...tags].sort()));
       entries.push({
         sourceId,
         slug,
-        tier: classifyMigrationStorageTier(slug, config),
+        tier,
         canonicalMarkdown,
         contentDigest: createHash('sha256').update(canonicalMarkdown).digest('hex'),
       });
-    } catch (error) {
-      if (error instanceof GBrainMigrationInventoryError || error instanceof GBrainMigrationStorageConfigError) {
-        throw error;
-      }
-      throw new GBrainMigrationInventoryError();
     }
-  }
 
-  return { entries, inventoryDigest: inventoryDigest(entries) };
-}
+    return { entries, inventoryDigest: inventoryDigest(entries) };
+  },
+);
 
 /**
  * Rebuild the disposable markdown projection from the explicit canonical repo.
  * Network, embedding, and extraction work are deliberately disabled.
  */
-export async function rebuildMigrationProjection(
-  engine: BrainEngine,
-  repoPath: string,
-): Promise<GBrainMigrationRebuildResult> {
-  const canonicalRepoPath = canonicalMigrationRepoPath(repoPath);
-  const config = loadMigrationStorageConfig(canonicalRepoPath);
-
-  let sync: SyncResult;
-  try {
-    sync = await performSync(engine, {
+export const rebuildMigrationProjection = Effect.fn('GbrainMigration.rebuildProjection')(
+  function*(engine: BrainEngine, repoPath: string) {
+    const canonicalRepoPath = yield* Effect.try({
+      try: () => canonicalMigrationRepoPath(repoPath),
+      catch: (cause) =>
+        cause instanceof GBrainMigrationStorageConfigError
+          ? cause
+          : storageConfigError(),
+    });
+    const config = yield* Effect.try({
+      try: () => loadMigrationStorageConfig(canonicalRepoPath),
+      catch: (cause) =>
+        cause instanceof GBrainMigrationStorageConfigError
+          ? cause
+          : storageConfigError(),
+    });
+    const sync = yield* performSync(engine, {
       repoPath: canonicalRepoPath,
       full: true,
       noPull: true,
       noEmbed: true,
       noExtract: true,
-    });
-  } catch {
-    throw new GBrainMigrationRebuildError();
-  }
-
-  const inventory = await inventoryMigrationProjection(engine, config);
-  return {
-    succeeded: sync.status === 'synced' || sync.status === 'first_sync' || sync.status === 'up_to_date',
-    sync,
-    inventory,
-  };
-}
+    }).pipe(Effect.catch(() => Effect.fail(rebuildError())));
+    const inventory = yield* inventoryMigrationProjection(engine, config);
+    return {
+      succeeded: sync.status === 'synced' || sync.status === 'first_sync' || sync.status === 'up_to_date',
+      sync,
+      inventory,
+    };
+  },
+);

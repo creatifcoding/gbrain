@@ -3,6 +3,7 @@ import { createHash } from 'crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import { Effect } from 'effect';
 import type { BrainEngine } from '../src/core/engine.ts';
 import type { Page } from '../src/core/types.ts';
 import type { SyncOpts, SyncResult } from '../src/commands/sync.ts';
@@ -23,10 +24,11 @@ let nextSyncResult: SyncResult = {
 };
 
 mock.module('../src/commands/sync.ts', () => ({
-  performSync: async (_engine: BrainEngine, opts: SyncOpts): Promise<SyncResult> => {
-    syncCalls.push(opts);
-    return nextSyncResult;
-  },
+  performSync: (_engine: BrainEngine, opts: SyncOpts) =>
+    Effect.sync(() => {
+      syncCalls.push(opts);
+      return nextSyncResult;
+    }),
 }));
 
 // Intentional dynamic import: the test must install the sync boundary mock before
@@ -137,7 +139,7 @@ describe('gbrain/migration', () => {
       },
     } as unknown as BrainEngine;
 
-    const inventory = await migration.inventoryMigrationProjection(engine, config);
+    const inventory = await Effect.runPromise(migration.inventoryMigrationProjection(engine, config));
 
     expect(inventory.entries.map(({ sourceId, slug, tier }) => ({ sourceId, slug, tier }))).toEqual([
       { sourceId: 'alpha', slug: 'media/b', tier: 'db_only' },
@@ -182,10 +184,10 @@ describe('gbrain/migration', () => {
         ['default', 'notes/deleted'],
       );
 
-      const inventory = await migration.inventoryMigrationProjection(engine, {
+      const inventory = await Effect.runPromise(migration.inventoryMigrationProjection(engine, {
         db_tracked: ['notes/'],
         db_only: [],
-      });
+      }));
 
       expect(inventory.entries.map(({ sourceId, slug }) => ({ sourceId, slug }))).toEqual([
         { sourceId: 'default', slug: 'notes/live' },
@@ -199,11 +201,11 @@ describe('gbrain/migration', () => {
     writeFileSync(join(repoPath, 'gbrain.yml'), `storage:\n  db_tracked:\n    - notes/\n  db_only: []\n`);
     nextSyncResult = { ...nextSyncResult, status: 'partial', reason: 'timeout' };
 
-    const rebuild = await migration.rebuildMigrationProjection({
+    const rebuild = await Effect.runPromise(migration.rebuildMigrationProjection({
       listAllPageRefs: async () => [],
       getPage: async () => null,
       getTags: async () => [],
-    } as unknown as BrainEngine, repoPath);
+    } as unknown as BrainEngine, repoPath));
 
     expect(syncCalls).toEqual([{
       repoPath,
