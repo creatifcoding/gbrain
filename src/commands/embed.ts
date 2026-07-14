@@ -1,5 +1,5 @@
 import { Effect } from 'effect';
-import { AiGateway } from '../core/ai/gateway.ts';
+import { AiGateway, type AiGatewayService } from '../core/ai/gateway.ts';
 import type { BrainEngine } from '../core/engine.ts';
 import { embedBatch, currentEmbeddingSignature } from '../core/embedding.ts';
 import type { ChunkInput } from '../core/types.ts';
@@ -222,6 +222,7 @@ async function runEmbedCoreImpl<R>(
   opts: Omit<EmbedOpts<R>, 'onProgress'> & {
     onProgress?: (done: number, total: number, embedded: number) => void;
   },
+  gateway: AiGatewayService,
 ): Promise<EmbedResult> {
   // v0.37.10.0 T7 (D9): refuse cleanly when init persisted the deferred-setup
   // sentinel. Skipped in dryRun mode so plan-mode introspection still works.
@@ -353,6 +354,7 @@ async function runEmbedCoreImpl<R>(
         catchUp: opts.catchUp,
         pacer,
         paceMaxConcurrency,
+        gateway,
       }, opts.signal);
     } finally {
       // E1: surface pacing telemetry (human + structured) when pacing was on.
@@ -393,7 +395,7 @@ export function runEmbedCore<R>(
   opts: EmbedOpts<R>,
 ): Effect.Effect<EmbedResult, unknown, AiGateway | R> {
   return Effect.gen(function*() {
-    yield* AiGateway;
+    const gateway = yield* AiGateway;
     const progressEffects: Effect.Effect<void, unknown, R>[] = [];
     const result = yield* Effect.tryPromise({
       try: () => runEmbedCoreImpl(engine, {
@@ -403,7 +405,7 @@ export function runEmbedCore<R>(
             progressEffects.push(opts.onProgress!(done, total, embedded, 'embed.pages'));
           }
           : undefined,
-      }),
+      }, gateway),
       catch: (cause) => cause,
     });
     yield* Effect.forEach(progressEffects, (effect) => effect, { discard: true });
@@ -661,6 +663,7 @@ async function embedAll(
     pacer?: DbPacer;
     /** Resolved concurrency cap (E-1: the worker count, no separate permit). */
     paceMaxConcurrency?: number;
+    gateway: AiGatewayService;
   },
   signal?: AbortSignal,
 ) {
@@ -852,6 +855,7 @@ async function embedAllStale(
     pacer?: DbPacer;
     /** Resolved concurrency cap (E-1: the worker count, no separate permit). */
     paceMaxConcurrency?: number;
+    gateway: AiGatewayService;
   },
   signature?: string,
   externalSignal?: AbortSignal,
@@ -1055,7 +1059,10 @@ async function embedAllStale(
         const keySourceId = stale[0]?.source_id ?? 'default';
         const slug = stale[0].slug;
         try {
-          const embeddings = await embedBatchWithBackoff(stale.map(c => c.chunk_text), { abortSignal: effectiveSignal });
+          const embeddings = await embedBatchWithBackoff(stale.map(c => c.chunk_text), {
+            abortSignal: effectiveSignal,
+            gateway: staleOpts?.gateway,
+          });
           // Re-fetch existing chunks and merge to avoid deleting non-stale chunks.
           const existing = await observed(pacer, () => engine.getChunks(slug, { sourceId: keySourceId }));
           const staleIdxToEmbedding = new Map<number, Float32Array>();
@@ -1182,6 +1189,7 @@ export const RATE_LIMIT_JITTER = 0.3;
 
 export interface EmbedBatchWithBackoffOpts {
   abortSignal?: AbortSignal;
+  gateway?: AiGatewayService;
 }
 
 /**
@@ -1258,10 +1266,12 @@ export async function embedBatchWithBackoff(
       // D4a + D8: maxRetries:0 disables the SDK's stacked retries (so this
       // wrapper is the single source of truth) and abortSignal threads
       // through to the gateway so an in-flight HTTP request cancels mid-fetch.
-      return await runWithAiGateway(
-        buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }),
-        embedBatch(texts, { maxRetries: 0 }),
-      );
+      return opts.gateway
+        ? Array.from(await Effect.runPromise(opts.gateway.embed(texts, { maxRetries: 0 })))
+        : await runWithAiGateway(
+          buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }),
+          embedBatch(texts, { maxRetries: 0 }),
+        );
     } catch (e: unknown) {
       // If the budget fired we may have been aborted mid-fetch; bubble out.
       if (signal?.aborted) throw e;
