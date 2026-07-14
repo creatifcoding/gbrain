@@ -91,7 +91,11 @@ export const runRollout = Effect.fn('Skillopt.runRollout')(function*(opts: Rollo
     tools: registry.defs,
     toolHandlers: handlers,
     maxTurns: opts.maxTurns ?? 20,
-    cacheSystem: true, // D11: candidate skill is stable for a step's batch.
+    cacheSystem: true, // D11: candidate skill is cached across all rollouts in a single batch.
+    onToolCallStart: (turnIdx, messageIdx, ordinal, toolName, input) => Effect.sync(() => {
+      toolCalls.push({ name: stripBrainPrefix(toolName), input });
+      return { gbrainToolUseId: `skillopt:${turnIdx}:${messageIdx}:${ordinal}` };
+    }),
   });
 
   // Final assistant text: concatenate text blocks from the last assistant message.
@@ -129,8 +133,13 @@ function captureToolCalls(
     {
       idempotent: handler.idempotent,
       execute: (input: unknown) => Effect.gen(function*() {
-        const call: Trajectory['tool_calls'][number] = { name: stripBrainPrefix(toolName), input };
-        toolCalls.push(call);
+        const call = toolCalls.find((candidate) =>
+          candidate.name === stripBrainPrefix(toolName) &&
+          candidate.input === input &&
+          candidate.output === undefined &&
+          candidate.failed === undefined,
+        ) ?? { name: stripBrainPrefix(toolName), input };
+        if (!toolCalls.includes(call)) toolCalls.push(call);
         const result = yield* Effect.result(handler.execute(input));
         if (Result.isFailure(result)) {
           call.failed = true;
