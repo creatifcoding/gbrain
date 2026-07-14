@@ -18,6 +18,7 @@ import { currentEmbeddingSignature } from '../src/core/embedding.ts';
 import { runGatewayTest, type GatewayTestLayerOptions } from './helpers/ai-gateway.ts';
 
 let engine: PGLiteEngine;
+let colDim: number;
 let gatewayOptions: GatewayTestLayerOptions;
 
 beforeAll(async () => {
@@ -43,12 +44,8 @@ beforeEach(async () => {
       embedding_dimensions: colDim,
     },
     provider: {
-      // Fake transport (AI SDK embedMany shape): one zero-vector (sized to
-      // the column) per input value.
-      embed: async ({ values }) => ({
-        embeddings: values.map(() => Array(colDim).fill(0)),
-        usage: { tokens: 0 },
-      }),
+      // Fake transport: one zero-vector (sized to the column) per input.
+      embed: async (_config, texts) => texts.map(() => new Float32Array(colDim)),
     },
   };
 });

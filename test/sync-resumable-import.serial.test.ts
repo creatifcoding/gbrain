@@ -33,6 +33,7 @@ import {
   resolveMaxConnections,
 } from '../src/core/sync-concurrency.ts';
 import { computePoolBudgetCheck } from '../src/commands/doctor.ts';
+import { runGatewayTest } from './helpers/ai-gateway.ts';
 
 let engine: PGLiteEngine;
 let repoPath: string;
@@ -109,7 +110,7 @@ describe('#1794 — resumable incremental sync (pinned target)', () => {
   test('[CRITICAL] resume skips paths already in the checkpoint', async () => {
     const { performSync } = await import('../src/commands/sync.ts');
 
-    const full = await performSync(engine, { repoPath, full: true, noPull: true, noEmbed: true });
+    const full = await runGatewayTest(performSync(engine, { repoPath, full: true, noPull: true, noEmbed: true }));
     expect(['first_sync', 'synced']).toContain(full.status);
     const c0 = (await lastCommitConfig())!;
     expect(c0).toBeTruthy();
@@ -124,7 +125,7 @@ describe('#1794 — resumable incremental sync (pinned target)', () => {
     // NOT import them — so if resume honors the checkpoint, a,b,c stay absent.
     await seedCheckpoint(c0, c1, ['notes/a.md', 'notes/b.md', 'notes/c.md']);
 
-    const res = await performSync(engine, { repoPath, noPull: true, noEmbed: true });
+    const res = await runGatewayTest(performSync(engine, { repoPath, noPull: true, noEmbed: true }));
     expect(res.status).toBe('synced');
 
     // d,e,f imported; a,b,c skipped (proof resumeFilter honored the checkpoint).
@@ -146,7 +147,7 @@ describe('#1794 — resumable incremental sync (pinned target)', () => {
     const { performSync } = await import('../src/commands/sync.ts');
     process.env.GBRAIN_SYNC_CHECKPOINT_EVERY = '1'; // flush after every file
 
-    await performSync(engine, { repoPath, full: true, noPull: true, noEmbed: true });
+    await runGatewayTest(performSync(engine, { repoPath, full: true, noPull: true, noEmbed: true }));
     const c0 = (await lastCommitConfig())!;
 
     // Many files so the import window is wide enough for the abort to land mid-loop.
@@ -162,7 +163,7 @@ describe('#1794 — resumable incremental sync (pinned target)', () => {
         .then((paths) => { if (paths.length >= 1 && !ac.signal.aborted) ac.abort(); })
         .catch(() => {});
     }, 1);
-    const aborted = await performSync(engine, { repoPath, noPull: true, noEmbed: true, signal: ac.signal });
+    const aborted = await runGatewayTest(performSync(engine, { repoPath, noPull: true, noEmbed: true, signal: ac.signal }));
     clearInterval(poll);
 
     if (aborted.status === 'partial') {
@@ -176,7 +177,7 @@ describe('#1794 — resumable incremental sync (pinned target)', () => {
 
     // Second run resumes and converges regardless of whether the abort landed.
     // (If the abort never fired, the first run already completed → up_to_date.)
-    const second = await performSync(engine, { repoPath, noPull: true, noEmbed: true });
+    const second = await runGatewayTest(performSync(engine, { repoPath, noPull: true, noEmbed: true }));
     expect(['synced', 'up_to_date']).toContain(second.status);
     expect(await lastCommitConfig()).toBe(c1);
     for (let i = 0; i < 30; i++) {
@@ -190,7 +191,7 @@ describe('#1794 — resumable incremental sync (pinned target)', () => {
   test('[CRITICAL] advances to the pinned target, not live HEAD', async () => {
     const { performSync } = await import('../src/commands/sync.ts');
 
-    await performSync(engine, { repoPath, full: true, noPull: true, noEmbed: true });
+    await runGatewayTest(performSync(engine, { repoPath, full: true, noPull: true, noEmbed: true }));
     const c0 = (await lastCommitConfig())!;
 
     const c1 = commitPages(repoPath, { 'x.md': pageMd('X') }, 'add x');
@@ -201,14 +202,14 @@ describe('#1794 — resumable incremental sync (pinned target)', () => {
     expect(c2).not.toBe(c1);
 
     // Run 1: drains C0..C1 only, advances to the PIN (C1), not live HEAD (C2).
-    const r1 = await performSync(engine, { repoPath, noPull: true, noEmbed: true });
+    const r1 = await runGatewayTest(performSync(engine, { repoPath, noPull: true, noEmbed: true }));
     expect(r1.status).toBe('synced');
     expect(await engine.getPage('notes/x')).not.toBeNull();
     expect(await engine.getPage('notes/y')).toBeNull(); // past the pin, not yet
     expect(await lastCommitConfig()).toBe(c1);
 
     // Run 2: now anchored at C1, diff C1..C2 picks up y.
-    const r2 = await performSync(engine, { repoPath, noPull: true, noEmbed: true });
+    const r2 = await runGatewayTest(performSync(engine, { repoPath, noPull: true, noEmbed: true }));
     expect(r2.status).toBe('synced');
     expect(await engine.getPage('notes/y')).not.toBeNull();
     expect(await lastCommitConfig()).toBe(c2);
@@ -218,7 +219,7 @@ describe('#1794 — resumable incremental sync (pinned target)', () => {
   test('history rewrite (pin not ancestor of HEAD) discards checkpoint + re-pins', async () => {
     const { performSync } = await import('../src/commands/sync.ts');
 
-    await performSync(engine, { repoPath, full: true, noPull: true, noEmbed: true });
+    await runGatewayTest(performSync(engine, { repoPath, full: true, noPull: true, noEmbed: true }));
     const c0 = (await lastCommitConfig())!;
 
     const c1 = commitPages(repoPath, { 'x.md': pageMd('X') }, 'add x');
@@ -231,7 +232,7 @@ describe('#1794 — resumable incremental sync (pinned target)', () => {
     const c1b = commitPages(repoPath, { 'z.md': pageMd('Z') }, 'rewritten branch');
     expect(c1b).not.toBe(c1);
 
-    const res = await performSync(engine, { repoPath, noPull: true, noEmbed: true });
+    const res = await runGatewayTest(performSync(engine, { repoPath, noPull: true, noEmbed: true }));
     expect(res.status).toBe('synced');
     // Re-pinned to the live HEAD (C1b), drained z; x and ghost never existed here.
     expect(await engine.getPage('notes/z')).not.toBeNull();
@@ -251,7 +252,7 @@ describe('#1794 — resumable incremental sync (pinned target)', () => {
       [sid, sid, repoPath],
     );
 
-    await performSync(engine, { repoPath, sourceId: sid, full: true, noPull: true, noEmbed: true });
+    await runGatewayTest(performSync(engine, { repoPath, sourceId: sid, full: true, noPull: true, noEmbed: true }));
     const beforeRows = await engine.executeRaw<{ last_commit: string | null; last_sync_at: string | null }>(
       `SELECT last_commit, last_sync_at FROM sources WHERE id = $1`, [sid],
     );
@@ -271,7 +272,7 @@ describe('#1794 — resumable incremental sync (pinned target)', () => {
     );
     execSync('git add -A && git commit -m "good + bad"', { cwd: repoPath, stdio: 'pipe' });
 
-    const res = await performSync(engine, { repoPath, sourceId: sid, noPull: true, noEmbed: true });
+    const res = await runGatewayTest(performSync(engine, { repoPath, sourceId: sid, noPull: true, noEmbed: true }));
     expect(res.status).toBe('blocked_by_failures');
 
     // Codex #2: blocked path writes neither last_commit NOR last_sync_at.
@@ -296,14 +297,14 @@ describe('#1794 — resumable incremental sync (pinned target)', () => {
   test('[Codex #3] vanished-on-disk added file is skipped, not a failure', async () => {
     const { performSync } = await import('../src/commands/sync.ts');
 
-    await performSync(engine, { repoPath, full: true, noPull: true, noEmbed: true });
+    await runGatewayTest(performSync(engine, { repoPath, full: true, noPull: true, noEmbed: true }));
     const c1 = commitPages(repoPath, { 'keep.md': pageMd('Keep'), 'gone.md': pageMd('Gone') }, 'two pages');
 
     // Delete gone.md from disk WITHOUT committing — it's still 'added' in the
     // C0..C1 diff, but importFile won't find it (forward-delete simulation).
     unlinkSync(join(repoPath, 'notes/gone.md'));
 
-    const res = await performSync(engine, { repoPath, noPull: true, noEmbed: true });
+    const res = await runGatewayTest(performSync(engine, { repoPath, noPull: true, noEmbed: true }));
     expect(res.status).toBe('synced'); // NOT blocked_by_failures
     expect(await engine.getPage('notes/keep')).not.toBeNull();
     expect(await engine.getPage('notes/gone')).toBeNull();
@@ -314,18 +315,18 @@ describe('#1794 — resumable incremental sync (pinned target)', () => {
   test('--dry-run reports counts without writing; non-syncable-only diff advances anchor', async () => {
     const { performSync } = await import('../src/commands/sync.ts');
 
-    await performSync(engine, { repoPath, full: true, noPull: true, noEmbed: true });
+    await runGatewayTest(performSync(engine, { repoPath, full: true, noPull: true, noEmbed: true }));
     const c0 = (await lastCommitConfig())!;
 
     commitPages(repoPath, { 'dry.md': pageMd('Dry') }, 'add dry');
-    const dry = await performSync(engine, { repoPath, noPull: true, noEmbed: true, dryRun: true });
+    const dry = await runGatewayTest(performSync(engine, { repoPath, noPull: true, noEmbed: true, dryRun: true }));
     expect(dry.status).toBe('dry_run');
     expect(dry.added).toBeGreaterThanOrEqual(1);
     expect(await lastCommitConfig()).toBe(c0); // dry-run wrote nothing
     expect(await engine.getPage('notes/dry')).toBeNull();
 
     // First, sync the dry.md commit so the anchor is past it.
-    await performSync(engine, { repoPath, noPull: true, noEmbed: true });
+    await runGatewayTest(performSync(engine, { repoPath, noPull: true, noEmbed: true }));
     expect(await engine.getPage('notes/dry')).not.toBeNull();
 
     // Commit only a NON-syncable file (.txt) → filtered totalChanges == 0 →
@@ -335,7 +336,7 @@ describe('#1794 — resumable incremental sync (pinned target)', () => {
     execSync('git add -A && git commit -m "txt only"', { cwd: repoPath, stdio: 'pipe' });
     const cTxt = head(repoPath);
 
-    const res = await performSync(engine, { repoPath, noPull: true, noEmbed: true });
+    const res = await runGatewayTest(performSync(engine, { repoPath, noPull: true, noEmbed: true }));
     expect(['up_to_date', 'synced']).toContain(res.status);
     expect(await lastCommitConfig()).toBe(cTxt);
   }, 60_000);

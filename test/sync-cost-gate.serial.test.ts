@@ -23,6 +23,8 @@ import { join } from 'path';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { runSources } from '../src/commands/sources.ts';
 import { resetPgliteState } from './helpers/reset-pglite.ts';
+import { CHUNKER_VERSION } from '../src/core/chunkers/code.ts';
+import type { ChunkInput } from '../src/core/types.ts';
 import { runGatewayTest } from './helpers/ai-gateway.ts';
 
 let engine: PGLiteEngine;
@@ -79,10 +81,7 @@ async function runSyncCaptured(args: string[]): Promise<{ exitCode: number | und
         embedding_dimensions: 1536,
       },
       provider: {
-        embed: async ({ values }) => ({
-          embeddings: values.map(() => new Array(1536).fill(0)),
-          usage: { tokens: 0 },
-        }),
+        embed: async (_config, texts) => texts.map(() => new Float32Array(1536)),
       },
     });
   } catch (e) {

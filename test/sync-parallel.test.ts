@@ -20,6 +20,7 @@ import { join } from 'path';
 import { tmpdir } from 'os';
 import { execSync } from 'child_process';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
+import { runGatewayTest } from './helpers/ai-gateway.ts';
 
 function git(repo: string, ...args: string[]): string {
   return execSync(`git ${args.join(' ')}`, { cwd: repo, encoding: 'utf-8' }).trim();
@@ -63,7 +64,7 @@ describe('sync-parallel: PGLite + concurrency=4 (T4)', () => {
   test('PGLite + concurrency=4 + 60 files: imports all without crashing', async () => {
     seedRepoWithMarkdown(repoPath, 60);
     const { performSync } = await import('../src/commands/sync.ts');
-    const result = await performSync(engine, {
+    const result = await runGatewayTest(performSync(engine, {
       repoPath,
       noPull: true,
       noEmbed: true,
@@ -81,7 +82,7 @@ describe('sync-parallel: PGLite + concurrency=4 (T4)', () => {
     // sync advances correctly.
     seedRepoWithMarkdown(repoPath, 30);
     const { performSync } = await import('../src/commands/sync.ts');
-    const result = await performSync(engine, {
+    const result = await runGatewayTest(performSync(engine, {
       repoPath,
       noPull: true,
       noEmbed: true,
@@ -110,7 +111,7 @@ describe('sync-parallel: bookmark gate under concurrency request (T1)', () => {
   test('clean parallel sync advances last_commit', async () => {
     const initialHead = seedRepoWithMarkdown(repoPath, 5);
     const { performSync } = await import('../src/commands/sync.ts');
-    await performSync(engine, {
+    await runGatewayTest(performSync(engine, {
       repoPath,
       noPull: true,
       noEmbed: true,
@@ -124,7 +125,7 @@ describe('sync-parallel: bookmark gate under concurrency request (T1)', () => {
     // First sync: clean state.
     const firstHead = seedRepoWithMarkdown(repoPath, 5);
     const { performSync } = await import('../src/commands/sync.ts');
-    await performSync(engine, {
+    await runGatewayTest(performSync(engine, {
       repoPath, noPull: true, noEmbed: true,
     });
     const lastAfterFirst = await engine.getConfig('sync.last_commit');
@@ -143,7 +144,7 @@ describe('sync-parallel: bookmark gate under concurrency request (T1)', () => {
     expect(secondHead).not.toBe(firstHead);
 
     // Second sync: should record failure and NOT advance the bookmark.
-    const result = await performSync(engine, {
+    const result = await runGatewayTest(performSync(engine, {
       repoPath, noPull: true, noEmbed: true, concurrency: 4,
     });
 
@@ -181,7 +182,7 @@ describe('sync-parallel: head-drift gate (CODEX-3)', () => {
   test('static-HEAD sync advances last_commit (control)', async () => {
     const head = seedRepoWithMarkdown(repoPath, 3);
     const { performSync } = await import('../src/commands/sync.ts');
-    await performSync(engine, { repoPath, noPull: true, noEmbed: true });
+    await runGatewayTest(performSync(engine, { repoPath, noPull: true, noEmbed: true }));
     expect(await engine.getConfig('sync.last_commit')).toBe(head);
   });
 
@@ -189,7 +190,7 @@ describe('sync-parallel: head-drift gate (CODEX-3)', () => {
     // First sync: clean state for incremental.
     seedRepoWithMarkdown(repoPath, 3);
     const { performSync } = await import('../src/commands/sync.ts');
-    await performSync(engine, { repoPath, noPull: true, noEmbed: true });
+    await runGatewayTest(performSync(engine, { repoPath, noPull: true, noEmbed: true }));
 
     // Add a file, commit, then delete the file from disk WITHOUT amending the
     // commit — diff says it exists at HEAD, but the file is gone.
@@ -199,7 +200,7 @@ describe('sync-parallel: head-drift gate (CODEX-3)', () => {
     execSync('git add -A && git commit -m "add vanish"', { cwd: repoPath, stdio: 'pipe' });
     rmSync(join(repoPath, 'people/will-vanish.md'));
 
-    const result = await performSync(engine, {
+    const result = await runGatewayTest(performSync(engine, {
       repoPath, noPull: true, noEmbed: true,
     });
     // v0.42.x (#1794, Codex #3) SUPERSEDES the v0.22.13 CODEX-3 behavior: under
@@ -241,13 +242,13 @@ describe('sync-parallel: writer lock prevents reentrance (CODEX-2)', () => {
     // We verify that one call completes (the lock holder) and any concurrent
     // call either completes after (lock released) or surfaces the
     // "Another sync is in progress" error.
-    const promise1 = performSync(engine, { repoPath, noPull: true, noEmbed: true });
+    const promise1 = runGatewayTest(performSync(engine, { repoPath, noPull: true, noEmbed: true }));
 
     let secondError: unknown = null;
     try {
       // Tiny delay so promise1 captures the lock first.
       await new Promise((r) => setTimeout(r, 10));
-      await performSync(engine, { repoPath, noPull: true, noEmbed: true });
+      await runGatewayTest(performSync(engine, { repoPath, noPull: true, noEmbed: true }));
     } catch (e) {
       secondError = e;
     }

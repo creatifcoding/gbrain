@@ -13,6 +13,7 @@ import { Effect, Semaphore } from 'effect';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { importImageFile, isImageFilePath, SUPPORTED_IMAGE_EXTS } from '../src/core/import-file.ts';
 import { resetPgliteState } from './helpers/reset-pglite.ts';
+import { runGatewayTest } from './helpers/ai-gateway.ts';
 
 let engine: PGLiteEngine;
 let tmpDir: string;
@@ -54,8 +55,8 @@ describe('Effect semaphore (Eng-1C)', () => {
     const run = (name: string, milliseconds: number) =>
       Semaphore.withPermits(limiter, 1)(
         Effect.sync(() => order.push(`${name}-start`)).pipe(
-          Effect.zipRight(Effect.sleep(`${milliseconds} millis`)),
-          Effect.zipRight(Effect.sync(() => order.push(`${name}-end`))),
+          Effect.andThen(Effect.sleep(`${milliseconds} millis`)),
+          Effect.andThen(Effect.sync(() => order.push(`${name}-end`))),
         ),
       );
 
@@ -73,8 +74,7 @@ describe('Effect semaphore (Eng-1C)', () => {
   test('releases the permit after a failure', async () => {
     const limiter = Semaphore.makeUnsafe(1);
     const rejected = Semaphore.withPermits(limiter, 1)(Effect.fail(new Error('boom')));
-    const result = await Effect.runPromise(Effect.either(rejected));
-    expect(result._tag).toBe('Left');
+    await expect(Effect.runPromise(rejected)).rejects.toThrow('boom');
 
     const ok = await Effect.runPromise(
       Semaphore.withPermits(limiter, 1)(Effect.succeed('ok')),
@@ -91,7 +91,7 @@ describe('importImageFile happy path (noEmbed)', () => {
     const target = join(tmpDir, 'photo.png');
     copyFileSync('test/fixtures/images/tiny.avif', target);
 
-    const result = await Effect.runPromise(importImageFile(engine, target, 'originals/photos/photo.png', { noEmbed: true }));
+    const result = await runGatewayTest(importImageFile(engine, target, 'originals/photos/photo.png', { noEmbed: true }));
     expect(result.status).toBe('imported');
     expect(result.chunks).toBe(1);
 
@@ -117,9 +117,9 @@ describe('importImageFile happy path (noEmbed)', () => {
     const target = join(tmpDir, 'photo2.png');
     writeFileSync(target, Buffer.from('fake-png-bytes-stable'));
 
-    const r1 = await Effect.runPromise(importImageFile(engine, target, 'photos/photo2.png', { noEmbed: true }));
+    const r1 = await runGatewayTest(importImageFile(engine, target, 'photos/photo2.png', { noEmbed: true }));
     expect(r1.status).toBe('imported');
-    const r2 = await Effect.runPromise(importImageFile(engine, target, 'photos/photo2.png', { noEmbed: true }));
+    const r2 = await runGatewayTest(importImageFile(engine, target, 'photos/photo2.png', { noEmbed: true }));
     expect(r2.status).toBe('skipped');
   });
 
@@ -127,7 +127,7 @@ describe('importImageFile happy path (noEmbed)', () => {
     const target = join(tmpDir, 'huge.png');
     // Write a 21MB file. Buffer.alloc is fast.
     writeFileSync(target, Buffer.alloc(21 * 1024 * 1024));
-    const result = await Effect.runPromise(importImageFile(engine, target, 'photos/huge.png', { noEmbed: true }));
+    const result = await runGatewayTest(importImageFile(engine, target, 'photos/huge.png', { noEmbed: true }));
     expect(result.status).toBe('skipped');
     expect(result.error).toMatch(/Image too large/);
   });

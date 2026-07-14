@@ -6,6 +6,7 @@ import { join } from 'path';
 import { execSync } from 'child_process';
 import { tmpdir } from 'os';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
+import { runGatewayTest } from './helpers/ai-gateway.ts';
 import { resetPgliteState } from './helpers/reset-pglite.ts';
 
 describe('buildSyncManifest', () => {
@@ -325,7 +326,7 @@ describe('performSync dry-run never writes', () => {
 
   test('first-sync dry-run does NOT write to DB or advance the bookmark', async () => {
     const { performSync } = await import('../src/commands/sync.ts');
-    const result = await performSync(engine, {
+    const result = await runGatewayTest(performSync(engine, {
       repoPath,
       dryRun: true,
       noPull: true,
@@ -353,7 +354,7 @@ describe('performSync dry-run never writes', () => {
     const originalError = console.error;
     console.error = (...args: unknown[]) => { messages.push(args.map(String).join(' ')); };
     try {
-      const result = await performSync(engine, {
+      const result = await runGatewayTest(performSync(engine, {
         repoPath,
         noEmbed: true,
       });
@@ -370,7 +371,7 @@ describe('performSync dry-run never writes', () => {
   test('incremental dry-run does NOT write to DB or advance the bookmark', async () => {
     const { performSync } = await import('../src/commands/sync.ts');
     // First do a real sync to seed the bookmark.
-    const real = await performSync(engine, {
+    const real = await runGatewayTest(performSync(engine, {
       repoPath,
       noPull: true,
       noEmbed: true,
@@ -391,7 +392,7 @@ describe('performSync dry-run never writes', () => {
     execSync('git add -A && git commit -m "add carol"', { cwd: repoPath, stdio: 'pipe' });
 
     // Incremental sync in dry-run mode.
-    const result = await performSync(engine, {
+    const result = await runGatewayTest(performSync(engine, {
       repoPath,
       dryRun: true,
       noPull: true,
@@ -417,13 +418,13 @@ describe('performSync dry-run never writes', () => {
   test('full-sync (--full) dry-run does NOT write to DB or advance the bookmark', async () => {
     const { performSync } = await import('../src/commands/sync.ts');
     // Seed the bookmark so we hit the full-sync-with-bookmark path when --full is set.
-    await performSync(engine, { repoPath, noPull: true, noEmbed: true });
+    await runGatewayTest(performSync(engine, { repoPath, noPull: true, noEmbed: true }));
     // Clear DB so we can observe that a --full dry-run doesn't re-import.
     await (engine as any).db.exec(`DELETE FROM content_chunks; DELETE FROM pages;`);
     const bookmarkBefore = await engine.getConfig('sync.last_commit');
     expect(bookmarkBefore).not.toBeNull();
 
-    const result = await performSync(engine, {
+    const result = await runGatewayTest(performSync(engine, {
       repoPath,
       full: true,        // force full-sync path
       dryRun: true,
@@ -446,7 +447,7 @@ describe('performSync dry-run never writes', () => {
 
   test('SyncResult exposes embedded count field', async () => {
     const { performSync } = await import('../src/commands/sync.ts');
-    const result = await performSync(engine, {
+    const result = await runGatewayTest(performSync(engine, {
       repoPath,
       dryRun: true,
       noPull: true,
@@ -458,7 +459,7 @@ describe('performSync dry-run never writes', () => {
 
   test('detached HEAD skips git pull and ingests local working-tree files', async () => {
     const { performSync } = await import('../src/commands/sync.ts');
-    const seeded = await performSync(engine, {
+    const seeded = await runGatewayTest(performSync(engine, {
       repoPath,
       noPull: true,
       noEmbed: true,
@@ -483,7 +484,7 @@ describe('performSync dry-run never writes', () => {
     };
 
     try {
-      const result = await performSync(engine, {
+      const result = await runGatewayTest(performSync(engine, {
         repoPath,
         noEmbed: true,
         noExtract: true,
@@ -506,7 +507,7 @@ describe('performSync dry-run never writes', () => {
 
   test('detached HEAD with --no-pull also ingests local working-tree files', async () => {
     const { performSync } = await import('../src/commands/sync.ts');
-    const seeded = await performSync(engine, {
+    const seeded = await runGatewayTest(performSync(engine, {
       repoPath,
       noPull: true,
       noEmbed: true,
@@ -524,7 +525,7 @@ describe('performSync dry-run never writes', () => {
       'Only in detached working tree, --no-pull caller.',
     ].join('\n'));
 
-    const result = await performSync(engine, {
+    const result = await runGatewayTest(performSync(engine, {
       repoPath,
       noPull: true,
       noEmbed: true,
@@ -751,7 +752,7 @@ describe('#1970: unreachable last_commit bookmark recovery', () => {
       'people/bob.md': personMd('Bob', 'Bob is a person.'),
     });
 
-    const first = await performSync(engine, { repoPath: repo, ...SYNC_OPTS });
+    const first = await runGatewayTest(performSync(engine, { repoPath: repo, ...SYNC_OPTS }));
     expect(first.status).toBe('first_sync');
     const orphan = await bookmark();
     expect(orphan).not.toBeNull();
@@ -768,7 +769,7 @@ describe('#1970: unreachable last_commit bookmark recovery', () => {
     catch { isAncestor = false; }
     expect(isAncestor).toBe(false);
 
-    const { result, out } = await captureLog(() => performSync(engine, { repoPath: repo, ...SYNC_OPTS }));
+    const { result, out } = await captureLog(() => runGatewayTest(performSync(engine, { repoPath: repo, ...SYNC_OPTS })));
 
     // Incremental diff path (status 'synced'), NOT a full re-walk ('first_sync').
     expect(result.status).toBe('synced');
@@ -785,7 +786,7 @@ describe('#1970: unreachable last_commit bookmark recovery', () => {
     const { performSync } = await import('../src/commands/sync.ts');
     const repo = mkRepo({ 'people/alice.md': personMd('Alice', 'Alice is a person.') });
 
-    await performSync(engine, { repoPath: repo, ...SYNC_OPTS });
+    await runGatewayTest(performSync(engine, { repoPath: repo, ...SYNC_OPTS }));
     // Simulate an orphaned-AND-pruned bookmark: a valid-shaped SHA with no object.
     await engine.executeRaw(
       `UPDATE sources SET last_commit = $1 WHERE id = 'default'`,
@@ -794,7 +795,7 @@ describe('#1970: unreachable last_commit bookmark recovery', () => {
     writeFileSync(join(repo, 'people/bob.md'), personMd('Bob', 'Bob is a person.'));
     execSync('git add -A && git commit -m "add bob"', { cwd: repo, stdio: 'pipe' });
 
-    const result = await performSync(engine, { repoPath: repo, ...SYNC_OPTS });
+    const result = await runGatewayTest(performSync(engine, { repoPath: repo, ...SYNC_OPTS }));
     // Object absent → authoritative full reconcile.
     expect(result.status).toBe('first_sync');
     expect(await engine.getPage('people/bob')).not.toBeNull();
@@ -807,7 +808,7 @@ describe('#1970: unreachable last_commit bookmark recovery', () => {
       'people/alice.md': personMd('Alice', 'Alice is a person.'),
       'people/bob.md': personMd('Bob', 'Bob is a person.'),
     });
-    await performSync(engine, { repoPath: repo, ...SYNC_OPTS });
+    await runGatewayTest(performSync(engine, { repoPath: repo, ...SYNC_OPTS }));
     expect(await engine.getPage('people/bob')).not.toBeNull();
 
     // Rewrite the tip: drop bob, edit alice. Orphans the prior tip (still on disk).
@@ -815,7 +816,7 @@ describe('#1970: unreachable last_commit bookmark recovery', () => {
     writeFileSync(join(repo, 'people/alice.md'), personMd('Alice', 'Alice was corrected.'));
     execSync('git add -A && git commit --amend -m "drop bob, edit alice"', { cwd: repo, stdio: 'pipe' });
 
-    const result = await performSync(engine, { repoPath: repo, ...SYNC_OPTS });
+    const result = await runGatewayTest(performSync(engine, { repoPath: repo, ...SYNC_OPTS }));
     expect(result.status).toBe('synced');
     expect(await engine.getPage('people/bob')).toBeNull();          // deleted
     const alice = await engine.getPage('people/alice');
@@ -825,7 +826,7 @@ describe('#1970: unreachable last_commit bookmark recovery', () => {
   test('F-C: a rename whose destination is unsyncable deletes the old page', async () => {
     const { performSync } = await import('../src/commands/sync.ts');
     const repo = mkRepo({ 'people/carol.md': personMd('Carol', 'Carol is a person.') });
-    await performSync(engine, { repoPath: repo, ...SYNC_OPTS });
+    await runGatewayTest(performSync(engine, { repoPath: repo, ...SYNC_OPTS }));
     expect(await engine.getPage('people/carol')).not.toBeNull();
 
     // git mv keeps content identical → classified as a 100% rename (R100).
@@ -834,7 +835,7 @@ describe('#1970: unreachable last_commit bookmark recovery', () => {
     execSync('git mv people/carol.md people/carol.txt', { cwd: repo, stdio: 'pipe' });
     execSync('git commit -m "rename carol to txt"', { cwd: repo, stdio: 'pipe' });
 
-    const result = await performSync(engine, { repoPath: repo, ...SYNC_OPTS });
+    const result = await runGatewayTest(performSync(engine, { repoPath: repo, ...SYNC_OPTS }));
     expect(result.status).toBe('synced');
     expect(await engine.getPage('people/carol')).toBeNull();
   });
@@ -845,7 +846,7 @@ describe('#1970: unreachable last_commit bookmark recovery', () => {
       'people/alice.md': personMd('Alice', 'Alice is a person.'),
       'people/bob.md': personMd('Bob', 'Bob is a person.'),
     });
-    await performSync(engine, { repoPath: repo, ...SYNC_OPTS });
+    await runGatewayTest(performSync(engine, { repoPath: repo, ...SYNC_OPTS }));
 
     // A manually-curated page (put_page) — source_path stays NULL.
     await engine.putPage('manual/note', {
@@ -861,7 +862,7 @@ describe('#1970: unreachable last_commit bookmark recovery', () => {
     execSync('git rm people/bob.md', { cwd: repo, stdio: 'pipe' });
     execSync('git commit -m "remove bob"', { cwd: repo, stdio: 'pipe' });
 
-    const result = await performSync(engine, { repoPath: repo, full: true, ...SYNC_OPTS });
+    const result = await runGatewayTest(performSync(engine, { repoPath: repo, full: true, ...SYNC_OPTS }));
     expect(result.status).toBe('first_sync');
     expect(result.deleted).toBeGreaterThanOrEqual(1);
 
@@ -874,7 +875,7 @@ describe('#1970: unreachable last_commit bookmark recovery', () => {
   test('F-B: an undiffable-but-present bookmark falls back to a full reconcile instead of throwing', async () => {
     const { performSync } = await import('../src/commands/sync.ts');
     const repo = mkRepo({ 'people/alice.md': personMd('Alice', 'Alice is a person.') });
-    await performSync(engine, { repoPath: repo, ...SYNC_OPTS });
+    await runGatewayTest(performSync(engine, { repoPath: repo, ...SYNC_OPTS }));
 
     // A blob SHA: cat-file -t succeeds ("blob", so objectPresent=true), but
     // `git diff <blob>..HEAD` errors — the same failure shape as an oversized
@@ -883,7 +884,7 @@ describe('#1970: unreachable last_commit bookmark recovery', () => {
     const blob = execSync('git rev-parse HEAD:people/alice.md', { cwd: repo }).toString().trim();
     await engine.executeRaw(`UPDATE sources SET last_commit = $1 WHERE id = 'default'`, [blob]);
 
-    const result = await performSync(engine, { repoPath: repo, ...SYNC_OPTS });
+    const result = await runGatewayTest(performSync(engine, { repoPath: repo, ...SYNC_OPTS }));
     expect(result.status).toBe('first_sync');                       // fell back cleanly
     expect(await engine.getPage('people/alice')).not.toBeNull();
   });
@@ -891,23 +892,23 @@ describe('#1970: unreachable last_commit bookmark recovery', () => {
   test('convergence: after orphan recovery, a later commit syncs incrementally to up_to_date', async () => {
     const { performSync } = await import('../src/commands/sync.ts');
     const repo = mkRepo({ 'people/alice.md': personMd('Alice', 'Alice is a person.') });
-    await performSync(engine, { repoPath: repo, ...SYNC_OPTS });
+    await runGatewayTest(performSync(engine, { repoPath: repo, ...SYNC_OPTS }));
 
     // Orphan + recover.
     writeFileSync(join(repo, 'people/bob.md'), personMd('Bob', 'Bob is a person.'));
     execSync('git add -A && git commit --amend -m "amended with bob"', { cwd: repo, stdio: 'pipe' });
-    const recovered = await performSync(engine, { repoPath: repo, ...SYNC_OPTS });
+    const recovered = await runGatewayTest(performSync(engine, { repoPath: repo, ...SYNC_OPTS }));
     expect(recovered.status).toBe('synced');
 
     // A subsequent ordinary commit now syncs incrementally (bookmark is sane).
     writeFileSync(join(repo, 'people/carol.md'), personMd('Carol', 'Carol joins.'));
     execSync('git add -A && git commit -m "add carol"', { cwd: repo, stdio: 'pipe' });
-    const next = await performSync(engine, { repoPath: repo, ...SYNC_OPTS });
+    const next = await runGatewayTest(performSync(engine, { repoPath: repo, ...SYNC_OPTS }));
     expect(next.status).toBe('synced');
     expect(next.added).toBe(1);
 
     // No further changes → up_to_date (converged).
-    const settled = await performSync(engine, { repoPath: repo, ...SYNC_OPTS });
+    const settled = await runGatewayTest(performSync(engine, { repoPath: repo, ...SYNC_OPTS }));
     expect(settled.status).toBe('up_to_date');
   });
 });

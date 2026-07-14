@@ -22,6 +22,7 @@ import { execSync } from 'child_process';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
+import { runGatewayTest } from './helpers/ai-gateway.ts';
 import { resetPgliteState } from './helpers/reset-pglite.ts';
 
 let engine: PGLiteEngine;
@@ -73,7 +74,7 @@ describe('#1433 — re-sync preserves previously-indexed metafile pages', () => 
     const { performSync } = await import('../src/commands/sync.ts');
 
     // First sync: log.md is filtered, only topics/foo.md lands.
-    const first = await performSync(engine, { repoPath, full: true, noPull: true, noEmbed: true });
+    const first = await runGatewayTest(performSync(engine, { repoPath, full: true, noPull: true, noEmbed: true }));
     expect(['first_sync', 'synced']).toContain(first.status);
 
     // Seed the log page directly — simulate it being indexed by an older
@@ -96,7 +97,7 @@ describe('#1433 — re-sync preserves previously-indexed metafile pages', () => 
     execSync('git add -A && git commit -m "edit log"', { cwd: repoPath, stdio: 'pipe' });
 
     // Second sync: pre-fix would have deleted the learning/log page.
-    const second = await performSync(engine, { repoPath, noPull: true, noEmbed: true });
+    const second = await runGatewayTest(performSync(engine, { repoPath, noPull: true, noEmbed: true }));
     // 'up_to_date' is the most common outcome here — log.md is the only edit,
     // and filtered.modified excludes metafiles, so from the syncable-view
     // nothing changed. But the cleanup loop on unsyncableModified DOES still
@@ -115,7 +116,7 @@ describe('#1433 — re-sync preserves previously-indexed metafile pages', () => 
     execSync('git add -A && git commit -m "add schema"', { cwd: repoPath, stdio: 'pipe' });
 
     const { performSync } = await import('../src/commands/sync.ts');
-    await performSync(engine, { repoPath, full: true, noPull: true, noEmbed: true });
+    await runGatewayTest(performSync(engine, { repoPath, full: true, noPull: true, noEmbed: true }));
 
     await engine.putPage('topics/schema', {
       type: 'concept',
@@ -127,7 +128,7 @@ describe('#1433 — re-sync preserves previously-indexed metafile pages', () => 
 
     writeFileSync(join(repoPath, 'topics/schema.md'), '# schema (edited)\n');
     execSync('git add -A && git commit -m "edit schema"', { cwd: repoPath, stdio: 'pipe' });
-    await performSync(engine, { repoPath, noPull: true, noEmbed: true });
+    await runGatewayTest(performSync(engine, { repoPath, noPull: true, noEmbed: true }));
 
     const survivor = await engine.getPage('topics/schema');
     expect(survivor).not.toBeNull();
@@ -138,7 +139,7 @@ describe('#1433 — re-sync preserves previously-indexed metafile pages', () => 
     // metafile classification, not the broader "this page used to be
     // sync-eligible but isn't anymore" case.
     const { performSync } = await import('../src/commands/sync.ts');
-    await performSync(engine, { repoPath, full: true, noPull: true, noEmbed: true });
+    await runGatewayTest(performSync(engine, { repoPath, full: true, noPull: true, noEmbed: true }));
 
     // topics/foo was indexed by the first sync; confirm.
     const before = await engine.getPage('topics/foo');
@@ -150,7 +151,7 @@ describe('#1433 — re-sync preserves previously-indexed metafile pages', () => 
     writeFileSync(join(repoPath, 'topics/foo.txt'), 'now a .txt file');
     execSync('git add -A && git commit -m "rename + edit"', { cwd: repoPath, stdio: 'pipe' });
 
-    await performSync(engine, { repoPath, noPull: true, noEmbed: true });
+    await runGatewayTest(performSync(engine, { repoPath, noPull: true, noEmbed: true }));
 
     // Pre-fix AND post-fix: the page should be cleaned up because the
     // reason is 'strategy' (not 'metafile'), so the guard doesn't fire.

@@ -34,7 +34,7 @@ type GatedImportResult = {
 async function importContentAtTestEdge(
   ...args: Parameters<typeof importFromContent>
 ): Promise<GatedImportResult> {
-  return runGatewayTest(importFromContent(...args));
+  return (await runGatewayTest(importFromContent(...args))) as GatedImportResult;
 }
 
 

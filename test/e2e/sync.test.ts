@@ -17,6 +17,7 @@ import { tmpdir, homedir } from 'os';
 import {
   hasDatabase, setupDB, teardownDB, getEngine,
 } from './helpers.ts';
+import { runGatewayTest } from '../helpers/ai-gateway.ts';
 
 const skip = !hasDatabase();
 const describeE2E = skip ? describe.skip : describe;
@@ -87,7 +88,7 @@ describeE2E('E2E: Git-to-DB Sync Pipeline', () => {
     const { performSync } = await import('../../src/commands/sync.ts');
     const engine = getEngine();
 
-    const result = await performSync(engine, {
+    const result = await runGatewayTest(performSync(engine, {
       repoPath,
       noPull: true,
       noEmbed: true,
@@ -109,7 +110,7 @@ describeE2E('E2E: Git-to-DB Sync Pipeline', () => {
     const { performSync } = await import('../../src/commands/sync.ts');
     const engine = getEngine();
 
-    const result = await performSync(engine, {
+    const result = await runGatewayTest(performSync(engine, {
       repoPath,
       noPull: true,
       noEmbed: true,
@@ -137,7 +138,7 @@ describeE2E('E2E: Git-to-DB Sync Pipeline', () => {
     ].join('\n'));
     gitCommit(repoPath, 'add bob');
 
-    const result = await performSync(engine, {
+    const result = await runGatewayTest(performSync(engine, {
       repoPath,
       noPull: true,
       noEmbed: true,
@@ -174,7 +175,7 @@ describeE2E('E2E: Git-to-DB Sync Pipeline', () => {
     ].join('\n'));
     gitCommit(repoPath, 'update alice - promotion');
 
-    const result = await performSync(engine, {
+    const result = await runGatewayTest(performSync(engine, {
       repoPath,
       noPull: true,
       noEmbed: true,
@@ -211,7 +212,7 @@ describeE2E('E2E: Git-to-DB Sync Pipeline', () => {
     unlinkSync(join(repoPath, 'people/bob.md'));
     gitCommit(repoPath, 'remove bob');
 
-    const result = await performSync(engine, {
+    const result = await runGatewayTest(performSync(engine, {
       repoPath,
       noPull: true,
       noEmbed: true,
@@ -236,7 +237,7 @@ describeE2E('E2E: Git-to-DB Sync Pipeline', () => {
     writeFileSync(join(repoPath, 'ops/deploy.md'), '---\ntitle: Deploy\n---\nOps stuff.');
     gitCommit(repoPath, 'add non-syncable files');
 
-    const result = await performSync(engine, {
+    const result = await runGatewayTest(performSync(engine, {
       repoPath,
       noPull: true,
       noEmbed: true,
@@ -280,7 +281,7 @@ describeE2E('E2E: Git-to-DB Sync Pipeline', () => {
     const { performSync } = await import('../../src/commands/sync.ts');
     const engine = getEngine();
 
-    const result = await performSync(engine, {
+    const result = await runGatewayTest(performSync(engine, {
       repoPath,
       noPull: true,
       noEmbed: true,
@@ -310,7 +311,7 @@ describeE2E('E2E: Git-to-DB Sync Pipeline', () => {
     ].join('\n'));
     gitCommit(repoPath, 'add dry run test');
 
-    const result = await performSync(engine, {
+    const result = await runGatewayTest(performSync(engine, {
       repoPath,
       noPull: true,
       noEmbed: true,
@@ -325,7 +326,7 @@ describeE2E('E2E: Git-to-DB Sync Pipeline', () => {
     expect(page).toBeNull();
 
     // Clean up: do a real sync so the commit is consumed
-    await performSync(engine, {
+    await runGatewayTest(performSync(engine, {
       repoPath,
       noPull: true,
       noEmbed: true,
@@ -347,7 +348,7 @@ describeE2E('E2E: Git-to-DB Sync Pipeline', () => {
     ].join('\n'));
     gitCommit(repoPath, 'add apple notes file with spaces');
 
-    const result = await performSync(engine, {
+    const result = await runGatewayTest(performSync(engine, {
       repoPath,
       noPull: true,
       noEmbed: true,
@@ -380,7 +381,7 @@ describeE2E('E2E: Git-to-DB Sync Pipeline', () => {
     ].join('\n'));
     gitCommit(repoPath, 'add file with parens');
 
-    const result = await performSync(engine, {
+    const result = await runGatewayTest(performSync(engine, {
       repoPath,
       noPull: true,
       noEmbed: true,
@@ -459,7 +460,7 @@ describeE2E('E2E: sync --skip-failed structured summary loop (v0.22.12, issue #5
     const engine = getEngine();
 
     // Step 1: First sync of the clean repo — should succeed.
-    let result = await performSync(engine, { repoPath, noPull: true, noEmbed: true });
+    let result = await runGatewayTest(performSync(engine, { repoPath, noPull: true, noEmbed: true }));
     expect(result.status).toBe('first_sync');
     const firstCommit = await engine.getConfig('sync.last_commit');
     expect(firstCommit).toBeTruthy();
@@ -475,7 +476,7 @@ describeE2E('E2E: sync --skip-failed structured summary loop (v0.22.12, issue #5
     execSync('git add -A && git commit -m "add broken bob"', { cwd: repoPath, stdio: 'pipe' });
 
     // Step 3: Sync should block. Bookmark must NOT advance.
-    result = await performSync(engine, { repoPath, noPull: true, noEmbed: true });
+    result = await runGatewayTest(performSync(engine, { repoPath, noPull: true, noEmbed: true }));
     expect(result.status).toBe('blocked_by_failures');
     const afterBlockedCommit = await engine.getConfig('sync.last_commit');
     expect(afterBlockedCommit).toBe(firstCommit); // bookmark stuck at the pre-broken commit
@@ -489,7 +490,7 @@ describeE2E('E2E: sync --skip-failed structured summary loop (v0.22.12, issue #5
     expect(summarizeFailuresByCode(failures)).toEqual([{ code: 'SLUG_MISMATCH', count: 1 }]);
 
     // Step 4: Run with skipFailed — bookmark advances, entry gets acked.
-    result = await performSync(engine, { repoPath, noPull: true, noEmbed: true, skipFailed: true });
+    result = await runGatewayTest(performSync(engine, { repoPath, noPull: true, noEmbed: true, skipFailed: true }));
     expect(result.status).toBe('synced');
     const afterSkipCommit = await engine.getConfig('sync.last_commit');
     expect(afterSkipCommit).not.toBe(firstCommit); // bookmark moved past the broken commit
@@ -530,7 +531,7 @@ describeE2E('E2E: sync --skip-failed structured summary loop (v0.22.12, issue #5
     execSync('git add -A && git commit -m "add carol with bad slug"', { cwd: repoPath, stdio: 'pipe' });
 
     // Step 7: Sync blocks again on the new failure. Old entry stays acked.
-    result = await performSync(engine, { repoPath, noPull: true, noEmbed: true });
+    result = await runGatewayTest(performSync(engine, { repoPath, noPull: true, noEmbed: true }));
     expect(result.status).toBe('blocked_by_failures');
     failures = loadSyncFailures();
     expect(failures.length).toBe(2);
@@ -544,7 +545,7 @@ describeE2E('E2E: sync --skip-failed structured summary loop (v0.22.12, issue #5
     expect(unacked[0].path).toContain('carol');
 
     // Step 8: Skip again — both entries acked, summary aggregates the count.
-    result = await performSync(engine, { repoPath, noPull: true, noEmbed: true, skipFailed: true });
+    result = await runGatewayTest(performSync(engine, { repoPath, noPull: true, noEmbed: true, skipFailed: true }));
     expect(result.status).toBe('synced');
     failures = loadSyncFailures();
     expect(failures.length).toBe(2);
@@ -573,7 +574,7 @@ describeE2E('E2E: sync --skip-failed structured summary loop (v0.22.12, issue #5
     ].join('\n'));
     execSync('git add -A && git commit -m "add date/number titled notes"', { cwd: repoPath, stdio: 'pipe' });
 
-    const result = await performSync(engine, { repoPath, noPull: true, noEmbed: true });
+    const result = await runGatewayTest(performSync(engine, { repoPath, noPull: true, noEmbed: true }));
     expect(result.status).not.toBe('blocked_by_failures');
 
     // Neither file landed as a failure.
@@ -610,7 +611,7 @@ describeE2E('E2E: sync --skip-failed structured summary loop (v0.22.12, issue #5
       execSync('git add -A && git commit -m "add poison file"', { cwd: repoPath, stdio: 'pipe' });
 
       // Attempt 1: blocks (attempts=1 < 2).
-      let result = await performSync(engine, { repoPath, noPull: true, noEmbed: true });
+      let result = await runGatewayTest(performSync(engine, { repoPath, noPull: true, noEmbed: true }));
       expect(result.status).toBe('blocked_by_failures');
       expect(await engine.getConfig('sync.last_commit')).toBe(beforeCommit);
       let poison = loadSyncFailures().find(f => f.path.includes('poison'))!;
@@ -618,7 +619,7 @@ describeE2E('E2E: sync --skip-failed structured summary loop (v0.22.12, issue #5
       expect(poison.attempts).toBe(1);
 
       // Attempt 2: attempts hits threshold, fresh==0 → auto-skip + advance.
-      result = await performSync(engine, { repoPath, noPull: true, noEmbed: true });
+      result = await runGatewayTest(performSync(engine, { repoPath, noPull: true, noEmbed: true }));
       expect(result.status).toBe('synced');
       expect(await engine.getConfig('sync.last_commit')).not.toBe(beforeCommit);
       poison = loadSyncFailures().find(f => f.path.includes('poison'))!;
@@ -643,14 +644,14 @@ describeE2E('E2E: sync --skip-failed structured summary loop (v0.22.12, issue #5
     execSync('git add -A && git commit -m "add a file that fails to parse"', { cwd: repoPath, stdio: 'pipe' });
 
     // Sync blocks; an open ledger row exists for the bad file.
-    let result = await performSync(engine, { repoPath, noPull: true, noEmbed: true });
+    let result = await runGatewayTest(performSync(engine, { repoPath, noPull: true, noEmbed: true }));
     expect(result.status).toBe('blocked_by_failures');
     expect(loadSyncFailures().some(f => f.path.includes('gonepoison'))).toBe(true);
 
     // Delete the file and sync. The removed path is treated as resolved, so the
     // ledger row is cleared and the bookmark advances.
     execSync('git rm people/gonepoison.md && git commit -m "delete the bad file"', { cwd: repoPath, stdio: 'pipe' });
-    result = await performSync(engine, { repoPath, noPull: true, noEmbed: true });
+    result = await runGatewayTest(performSync(engine, { repoPath, noPull: true, noEmbed: true }));
     expect(result.status).not.toBe('blocked_by_failures');
     expect(loadSyncFailures().some(f => f.path.includes('gonepoison'))).toBe(false);
   });

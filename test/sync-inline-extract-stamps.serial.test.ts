@@ -27,6 +27,7 @@ import { execSync } from 'child_process';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
+import { runGatewayTest } from './helpers/ai-gateway.ts';
 import { resetPgliteState } from './helpers/reset-pglite.ts';
 
 let engine: PGLiteEngine;
@@ -74,7 +75,7 @@ describe('#1696 — inline sync extract stamps links_extracted_at', () => {
 
     // Seed: full first sync imports both pages (no inline extract on this path).
     const { performSync } = await import('../src/commands/sync.ts');
-    await performSync(engine, { repoPath, full: true, noPull: true, noEmbed: true });
+    await runGatewayTest(performSync(engine, { repoPath, full: true, noPull: true, noEmbed: true }));
   });
 
   afterEach(() => {
@@ -88,7 +89,7 @@ describe('#1696 — inline sync extract stamps links_extracted_at', () => {
     // disk; the FS extractor resolves relative to the file's directory).
     writeAcme('[Alice](../people/alice.md) is the CEO of Acme.');
     git('git add -A && git commit -m "add link"');
-    const result = await performSync(engine, { repoPath, noPull: true, noEmbed: true });
+    const result = await runGatewayTest(performSync(engine, { repoPath, noPull: true, noEmbed: true }));
     expect(['synced', 'first_sync']).toContain(result.status);
 
     // (b) extraction unchanged — the CEO-of link is created.
@@ -105,7 +106,7 @@ describe('#1696 — inline sync extract stamps links_extracted_at', () => {
     // disk; the FS extractor resolves relative to the file's directory).
     writeAcme('[Alice](../people/alice.md) is the CEO of Acme.');
     git('git add -A && git commit -m "add link"');
-    const result = await performSync(engine, { repoPath, noPull: true, noEmbed: true, noExtract: true });
+    const result = await runGatewayTest(performSync(engine, { repoPath, noPull: true, noEmbed: true, noExtract: true }));
     expect(['synced', 'first_sync']).toContain(result.status);
 
     expect(await engine.getLinks('companies/acme')).toHaveLength(0);

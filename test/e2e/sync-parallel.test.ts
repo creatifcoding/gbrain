@@ -20,6 +20,7 @@ import { join } from 'path';
 import { tmpdir } from 'os';
 import { execSync } from 'child_process';
 import { hasDatabase, setupDB, teardownDB, getEngine, getConn } from './helpers.ts';
+import { runGatewayTest } from '../helpers/ai-gateway.ts';
 
 const skip = !hasDatabase();
 const describeE2E = skip ? describe.skip : describe;
@@ -78,7 +79,7 @@ describeE2E('E2E sync-parallel: T2 happy path + leak probe', () => {
 
     const { performSync } = await import('../../src/commands/sync.ts');
     const engine = getEngine();
-    const result = await performSync(engine, {
+    const result = await runGatewayTest(performSync(engine, {
       repoPath,
       noPull: true,
       noEmbed: true,
@@ -134,7 +135,7 @@ describeE2E('E2E sync-parallel: P4 benchmark serial vs concurrency=4', () => {
     const conn = getConn();
 
     const t1 = Date.now();
-    await performSync(engine, {
+    await runGatewayTest(performSync(engine, {
       repoPath: repoSerial,
       noPull: true,
       noEmbed: true,
@@ -147,7 +148,7 @@ describeE2E('E2E sync-parallel: P4 benchmark serial vs concurrency=4', () => {
     await conn.unsafe(`TRUNCATE config CASCADE`);
 
     const t2 = Date.now();
-    await performSync(engine, {
+    await runGatewayTest(performSync(engine, {
       repoPath: repoParallel,
       noPull: true,
       noEmbed: true,
@@ -206,7 +207,7 @@ describeE2E('E2E sync-parallel: T18 --timeout returns partial; last_commit uncha
     const controller = new AbortController();
     controller.abort();
 
-    const result = await performSync(engine, {
+    const result = await runGatewayTest(performSync(engine, {
       repoPath,
       sourceId: 'e2e-timeout-source',
       noPull: true,
@@ -253,7 +254,7 @@ describeE2E('E2E sync-parallel: T18 --timeout returns partial; last_commit uncha
       const controller = new AbortController();
       setTimeout(() => controller.abort(), 250).unref();
 
-      const result = await performSync(engine, {
+      const result = await runGatewayTest(performSync(engine, {
         repoPath: repo2,
         sourceId: 'e2e-timeout-partial',
         noPull: true,
