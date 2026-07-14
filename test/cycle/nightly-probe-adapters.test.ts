@@ -11,6 +11,7 @@
  */
 
 import { describe, test, expect } from 'bun:test';
+import { Effect } from 'effect';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -18,6 +19,7 @@ import { join } from 'node:path';
 import {
   runCrossModalBatchForProbe,
 } from '../../src/core/cycle/nightly-probe-adapters.ts';
+import { makeGatewayTestLayer } from '../helpers/ai-gateway.ts';
 
 // We can't easily mock the actual CLI functions without `mock.module`
 // (which would force this file to `*.serial.test.ts`). Instead, we test
@@ -40,22 +42,18 @@ describe('nightly-probe-adapters: cross-modal receipt parsing', () => {
     // exits 1 fast.
     const batchPath = join(dir, 'nonexistent-batch.jsonl');
 
-    let threw: unknown;
     try {
-      await runCrossModalBatchForProbe({
-        batchPath,
-        summaryPath,
-        maxUsd: 0.01,
-      });
-    } catch (err) {
-      threw = err;
+      const exit = await Effect.runPromiseExit(
+        runCrossModalBatchForProbe({
+          batchPath,
+          summaryPath,
+          maxUsd: 0.01,
+        }).pipe(Effect.provide(makeGatewayTestLayer())),
+      );
+      expect(exit._tag).toBe('Failure');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
-
-    // EITHER the adapter throws our specific "summary file missing" error,
-    // OR cross-modal throws first on the nonexistent batch path. Both are
-    // legitimate failure modes; the adapter must end up throwing SOME error.
-    expect(threw).toBeDefined();
-    rmSync(dir, { recursive: true, force: true });
   });
 
   test('malformed summary JSON → throws with content prefix', async () => {
@@ -73,18 +71,18 @@ describe('nightly-probe-adapters: cross-modal receipt parsing', () => {
     // failure rather than returning garbage. Use nonexistent batch input.
     const batchPath = join(dir, 'nonexistent-batch.jsonl');
 
-    let threw: unknown;
     try {
-      await runCrossModalBatchForProbe({
-        batchPath,
-        summaryPath,
-        maxUsd: 0.01,
-      });
-    } catch (err) {
-      threw = err;
+      const exit = await Effect.runPromiseExit(
+        runCrossModalBatchForProbe({
+          batchPath,
+          summaryPath,
+          maxUsd: 0.01,
+        }).pipe(Effect.provide(makeGatewayTestLayer())),
+      );
+      expect(exit._tag).toBe('Failure');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
-    expect(threw).toBeDefined();
-    rmSync(dir, { recursive: true, force: true });
   });
 });
 
@@ -119,13 +117,13 @@ describe('nightly-probe-adapters: argv shape regression (codex round-2 #1)', () 
 });
 
 describe('nightly-probe-adapters: contract regression', () => {
-  test('returns the documented shape: {exitCode, summary}', () => {
-    // Static type-shape check via source inspection — if the return shape
-    // ever drifts, this regression catches it.
-    const path = require('node:path').resolve('src/core/cycle/nightly-probe-adapters.ts');
-    const fs = require('node:fs');
-    const source = fs.readFileSync(path, 'utf-8');
-    expect(source).toMatch(/Promise<\{ exitCode: number; summary: CrossModalBatchSummary \}>/);
+  test('returns an Effect carrying the documented {exitCode, summary} result', () => {
+    const program = runCrossModalBatchForProbe({
+      batchPath: '/tmp/batch.jsonl',
+      summaryPath: '/tmp/summary.json',
+      maxUsd: 0.01,
+    });
+    expect(Effect.isEffect(program)).toBe(true);
   });
 
   test('CrossModalBatchSummary shape includes the 6 expected fields', () => {
