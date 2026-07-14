@@ -25,6 +25,7 @@
  */
 
 import { describe, test, expect, mock } from 'bun:test';
+import { Effect } from 'effect';
 import { mkdtempSync, writeFileSync, rmSync, mkdirSync } from 'fs';
 import { join } from 'path';
 import { execSync } from 'child_process';
@@ -145,10 +146,10 @@ describe('E2E full cycle phase order', () => {
     const rig = await setupRig();
     try {
       await withoutAnthropicKey(async () => {
-        const report = await runCycle(rig.engine, {
+        const report = await Effect.runPromise(runCycle(rig.engine, {
           brainDir: rig.brainDir,
           dryRun: true,
-        });
+        }));
         // Phase ordering preserved across releases
         const phaseNames = report.phases.map(p => p.phase);
         expect(phaseNames).toEqual(EXPECTED_PHASES);
@@ -177,11 +178,11 @@ describe('E2E full cycle phase order', () => {
     const rig = await setupRig();
     try {
       await withoutAnthropicKey(async () => {
-        const report = await runCycle(rig.engine, {
+        const report = await Effect.runPromise(runCycle(rig.engine, {
           brainDir: rig.brainDir,
           dryRun: false,
           phases: ['synthesize'],
-        });
+        }));
         expect(report.phases).toHaveLength(1);
         expect(report.phases[0].phase).toBe('synthesize');
         expect(report.phases[0].status).toBe('skipped');
@@ -195,11 +196,11 @@ describe('E2E full cycle phase order', () => {
     const rig = await setupRig();
     try {
       await withoutAnthropicKey(async () => {
-        const report = await runCycle(rig.engine, {
+        const report = await Effect.runPromise(runCycle(rig.engine, {
           brainDir: rig.brainDir,
           dryRun: false,
           phases: ['patterns'],
-        });
+        }));
         expect(report.phases).toHaveLength(1);
         expect(report.phases[0].phase).toBe('patterns');
         expect(report.phases[0].status).toBe('skipped');
@@ -217,12 +218,12 @@ describe('E2E full cycle phase order', () => {
       writeFileSync(transcript, 'sample conversation '.repeat(300));
       try {
         await withoutAnthropicKey(async () => {
-          const report = await runCycle(rig.engine, {
+          const report = await Effect.runPromise(runCycle(rig.engine, {
             brainDir: rig.brainDir,
             dryRun: false,
             phases: ['synthesize'],
             synthInputFile: transcript,
-          });
+          }));
           // Without API key, synthesize falls through to no-key skip-path
           // and returns ok (NOT cooldown_active — explicit input bypasses).
           expect(report.phases[0].phase).toBe('synthesize');

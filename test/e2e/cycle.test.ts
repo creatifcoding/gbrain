@@ -12,6 +12,7 @@
  */
 
 import { describe, test, expect, mock, beforeAll, afterAll } from 'bun:test';
+import { Effect } from 'effect';
 import { mkdtempSync, writeFileSync, rmSync, mkdirSync } from 'fs';
 import { join } from 'path';
 import { execSync } from 'child_process';
@@ -92,11 +93,11 @@ describeE2E('E2E: runCycle against real Postgres', () => {
       `SELECT value FROM config WHERE key = 'sync.last_commit'`,
     );
 
-    const report = await runCycle(getEngine(), {
+    const report = await Effect.runPromise(runCycle(getEngine(), {
       brainDir: repo,
       dryRun: true,
       pull: false,
-    });
+    }));
 
     expect(report.schema_version).toBe('1');
     // Every phase in ALL_PHASES pushes exactly one result (pack-gated phases
@@ -125,11 +126,11 @@ describeE2E('E2E: runCycle against real Postgres', () => {
   test('live cycle: pages get synced + chunks created + cycle lock cleaned up', async () => {
     const conn = getConn();
 
-    const report = await runCycle(getEngine(), {
+    const report = await Effect.runPromise(runCycle(getEngine(), {
       brainDir: repo,
       dryRun: false,
       pull: false,
-    });
+    }));
 
     expect(report.schema_version).toBe('1');
     // The sync phase should have run and imported real pages.
@@ -165,11 +166,11 @@ describeE2E('E2E: runCycle against real Postgres', () => {
     );
 
     try {
-      const report = await runCycle(getEngine(), {
+      const report = await Effect.runPromise(runCycle(getEngine(), {
         brainDir: repo,
         dryRun: true,
         pull: false,
-      });
+      }));
       expect(report.status).toBe('skipped');
       expect(report.reason).toBe('cycle_already_running');
       expect(report.phases.length).toBe(0);
@@ -188,11 +189,11 @@ describeE2E('E2E: runCycle against real Postgres', () => {
        VALUES ('gbrain-cycle', 99999, 'crashed-host', NOW() - INTERVAL '2 hours', NOW() - INTERVAL '1 hour')`,
     );
 
-    const report = await runCycle(getEngine(), {
+    const report = await Effect.runPromise(runCycle(getEngine(), {
       brainDir: repo,
       dryRun: true,
       pull: false,
-    });
+    }));
     // Crashed holder's stale TTL lets the new run acquire the lock.
     expect(report.status).not.toBe('skipped');
 
@@ -212,11 +213,11 @@ describeE2E('E2E: runCycle against real Postgres', () => {
     );
 
     try {
-      const report = await runCycle(getEngine(), {
+      const report = await Effect.runPromise(runCycle(getEngine(), {
         brainDir: repo,
         phases: ['orphans'],
         pull: false,
-      });
+      }));
       // Status is NOT skipped — orphans ran despite the held lock.
       expect(report.status).not.toBe('skipped');
       const orphansPhase = report.phases.find(p => p.phase === 'orphans');

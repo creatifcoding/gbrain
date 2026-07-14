@@ -22,6 +22,7 @@
  *     lock (no stranded DB lock row).
  */
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
+import { Effect } from 'effect';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { runCycle } from '../src/core/cycle.ts';
 import { mkdtempSync, writeFileSync, existsSync, mkdirSync, statSync, unlinkSync } from 'fs';
@@ -76,7 +77,7 @@ describe('PGLite cycle: file lock + per-source DB lock ordering', () => {
     // Since lint is the only phase and it runs fast, we capture state
     // right after acquisition by hooking into yieldBetweenPhases.
     let lockFileExisted = false;
-    await runCycle(engine, {
+    await Effect.runPromise(runCycle(engine, {
       brainDir,
       sourceId: 'alpha',
       phases: ['lint', 'backlinks'], // sync triggers DB-needing phase set
@@ -86,7 +87,7 @@ describe('PGLite cycle: file lock + per-source DB lock ordering', () => {
           lockFileExisted = existsSync(join(gbrainHome, '.gbrain', 'cycle.lock'));
         }
       },
-    });
+    }));
     expect(lockFileExisted).toBe(true);
     // Lock file released on exit
     expect(existsSync(join(gbrainHome, '.gbrain', 'cycle.lock'))).toBe(false);
@@ -120,9 +121,9 @@ describe('PGLite cycle: file lock + per-source DB lock ordering', () => {
     // this test as the "lock exists during cycle" companion to test #1.
 
     // Run cycle alpha to clear our planted file (recovers as stale)
-    await runCycle(engine, { brainDir, sourceId: 'alpha', phases: ['lint', 'backlinks'] });
+    await Effect.runPromise(runCycle(engine, { brainDir, sourceId: 'alpha', phases: ['lint', 'backlinks'] }));
     // Run cycle beta — should succeed too (alpha already released)
-    const r = await runCycle(engine, { brainDir, sourceId: 'beta', phases: ['lint', 'backlinks'] });
+    const r = await Effect.runPromise(runCycle(engine, { brainDir, sourceId: 'beta', phases: ['lint', 'backlinks'] }));
     // Status: succeeded after the previous cycle released the file lock
     expect(['ok', 'clean']).toContain(r.status);
   });
@@ -139,11 +140,11 @@ describe('PGLite cycle: file lock + per-source DB lock ordering', () => {
        VALUES ($1, $2, 'fake-host', NOW(), NOW() + INTERVAL '30 minutes')`,
       [lockId, process.pid + 99999],
     );
-    const r = await runCycle(engine, {
+    const r = await Effect.runPromise(runCycle(engine, {
       brainDir,
       sourceId: 'gamma',
       phases: ['lint'], // needs lock (lint is in NEEDS_LOCK_PHASES)
-    });
+    }));
     expect(r.status).toBe('skipped');
     expect(r.reason).toBe('cycle_already_running');
     // File lock must NOT be stranded after the skip
@@ -152,10 +153,10 @@ describe('PGLite cycle: file lock + per-source DB lock ordering', () => {
 
   test('cycle without engine (file-lock-only path) still works', async () => {
     // engine=null path: file lock acquired, no DB lock involved.
-    const r = await runCycle(null, {
+    const r = await Effect.runPromise(runCycle(null, {
       brainDir,
       phases: ['lint'], // no DB phases
-    });
+    }));
     expect(['ok', 'clean']).toContain(r.status);
     // Lock file released
     expect(existsSync(join(gbrainHome, '.gbrain', 'cycle.lock'))).toBe(false);
@@ -164,7 +165,7 @@ describe('PGLite cycle: file lock + per-source DB lock ordering', () => {
   test('DB lock row uses per-source ID even though file lock is global', async () => {
     await seed('epsilon');
     let dbLockRowSeen: { id: string } | null = null;
-    await runCycle(engine, {
+    await Effect.runPromise(runCycle(engine, {
       brainDir,
       sourceId: 'epsilon',
       phases: ['lint', 'backlinks'],
@@ -175,7 +176,7 @@ describe('PGLite cycle: file lock + per-source DB lock ordering', () => {
         );
         if (rows.length > 0) dbLockRowSeen = rows[0];
       },
-    });
+    }));
     expect(dbLockRowSeen).not.toBeNull();
     expect(dbLockRowSeen!.id).toBe('gbrain-cycle:epsilon');
   });
@@ -183,8 +184,8 @@ describe('PGLite cycle: file lock + per-source DB lock ordering', () => {
   test('subsequent cycle after clean exit can acquire both locks', async () => {
     await seed('zeta');
     // Run twice — confirms release worked correctly the first time
-    const r1 = await runCycle(engine, { brainDir, sourceId: 'zeta', phases: ['lint', 'backlinks'] });
-    const r2 = await runCycle(engine, { brainDir, sourceId: 'zeta', phases: ['lint', 'backlinks'] });
+    const r1 = await Effect.runPromise(runCycle(engine, { brainDir, sourceId: 'zeta', phases: ['lint', 'backlinks'] }));
+    const r2 = await Effect.runPromise(runCycle(engine, { brainDir, sourceId: 'zeta', phases: ['lint', 'backlinks'] }));
     expect(['ok', 'clean']).toContain(r1.status);
     expect(['ok', 'clean']).toContain(r2.status);
     // Both locks released after second cycle too

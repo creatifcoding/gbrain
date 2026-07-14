@@ -9,6 +9,7 @@
  */
 
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
+import { Effect } from 'effect';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { runCycle, ALL_PHASES } from '../../src/core/cycle.ts';
 import { mkdtempSync, rmSync, mkdirSync } from 'node:fs';
@@ -62,10 +63,10 @@ describe('v0.29 — recompute_emotional_weight phase is registered', () => {
 
 describe('v0.29 — recompute_emotional_weight phase runs end-to-end', () => {
   test('--phase recompute_emotional_weight populates the column for every page (full mode)', async () => {
-    const report = await runCycle(engine, {
+    const report = await Effect.runPromise(runCycle(engine, {
       brainDir,
       phases: ['recompute_emotional_weight'],
-    });
+    }));
     expect(report.status).not.toBe('failed');
     const phaseResult = report.phases.find(p => p.phase === 'recompute_emotional_weight');
     expect(phaseResult).toBeDefined();
@@ -91,11 +92,11 @@ describe('v0.29 — recompute_emotional_weight phase runs end-to-end', () => {
     // Reset weights to a sentinel so we can detect a write.
     await engine.executeRaw(`UPDATE pages SET emotional_weight = 0.99`);
 
-    const report = await runCycle(engine, {
+    const report = await Effect.runPromise(runCycle(engine, {
       brainDir,
       phases: ['recompute_emotional_weight'],
       dryRun: true,
-    });
+    }));
     const phaseResult = report.phases.find(p => p.phase === 'recompute_emotional_weight');
     expect(phaseResult).toBeDefined();
     expect(phaseResult!.status).toBe('ok');
