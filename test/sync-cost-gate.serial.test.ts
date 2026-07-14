@@ -23,17 +23,7 @@ import { join } from 'path';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { runSources } from '../src/commands/sources.ts';
 import { resetPgliteState } from './helpers/reset-pglite.ts';
-import { configureGateway, resetGateway, __setEmbedTransportForTests } from '../src/core/ai/gateway.ts';
-import { CHUNKER_VERSION } from '../src/core/chunkers/code.ts';
-import type { ChunkInput } from '../src/core/types.ts';
-
-/** Offline embed stub so inline-proceed paths (posture tokenmax) don't network. */
-function stubOfflineEmbed(): void {
-  __setEmbedTransportForTests(async ({ values }: any) => ({
-    embeddings: values.map(() => new Array(1536).fill(0)),
-    usage: { tokens: 0 },
-  }) as any);
-}
+import { runGatewayTest } from './helpers/ai-gateway.ts';
 
 let engine: PGLiteEngine;
 let repoPath: string;
@@ -51,15 +41,6 @@ afterAll(async () => {
 
 beforeEach(async () => {
   await resetPgliteState(engine);
-  // Configure the gateway with a dummy key so the pre-gate embedding-creds
-  // preflight passes (diagnoseEmbedding reads gateway configure-time state,
-  // not live env). The gate runs before any real embed call, so no network
-  // request is made.
-  configureGateway({
-    embedding_model: 'openai:text-embedding-3-large',
-    embedding_dimensions: 1536,
-    env: { OPENAI_API_KEY: 'sk-test-costgate' },
-  });
   repoPath = mkdtempSync(join(tmpdir(), 'gbrain-costgate-'));
   execSync('git init', { cwd: repoPath, stdio: 'pipe' });
   execSync('git config user.email "t@t.com"', { cwd: repoPath, stdio: 'pipe' });
@@ -74,8 +55,6 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
-  __setEmbedTransportForTests(null);
-  resetGateway();
   if (repoPath) rmSync(repoPath, { recursive: true, force: true });
 });
 
@@ -94,7 +73,18 @@ async function runSyncCaptured(args: string[]): Promise<{ exitCode: number | und
     throw new Error('__exit__');
   }) as typeof process.exit;
   try {
-    await runSync(engine, args);
+    await runGatewayTest(runSync(engine, args), {
+      config: {
+        embedding_model: 'openai:text-embedding-3-large',
+        embedding_dimensions: 1536,
+      },
+      provider: {
+        embed: async ({ values }) => ({
+          embeddings: values.map(() => new Array(1536).fill(0)),
+          usage: { tokens: 0 },
+        }),
+      },
+    });
   } catch (e) {
     if ((e as Error).message !== '__exit__') throw e;
   } finally {
@@ -194,7 +184,7 @@ describe('v0.41.31 — sync --all cost gate wiring', () => {
   }, 60_000);
 
   test('spend.posture=tokenmax → proceeds inline, gate:posture_tokenmax (informational)', async () => {
-    stubOfflineEmbed(); // inline embed proceeds — keep it off the network.
+
     await runSources(engine, ['add', 'vault', '--path', repoPath, '--no-federated']);
     await engine.setConfig('sync.cost_gate_min_usd', '0');
     await engine.setConfig('spend.posture', 'tokenmax');
@@ -207,7 +197,7 @@ describe('v0.41.31 — sync --all cost gate wiring', () => {
   }, 60_000);
 
   test('sync.cost_gate_min_usd=off → floor renders "unlimited", never blocks', async () => {
-    stubOfflineEmbed();
+
     await runSources(engine, ['add', 'vault', '--path', repoPath, '--no-federated']);
     await engine.setConfig('sync.cost_gate_min_usd', 'off');
 

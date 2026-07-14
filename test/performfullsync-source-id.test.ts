@@ -34,6 +34,7 @@ import { join } from 'path';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { runSources } from '../src/commands/sources.ts';
 import { resetPgliteState } from './helpers/reset-pglite.ts';
+import { runGatewayTest } from './helpers/ai-gateway.ts';
 
 let engine: PGLiteEngine;
 let repoPath: string;
@@ -97,13 +98,13 @@ describe('performFullSync threads sourceId end-to-end', () => {
 
   test('performFullSync with --source routes pages to named source (not default)', async () => {
     const { performSync } = await import('../src/commands/sync.ts');
-    const result = await performSync(engine, {
+    const result = await runGatewayTest(performSync(engine, {
       repoPath,
       full: true,
       sourceId: 'testsrc-pfs',
       noPull: true,
       noEmbed: true,
-    });
+    }));
 
     // status is 'first_sync' for fresh imports, 'synced' for incremental — accept both
     expect(['first_sync', 'synced']).toContain(result.status);
@@ -119,13 +120,13 @@ describe('performFullSync threads sourceId end-to-end', () => {
 
   test('performFullSync WITHOUT --source still targets default (back-compat preserved)', async () => {
     const { performSync } = await import('../src/commands/sync.ts');
-    const result = await performSync(engine, {
+    const result = await runGatewayTest(performSync(engine, {
       repoPath,
       full: true,
       // no sourceId — expect default-source behavior
       noPull: true,
       noEmbed: true,
-    });
+    }));
 
     // status is 'first_sync' for fresh imports, 'synced' for incremental — accept both
     expect(['first_sync', 'synced']).toContain(result.status);

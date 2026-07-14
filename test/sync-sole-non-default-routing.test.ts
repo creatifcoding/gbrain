@@ -14,6 +14,7 @@
  */
 
 import { describe, test, expect, beforeAll, afterAll, beforeEach, afterEach } from 'bun:test';
+import { Effect } from 'effect';
 import { mkdtempSync, writeFileSync, rmSync, mkdirSync } from 'fs';
 import { execSync } from 'child_process';
 import { tmpdir } from 'os';
@@ -100,7 +101,7 @@ describe('#1434 — runSync auto-routes to sole_non_default source', () => {
       }) as typeof process.exit;
 
       try {
-        await runSync(engine, ['--full', '--no-embed', '--repo', repoPath]);
+        await Effect.runPromise(runSync(engine, ['--full', '--no-embed', '--repo', repoPath]));
       } catch (e) {
         if ((e as Error).message !== '__exit__') throw e;
       } finally {
@@ -142,7 +143,7 @@ describe('#1434 — runSync auto-routes to sole_non_default source', () => {
       const origExit = process.exit;
       process.exit = ((_code?: number) => { throw new Error('__exit__'); }) as typeof process.exit;
       try {
-        await runSync(engine, ['--full', '--no-embed', '--repo', repoPath, '--source', 'default']);
+        await Effect.runPromise(runSync(engine, ['--full', '--no-embed', '--repo', repoPath, '--source', 'default']));
       } catch (e) {
         if ((e as Error).message !== '__exit__') throw e;
       } finally {
@@ -184,7 +185,7 @@ describe('#1434 — runSync auto-routes to sole_non_default source', () => {
       const origExit = process.exit;
       process.exit = ((_code?: number) => { throw new Error('__exit__'); }) as typeof process.exit;
       try {
-        await runSync(engine, ['--full', '--no-embed', '--repo', repoPath]);
+        await Effect.runPromise(runSync(engine, ['--full', '--no-embed', '--repo', repoPath]));
       } catch (e) {
         if ((e as Error).message !== '__exit__') throw e;
       } finally {

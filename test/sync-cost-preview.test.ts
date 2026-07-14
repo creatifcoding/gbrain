@@ -13,7 +13,7 @@
  * envelope paths don't depend on DB state.
  */
 
-import { describe, test, expect, beforeEach } from 'bun:test';
+import { describe, test, expect } from 'bun:test';
 import {
   EMBEDDING_COST_PER_1K_TOKENS,
   estimateEmbeddingCostUsd,
@@ -21,7 +21,7 @@ import {
   shouldBlockSync,
 } from '../src/core/embedding.ts';
 import { lookupEmbeddingPrice } from '../src/core/embedding-pricing.ts';
-import { resetGateway } from '../src/core/ai/gateway.ts';
+import { runGatewayTest } from './helpers/ai-gateway.ts';
 import { estimateTokens } from '../src/core/chunkers/code.ts';
 import {
   parseUsdLimit,
@@ -31,16 +31,14 @@ import {
   isValidSpendPosture,
 } from '../src/core/spend-posture.ts';
 
-describe('Layer 8 D1 — embedding cost model', () => {
-  // The estimateEmbeddingCostUsd tests assert the gateway-UNCONFIGURED OpenAI
-  // fallback ($0.13/Mtok). That fallback only fires when no gateway is
-  // configured — so guarantee that precondition rather than depending on
-  // ambient state. Without this, a sibling test file in the same shard that
-  // configured (and didn't reset) a cheaper model leaks its rate in here and
-  // these assertions flip (the legacy-embedding preload only restores when the
-  // gateway slot is EMPTY, so a non-empty foreign config survives).
-  beforeEach(() => resetGateway());
+const pricingGatewayOptions = {
+  config: {
+    embedding_model: 'openai:text-embedding-3-large',
+    embedding_dimensions: 1536,
+  },
+};
 
+describe('Layer 8 D1 — embedding cost model', () => {
 
   test('EMBEDDING_COST_PER_1K_TOKENS back-compat constant is the OpenAI 3-large rate', () => {
     // Retained only for back-compat imports. Live cost math now resolves the
@@ -49,13 +47,13 @@ describe('Layer 8 D1 — embedding cost model', () => {
     expect(EMBEDDING_COST_PER_1K_TOKENS).toBe(0.00013);
   });
 
-  test('estimateEmbeddingCostUsd scales linearly (gateway-unconfigured fallback = OpenAI rate)', () => {
-    // With no gateway configured (unit-test context) the estimator falls back
-    // to the OpenAI text-embedding-3-large rate ($0.13/Mtok = $0.00013/1k).
-    expect(estimateEmbeddingCostUsd(0)).toBe(0);
-    expect(estimateEmbeddingCostUsd(1000)).toBeCloseTo(0.00013, 5);
-    expect(estimateEmbeddingCostUsd(10_000)).toBeCloseTo(0.0013, 4);
-    expect(estimateEmbeddingCostUsd(1_000_000)).toBeCloseTo(0.13, 4);
+  test('estimateEmbeddingCostUsd scales linearly (gateway default = OpenAI rate)', async () => {
+    // The canonical test layer has an explicit, per-test default configuration,
+    // so this cannot inherit a sibling test's provider or model selection.
+    expect(await runGatewayTest(estimateEmbeddingCostUsd(0), pricingGatewayOptions)).toBe(0);
+    expect(await runGatewayTest(estimateEmbeddingCostUsd(1000), pricingGatewayOptions)).toBeCloseTo(0.00013, 5);
+    expect(await runGatewayTest(estimateEmbeddingCostUsd(10_000), pricingGatewayOptions)).toBeCloseTo(0.0013, 4);
+    expect(await runGatewayTest(estimateEmbeddingCostUsd(1_000_000), pricingGatewayOptions)).toBeCloseTo(0.13, 4);
   });
 
   test('cost preview uses the CONFIGURED model rate, not a hardcoded OpenAI rate', () => {
@@ -80,13 +78,13 @@ describe('Layer 8 D1 — embedding cost model', () => {
     }
   });
 
-  test('5K-file TS repo sanity check: ~$5 at ~400k tokens', () => {
+  test('5K-file TS repo sanity check: ~$5 at ~400k tokens', async () => {
     // A 5K-file TS repo at ~80 tokens/file averages ~400k tokens. Cost:
     // 400_000 / 1000 * 0.00013 = $0.052 ≈ $0.05. Not $5. The CHANGELOG
     // prose claim "~$5 one-time" was conservative for very-large repos
     // (100k+ tokens/file megaliths). This test pins the formula, not
     // the prose estimate.
-    const cost = estimateEmbeddingCostUsd(400_000);
+    const cost = await runGatewayTest(estimateEmbeddingCostUsd(400_000), pricingGatewayOptions);
     expect(cost).toBeGreaterThan(0.04);
     expect(cost).toBeLessThan(0.07);
   });

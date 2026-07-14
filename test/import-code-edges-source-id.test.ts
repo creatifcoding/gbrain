@@ -20,6 +20,7 @@ import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { importCodeFile } from '../src/core/import-file.ts';
 import { runSources } from '../src/commands/sources.ts';
+import { runGatewayTest } from './helpers/ai-gateway.ts';
 
 let engine: PGLiteEngine;
 
@@ -32,18 +33,18 @@ beforeAll(async () => {
   // Same fixture shape as cathedral-ii-brainbench: runner() calls helper(),
   // Layer 5 edge extraction captures the unresolved 'calls' edge — but here
   // the import is pinned to a non-default source.
-  await importCodeFile(
+  await runGatewayTest(importCodeFile(
     engine,
     'src/a.ts',
     'export function runner() { return helper(); }\n',
     { noEmbed: true, sourceId: 'testsrc' },
-  );
-  await importCodeFile(
+  ));
+  await runGatewayTest(importCodeFile(
     engine,
     'src/b.ts',
     'export function helper() { return 42; }\n',
     { noEmbed: true, sourceId: 'testsrc' },
-  );
+  ));
 }, 60_000);
 
 afterAll(async () => {
@@ -84,18 +85,18 @@ describe('importCodeFile — source_id stamped on extracted call-graph edges', (
     // If its edges were stamped NULL, the matching scoped query
     // getCallersOf(sym, { sourceId: 'default' }) — a worktree pinned to
     // default, --source default, GBRAIN_SOURCE=default — would miss them.
-    await importCodeFile(
+    await runGatewayTest(importCodeFile(
       engine,
       'src/c.ts',
       'export function unscopedRunner() { return unscopedHelper(); }\n',
       { noEmbed: true },
-    );
-    await importCodeFile(
+    ));
+    await runGatewayTest(importCodeFile(
       engine,
       'src/d.ts',
       'export function unscopedHelper() { return 7; }\n',
       { noEmbed: true },
-    );
+    ));
 
     const rows = await engine.executeRaw<{ source_id: string | null }>(
       `SELECT source_id FROM code_edges_symbol WHERE from_symbol_qualified = $1`,

@@ -10,6 +10,7 @@
  *   - Default priority is high (-10)
  */
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
+import { Effect } from 'effect';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { runSyncTrigger } from '../src/commands/sync.ts';
 import { MinionQueue } from '../src/core/minions/queue.ts';
@@ -50,7 +51,7 @@ async function capture(args: string[]): Promise<{
   console.log = (...a: unknown[]) => { stdout += a.map(String).join(' ') + '\n'; };
   console.error = (...a: unknown[]) => { stderr += a.map(String).join(' ') + '\n'; };
   try {
-    await runSyncTrigger(engine, args);
+    await Effect.runPromise(runSyncTrigger(engine, args));
   } catch (e) {
     if (e !== exitError) throw e;
   } finally {

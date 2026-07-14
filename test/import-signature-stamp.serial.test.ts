@@ -8,17 +8,17 @@
  * → grandfathered → `embed --stale` never re-embedded them after a model swap
  * (the headline feature silently inert). This pins the stamp.
  *
- * Serial: stubs the gateway embed transport (process-global module state).
+ * Serial: uses an isolated gateway Layer with a deterministic embed provider.
  */
-import { describe, test, expect, beforeAll, afterAll, beforeEach, afterEach } from 'bun:test';
+import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { resetPgliteState } from './helpers/reset-pglite.ts';
 import { importFromContent } from '../src/core/import-file.ts';
-import { configureGateway, resetGateway, __setEmbedTransportForTests } from '../src/core/ai/gateway.ts';
 import { currentEmbeddingSignature } from '../src/core/embedding.ts';
+import { runGatewayTest, type GatewayTestLayerOptions } from './helpers/ai-gateway.ts';
 
 let engine: PGLiteEngine;
-let colDim: number;
+let gatewayOptions: GatewayTestLayerOptions;
 
 beforeAll(async () => {
   engine = new PGLiteEngine();
@@ -37,23 +37,23 @@ beforeEach(async () => {
       WHERE attrelid = 'content_chunks'::regclass AND attname = 'embedding' AND attnum > 0`,
   );
   colDim = Number(rows[0]?.dim);
-  configureGateway({
-    embedding_model: 'openai:text-embedding-3-large',
-    embedding_dimensions: colDim,
-    env: { OPENAI_API_KEY: 'sk-test-import-stamp' },
-  });
-  // Fake transport (AI SDK embedMany shape): receives { values }, returns
-  // one zero-vector (sized to the column) per input value.
-  __setEmbedTransportForTests(async ({ values }: { values: string[] }) => ({
-    embeddings: values.map(() => Array(colDim).fill(0)),
-    usage: { tokens: 0 },
-  }) as any);
+  gatewayOptions = {
+    config: {
+      embedding_model: 'openai:text-embedding-3-large',
+      embedding_dimensions: colDim,
+    },
+    provider: {
+      // Fake transport (AI SDK embedMany shape): one zero-vector (sized to
+      // the column) per input value.
+      embed: async ({ values }) => ({
+        embeddings: values.map(() => Array(colDim).fill(0)),
+        usage: { tokens: 0 },
+      }),
+    },
+  };
 });
 
-afterEach(() => {
-  __setEmbedTransportForTests(null);
-  resetGateway();
-});
+
 
 async function signatureOf(slug: string): Promise<string | null> {
   const rows = await engine.executeRaw<{ embedding_signature: string | null }>(
@@ -65,12 +65,20 @@ async function signatureOf(slug: string): Promise<string | null> {
 
 describe('importFromContent embedding_signature stamping (F1)', () => {
   test('embeds inline → stamps the current signature', async () => {
-    await importFromContent(engine, 'concepts/stamped', '# Stamped\n\nsome body content to chunk and embed.', {});
-    expect(await signatureOf('concepts/stamped')).toBe(currentEmbeddingSignature());
+    await runGatewayTest(
+      importFromContent(engine, 'concepts/stamped', '# Stamped\n\nsome body content to chunk and embed.', {}),
+      gatewayOptions,
+    );
+    expect(await signatureOf('concepts/stamped')).toBe(
+      await runGatewayTest(currentEmbeddingSignature(), gatewayOptions),
+    );
   });
 
   test('--no-embed → leaves signature NULL (grandfathered, not stale)', async () => {
-    await importFromContent(engine, 'concepts/unstamped', '# Unstamped\n\nbody content.', { noEmbed: true });
+    await runGatewayTest(
+      importFromContent(engine, 'concepts/unstamped', '# Unstamped\n\nbody content.', { noEmbed: true }),
+      gatewayOptions,
+    );
     expect(await signatureOf('concepts/unstamped')).toBeNull();
   });
 });

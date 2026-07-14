@@ -23,6 +23,20 @@ import { isQuarantined } from '../../src/core/quarantine.ts';
 import { operations } from '../../src/core/operations.ts';
 import type { OperationContext } from '../../src/core/operations.ts';
 import { runOp } from '../helpers/operations.ts';
+import { runGatewayTest } from '../helpers/ai-gateway.ts';
+
+type GatedImportResult = {
+  readonly flagged?: boolean;
+  readonly flag_reason?: 'markup_heavy' | 'oversized';
+  readonly quarantined?: boolean;
+};
+
+async function importContentAtTestEdge(
+  ...args: Parameters<typeof importFromContent>
+): Promise<GatedImportResult> {
+  return runGatewayTest(importFromContent(...args));
+}
+
 
 let engine: PGLiteEngine;
 
@@ -57,7 +71,7 @@ describe('quarantine search exclusion (Q1=A)', () => {
   test('quarantined absent from search, flagged present with content_flag, clean present', async () => {
     await withHome(async () => {
       // Clean page — plain prose with the keyword.
-      await importFromContent(
+      await importContentAtTestEdge(
         engine,
         'notes/clean',
         `---\ntitle: Clean\ntype: note\n---\n\nA normal note about ${KW} and its properties, written in real sentences.`,
@@ -65,7 +79,7 @@ describe('quarantine search exclusion (Q1=A)', () => {
       );
 
       // Quarantined page — Cloudflare junk containing the keyword.
-      const qres = await importFromContent(
+      const qres = await importContentAtTestEdge(
         engine,
         'notes/junk',
         `---\ntitle: Blocked\ntype: note\n---\n\nCloudflare Ray ID: deadbeef. ${KW} appears here too but this is junk.`,
@@ -75,7 +89,7 @@ describe('quarantine search exclusion (Q1=A)', () => {
 
       // Flagged page — markup-heavy nav blob in the warn window, with the keyword.
       const navRow = `| [${KW}](http://a) | [b](http://b) | [c](http://c) | [d](http://d) |\n`;
-      const fres = await importFromContent(
+      const fres = await importContentAtTestEdge(
         engine,
         'notes/nav',
         `---\ntitle: Nav\ntype: note\n---\n\n${navRow.repeat(1200)}`,
@@ -110,8 +124,8 @@ describe('quarantine search exclusion (Q1=A)', () => {
   test('get_page op surfaces content_flag for a flagged page (agent-warning channel)', async () => {
     await withHome(async () => {
       const navRow = `| [${KW}](http://a) | [b](http://b) | [c](http://c) | [d](http://d) |\n`;
-      await importFromContent(engine, 'notes/navflag', `---\ntitle: Nav\ntype: note\n---\n\n${navRow.repeat(1200)}`, { noEmbed: true });
-      await importFromContent(engine, 'notes/cleanflag', `---\ntitle: C\ntype: note\n---\n\nplain prose with ${KW}.`, { noEmbed: true });
+      await importContentAtTestEdge(engine, 'notes/navflag', `---\ntitle: Nav\ntype: note\n---\n\n${navRow.repeat(1200)}`, { noEmbed: true });
+      await importContentAtTestEdge(engine, 'notes/cleanflag', `---\ntitle: C\ntype: note\n---\n\nplain prose with ${KW}.`, { noEmbed: true });
 
       const getPageOp = operations.find((o) => o.name === 'get_page')!;
       const ctx = { engine, config: {}, logger: console, dryRun: false, remote: false } as unknown as OperationContext;
@@ -126,7 +140,7 @@ describe('quarantine search exclusion (Q1=A)', () => {
 
   test('clearing a quarantine (force re-import) re-surfaces the page in search', async () => {
     await withHome(async () => {
-      const q = await importFromContent(
+      const q = await importContentAtTestEdge(
         engine,
         'notes/junk2',
         `---\ntitle: Blocked\ntype: note\n---\n\nCloudflare Ray ID: cafe. ${KW} keyword present.`,
@@ -138,7 +152,7 @@ describe('quarantine search exclusion (Q1=A)', () => {
 
       // Operator force-clears: re-import the SAME slug with clean content
       // (simulating an edit) so the page becomes searchable again.
-      const cleared = await importFromContent(
+      const cleared = await importContentAtTestEdge(
         engine,
         'notes/junk2',
         `---\ntitle: Fixed\ntype: note\n---\n\nThis page is now legitimate prose about ${KW} with real content.`,
