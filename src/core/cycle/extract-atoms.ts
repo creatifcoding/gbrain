@@ -352,7 +352,7 @@ export const runPhaseExtractAtoms = Effect.fn('Cycle.runExtractAtoms')(function*
       continue;
     }
     const origin = item.kind === 'transcript' ? item.filePath : item.slug;
-    try {
+    yield* Effect.gen(function*() {
       const content = `Source: ${origin}\n\n---\n\n${item.content.slice(0, 50_000)}`;
       yield* tracker.reserve({
         modelId: 'anthropic:claude-haiku-4-5',
@@ -405,9 +405,11 @@ export const runPhaseExtractAtoms = Effect.fn('Cycle.runExtractAtoms')(function*
       atomsExtracted += atoms.length;
       if (item.kind === 'transcript') transcriptsProcessed++; else pagesProcessed++;
       opts.progress?.tick(1, `${atomsExtracted} atoms / ${duplicatesSkipped} skipped`);
-    } catch (error) {
-      failures.push({ source: origin, error: error instanceof Error ? error.message : String(error) });
-    }
+    }).pipe(
+      Effect.catch((error) => Effect.sync(() => {
+        failures.push({ source: origin, error: error instanceof Error ? error.message : String(error) });
+      })),
+    );
   }
   const spend = yield* tracker.snapshot();
   if (!opts.dryRun && atomsExtracted > 0) {

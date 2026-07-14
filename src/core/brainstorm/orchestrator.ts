@@ -642,7 +642,7 @@ const runBrainstormImpl = Effect.fn('Brainstorm.runImpl')(function*(
       }));
     }
     const { system, user } = buildCrossPrompt({ profile, question: opts.question, close: cross.close, far: cross.far });
-    try {
+    return yield* Effect.gen(function*() {
       const result = yield* budgetedChat({
         model: opts.modelOverride,
         system,
@@ -682,17 +682,23 @@ const runBrainstormImpl = Effect.fn('Brainstorm.runImpl')(function*(
         far_slug: cross.far.slug,
         distance_score: cross.far.distance_score,
       }));
-    } catch (error) {
-      if (error instanceof BudgetExhausted) {
-        flush();
-        return yield* Effect.fail(error);
-      }
-      const message = error instanceof Error ? error.message : String(error);
-      stderr(`[${profile.label}] WARN: cross [${cross.close.slug}] × [${cross.far.slug}] failed: ${message}\n`);
-      checkpoint.failed_crosses.push({ close_slug: cross.close.slug, far_slug: cross.far.slug, error: message });
-      if (++crossesSinceFlush >= 5) flush();
-      return [];
-    }
+    }).pipe(
+      Effect.catch((error) => {
+        if (error instanceof BudgetExhausted) {
+          return Effect.gen(function*() {
+            flush();
+            return yield* Effect.fail(error);
+          });
+        }
+        return Effect.sync(() => {
+          const message = error instanceof Error ? error.message : String(error);
+          stderr(`[${profile.label}] WARN: cross [${cross.close.slug}] × [${cross.far.slug}] failed: ${message}\n`);
+          checkpoint.failed_crosses.push({ close_slug: cross.close.slug, far_slug: cross.far.slug, error: message });
+          if (++crossesSinceFlush >= 5) flush();
+          return [];
+        });
+      }),
+    );
   }));
   flush();
 
