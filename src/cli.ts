@@ -1061,7 +1061,10 @@ async function handleCliOnly(command: string, args: string[]) {
   }
   if (command === 'init') {
     const { runInit } = await import('./commands/init.ts');
-    await runInit(args);
+    await runWithAiGateway(
+      buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }),
+      runInit(args),
+    );
     return;
   }
   // v0.37 fix wave (deferred TODO, shipped): one-command wipe-and-reinit.

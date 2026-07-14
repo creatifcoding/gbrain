@@ -8,13 +8,14 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 import { saveConfig, loadConfig, loadConfigFileOnly, toEngineConfig, gbrainPath, configPath, isThinClient, effectiveEnvDatabaseUrl, type GBrainConfig } from '../core/config.ts';
 import { Effect } from "effect"
+import { AiGateway } from '../core/ai/gateway.ts';
 import { createEngineEffect } from '../core/engine-factory.ts'
 import { discoverOAuth, mintClientCredentialsToken, smokeTestMcp } from '../core/remote-mcp-probe.ts';
 import { runInitEmbedCheck } from '../core/init-embed-check.ts';
 import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
 import { runWithAiGateway } from './ai-gateway-runtime.ts';
 
-export async function runInit(args: string[]) {
+async function runInitImpl(args: string[]) {
   // Help guard: cli.ts only routes --help to printOpHelp() for shared-op
   // commands; CLI_ONLY commands (init, embed, etc.) fall through to their
   // handler with --help in argv. Without this guard, `gbrain init --help`
@@ -153,6 +154,16 @@ export async function runInit(args: string[]) {
 
   return initPostgres({ databaseUrl, jsonOutput, apiKey, aiOpts, schemaPack, skipEmbedCheck });
 }
+
+export const runInit = Effect.fn('Init.run')(
+  function*(args: string[]) {
+    yield* AiGateway;
+    return yield* Effect.tryPromise({
+      try: () => runInitImpl(args),
+      catch: (cause) => cause,
+    });
+  },
+);
 
 interface ResolveAIOptionsArgs {
   verbose: string | null;        // --embedding-model
