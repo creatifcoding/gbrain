@@ -34,7 +34,7 @@ const engineEffect = <A>(operation: string, run: () => Promise<A>) =>
  */
 export const makeContextualReindexHandler = (
   opts: MakeContextualReindexHandlerOpts,
-): EffectMinionHandler<{ ok: true; mode_applied: string; chunks_embedded: number }> {
+): EffectMinionHandler<{ ok: true; mode_applied: string; chunks_embedded: number }> => {
   const { engine } = opts;
   return (job) => Effect.gen(function*() {
     const data = yield* Effect.sync(() => parseJobData(job.data));
