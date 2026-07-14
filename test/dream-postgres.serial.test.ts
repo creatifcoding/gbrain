@@ -15,6 +15,7 @@
  */
 
 import { describe, test, expect, beforeAll, afterAll, beforeEach, spyOn } from 'bun:test';
+import { Effect } from 'effect';
 import { mkdtempSync, rmSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
@@ -196,7 +197,7 @@ describe('runCycle — A7 deriveStatus counts resolved edges as work', () => {
       [caller[0]!.id],
     );
 
-    const report = await runCycle(engine, { brainDir: null, phases: ['resolve_symbol_edges'] });
+    const report = await Effect.runPromise(runCycle(engine, { brainDir: null, phases: ['resolve_symbol_edges'] }));
     expect(report.totals.edges_resolved).toBe(1);
     expect(report.status).toBe('ok'); // pre-A7 this was 'clean'
   });
