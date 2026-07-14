@@ -65,7 +65,7 @@ export const computeRemediationPlan = Effect.fn('Remediation.computePlan')(
       .map((c) => ({ check: c.check, reason: c.reason ?? 'prerequisite missing' }));
 
     return {
-      schema_version: 2,
+      schema_version: 2 as const,
       brain_score_current: health.brain_score,
       brain_score_target: targetScore,
       max_reachable_score: ceiling,
