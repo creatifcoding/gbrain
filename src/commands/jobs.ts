@@ -40,6 +40,7 @@ import { isValidSourceId } from '../core/source-id.ts';
 import { parseNiceValue, applyNiceness, getEffectiveNiceness, formatNice } from '../core/minions/niceness.ts';
 import { runChronicleExtract, makeChronicleStore } from '../core/chronicle/extract-events.ts';
 import { chronicleTz } from '../core/chronicle/config.ts';
+import { runEmbedCore } from './embed.ts';
 
 function parseFlag(args: string[], flag: string): string | undefined {
   const idx = args.indexOf(flag);
@@ -1405,42 +1406,30 @@ export const registerBuiltinHandlers = (
     }
     return { ...result, embed_job_id: embedJobId, embed_skip_reason: embedSkipReason };
   }));
-
-  register('embed', (job) => Effect.tryPromise({
-      try: async () => {
-    const { runEmbedCore } = await import('./embed.ts');
-    // Primary Minion progress channel is job.updateProgress (DB-backed,
-    // readable via `gbrain jobs get <id>`). Stderr from the worker daemon
-    // only emits coarse job-start / job-done lines; per-page detail lives
-    // in the DB. Per Codex review #20.
-    await runEmbedCore(engine, {
+  register('embed', (job) => Effect.gen(function*() {
+    // Primary Minion progress channel is DB-backed job progress, readable via
+    // `gbrain jobs get <id>`. runEmbedCore sequences this callback inside its
+    // returned Effect—no detached runtime or handler-owned lifecycle.
+    yield* runEmbedCore(engine, {
       slug: typeof job.data.slug === 'string' ? job.data.slug : undefined,
       slugs: Array.isArray(job.data.slugs) ? (job.data.slugs as string[]) : undefined,
       all: !!job.data.all,
       stale: job.data.all ? false : (job.data.stale !== false),
       sourceId: typeof job.data.sourceId === 'string' ? job.data.sourceId : undefined,
-      // CX1+CX5: pace overrides ride in the job payload as explicit overrides
-      // only; runEmbedCore re-resolves env > config > bundle at execution so
-      // GBRAIN_PACE_* still wins during an incident.
       ...(job.data.pace && typeof job.data.pace === 'object'
         ? {
             pace: job.data.pace as { perCallMode?: string; perCall?: PaceKeyOverrides },
-            // Serialized from the queued payload → config tier so GBRAIN_PACE_*
-            // on the worker still wins at execution (Codex P2 escape hatch).
             paceFromBackground: true,
           }
         : {}),
-      onProgress: (done, total, embedded) => {
-        Effect.runFork(job.updateProgress({ done, total, embedded, phase: 'embed.pages' }).pipe(
-          Effect.catch(() => Effect.void),
-        ));
-      },
+      onProgress: (done, total, embedded, phase) =>
+        job.updateProgress({ done, total, embedded, phase }),
     });
     return { embedded: true };
-
-      },
-      catch: () => new MinionError({ reason: 'sql_failure', operation: 'minion_handler', retryable: false }),
-    }));
+  }).pipe(
+    Effect.mapError(() =>
+      new MinionError({ reason: 'sql_failure', operation: 'minion_handler', retryable: false })),
+  ));
 
   register('lint', (job) => Effect.tryPromise({
       try: async () => {
@@ -1995,25 +1984,23 @@ export const registerBuiltinHandlers = (
   // remediation pipeline. Wraps runEmbedCore with stale + catchUp + the
   // priority/batchSize the recommendation supplies. NOT in
   // PROTECTED_JOB_NAMES (embedding spend only).
-  register('embed-catch-up', (job) => Effect.tryPromise({
-      try: async () => {
-    const { runEmbedCore } = await import('./embed.ts');
+  register('embed-catch-up', (job) => {
     const data = (job.data ?? {}) as {
       sourceId?: string;
       batchSize?: number;
       priority?: 'recent';
     };
-    return await runEmbedCore(engine, {
+    return runEmbedCore(engine, {
       stale: true,
       catchUp: true,
       batchSize: data.batchSize,
       priority: data.priority,
       sourceId: data.sourceId,
-    });
-
-      },
-      catch: () => new MinionError({ reason: 'sql_failure', operation: 'minion_handler', retryable: false }),
-    }));
+    }).pipe(
+      Effect.mapError(() =>
+        new MinionError({ reason: 'sql_failure', operation: 'minion_handler', retryable: false })),
+    );
+  });
 
   // v0.42 type-unification (T10): unify-types PROTECTED handler. Pack-upgrade
   // migration that retypes 25K+ pages, creates alias rows, converts edge-
