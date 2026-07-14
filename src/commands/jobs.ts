@@ -34,6 +34,9 @@ import { makeBudgetTrackerLayer } from '../core/budget/budget-tracker.ts';
 import { performSync, runSync, SyncLockBusyError } from './sync.ts';
 import { isFederatedV2Enabled } from '../core/feature-flags.ts';
 import { submitEmbedBackfill } from '../core/embed-backfill-submit.ts';
+import { ALL_PHASES, GLOBAL_PHASES, LAST_GLOBAL_AT_KEY, runCycle } from '../core/cycle.ts';
+import { isSourceInCooldown } from './autopilot-fanout.ts';
+import { isValidSourceId } from '../core/source-id.ts';
 import { parseNiceValue, applyNiceness, getEffectiveNiceness, formatNice } from '../core/minions/niceness.ts';
 import { runChronicleExtract, makeChronicleStore } from '../core/chronicle/extract-events.ts';
 import { chronicleTz } from '../core/chronicle/config.ts';
@@ -1382,8 +1385,7 @@ export const registerBuiltinHandlers = (
     let embedSkipReason: string | null = null;
     const shouldSubmit = job.data.auto_embed_backfill !== false
       && sourceId
-      && result.status !== 'up_to_date'
-      && result.status !== 'dry_run';
+      && (!('status' in result) || (result.status !== 'up_to_date' && result.status !== 'dry_run'));
     if (shouldSubmit) {
       const submission = yield* Effect.tryPromise({
         try: async () => {
@@ -1429,9 +1431,9 @@ export const registerBuiltinHandlers = (
           }
         : {}),
       onProgress: (done, total, embedded) => {
-        // Fire-and-forget: progress updates are best-effort and must not
-        // block the worker loop.
-        Effect.runFork(job.updateProgress({ done, total, embedded, phase: 'embed.pages' }));
+        Effect.runFork(job.updateProgress({ done, total, embedded, phase: 'embed.pages' }).pipe(
+          Effect.catch(() => Effect.void),
+        ));
       },
     });
     return { embedded: true };
@@ -1502,13 +1504,13 @@ export const registerBuiltinHandlers = (
       }));
     }
     const sourceId = typeof job.data.sourceId === 'string' ? job.data.sourceId : undefined;
-    const tz = yield* Effect.tryPromise({
-      try: () => chronicleTz(engine),
-      catch: () => new MinionError({
-        reason: 'sql_failure',
-        operation: 'minion_handler',
-        retryable: false,
-      }),
+    const { runChronicleExtract } = await import('../core/chronicle/extract-events.ts');
+    const { chronicleTz } = await import('../core/chronicle/config.ts');
+    const tz = await chronicleTz(engine);
+    return await runChronicleExtract(engine, {
+      slug,
+      sourceId,
+      tz,
     });
     return yield* runChronicleExtract({ slug, sourceId, tz }).pipe(
       Effect.provide(makeChronicleStore(engine)),
@@ -1650,29 +1652,24 @@ export const registerBuiltinHandlers = (
   // `gbrain jobs get <id>` shows the full structured report. Does NOT
   // throw on partial: a flaky phase must not block every future cycle.
   register('autopilot-cycle', (job) => Effect.gen(function*() {
-    const { runCycle, ALL_PHASES } = yield* Effect.promise(() => import('../core/cycle.ts'));
-    const fromPromise = <A>(operation: string, task: () => Promise<A>) =>
-      Effect.tryPromise({
-        try: task,
-        catch: () => new MinionError({ reason: 'sql_failure', operation, retryable: true }),
-      });
     const repoPath = typeof job.data.repoPath === 'string'
       ? job.data.repoPath
-      : (yield* fromPromise('autopilot_cycle.repo_path', () => engine.getConfig('sync.repo_path'))) ?? null;
+      : yield* Effect.tryPromise(() => engine.getConfig('sync.repo_path')).pipe(
+          Effect.map((value) => value ?? null),
+        );
     const rawSourceId = job.data.source_id;
     let sourceId: string | undefined;
     let sourceLocalPath: string | null = null;
     if (rawSourceId !== undefined && rawSourceId !== null) {
-      if (typeof rawSourceId !== 'string') {
-        return yield* Effect.fail(new MinionError({ reason: 'sql_failure', operation: 'autopilot_cycle.source_id', retryable: false }));
+      if (typeof rawSourceId !== 'string' || !isValidSourceId(rawSourceId)) {
+        return yield* Effect.fail(new MinionError({
+          reason: 'job_not_found',
+          operation: 'autopilot-cycle.source_id',
+          retryable: false,
+        }));
       }
-      const { isValidSourceId } = yield* Effect.promise(() => import('../core/source-id.ts'));
-      if (!isValidSourceId(rawSourceId)) {
-        return yield* Effect.fail(new MinionError({ reason: 'sql_failure', operation: 'autopilot_cycle.source_id', retryable: false }));
-      }
-      const rows = yield* fromPromise(
-        'autopilot_cycle.load_source',
-        () => engine.executeRaw<{ archived: boolean | null; local_path: string | null }>(
+      const rows = yield* Effect.tryPromise(() =>
+        engine.executeRaw<{ archived: boolean | null; local_path: string | null }>(
           'SELECT archived, local_path FROM sources WHERE id = $1',
           [rawSourceId],
         ),
@@ -1686,11 +1683,8 @@ export const registerBuiltinHandlers = (
         };
       }
       sourceId = rawSourceId;
-      sourceLocalPath = typeof source.local_path === 'string' && source.local_path.length > 0
-        ? source.local_path
-        : null;
-      const { isSourceInCooldown } = yield* Effect.promise(() => import('./autopilot-fanout.ts'));
-      if (yield* fromPromise('autopilot_cycle.cooldown', () => isSourceInCooldown(engine, rawSourceId))) {
+      sourceLocalPath = source.local_path && source.local_path.length > 0 ? source.local_path : null;
+      if (yield* Effect.tryPromise(() => isSourceInCooldown(engine, rawSourceId))) {
         return {
           partial: false,
           status: 'skipped',
@@ -1698,16 +1692,20 @@ export const registerBuiltinHandlers = (
         };
       }
     }
-    const validPhases = new Set(ALL_PHASES);
     const requestedPhases = Array.isArray(job.data.phases)
-      ? (job.data.phases as string[]).filter((phase) => validPhases.has(phase as never))
+      ? job.data.phases.filter((phase): phase is string =>
+          typeof phase === 'string' && (ALL_PHASES as readonly string[]).includes(phase),
+        )
+      : undefined;
+    const phaseSelection = requestedPhases?.length
+      ? requestedPhases as unknown as NonNullable<Parameters<typeof runCycle>[1]['phases']>
       : undefined;
     const report = yield* runCycle(engine, {
       brainDir: sourceId ? sourceLocalPath : repoPath,
       pull: typeof job.data.pull === 'boolean' ? job.data.pull : true,
       ...(sourceId ? { sourceId } : {}),
-      ...(requestedPhases && requestedPhases.length > 0 ? { phases: requestedPhases as never } : {}),
-      yieldBetweenPhases: () => new Promise<void>((resolve) => setImmediate(resolve)),
+      ...(phaseSelection ? { phases: phaseSelection } : {}),
+      yieldBetweenPhases: () => Effect.yieldNow,
     });
     return {
       partial: report.status === 'partial' || report.status === 'failed',
@@ -1723,28 +1721,28 @@ export const registerBuiltinHandlers = (
   // No source_id → uses the legacy global cycle lock; stamps autopilot.last_global_at
   // on success so the dispatch gate backs off.
   register('autopilot-global-maintenance', (job) => Effect.gen(function*() {
-    const { runCycle, GLOBAL_PHASES, LAST_GLOBAL_AT_KEY, ALL_PHASES } =
-      yield* Effect.promise(() => import('../core/cycle.ts'));
-    const repoPath = (yield* Effect.tryPromise({
-      try: () => engine.getConfig('sync.repo_path'),
-      catch: () => new MinionError({ reason: 'sql_failure', operation: 'autopilot_global.repo_path', retryable: true }),
-    })) ?? null;
-    const allowed = new Set(ALL_PHASES);
+    const repoPath = typeof job.data.repoPath === 'string'
+      ? job.data.repoPath
+      : yield* Effect.tryPromise(() => engine.getConfig('sync.repo_path')).pipe(
+          Effect.map((value) => value ?? null),
+        );
     const requested = Array.isArray(job.data.phases)
-      ? (job.data.phases as string[]).filter((phase) => allowed.has(phase as never))
+      ? job.data.phases.filter((phase): phase is string =>
+          typeof phase === 'string' && (ALL_PHASES as readonly string[]).includes(phase),
+        )
       : GLOBAL_PHASES;
-    const phases = requested.length > 0 ? requested : GLOBAL_PHASES;
+    const phases = (requested.length > 0 ? requested : GLOBAL_PHASES) as unknown as
+      NonNullable<Parameters<typeof runCycle>[1]['phases']>;
     const report = yield* runCycle(engine, {
       brainDir: repoPath,
       pull: false,
-      phases: phases as typeof GLOBAL_PHASES,
-      yieldBetweenPhases: () => new Promise<void>((resolve) => setImmediate(resolve)),
+      phases,
+      yieldBetweenPhases: () => Effect.yieldNow,
     });
     if (report.status === 'ok' || report.status === 'clean' || report.status === 'partial') {
-      yield* Effect.tryPromise({
-        try: () => engine.setConfig(LAST_GLOBAL_AT_KEY, new Date().toISOString()),
-        catch: () => new MinionError({ reason: 'sql_failure', operation: 'autopilot_global.stamp', retryable: true }),
-      }).pipe(Effect.ignore);
+      yield* Effect.tryPromise(() => engine.setConfig(LAST_GLOBAL_AT_KEY, new Date().toISOString())).pipe(
+        Effect.catch(() => Effect.void),
+      );
     }
     return {
       partial: report.status === 'partial' || report.status === 'failed',
@@ -2044,7 +2042,9 @@ export const registerBuiltinHandlers = (
       apply: data.apply ?? true,
       sourceId: data.sourceId,
       onProgress: (msg: string) => {
-        Effect.runFork(job.updateProgress({ phase: 'unify-types', message: msg }));
+        Effect.runFork(job.updateProgress({ phase: 'unify-types', message: msg }).pipe(
+          Effect.catch(() => Effect.void),
+        ));
         process.stderr.write(msg + '\n');
       },
     });
