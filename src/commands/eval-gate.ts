@@ -29,6 +29,9 @@
  */
 
 import { existsSync, readFileSync } from 'node:fs';
+import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
+import { loadConfig } from '../core/config.ts';
+import { runWithAiGateway } from './ai-gateway-runtime.ts';
 import type { BrainEngine } from '../core/engine.ts';
 import {
   parseBaselineFile,
@@ -312,7 +315,10 @@ function runCorrectnessGateDispatch(
 
     let result: CorrectnessResult;
     try {
-      result = await runCorrectnessGate(engine, qrelsFile, { k });
+      result = await runWithAiGateway(
+        buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }),
+        runCorrectnessGate(engine, qrelsFile, { k }),
+      );
     } catch (err) {
       return {
         ran: true,

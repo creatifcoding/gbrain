@@ -30,8 +30,9 @@
  * row layer; cost duplication is the visible tradeoff).
  */
 
+import { Effect } from 'effect';
 import type { BrainEngine, SourceRow } from '../core/engine.ts';
-import type { MinionQueue } from '../core/minions/queue.ts';
+import type { MinionQueueEffectService } from '../core/minions/effect-services.ts';
 import { NON_GLOBAL_PHASES, GLOBAL_PHASES, LAST_GLOBAL_AT_KEY } from '../core/cycle.ts';
 
 const FULL_CYCLE_FLOOR_MIN = 60;
@@ -367,7 +368,7 @@ export function selectSourcesForDispatch(
  */
 export async function dispatchPerSource(
   engine: BrainEngine,
-  queue: MinionQueue,
+  queue: MinionQueueEffectService,
   opts: FanoutOpts,
 ): Promise<FanoutResult> {
   const emit = opts.emit ?? ((line) => process.stderr.write(line + '\n'));
@@ -389,7 +390,7 @@ export async function dispatchPerSource(
   if (sources.length === 0) {
     // Legacy path — preserves today's behavior for single-source brains
     // (default source) and pre-v0.18 brains without the sources table.
-    const job = await queue.add(
+    const job = await Effect.runPromise(queue.add(
       'autopilot-cycle',
       { repoPath: opts.repoPath },
       {
@@ -399,7 +400,7 @@ export async function dispatchPerSource(
         timeout_ms: opts.timeoutMs,
         maxWaiting: 1,
       },
-    );
+    ));
     if (opts.jsonMode) {
       emit(JSON.stringify({ event: 'dispatched', job_id: job.id, mode: 'legacy', slot: opts.slot }));
     } else {
@@ -431,33 +432,21 @@ export async function dispatchPerSource(
   for (const src of dispatch) {
     try {
       const remoteUrl = typeof src.config?.remote_url === 'string' ? src.config.remote_url : null;
-      const job = await queue.add(
+      const job = await Effect.runPromise(queue.add(
         'autopilot-cycle',
         {
           repoPath: opts.repoPath,
           source_id: src.id,
           pull: !!remoteUrl,
-          // #2194 fix #3 (cycle split): per-source cycles run ONLY source-scoped
-          // (+ mixed) phases. The brain-wide global phases (embed, orphans,
-          // purge, …) run once in autopilot-global-maintenance, not N times
-          // concurrently here — the fix for the 4→10GB RSS blowout.
           phases: NON_GLOBAL_PHASES,
         },
         {
           queue: 'default',
-          // Per-source idempotency key — two ticks for the same source
-          // within the same slot coalesce; different sources never collide.
           idempotency_key: `autopilot-cycle:${src.id}:${opts.slot}`,
           max_attempts: 2,
           timeout_ms: opts.timeoutMs,
-          // DELIBERATELY no maxWaiting: 1 here. maxWaiting is per
-          // (name, queue), so it would coalesce all N per-source jobs
-          // sharing name='autopilot-cycle' down to ONE waiting job —
-          // killing the fan-out. The per-source idempotency_key
-          // already provides the right dedup granularity (one job per
-          // source per slot, regardless of how many ticks try).
         },
-      );
+      ));
       dispatched.push(src.id);
       if (opts.jsonMode) {
         emit(JSON.stringify({
@@ -532,7 +521,7 @@ export function isGlobalMaintenanceStale(lastGlobalAtIso: string | null, now = D
  */
 export async function dispatchGlobalMaintenance(
   engine: BrainEngine,
-  queue: MinionQueue,
+  queue: MinionQueueEffectService,
   opts: { repoPath: string; slot: string; timeoutMs: number; jsonMode: boolean; emit?: (l: string) => void; log?: (l: string) => void },
 ): Promise<{ dispatched: boolean; reason: 'stale' | 'fresh' }> {
   const emit = opts.emit ?? ((line) => process.stderr.write(line + '\n'));
@@ -549,19 +538,17 @@ export async function dispatchGlobalMaintenance(
     return { dispatched: false, reason: 'fresh' };
   }
 
-  const job = await queue.add(
+  const job = await Effect.runPromise(queue.add(
     'autopilot-global-maintenance',
     { repoPath: opts.repoPath, phases: GLOBAL_PHASES },
     {
       queue: 'default',
-      // Structural single-flight: one global job per slot; maxWaiting:1 coalesces
-      // any surplus so a slow brain-wide pass never stacks duplicates.
       idempotency_key: `autopilot-global:${opts.slot}`,
       max_attempts: 2,
       timeout_ms: opts.timeoutMs,
       maxWaiting: 1,
     },
-  );
+  ));
   if (opts.jsonMode) {
     emit(JSON.stringify({ event: 'dispatched', job_id: job.id, mode: 'global_maintenance', slot: opts.slot }));
   } else {

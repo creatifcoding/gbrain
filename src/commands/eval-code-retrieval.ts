@@ -21,6 +21,9 @@ import { writeFileSync, existsSync, readFileSync } from 'fs';
 import { resolve, dirname, join } from 'path';
 import { mkdirSync } from 'fs';
 import type { BrainEngine } from '../core/engine.ts';
+import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
+import { loadConfig } from '../core/config.ts';
+import { runWithAiGateway } from './ai-gateway-runtime.ts';
 import {
   loadQuestions,
   runCodeRetrievalEval,
@@ -155,11 +158,14 @@ export async function runEvalCodeRetrieval(engine: BrainEngine, args: string[]):
   const progress = createProgress(cliOptsToProgressOptions(getCliOptions()));
   progress.start(`eval.code_retrieval.${strategy.mode}`, questions.questions.length);
 
-  const report = await runCodeRetrievalEval(questions.questions, strategy, {
-    k: opts.k,
-    corpus: opts.corpus,
-    onProgress: (done, _total, qid) => progress.tick(1, qid),
-  });
+  const report = await runWithAiGateway(
+    buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }),
+    runCodeRetrievalEval(questions.questions, strategy, {
+      k: opts.k,
+      corpus: opts.corpus,
+      onProgress: (done, _total, qid) => progress.tick(1, qid),
+    }),
+  );
 
   progress.finish();
 

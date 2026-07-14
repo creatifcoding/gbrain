@@ -229,12 +229,9 @@ const retrieveEvidence = Effect.fn('GbrainEnrich.retrieveEvidence')(
     const evidence: EnrichEvidence[] = [];
     const seen = new Set<string>();
 
-    const hits = yield* Effect.tryPromise({
-      try: () => hybridSearch(engine, title || slug, {
-        limit: HYBRID_SEARCH_LIMIT,
-        sourceId,
-      }),
-      catch: (error) => error,
+    const hits = yield* hybridSearch(engine, title || slug, {
+      limit: HYBRID_SEARCH_LIMIT,
+      sourceId,
     }).pipe(Effect.catch(() => Effect.succeed(null)));
     for (const hit of hits ?? []) {
       if (hit.slug === slug) continue;

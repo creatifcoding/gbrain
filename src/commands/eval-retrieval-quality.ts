@@ -11,6 +11,9 @@
 import type { BrainEngine } from '../core/engine.ts';
 import { readFileSync } from 'fs';
 import { hybridSearch } from '../core/search/hybrid.ts';
+import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
+import { loadConfig } from '../core/config.ts';
+import { runWithAiGateway } from './ai-gateway-runtime.ts';
 import {
   parseQuestionsJsonl,
   runRetrievalQuality,
@@ -41,10 +44,13 @@ export async function runEvalRetrievalQuality(engine: BrainEngine, args: string[
   // Core-retrieval measurement: reranker/expansion at config defaults; the
   // families key off title/alias/pool which are upstream of the rescue layers.
   const searchFn: SearchFn = async (q) => {
-    const results = await hybridSearch(engine, q, {
-      limit: 10,
-      ...(sourceId ? { sourceId } : {}),
-    });
+    const results = await runWithAiGateway(
+      buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }),
+      hybridSearch(engine, q, {
+        limit: 10,
+        ...(sourceId ? { sourceId } : {}),
+      }),
+    );
     return results.map(r => r.slug);
   };
 
@@ -53,10 +59,13 @@ export async function runEvalRetrievalQuality(engine: BrainEngine, args: string[
   // so the delta is purely the arm. Headline: graph-relationship recall@10 lift.
   if (abRelational) {
     const mk = (relationalRetrieval: boolean): SearchFn => async (q) => {
-      const results = await hybridSearch(engine, q, {
-        limit: 10, relationalRetrieval, expansion: false,
-        ...(sourceId ? { sourceId } : {}),
-      });
+      const results = await runWithAiGateway(
+        buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }),
+        hybridSearch(engine, q, {
+          limit: 10, relationalRetrieval, expansion: false,
+          ...(sourceId ? { sourceId } : {}),
+        }),
+      );
       return results.map(r => r.slug);
     };
     const t0 = Date.now();

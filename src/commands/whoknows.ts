@@ -39,6 +39,8 @@ import type { BrainEngine } from '../core/engine.ts';
 import type { PageType, SearchResult } from '../core/types.ts';
 import { hybridSearch } from '../core/search/hybrid.ts';
 import { loadConfig, isThinClient } from '../core/config.ts';
+import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
+import { runWithAiGateway } from './ai-gateway-runtime.ts';
 import { callRemoteTool, unpackToolResult } from '../core/mcp-client.ts';
 
 export interface WhoknowsOpts {
@@ -190,14 +192,17 @@ export async function findExperts(
   //    locked formula on top of the raw relevance score.
   //    v0.34.1 (#861, D3): thread source-scope so an authenticated MCP
   //    client only ranks experts within its accessible sources.
-  const results: SearchResult[] = await hybridSearch(engine, opts.topic, {
-    types,
-    limit: innerLimit,
-    salience: 'off',
-    recency: 'off',
-    sourceId: opts.sourceId,
-    sourceIds: opts.sourceIds,
-  });
+  const results: SearchResult[] = await runWithAiGateway(
+    buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }),
+    hybridSearch(engine, opts.topic, {
+      types,
+      limit: innerLimit,
+      salience: 'off',
+      recency: 'off',
+      sourceId: opts.sourceId,
+      sourceIds: opts.sourceIds,
+    }),
+  );
 
   if (results.length === 0) return [];
 

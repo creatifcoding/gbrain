@@ -22,6 +22,8 @@ import { Effect } from 'effect';
 import { existsSync, renameSync, statSync } from 'fs';
 import { dirname } from 'path';
 import { loadConfig, loadConfigFileOnly, gbrainPath } from '../core/config.ts';
+import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
+import { runWithAiGateway } from './ai-gateway-runtime.ts';
 
 interface ReinitOpts {
   embeddingModel: string;
@@ -167,7 +169,7 @@ export async function runReinitPglite(args: string[]): Promise<void> {
       await engine.connect({ database_path: newCfg.database_path || dbPath, engine: 'pglite' });
       try {
         const { runSync } = await import('./sync.ts');
-        await Effect.runPromise(runSync(engine, []));
+        await runWithAiGateway(buildGatewayConfig(newCfg), runSync(engine, []));
       } finally {
         try { await engine.disconnect(); } catch { /* best-effort */ }
       }

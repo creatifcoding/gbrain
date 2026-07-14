@@ -30,6 +30,9 @@ import { readFileSync, existsSync } from 'fs';
 import type { BrainEngine } from '../core/engine.ts';
 import type { SearchResult } from '../core/types.ts';
 import { hybridSearch } from '../core/search/hybrid.ts';
+import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
+import { loadConfig } from '../core/config.ts';
+import { runWithAiGateway } from './ai-gateway-runtime.ts';
 
 interface ReplayOpts {
   help?: boolean;
@@ -254,15 +257,15 @@ async function replayRow(engine: BrainEngine, row: CapturedRow, opts: ReplayOpts
       const dedupedRaw = await engine.searchKeyword(row.query, { limit });
       current = dedupedRaw;
     } else {
-      current = await hybridSearch(engine, row.query, {
-        limit,
-        detail: row.detail ?? undefined,
-        expansion: row.expand_enabled ?? false,
-        // v0.36 (D16 / CDX-10): replay the SAME column that ran at capture
-        // time so config drift between capture and replay doesn't surface
-        // as "regression." NULL/undefined falls through to resolver default.
-        embeddingColumn: row.embedding_column ?? undefined,
-      });
+      current = await runWithAiGateway(
+        buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }),
+        hybridSearch(engine, row.query, {
+          limit,
+          detail: row.detail ?? undefined,
+          expansion: row.expand_enabled ?? false,
+          embeddingColumn: row.embedding_column ?? undefined,
+        }),
+      );
     }
   } catch (err) {
     return {

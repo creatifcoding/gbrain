@@ -749,7 +749,7 @@ export async function runAutopilot(engine: BrainEngine, args: string[]) {
                   for (const src of sources) {
                     if (submittedToday >= maxJobsToday) break; // brain-wide daily cap (fairness)
                     if (!src.local_path) continue;
-                    const backlog = await countExtractAtomsBacklog(engine, src.id);
+                    const backlog = await Effect.runPromise(countExtractAtomsBacklog(engine, src.id));
                     if (backlog === null || backlog <= threshold) continue;
                     // Time-sloted key (CODEX #2): a static key would block the
                     // source FOREVER once the first job completes. A new UTC-day
@@ -962,9 +962,7 @@ export async function runAutopilot(engine: BrainEngine, args: string[]) {
             // pre-v0.17 autopilot behavior). CLI dream defaults false
             // for cron safety; that choice is scoped to dream only.
             pull: true,
-            yieldBetweenPhases: async () => {
-              await new Promise<void>((resolve) => setImmediate(resolve));
-            },
+            yieldBetweenPhases: () => Effect.sync(() => {}),
           }),
         );
         // Only 'failed' (every attempted phase failed) trips the autopilot
@@ -1027,14 +1025,18 @@ export async function runAutopilot(engine: BrainEngine, args: string[]) {
         const { runNightlyQualityProbe } = await import('../core/cycle/nightly-quality-probe.ts');
         const { runLongMemEvalForProbe, runCrossModalBatchForProbe } = await import('../core/cycle/nightly-probe-adapters.ts');
         const maxUsd = Number(cfg?.autopilot?.nightly_quality_probe?.max_usd ?? 5);
-        await runNightlyQualityProbe({
-          isEnabled: () => true, // already gated above; phase re-checks for defense-in-depth
-          hasEmbeddingProvider: () => Boolean(loadConfig()?.embedding_model),
-          resolveRepoRoot: () => repoPath ?? gbrainHomePath('.'),
-          runLongMemEval: runLongMemEvalForProbe,
-          runCrossModalBatch: runCrossModalBatchForProbe,
-          now: () => new Date(),
-        });
+        await runWithAiGateway(
+          buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }),
+          runNightlyQualityProbe({
+            isEnabled: () => Effect.succeed(true),
+            hasEmbeddingProvider: () => Effect.succeed(Boolean(loadConfig()?.embedding_model)),
+            resolveMaxUsd: () => Effect.succeed(maxUsd),
+            resolveRepoRoot: () => Effect.succeed(repoPath ?? gbrainHomePath('.')),
+            runLongMemEval: runLongMemEvalForProbe,
+            runCrossModalBatch: runCrossModalBatchForProbe,
+            now: () => new Date(),
+          }),
+        );
       }
     } catch (e) {
       logError('autopilot.nightly_probe', e);

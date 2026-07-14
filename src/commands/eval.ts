@@ -55,7 +55,7 @@ export async function runEvalCommand(engine: BrainEngine, args: string[]): Promi
     // already have an engine and re-enter via runEvalCommand. Engine is
     // intentionally unused.
     const { runEvalCrossModal } = await import('./eval-cross-modal.ts');
-    process.exit(await runEvalCrossModal(args.slice(1)));
+    process.exit(await Effect.runPromise(runEvalCrossModal(args.slice(1))));
   }
   if (sub === 'code-retrieval') {
     // v0.33.3 pre-w0 — code-retrieval baseline / gate harness. Needs a brain
@@ -91,7 +91,7 @@ export async function runEvalCommand(engine: BrainEngine, args: string[]): Promi
     // the eval_contradictions_cache + _runs tables). Matches the `replay`
     // dispatch pattern.
     const { runEvalSuspectedContradictions } = await import('./eval-suspected-contradictions.ts');
-    return runEvalSuspectedContradictions(engine, args.slice(1));
+    return Effect.runPromise(runEvalSuspectedContradictions(engine, args.slice(1)));
   }
   if (sub === 'trajectory') {
     // v0.35.4 (T6) — chronological claim trajectory for an entity. Engine
