@@ -18,6 +18,7 @@ import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { hybridSearchCached } from '../src/core/search/hybrid.ts';
 import type { PageInput, HybridSearchMeta } from '../src/core/types.ts';
+import { runGatewayTest } from './helpers/ai-gateway.ts';
 
 let engine: PGLiteEngine;
 const savedKey = process.env.OPENAI_API_KEY;
@@ -70,28 +71,28 @@ afterAll(async () => {
 describe('hybridSearchCached \u2014 meta surfaces intent', () => {
   test('entity query classifies as entity', async () => {
     let meta: HybridSearchMeta | undefined;
-    await hybridSearchCached(engine, 'who is alice-foo', {
+    await runGatewayTest(hybridSearchCached(engine, 'who is alice-foo', {
       limit: 5,
       onMeta: (m) => { meta = m; },
-    });
+    }), { config: { credentials: {} } });
     expect(meta?.intent).toBe('entity');
   });
 
   test('temporal query classifies as temporal', async () => {
     let meta: HybridSearchMeta | undefined;
-    await hybridSearchCached(engine, 'what happened last week', {
+    await runGatewayTest(hybridSearchCached(engine, 'what happened last week', {
       limit: 5,
       onMeta: (m) => { meta = m; },
-    });
+    }), { config: { credentials: {} } });
     expect(meta?.intent).toBe('temporal');
   });
 
   test('event query classifies as event', async () => {
     let meta: HybridSearchMeta | undefined;
-    await hybridSearchCached(engine, 'who raised $10M', {
+    await runGatewayTest(hybridSearchCached(engine, 'who raised $10M', {
       limit: 5,
       onMeta: (m) => { meta = m; },
-    });
+    }), { config: { credentials: {} } });
     expect(meta?.intent).toBe('event');
   });
 });
@@ -99,10 +100,10 @@ describe('hybridSearchCached \u2014 meta surfaces intent', () => {
 describe('hybridSearchCached \u2014 token budget', () => {
   test('budget undefined returns no token_budget meta (no cut)', async () => {
     let meta: HybridSearchMeta | undefined;
-    const results = await hybridSearchCached(engine, 'alice', {
+    const results = await runGatewayTest(hybridSearchCached(engine, 'alice', {
       limit: 10,
       onMeta: (m) => { meta = m; },
-    });
+    }), { config: { credentials: {} } });
     // Don't assert non-empty here — keyword tokenization depends on the
     // pglite analyzer config. What matters: meta is shaped right and
     // budget metadata is absent when budget isn't set.
@@ -112,11 +113,11 @@ describe('hybridSearchCached \u2014 token budget', () => {
 
   test('budget meta is always emitted when budget is set', async () => {
     let meta: HybridSearchMeta | undefined;
-    const results = await hybridSearchCached(engine, 'alice', {
+    const results = await runGatewayTest(hybridSearchCached(engine, 'alice', {
       limit: 10,
       tokenBudget: 250,
       onMeta: (m) => { meta = m; },
-    });
+    }), { config: { credentials: {} } });
     expect(meta?.token_budget).toBeDefined();
     expect(meta?.token_budget?.budget).toBe(250);
     expect(meta?.token_budget?.kept).toBe(results.length);
@@ -125,18 +126,18 @@ describe('hybridSearchCached \u2014 token budget', () => {
   test('tight budget cuts the result set', async () => {
     // First find out the result count without a budget so the assertion
     // is robust to the fixture’s actual chunking.
-    const unbounded = await hybridSearchCached(engine, 'builder', { limit: 10 });
+    const unbounded = await runGatewayTest(hybridSearchCached(engine, 'builder', { limit: 10 }), { config: { credentials: {} } });
     // Skip the cut test if the fixture happens to return only one row
     // (keyword search may dedupe by page); the budget enforcement itself
     // is exhaustively unit-tested in test/token-budget.test.ts.
     if (unbounded.length < 2) return;
 
     let meta: HybridSearchMeta | undefined;
-    const results = await hybridSearchCached(engine, 'builder', {
+    const results = await runGatewayTest(hybridSearchCached(engine, 'builder', {
       limit: 10,
       tokenBudget: 250,  // enough for ~1 row of fixture data
       onMeta: (m) => { meta = m; },
-    });
+    }), { config: { credentials: {} } });
     expect(meta?.token_budget?.budget).toBe(250);
     expect(meta?.token_budget?.kept).toBe(results.length);
     expect(meta?.token_budget?.dropped).toBeGreaterThan(0);
@@ -149,10 +150,10 @@ describe('hybridSearchCached \u2014 cache disabled fallback', () => {
   test('keyword-only path emits cache.status=disabled', async () => {
     // No embedding available \u2192 cache decision degrades to disabled.
     let meta: HybridSearchMeta | undefined;
-    await hybridSearchCached(engine, 'who is alice-foo', {
+    await runGatewayTest(hybridSearchCached(engine, 'who is alice-foo', {
       limit: 5,
       onMeta: (m) => { meta = m; },
-    });
+    }), { config: { credentials: {} } });
     // cache may be 'disabled' (no embedding provider) or 'miss'.
     // Either way the field exists.
     expect(meta?.cache).toBeDefined();
@@ -161,11 +162,11 @@ describe('hybridSearchCached \u2014 cache disabled fallback', () => {
 
   test('useCache=false explicitly disables', async () => {
     let meta: HybridSearchMeta | undefined;
-    await hybridSearchCached(engine, 'who is bob-bar', {
+    await runGatewayTest(hybridSearchCached(engine, 'who is bob-bar', {
       limit: 5,
       useCache: false,
       onMeta: (m) => { meta = m; },
-    });
+    }), { config: { credentials: {} } });
     expect(meta?.cache?.status).toBe('disabled');
   });
 });
@@ -173,11 +174,11 @@ describe('hybridSearchCached \u2014 cache disabled fallback', () => {
 describe('hybridSearchCached \u2014 intent weighting toggle', () => {
   test('intentWeighting=false still emits intent in meta (for visibility)', async () => {
     let meta: HybridSearchMeta | undefined;
-    await hybridSearchCached(engine, 'who is alice-foo', {
+    await runGatewayTest(hybridSearchCached(engine, 'who is alice-foo', {
       limit: 5,
       intentWeighting: false,
       onMeta: (m) => { meta = m; },
-    });
+    }), { config: { credentials: {} } });
     // Intent classification itself still runs (cheap regex); only the
     // weight adjustment is disabled. So meta.intent stays populated.
     expect(meta?.intent).toBe('entity');

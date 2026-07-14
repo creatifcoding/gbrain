@@ -4,6 +4,7 @@
 // `gbrain query --image <path>` flag.
 
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
+import { Effect } from 'effect';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { resetPgliteState } from './helpers/reset-pglite.ts';
 import { readContentChunksEmbeddingDim } from '../src/core/embedding-dim-check.ts';
@@ -23,7 +24,7 @@ beforeAll(async () => {
   engine = new PGLiteEngine();
   await engine.connect({});
   await engine.initSchema();
-  const probe = await readContentChunksEmbeddingDim(engine);
+  const probe = await Effect.runPromise(readContentChunksEmbeddingDim(engine));
   if (!probe.exists || probe.dims === null) {
     throw new Error('content_chunks.embedding column missing after initSchema — test environment broken');
   }
