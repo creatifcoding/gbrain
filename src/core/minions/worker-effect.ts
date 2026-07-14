@@ -94,6 +94,12 @@ export const makeMinionWorkerService = (
     const stopping = yield* Ref.make(false);
     const unhealthy = yield* Ref.make<UnhealthyReason | null>(null);
     const rssWatchdogTriggered = yield* Ref.make(false);
+    // These diagnostic refs deliberately track job *kinds* rather than job
+    // ids: a watchdog line must identify the likely memory hog without
+    // leaking payloads or unbounded per-job state.
+    const activeJobNames = yield* Ref.make(new Set<string>());
+    const peakRssMb = yield* Ref.make(0);
+    const rssSoftWarnFired = yield* Ref.make(false);
     const completed = yield* Ref.make(0);
     const lastCompletion = yield* Ref.make(Date.now());
     const semaphore = yield* Semaphore.make(Math.max(1, options.concurrency ?? 1));
@@ -189,6 +195,11 @@ export const makeMinionWorkerService = (
             : fail(job, lockToken, error),
         ),
       ).pipe(
+        Effect.ensuring(Ref.update(activeJobNames, (names) => {
+          const next = new Set(names);
+          next.delete(job.name);
+          return next;
+        })),
         Effect.ensuring(Ref.update(running, (count) => Math.max(0, count - 1))),
         Effect.ensuring(Ref.update(completed, (count) => count + 1)),
         Effect.ensuring(Ref.set(lastCompletion, Date.now())),
@@ -239,11 +250,37 @@ export const makeMinionWorkerService = (
       if (maxRssMb <= 0) return;
       yield* Effect.sleep(options.rssCheckInterval ?? 60_000);
       if (yield* Ref.get(stopping)) return;
+
       const rssMb = Math.round(getRss() / (1024 * 1024));
-      if (rssMb >= maxRssMb) {
-        yield* Ref.set(rssWatchdogTriggered, true);
-        yield* stop;
+      const peak = yield* Ref.modify(peakRssMb, (current) => {
+        const next = Math.max(current, rssMb);
+        return [next, next] as const;
+      });
+      const inFlightKinds = [...(yield* Ref.get(activeJobNames))];
+
+      // Re-arm only after memory recedes below the soft line, so a sustained
+      // high-water mark produces one actionable warning rather than log spam.
+      const softLine = Math.floor(maxRssMb * 0.8);
+      if (rssMb < maxRssMb) {
+        if (rssMb >= softLine && !(yield* Ref.get(rssSoftWarnFired))) {
+          yield* Ref.set(rssSoftWarnFired, true);
+          yield* Effect.sync(() => console.warn(
+            `[watchdog] approaching cap: rss=${rssMb}MB (${Math.round((rssMb / maxRssMb) * 100)}% of ${maxRssMb}MB) ` +
+            `peak=${peak}MB in_flight=${inFlightKinds.join(',') || 'none'} — next overshoot will drain.`,
+          ));
+        } else if (rssMb < softLine) {
+          yield* Ref.set(rssSoftWarnFired, false);
+        }
+        return;
       }
+
+      yield* Ref.set(rssWatchdogTriggered, true);
+      const jobsCompleted = yield* Ref.get(completed);
+      yield* Effect.sync(() => console.warn(
+        `[watchdog] rss=${rssMb}MB threshold=${maxRssMb}MB peak=${peak}MB ` +
+        `jobs_completed=${jobsCompleted} in_flight=${inFlightKinds.join(',') || 'none'} source=periodic — draining`,
+      ));
+      yield* stop;
     }).pipe(Effect.forever);
 
     const step = Effect.gen(function*() {
@@ -275,6 +312,7 @@ export const makeMinionWorkerService = (
         return yield* semaphore.release(1);
       }
       yield* Ref.update(running, (count) => count + 1);
+      yield* Ref.update(activeJobNames, (names) => new Set(names).add(job.name));
       yield* Effect.forkScoped(execute(job, lockToken, handler));
     });
 
