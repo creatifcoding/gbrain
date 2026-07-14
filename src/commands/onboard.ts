@@ -15,6 +15,11 @@
 //
 // `--json` switches to the stable JSON envelope. No CLI mode → human render.
 
+import { Effect, Layer } from 'effect';
+import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
+import { makeAiGatewayLiveLayer } from '../core/ai/provider-adapter-live.ts';
+import { makeBudgetTrackerLayer } from '../core/budget/budget-tracker.ts';
+import { loadConfig } from '../core/config.ts';
 import type { BrainEngine } from '../core/engine.ts';
 import { computeRemediationPlan, runRemediation } from '../core/remediation/index.ts';
 import { runAllOnboardChecks } from '../core/onboard/checks.ts';
@@ -123,7 +128,11 @@ export async function runOnboard(engine: BrainEngine, args: string[]): Promise<v
   const extraRemediations = onboardCheckResults.flatMap((r) => r.remediations);
 
   if (check && !auto) {
-    const plan = await computeRemediationPlan(engine, { targetScore, extraRemediations });
+    const plan = await Effect.runPromise(
+      computeRemediationPlan(engine, { targetScore, extraRemediations }).pipe(
+        Effect.provide(makeAiGatewayLiveLayer(buildGatewayConfig(loadConfig() ?? { engine: engine.kind }))),
+      ),
+    );
     const report = buildOnboardReport(plan);
     if (jsonOutput) {
       process.stdout.write(JSON.stringify(report, null, 2) + '\n');
@@ -143,48 +152,57 @@ export async function runOnboard(engine: BrainEngine, args: string[]): Promise<v
   // --auto path: runs through the T2 library orchestrator. Hooks emit CLI
   // progress to stderr; the final result lands as JSON on stdout (or human
   // summary).
-  const result = await runRemediation(
-    engine,
-    {
-      targetScore,
-      maxUsd,
-      // --auto --yes opts into the prompt_required tier too; library
-      // doesn't distinguish auto_apply vs prompt_required, it just runs
-      // every remediation in the plan. The plan-building side (T12 render)
-      // does the tier distinction; for --auto without --yes, the CLI shell
-      // would pre-filter the extras to auto_apply only. For now: pass
-      // everything; CLI documents this is "everything" behavior.
-    },
-    {
-      onTargetUnreachable: (target, ceiling) => {
-        process.stderr.write(
-          `[onboard] target ${target}/100 unreachable; max autonomous = ${ceiling}/100. ` +
-          `Configure missing prereqs (run gbrain doctor --remediation-plan) or lower --target-score.\n`,
-        );
+  const result = await Effect.runPromise(
+    runRemediation(
+      engine,
+      {
+        targetScore,
+        maxUsd,
+        // --auto --yes opts into the prompt_required tier too; library
+        // doesn't distinguish auto_apply vs prompt_required, it just runs
+        // every remediation in the plan. The plan-building side (T12 render)
+        // does the tier distinction; for --auto without --yes, the CLI shell
+        // would pre-filter the extras to auto_apply only. For now: pass
+        // everything; CLI documents this is "everything" behavior.
       },
-      onNothingToDo: (score, target) => {
-        process.stdout.write(
-          `Brain at score ${score}/100, target ${target}/100. Nothing to do.\n`,
-        );
+      {
+        onTargetUnreachable: (target, ceiling) => {
+          process.stderr.write(
+            `[onboard] target ${target}/100 unreachable; max autonomous = ${ceiling}/100. ` +
+            `Configure missing prereqs (run gbrain doctor --remediation-plan) or lower --target-score.\n`,
+          );
+        },
+        onNothingToDo: (score, target) => {
+          process.stdout.write(
+            `Brain at score ${score}/100, target ${target}/100. Nothing to do.\n`,
+          );
+        },
+        onBudgetRefused: (estCost, cap) => {
+          process.stderr.write(
+            `[onboard] est cost $${estCost.toFixed(2)} exceeds --max-usd $${cap.toFixed(2)}. Aborting.\n`,
+          );
+        },
+        onStepStart: (step, total, rec) => {
+          process.stderr.write(`[onboard] [${step}/${total}] ${rec.job} (${rec.severity})...\n`);
+        },
+        onStepEnd: (sr) => {
+          process.stderr.write(`[onboard]    → ${sr.status}\n`);
+        },
+        onBudgetExhausted: (planHash, snapshot) => {
+          process.stderr.write(
+            `\n[onboard] BudgetExhausted (${snapshot.reason}): spent $${snapshot.spent.toFixed(4)} > cap $${snapshot.cap.toFixed(2)}.\n` +
+            `Checkpoint saved. Resume with:\n  gbrain doctor --remediate --resume ${planHash}\n`,
+          );
+        },
       },
-      onBudgetRefused: (estCost, cap) => {
-        process.stderr.write(
-          `[onboard] est cost $${estCost.toFixed(2)} exceeds --max-usd $${cap.toFixed(2)}. Aborting.\n`,
-        );
-      },
-      onStepStart: (step, total, rec) => {
-        process.stderr.write(`[onboard] [${step}/${total}] ${rec.job} (${rec.severity})...\n`);
-      },
-      onStepEnd: (sr) => {
-        process.stderr.write(`[onboard]    → ${sr.status}\n`);
-      },
-      onBudgetExhausted: (planHash, snapshot) => {
-        process.stderr.write(
-          `\n[onboard] BudgetExhausted (${snapshot.reason}): spent $${snapshot.spent.toFixed(4)} > cap $${snapshot.cap.toFixed(2)}.\n` +
-          `Checkpoint saved. Resume with:\n  gbrain doctor --remediate --resume ${planHash}\n`,
-        );
-      },
-    },
+    ).pipe(
+      Effect.provide(
+        Layer.merge(
+          makeAiGatewayLiveLayer(buildGatewayConfig(loadConfig() ?? { engine: engine.kind })),
+          makeBudgetTrackerLayer({ label: 'remediation.run', maxCostUsd: maxUsd }),
+        ),
+      ),
+    ),
   );
 
   if (result.target_unreachable) process.exit(2);

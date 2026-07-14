@@ -18,10 +18,12 @@ import {
 import { legacyPromise } from './effect/legacy-async.ts';
 import { makeMinionQueueService, type MinionQueueEffectService } from './minions/effect-services.ts';
 import { AiGateway } from './ai/gateway.ts';
+import { makeBudgetTrackerLayer } from './budget/budget-tracker.ts';
 import type { BrainEngine } from './engine.ts';
 import { clampSearchLimit } from './engine.ts';
 import type { GBrainConfig } from './config.ts';
 import type { RemediationStep } from './remediation-step.ts';
+import { computeRemediationPlan, runRemediation } from './remediation/index.ts';
 import type { PageType } from './types.ts';
 import { importFromContent } from './import-file.ts';
 import { writePageThrough, type WriteThroughResult } from './write-through.ts';
@@ -5085,6 +5087,7 @@ const run_onboard: Operation = {
     max_usd: { type: 'number', description: 'USD cap for autopilot path (required for auto modes)' },
   },
   mutating: true,
+  requiresAiGateway: true,
   scope: 'admin',
   handler: (ctx, p) => Effect.gen(function* () {
     const { engine } = yield* BrainEngineResource;
@@ -5092,7 +5095,6 @@ const run_onboard: Operation = {
     const targetScore = typeof p.target_score === 'number' ? p.target_score : 90;
     const maxUsd = typeof p.max_usd === 'number' ? p.max_usd : undefined;
 
-    const { computeRemediationPlan, runRemediation } = yield* legacyPromise(() => import('./remediation/index.ts'));
     const { runAllOnboardChecks } = yield* legacyPromise(() => import('./onboard/checks.ts'));
     const { buildOnboardReport } = yield* legacyPromise(() => import('./onboard/render.ts'));
 
@@ -5107,7 +5109,12 @@ const run_onboard: Operation = {
 
     // 'check' mode: just return the plan + JSON envelope. No submission.
     if (mode === 'check') {
-      const plan = yield* legacyPromise(() => computeRemediationPlan(engine, { targetScore, extraRemediations }));
+      const plan = yield* computeRemediationPlan(engine, { targetScore, extraRemediations }).pipe(
+        Effect.mapError((cause) => new OperationError(
+          'database_error',
+          `Unable to compute the onboarding remediation plan: ${cause instanceof Error ? cause.message : String(cause)}`,
+        )),
+      );
       return buildOnboardReport(plan);
     }
 
@@ -5141,11 +5148,17 @@ const run_onboard: Operation = {
     // upstream submit-side gating in submit_job filters protected names
     // for ctx.remote !== false callers, so even if MCP run_onboard had a
     // typo, the underlying queue.add would reject. Defense-in-depth.
-    const result = yield* legacyPromise(() => runRemediation(
+    const result = yield* runRemediation(
       engine,
       { targetScore, maxUsd },
       {},
-    ));
+    ).pipe(
+      Effect.provide(makeBudgetTrackerLayer({ label: 'remediation.run', maxCostUsd: maxUsd })),
+      Effect.mapError((cause) => new OperationError(
+        'database_error',
+        `Unable to run onboarding remediation: ${cause instanceof Error ? cause.message : String(cause)}`,
+      )),
+    );
 
     return {
       ...result,

@@ -1,24 +1,31 @@
 // src/core/remediation/run.ts
-// v0.41.18.0 (A1, codex finding #2). Extracted from doctor.ts:runRemediate
-// so onboard + MCP run_onboard call the same orchestrator without parsing
-// argv or invoking process.exit / console.* directly.
 //
-// The orchestrator wraps the plan loop with:
-//   - BudgetTracker (auto-installed via withBudgetTracker)
-//   - Checkpoint resume per A4 amended (matching plan_hash only)
-//   - D5 dependency cascade (failed step aborts dependents)
-//   - D7 per-step recheck (re-compute plan from fresh health)
-//   - Hooks for caller observability (no console.* in the library)
+// The remediation orchestrator is a domain Effect. CLI and operation adapters
+// provide its gateway and budget services, render hooks, and decide exit codes.
 
-import { Effect } from 'effect';
 import crypto from 'crypto';
+import { Effect } from 'effect';
+
 import type { BrainEngine } from '../engine.ts';
+import { BrainEngineError } from '../effect/errors.ts';
 import {
   computeRecommendations,
+  type RecommendationContext,
 } from '../brain-score-recommendations.ts';
-import type { RemediationStep } from '../remediation-step.ts';
-import { makeMinionQueueService } from '../minions/effect-services.ts';
+import {
+  BudgetExhausted,
+  BudgetTrackerService,
+} from '../budget/budget-tracker.ts';
+import {
+  clearRemediationCheckpoint,
+  computePlanHash,
+  listRemediationCheckpoints,
+  loadRemediationCheckpoint,
+  saveRemediationCheckpoint,
+} from '../remediation-checkpoint.ts';
+import { makeMinionQueueService, type MinionQueueEffectService } from '../minions/effect-services.ts';
 import { waitForCompletion } from '../minions/wait-for-completion.ts';
+import type { RemediationStep } from '../remediation-step.ts';
 import { loadRecommendationContext } from './context.ts';
 import { computeRemediationPlan } from './plan.ts';
 import type {
@@ -28,104 +35,253 @@ import type {
   StepResult,
 } from './types.ts';
 
-/**
- * Submit ordered Remediation jobs sequentially per D3, with D5 cascade
- * on failure and D7 scoped recheck between steps.
- *
- * PGLite path: synchronous in-process execution (no durable queue).
- *
- * Returns a RemediationResult; never throws on BudgetExhausted (the
- * exhaustion snapshot lives on result.budget_exhausted instead).
- * Other thrown errors propagate.
- *
- * Callers decide exit codes from the result.
- */
-export async function runRemediation(
-  engine: BrainEngine,
-  opts: RemediationOpts = {},
-  hooks: RemediationHooks = {},
-): Promise<RemediationResult> {
-  const targetScore = opts.targetScore ?? 90;
-  const maxJobs = opts.maxJobs ?? Infinity;
-  const maxUsd = opts.maxUsd;
-  const dryRun = opts.dryRun ?? false;
-  const resumeMode = opts.resume ?? false;
-  const resumePlanHash = opts.resumePlanHash;
+const engineEffect = <A>(operation: string, run: () => Promise<A>) =>
+  Effect.tryPromise({
+    try: run,
+    catch: () => new BrainEngineError({
+      reason: 'domain_method_failed',
+      operation,
+      retryable: false,
+    }),
+  });
 
-  // Lazy-load orchestration deps so the library entry-point doesn't pay
-  // their cost on a --dry-run shortcut path (or when callers only need
-  // computeRemediationPlan).
-  const {
-    BudgetTracker,
-    BudgetExhausted,
-  } = await import('../budget/budget-tracker.ts');
-  const { withBudgetTracker } = await import('../ai/gateway.ts');
-  const {
-    computePlanHash,
-    saveRemediationCheckpoint,
-    loadRemediationCheckpoint,
-    listRemediationCheckpoints,
-    clearRemediationCheckpoint,
-  } = await import('../remediation-checkpoint.ts');
+const checkpointEffect = <A>(operation: string, run: () => A) =>
+  Effect.try({
+    try: run,
+    catch: () => new BrainEngineError({
+      reason: 'domain_method_failed',
+      operation,
+      retryable: false,
+    }),
+  });
 
-  const ctx = await loadRecommendationContext(engine);
+const errorMessage = (cause: unknown): string =>
+  cause instanceof Error ? cause.message : String(cause);
 
-  // Pre-flight ceiling check via the shared plan computation.
-  const initialPlan = await computeRemediationPlan(engine, { targetScore });
-  if (initialPlan.target_unreachable) {
-    hooks.onTargetUnreachable?.(targetScore, initialPlan.max_reachable_score);
-    return {
-      doctor_run_id: crypto.randomUUID(),
-      brain_score_initial: initialPlan.brain_score_current,
-      brain_score_final: initialPlan.brain_score_current,
-      brain_score_target: targetScore,
-      target_reached: false,
-      submitted: [],
-      aborted_count: 0,
-      target_unreachable: {
-        target: targetScore,
-        ceiling: initialPlan.max_reachable_score,
-      },
-    };
-  }
+interface RemediationRunState {
+  recs: RemediationStep[];
+  readonly submitted: StepResult[];
+  readonly abortedIds: Set<string>;
+  readonly completedFromCheckpoint: ReadonlySet<string>;
+  readonly hooks: RemediationHooks;
+  readonly planHash: string;
+  readonly doctorRunId: string;
+  readonly maxJobs: number;
+  readonly context: RecommendationContext;
+}
 
-  const initialHealth = await engine.getHealth();
-  let recs: RemediationStep[] = computeRecommendations(initialHealth, ctx)
-    .filter((r) => r.status === 'remediable');
-  if (recs.length === 0) {
-    hooks.onNothingToDo?.(initialHealth.brain_score, targetScore);
-    return {
-      doctor_run_id: crypto.randomUUID(),
-      brain_score_initial: initialHealth.brain_score,
-      brain_score_final: initialHealth.brain_score,
-      brain_score_target: targetScore,
-      target_reached: initialHealth.brain_score >= targetScore,
-      submitted: [],
-      aborted_count: 0,
-    };
-  }
+interface CheckpointInput {
+  readonly state: Pick<RemediationRunState, 'submitted' | 'planHash' | 'doctorRunId'>;
+  readonly targetScore: number;
+  readonly budgetSnapshot?: NonNullable<RemediationResult['budget_exhausted']>;
+}
 
-  // A4 amended: compute plan_hash off the active recommendation ids so
-  // the checkpoint binds to THIS plan. Resume only fires for matching plans.
-  const planHash = computePlanHash(recs.map((r) => r.id));
-  let completedFromCheckpoint = new Set<string>();
-  if (resumeMode) {
-    const requested = resumePlanHash;
-    let cp = requested ? loadRemediationCheckpoint(requested) : null;
-    if (!cp && !requested) {
-      // No explicit hash: try newest checkpoint that matches the active plan.
-      const recent = listRemediationCheckpoints();
-      for (const e of recent) {
-        const candidate = loadRemediationCheckpoint(e.plan_hash);
-        if (candidate && candidate.plan_hash === planHash) {
-          cp = candidate;
+const saveBudgetCheckpoint = Effect.fn('Remediation.saveBudgetCheckpoint')(
+  function*({ state, targetScore, budgetSnapshot }: CheckpointInput) {
+    yield* checkpointEffect('remediation_checkpoint.save', () =>
+      saveRemediationCheckpoint({
+        schema_version: 1,
+        plan_hash: state.planHash,
+        doctor_run_id: state.doctorRunId,
+        target_score: targetScore,
+        started_at: new Date().toISOString(),
+        completed: state.submitted
+          .filter((step) => step.status === 'completed')
+          .map((step) => ({ id: step.id, job: '', status: step.status, job_id: step.job_id ?? null })),
+        aborted_at: new Date().toISOString(),
+        abort_reason: 'budget_exhausted',
+        budget_snapshot: budgetSnapshot
+          ? {
+            spent: budgetSnapshot.spent,
+            cap: budgetSnapshot.cap,
+            reason: budgetSnapshot.reason,
+            model_id: budgetSnapshot.model_id,
+          }
+          : undefined,
+      }),
+    );
+  },
+);
+
+const loadCompletedSteps = Effect.fn('Remediation.loadCompletedSteps')(
+  function*(planHash: string, requestedPlanHash: string | undefined) {
+    let checkpoint = yield* checkpointEffect('remediation_checkpoint.load', () =>
+      requestedPlanHash ? loadRemediationCheckpoint(requestedPlanHash) : null,
+    );
+
+    if (!checkpoint && !requestedPlanHash) {
+      const recent = yield* checkpointEffect('remediation_checkpoint.list', listRemediationCheckpoints);
+      for (const entry of recent) {
+        const candidate = yield* checkpointEffect('remediation_checkpoint.load', () =>
+          loadRemediationCheckpoint(entry.plan_hash),
+        );
+        if (candidate?.plan_hash === planHash) {
+          checkpoint = candidate;
           break;
         }
       }
     }
-    if (!cp || cp.plan_hash !== planHash) {
-      hooks.onResumeMissed?.(planHash, requested);
-      // Surface as a synthetic result so the CLI shell can exit 2.
+
+    return checkpoint?.plan_hash === planHash ? checkpoint : null;
+  },
+);
+
+const runRemediationLoop = Effect.fn('Remediation.runLoop')(
+  function*(engine: BrainEngine, queue: MinionQueueEffectService, state: RemediationRunState) {
+    let stepCount = 0;
+    const totalSteps = state.recs.length;
+    const pollMs = engine.kind === 'pglite' ? 250 : 1000;
+    const budget = yield* BudgetTrackerService;
+
+    while (state.recs.length > 0 && stepCount < state.maxJobs) {
+      const step = state.recs[0];
+      if (!step) break;
+      stepCount++;
+      yield* budget.checkRuntime('remediation.run');
+
+      if (state.completedFromCheckpoint.has(step.id)) {
+        const result: StepResult = { step: stepCount, id: step.id, job_id: null, status: 'completed' };
+        state.submitted.push(result);
+        yield* Effect.sync(() => state.hooks.onStepEnd?.(result));
+        state.recs.shift();
+        continue;
+      }
+
+      if (step.depends_on?.some((dependency) => state.abortedIds.has(dependency))) {
+        const result: StepResult = { step: stepCount, id: step.id, job_id: null, status: 'skipped_dep_aborted' };
+        state.submitted.push(result);
+        state.abortedIds.add(step.id);
+        yield* Effect.sync(() => state.hooks.onStepEnd?.(result));
+        state.recs.shift();
+        continue;
+      }
+
+      yield* Effect.sync(() => state.hooks.onStepStart?.(stepCount, totalSteps, step));
+      yield* queue.add(
+        step.job,
+        { ...step.params, doctor_run_id: state.doctorRunId },
+        {
+          queue: 'default',
+          idempotency_key: step.idempotency_key,
+          max_attempts: 2,
+          maxWaiting: 1,
+        },
+        step.protected ? { allowProtectedSubmit: true } : undefined,
+      ).pipe(
+        Effect.tap((job) => Effect.sync(() => {
+          state.submitted.push({
+            step: stepCount,
+            id: step.id,
+            job_id: job.id,
+            status: 'submitted',
+          });
+        })),
+        Effect.flatMap((job) =>
+          waitForCompletion(queue, job.id, {
+            pollMs,
+            timeoutMs: (step.est_seconds + 60) * 1000,
+          }),
+        ),
+        Effect.tap((terminal) => Effect.sync(() => {
+          const submittedResult = state.submitted[state.submitted.length - 1];
+          if (!submittedResult) return;
+          submittedResult.status = terminal.status;
+          if (terminal.status !== 'completed') state.abortedIds.add(step.id);
+          state.hooks.onStepEnd?.(submittedResult);
+        })),
+        Effect.catch((error) => {
+          if (error instanceof BudgetExhausted) return Effect.fail(error);
+          return Effect.sync(() => {
+            const result: StepResult = {
+              step: stepCount,
+              id: step.id,
+              job_id: null,
+              status: `error: ${errorMessage(error).slice(0, 100)}`,
+            };
+            state.submitted.push(result);
+            state.abortedIds.add(step.id);
+            state.hooks.onStepEnd?.(result);
+          });
+        }),
+      );
+
+      state.recs.shift();
+      if (state.recs.length === 0 || stepCount >= state.maxJobs) break;
+      const freshHealth = yield* engineEffect('remediation.get_health', () => engine.getHealth());
+      state.recs = computeRecommendations(freshHealth, state.context)
+        .filter((recommendation) => recommendation.status === 'remediable');
+    }
+  },
+);
+
+const runRemediationScoped = Effect.fn('Remediation.runScoped')(
+  function*(engine: BrainEngine, opts: RemediationOpts = {}, hooks: RemediationHooks = {}) {
+    const targetScore = opts.targetScore ?? 90;
+    const maxJobs = opts.maxJobs ?? Infinity;
+    const maxUsd = opts.maxUsd;
+    const resumeMode = opts.resume ?? false;
+    const resumePlanHash = opts.resumePlanHash;
+
+    const context = yield* loadRecommendationContext(engine);
+    const initialPlan = yield* computeRemediationPlan(engine, { targetScore });
+    if (initialPlan.target_unreachable) {
+      yield* Effect.sync(() => hooks.onTargetUnreachable?.(targetScore, initialPlan.max_reachable_score));
+      return {
+        doctor_run_id: crypto.randomUUID(),
+        brain_score_initial: initialPlan.brain_score_current,
+        brain_score_final: initialPlan.brain_score_current,
+        brain_score_target: targetScore,
+        target_reached: false,
+        submitted: [],
+        aborted_count: 0,
+        target_unreachable: { target: targetScore, ceiling: initialPlan.max_reachable_score },
+      } satisfies RemediationResult;
+    }
+
+    const initialHealth = yield* engineEffect('remediation.get_health', () => engine.getHealth());
+    const recs = computeRecommendations(initialHealth, context)
+      .filter((recommendation) => recommendation.status === 'remediable');
+    if (recs.length === 0) {
+      yield* Effect.sync(() => hooks.onNothingToDo?.(initialHealth.brain_score, targetScore));
+      return {
+        doctor_run_id: crypto.randomUUID(),
+        brain_score_initial: initialHealth.brain_score,
+        brain_score_final: initialHealth.brain_score,
+        brain_score_target: targetScore,
+        target_reached: initialHealth.brain_score >= targetScore,
+        submitted: [],
+        aborted_count: 0,
+      } satisfies RemediationResult;
+    }
+
+    const planHash = computePlanHash(recs.map((recommendation) => recommendation.id));
+    let completedFromCheckpoint = new Set<string>();
+    if (resumeMode) {
+      const checkpoint = yield* loadCompletedSteps(planHash, resumePlanHash);
+      if (!checkpoint) {
+        yield* Effect.sync(() => hooks.onResumeMissed?.(planHash, resumePlanHash));
+        return {
+          doctor_run_id: crypto.randomUUID(),
+          brain_score_initial: initialHealth.brain_score,
+          brain_score_final: initialHealth.brain_score,
+          brain_score_target: targetScore,
+          target_reached: false,
+          submitted: [],
+          aborted_count: 0,
+          target_unreachable: { target: targetScore, ceiling: initialPlan.max_reachable_score },
+        } satisfies RemediationResult;
+      }
+      completedFromCheckpoint = new Set(checkpoint.completed.map((completed) => completed.id));
+      yield* Effect.sync(() => hooks.onResumeLoaded?.(
+        planHash,
+        completedFromCheckpoint.size,
+        recs.length - completedFromCheckpoint.size,
+      ));
+    }
+
+    const estimatedTotalUsd = recs.reduce((sum, recommendation) => sum + (recommendation.est_usd_cost ?? 0), 0);
+    if (maxUsd !== undefined && estimatedTotalUsd > maxUsd) {
+      yield* Effect.sync(() => hooks.onBudgetRefused?.(estimatedTotalUsd, maxUsd));
       return {
         doctor_run_id: crypto.randomUUID(),
         brain_score_initial: initialHealth.brain_score,
@@ -134,210 +290,85 @@ export async function runRemediation(
         target_reached: false,
         submitted: [],
         aborted_count: 0,
-        target_unreachable: {
-          target: targetScore,
-          ceiling: initialPlan.max_reachable_score,
-        },
-      };
+      } satisfies RemediationResult;
     }
-    completedFromCheckpoint = new Set(cp.completed.map((c) => c.id));
-    hooks.onResumeLoaded?.(
-      planHash,
-      completedFromCheckpoint.size,
-      recs.length - completedFromCheckpoint.size,
-    );
-  }
 
-  const estTotalUsd = recs.reduce((sum, r) => sum + (r.est_usd_cost ?? 0), 0);
-  if (maxUsd !== undefined && estTotalUsd > maxUsd) {
-    hooks.onBudgetRefused?.(estTotalUsd, maxUsd);
-    return {
-      doctor_run_id: crypto.randomUUID(),
-      brain_score_initial: initialHealth.brain_score,
-      brain_score_final: initialHealth.brain_score,
-      brain_score_target: targetScore,
-      target_reached: false,
-      submitted: [],
-      aborted_count: 0,
-    };
-  }
-
-  if (dryRun) {
-    // Dry-run: no submission, just return the plan as a non-empty result.
-    // Each rec lands in submitted[] with synthetic 'dry_run' status so the
-    // shape stays consistent.
-    return {
-      doctor_run_id: crypto.randomUUID(),
-      brain_score_initial: initialHealth.brain_score,
-      brain_score_final: initialHealth.brain_score,
-      brain_score_target: targetScore,
-      target_reached: false,
-      submitted: recs.map((r, i) => ({
-        step: i + 1,
-        id: r.id,
-        job_id: null,
-        status: 'dry_run',
-      })),
-      aborted_count: 0,
-    };
-  }
-
-  // Real submission path
-  const submitted: StepResult[] = [];
-  const abortedIds = new Set<string>();
-  const doctorRunId = crypto.randomUUID();
-
-  const isPGLite = engine.kind === 'pglite';
-  const queue = makeMinionQueueService(engine);
-
-  // A4 amended: install a BudgetTracker scope around the plan-step loop so
-  // any gateway.chat / embed / rerank inside a Minion handler (synthesize,
-  // patterns, consolidate) auto-enforces the cap. On BudgetExhausted, the
-  // onExhausted callback persists the checkpoint BEFORE the throw propagates;
-  // the caller hook surfaces the actionable --resume hint.
-  const remediateTracker = new BudgetTracker({
-    label: 'remediation.run',
-    maxCostUsd: maxUsd,
-  });
-
-  let exhaustionSnapshot: NonNullable<RemediationResult['budget_exhausted']> | undefined;
-  remediateTracker.onExhausted(() => {
-    const cp = {
-      schema_version: 1 as const,
-      plan_hash: planHash,
-      doctor_run_id: doctorRunId,
-      target_score: targetScore,
-      started_at: new Date().toISOString(),
-      completed: submitted
-        .filter((s) => s.status === 'completed')
-        .map((s) => ({ id: s.id, job: '', status: s.status, job_id: s.job_id ?? null })),
-      aborted_at: new Date().toISOString(),
-      abort_reason: 'budget_exhausted' as const,
-      budget_snapshot: exhaustionSnapshot
-        ? { spent: exhaustionSnapshot.spent, cap: exhaustionSnapshot.cap, reason: exhaustionSnapshot.reason, model_id: exhaustionSnapshot.model_id }
-        : undefined,
-    };
-    saveRemediationCheckpoint(cp);
-  });
-
-  const runLoop = async (): Promise<void> => {
-    let stepCount = 0;
-    const totalSteps = recs.length;
-    while (recs.length > 0 && stepCount < maxJobs) {
-      const step = recs[0];
-      if (!step) break;
-      stepCount++;
-
-      // Resume: skip steps that the checkpoint already marked completed.
-      if (completedFromCheckpoint.has(step.id)) {
-        const result: StepResult = { step: stepCount, id: step.id, job_id: null, status: 'completed' };
-        submitted.push(result);
-        hooks.onStepEnd?.(result);
-        recs.shift();
-        continue;
-      }
-
-      // D5: if depends_on intersects aborted, skip + cascade
-      if (step.depends_on && step.depends_on.some((d: string) => abortedIds.has(d))) {
-        const result: StepResult = { step: stepCount, id: step.id, job_id: null, status: 'skipped_dep_aborted' };
-        submitted.push(result);
-        abortedIds.add(step.id);
-        hooks.onStepEnd?.(result);
-        recs.shift();
-        continue;
-      }
-
-      hooks.onStepStart?.(stepCount, totalSteps, step);
-      try {
-        const isProtected = !!step.protected;
-        const job = await Effect.runPromise(queue.add(
-          step.job,
-          { ...step.params, doctor_run_id: doctorRunId },
-          {
-            queue: 'default',
-            idempotency_key: step.idempotency_key,
-            max_attempts: 2,
-            maxWaiting: 1,
-          },
-          isProtected ? { allowProtectedSubmit: true } : undefined,
-        ));
-        const submittedResult: StepResult = {
-          step: stepCount,
-          id: step.id,
-          job_id: job.id,
-          status: 'submitted',
-        };
-        submitted.push(submittedResult);
-
-        const terminal = await Effect.runPromise(waitForCompletion(queue, job.id, {
-          pollMs: isPGLite ? 250 : 1000,
-          timeoutMs: (step.est_seconds + 60) * 1000,
-        }));
-        submittedResult.status = terminal.status;
-        if (terminal.status !== 'completed') {
-          abortedIds.add(step.id);
-        }
-        hooks.onStepEnd?.(submittedResult);
-      } catch (e) {
-        if (e instanceof BudgetExhausted) {
-          exhaustionSnapshot = {
-            spent: e.spent,
-            cap: e.cap,
-            reason: e.reason,
-            model_id: e.modelId,
-            plan_hash: planHash,
-          };
-          throw e;
-        }
-        const errResult: StepResult = {
-          step: stepCount,
-          id: step.id,
+    if (opts.dryRun ?? false) {
+      return {
+        doctor_run_id: crypto.randomUUID(),
+        brain_score_initial: initialHealth.brain_score,
+        brain_score_final: initialHealth.brain_score,
+        brain_score_target: targetScore,
+        target_reached: false,
+        submitted: recs.map((recommendation, index) => ({
+          step: index + 1,
+          id: recommendation.id,
           job_id: null,
-          status: `error: ${(e as Error).message.slice(0, 100)}`,
+          status: 'dry_run',
+        })),
+        aborted_count: 0,
+      } satisfies RemediationResult;
+    }
+
+    const submitted: StepResult[] = [];
+    const state: RemediationRunState = {
+      recs,
+      submitted,
+      abortedIds: new Set<string>(),
+      completedFromCheckpoint,
+      hooks,
+      planHash,
+      doctorRunId: crypto.randomUUID(),
+      maxJobs,
+      context,
+    };
+    const budget = yield* BudgetTrackerService;
+    yield* budget.onExhausted(
+      saveBudgetCheckpoint({ state, targetScore }).pipe(Effect.catch(() => Effect.void)),
+    );
+
+    let budgetAbort: NonNullable<RemediationResult['budget_exhausted']> | undefined;
+    yield* runRemediationLoop(engine, makeMinionQueueService(engine), state).pipe(
+      Effect.catch((error) => {
+        if (!(error instanceof BudgetExhausted)) return Effect.fail(error);
+        budgetAbort = {
+          spent: error.spent,
+          cap: error.cap,
+          reason: error.reason,
+          model_id: error.modelId,
+          plan_hash: planHash,
         };
-        submitted.push(errResult);
-        abortedIds.add(step.id);
-        hooks.onStepEnd?.(errResult);
-      }
+        return saveBudgetCheckpoint({ state, targetScore, budgetSnapshot: budgetAbort }).pipe(
+          Effect.andThen(Effect.sync(() => hooks.onBudgetExhausted?.(planHash, budgetAbort!))),
+        );
+      }),
+    );
 
-      recs.shift();
-      // D7: scoped recheck — re-compute plan from fresh health snapshot.
-      // The next plan may drop completed steps and re-introduce failed
-      // steps with bumped retry suffix (D1).
-      if (recs.length === 0 || stepCount >= maxJobs) break;
-      const freshHealth = await engine.getHealth();
-      recs = computeRecommendations(freshHealth, ctx).filter((r) => r.status === 'remediable');
+    if (!budgetAbort) {
+      yield* checkpointEffect('remediation_checkpoint.clear', () => clearRemediationCheckpoint(planHash));
     }
-  };
 
-  let budgetAbort: NonNullable<RemediationResult['budget_exhausted']> | undefined;
-  try {
-    await withBudgetTracker(remediateTracker, runLoop);
-  } catch (err) {
-    if (err instanceof BudgetExhausted) {
-      budgetAbort = exhaustionSnapshot;
-      if (budgetAbort) hooks.onBudgetExhausted?.(planHash, budgetAbort);
-    } else {
-      throw err;
-    }
-  }
+    const finalHealth = yield* engineEffect('remediation.get_health', () => engine.getHealth());
+    return {
+      doctor_run_id: state.doctorRunId,
+      brain_score_initial: initialHealth.brain_score,
+      brain_score_final: finalHealth.brain_score,
+      brain_score_target: targetScore,
+      target_reached: finalHealth.brain_score >= targetScore,
+      submitted,
+      aborted_count: state.abortedIds.size,
+      budget_exhausted: budgetAbort,
+    } satisfies RemediationResult;
+  },
+);
 
-  // Clear checkpoint on a clean run (no budget abort). Failed steps in the
-  // submitted set don't disqualify the cleanup — they re-surface on the
-  // next plan with bumped suffixes.
-  if (!budgetAbort) {
-    clearRemediationCheckpoint(planHash);
-  }
-
-  const finalHealth = await engine.getHealth();
-  return {
-    doctor_run_id: doctorRunId,
-    brain_score_initial: initialHealth.brain_score,
-    brain_score_final: finalHealth.brain_score,
-    brain_score_target: targetScore,
-    target_reached: finalHealth.brain_score >= targetScore,
-    submitted,
-    aborted_count: abortedIds.size,
-    budget_exhausted: budgetAbort,
-  };
-}
+/**
+ * Submit ordered remediation jobs sequentially, resuming matching checkpoints
+ * and stopping dependents after failed steps. Requires AiGateway and
+ * BudgetTrackerService; process adapters provide both at the runtime edge.
+ */
+export const runRemediation = Effect.fn('Remediation.run')(
+  function*(engine: BrainEngine, opts: RemediationOpts = {}, hooks: RemediationHooks = {}) {
+    return yield* Effect.scoped(runRemediationScoped(engine, opts, hooks));
+  },
+);

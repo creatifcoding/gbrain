@@ -1,6 +1,8 @@
-import { Effect } from 'effect';
+import { Effect, Layer } from 'effect';
 import { AiGateway } from '../core/ai/gateway.ts';
+import { makeAiGatewayLiveLayer } from '../core/ai/provider-adapter-live.ts';
 import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
+import { makeBudgetTrackerLayer } from '../core/budget/budget-tracker.ts';
 import { runWithAiGateway } from './ai-gateway-runtime.ts';
 import type { BrainEngine } from '../core/engine.ts';
 import { setCliExitVerdict } from '../core/cli-force-exit.ts';
@@ -7730,7 +7732,11 @@ export async function runRemediationPlan(
   const targetScore = parseIntFlag(args, '--target-score') ?? 90;
   const jsonOutput = args.includes('--json');
 
-  const plan = await computeRemediationPlan(engine, { targetScore });
+  const plan = await Effect.runPromise(
+    computeRemediationPlan(engine, { targetScore }).pipe(
+      Effect.provide(makeAiGatewayLiveLayer(buildGatewayConfig(loadConfig() ?? { engine: engine.kind }))),
+    ),
+  );
 
   if (jsonOutput) {
     console.log(JSON.stringify(plan, null, 2));
@@ -7782,8 +7788,8 @@ export async function runRemediate(
   const maxJobs = parseIntFlag(args, '--max-jobs') ?? Infinity;
   // A4 amended: --max-cost is an alias for --max-usd. Both spellings are
   // documented as the cron-safety guard. Either threads through to the
-  // pre-flight estimate refusal AND, via withBudgetTracker, the mid-run
-  // BudgetExhausted hard-throw.
+  // pre-flight estimate refusal and the BudgetTrackerService cap used while
+  // remediation handlers execute.
   const maxUsdRaw = parseFloatFlag(args, '--max-usd') ?? parseFloatFlag(args, '--max-cost');
   const maxUsd = maxUsdRaw === null ? undefined : maxUsdRaw;
   const dryRun = args.includes('--dry-run');
@@ -7806,7 +7812,11 @@ export async function runRemediate(
   // own plan internally — we accept the second computation cost for
   // a cleaner CLI/library separation.
   if (!skipConfirm && !dryRun && process.stdout.isTTY && !resumeMode) {
-    const plan = await computeRemediationPlan(engine, { targetScore });
+    const plan = await Effect.runPromise(
+      computeRemediationPlan(engine, { targetScore }).pipe(
+        Effect.provide(makeAiGatewayLiveLayer(buildGatewayConfig(loadConfig() ?? { engine: engine.kind }))),
+      ),
+    );
     if (plan.target_unreachable) {
       console.error(
         `[remediate] target ${targetScore} unreachable; max autonomous = ${plan.max_reachable_score}/100. ` +
@@ -7833,51 +7843,60 @@ export async function runRemediate(
     console.error('[remediate] PGLite engine: running inline (no durable queue).');
   }
 
-  const result = await runRemediation(
-    engine,
-    {
-      targetScore,
-      maxJobs,
-      maxUsd,
-      dryRun,
-      resume: resumeMode,
-      resumePlanHash,
-    },
-    {
-      onTargetUnreachable: (target, ceiling) => {
-        console.error(
-          `[remediate] target ${target} unreachable; max autonomous = ${ceiling}/100. ` +
-          `Configure missing prereqs (see --remediation-plan blocked output) or lower --target-score.`,
-        );
+  const result = await Effect.runPromise(
+    runRemediation(
+      engine,
+      {
+        targetScore,
+        maxJobs,
+        maxUsd,
+        dryRun,
+        resume: resumeMode,
+        resumePlanHash,
       },
-      onNothingToDo: (score, target) => {
-        console.log(`Brain at score ${score}/100, target ${target}. Nothing to do.`);
+      {
+        onTargetUnreachable: (target, ceiling) => {
+          console.error(
+            `[remediate] target ${target} unreachable; max autonomous = ${ceiling}/100. ` +
+            `Configure missing prereqs (see --remediation-plan blocked output) or lower --target-score.`,
+          );
+        },
+        onNothingToDo: (score, target) => {
+          console.log(`Brain at score ${score}/100, target ${target}. Nothing to do.`);
+        },
+        onBudgetRefused: (estCost, cap) => {
+          console.error(
+            `[remediate] est cost $${estCost.toFixed(2)} exceeds --max-usd $${cap.toFixed(2)}. Aborting.`,
+          );
+        },
+        onResumeMissed: (planHash, requested) => {
+          console.error(
+            `[remediate --resume] no matching checkpoint found ` +
+            `(plan_hash=${planHash}${requested ? `; requested=${requested}` : ''}). ` +
+            `Run without --resume to start fresh.`,
+          );
+        },
+        onResumeLoaded: (planHash, completed, remaining) => {
+          console.error(
+            `[remediate --resume] resuming plan_hash=${planHash}: ${completed} step(s) completed, ${remaining} remaining.`,
+          );
+        },
+        onBudgetExhausted: (planHash, snapshot) => {
+          console.error(
+            `\n[remediate] BudgetExhausted (${snapshot.reason}): spent $${snapshot.spent.toFixed(4)} > cap $${snapshot.cap.toFixed(2)}.\n` +
+            `Checkpoint saved. Resume with:\n` +
+            `  gbrain doctor --remediate --resume ${planHash}\n`,
+          );
+        },
       },
-      onBudgetRefused: (estCost, cap) => {
-        console.error(
-          `[remediate] est cost $${estCost.toFixed(2)} exceeds --max-usd $${cap.toFixed(2)}. Aborting.`,
-        );
-      },
-      onResumeMissed: (planHash, requested) => {
-        console.error(
-          `[remediate --resume] no matching checkpoint found ` +
-          `(plan_hash=${planHash}${requested ? `; requested=${requested}` : ''}). ` +
-          `Run without --resume to start fresh.`,
-        );
-      },
-      onResumeLoaded: (planHash, completed, remaining) => {
-        console.error(
-          `[remediate --resume] resuming plan_hash=${planHash}: ${completed} step(s) completed, ${remaining} remaining.`,
-        );
-      },
-      onBudgetExhausted: (planHash, snapshot) => {
-        console.error(
-          `\n[remediate] BudgetExhausted (${snapshot.reason}): spent $${snapshot.spent.toFixed(4)} > cap $${snapshot.cap.toFixed(2)}.\n` +
-          `Checkpoint saved. Resume with:\n` +
-          `  gbrain doctor --remediate --resume ${planHash}\n`,
-        );
-      },
-    },
+    ).pipe(
+      Effect.provide(
+        Layer.merge(
+          makeAiGatewayLiveLayer(buildGatewayConfig(loadConfig() ?? { engine: engine.kind })),
+          makeBudgetTrackerLayer({ label: 'remediation.run', maxCostUsd: maxUsd }),
+        ),
+      ),
+    ),
   );
 
   // CLI surfaces — target unreachable / resume missed already emitted via hooks.

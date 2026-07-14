@@ -12,6 +12,10 @@
 // once the Minion worker test harness lands the per-handler stub seam.
 
 import { describe, expect, test, beforeAll, afterAll } from 'bun:test';
+import { Effect } from 'effect';
+import { buildGatewayConfig } from '../../src/core/ai/build-gateway-config.ts';
+import { makeAiGatewayLiveLayer } from '../../src/core/ai/provider-adapter-live.ts';
+import { loadConfig } from '../../src/core/config.ts';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { computeRemediationPlan } from '../../src/core/remediation/index.ts';
 import { captureMetric } from '../../src/core/onboard/impact-capture.ts';
@@ -20,6 +24,13 @@ import { runAllOnboardChecks } from '../../src/core/onboard/checks.ts';
 import { makeRemediationStep } from '../../src/core/remediation-step.ts';
 
 let engine: PGLiteEngine;
+const computePlan = (opts: Parameters<typeof computeRemediationPlan>[1]) =>
+  Effect.runPromise(
+    computeRemediationPlan(engine, opts).pipe(
+      Effect.provide(makeAiGatewayLiveLayer(buildGatewayConfig(loadConfig() ?? { engine: engine.kind }))),
+    ),
+  );
+
 
 beforeAll(async () => {
   engine = new PGLiteEngine();
@@ -113,16 +124,16 @@ describe('onboard E2E — computeRemediationPlan with extras', () => {
       rationale: 'synthetic test entry',
       status: 'remediable',
     });
-    const plan = await computeRemediationPlan(engine, {
+    const plan = await computePlan({
       targetScore: 90,
       extraRemediations: [extra],
     });
-    const ids = plan.plan.map((p) => p.id);
+    const ids = plan.plan.map((step) => step.id);
     expect(ids).toContain('test.synthetic');
   });
 
   test('returns RemediationPlan with stable schema_version: 2', async () => {
-    const plan = await computeRemediationPlan(engine, { targetScore: 90 });
+    const plan = await computePlan({ targetScore: 90 });
     expect(plan.schema_version).toBe(2);
     expect(typeof plan.brain_score_current).toBe('number');
     expect(plan.brain_score_target).toBe(90);
@@ -133,7 +144,7 @@ describe('onboard E2E — computeRemediationPlan with extras', () => {
 
 describe('onboard E2E — buildOnboardReport', () => {
   test('produces stable JSON envelope with schema_version: 1', async () => {
-    const plan = await computeRemediationPlan(engine, { targetScore: 90 });
+    const plan = await computePlan({ targetScore: 90 });
     const report = buildOnboardReport(plan);
     expect(report.schema_version).toBe(1);
     expect(Array.isArray(report.recommendations)).toBe(true);
