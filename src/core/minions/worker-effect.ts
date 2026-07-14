@@ -15,6 +15,8 @@ import type {
 import type { MinionQueueEffectService } from './effect-services.ts';
 import { calculateBackoff } from './backoff.ts';
 import { evaluateQuietHours, type QuietHoursConfig } from './quiet-hours.ts';
+import { lockRenewalAudit } from '../audit/lock-renewal-audit.ts';
+import { resolveLockRenewalKnobs } from './lock-renewal-tick.ts';
 
 type WorkerRequirements = AiGateway | BudgetTrackerService;
 
@@ -132,14 +134,6 @@ export const makeMinionWorkerService = (
 
     const stop = Ref.set(stopping, true);
 
-    const renewal = (job: MinionJob, lockToken: string) =>
-      Effect.sleep(Math.max(1, Math.floor(lockDuration / 2))).pipe(
-        Effect.andThen(queue.renewLock(job.id, lockToken, lockDuration)),
-        Effect.flatMap((renewed) => renewed
-          ? Effect.void
-          : Effect.fail(new MinionError({ reason: 'lease_lost', operation: 'renew_lock', retryable: true }))),
-        Effect.forever,
-      );
 
     const contextFor = (job: MinionJob, lockToken: string): EffectMinionJobContext => ({
       id: job.id,
@@ -177,6 +171,56 @@ export const makeMinionWorkerService = (
     const execute = (job: MinionJob, lockToken: string, handler: EffectMinionHandler) =>
       Effect.scoped(
         Effect.gen(function*() {
+          const lastSuccessfulRenewal = yield* Ref.make(Date.now());
+          const renewalFailures = yield* Ref.make(0);
+          const renewalKnobs = resolveLockRenewalKnobs(process.env, lockDuration);
+          const audit = (write: () => void) =>
+            Effect.sync(write).pipe(Effect.catch(() => Effect.void));
+          const renewOnce = queue.renewLock(job.id, lockToken, lockDuration).pipe(
+            Effect.timeoutOrElse({
+              duration: renewalKnobs.callTimeoutMs,
+              orElse: () => Effect.fail(new Error(
+                `renewLock timed out after ${renewalKnobs.callTimeoutMs}ms`,
+              )),
+            }),
+            Effect.matchEffect({
+              onFailure: (error) => Effect.gen(function*() {
+                const failures = yield* Ref.modify(renewalFailures, (count) => {
+                  const next = count + 1;
+                  return [next, next] as const;
+                });
+                yield* audit(() => lockRenewalAudit.logFailure(job.id, job.name, failures, error));
+                const lastSuccess = yield* Ref.get(lastSuccessfulRenewal);
+                const deadline = lockDuration - renewalKnobs.safetyMarginMs;
+                if (Date.now() - lastSuccess < deadline) return;
+                yield* audit(() => lockRenewalAudit.logGaveUp(job.id, job.name, failures, error));
+                return yield* Effect.fail(new MinionError({
+                  reason: 'lease_lost',
+                  operation: 'lock-renewal-failed',
+                  retryable: true,
+                }));
+              }),
+              onSuccess: (renewed) => renewed
+                ? Effect.gen(function*() {
+                    const failures = yield* Ref.get(renewalFailures);
+                    if (failures > 0) {
+                      yield* audit(() =>
+                        lockRenewalAudit.logSuccessAfterFailure(job.id, job.name, failures));
+                      yield* Ref.set(renewalFailures, 0);
+                    }
+                    yield* Ref.set(lastSuccessfulRenewal, Date.now());
+                  })
+                : Effect.fail(new MinionError({
+                    reason: 'lease_lost',
+                    operation: 'renew_lock',
+                    retryable: true,
+                  })),
+            }),
+          );
+          const renewal = Effect.sleep(Math.max(1, Math.floor(lockDuration / 2))).pipe(
+            Effect.andThen(renewOnce),
+            Effect.forever,
+          );
           const handlerEffect = handler(contextFor(job, lockToken));
           const timed = job.timeout_ms === null
             ? handlerEffect
@@ -188,7 +232,7 @@ export const makeMinionWorkerService = (
                 retryable: false,
               })),
             }));
-          const result = yield* Effect.raceFirst(timed, renewal(job, lockToken));
+          const result = yield* Effect.raceFirst(timed, renewal);
           yield* queue.completeJob(job.id, lockToken, asResult(result)).pipe(Effect.asVoid);
         }).pipe(
           Effect.catch((error) => error instanceof MinionError && error.reason === 'lease_lost'
