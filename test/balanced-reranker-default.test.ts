@@ -56,7 +56,7 @@ describe('applyReranker — fail-open contract (D6 + R8)', () => {
   test('reranker disabled: passthrough', async () => {
     const results = makeResults(5);
     const opts: RerankerOpts = { enabled: false, topNIn: 30, topNOut: null };
-    const out = await Effect.runPromise(applyReranker('test query', results, opts));
+    const out = await runGatewayTest(applyReranker('test query', results, opts));
     expect(out).toEqual(results);
   });
 

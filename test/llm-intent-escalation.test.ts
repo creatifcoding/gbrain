@@ -31,7 +31,7 @@ function chatResponse(text: string): NonNullable<ChatProvider> {
   });
 }
 
-function classify(query: string, fallback = 'text', chat?: ChatProvider) {
+function classify(query: string, fallback: 'text' | 'image' | 'both' = 'text', chat?: ChatProvider) {
   return runGatewayTest(
     classifyModalityWithLLM(query, fallback),
     {
@@ -71,9 +71,9 @@ describe('parseModality (pure function)', () => {
 describe('classifyModalityWithLLM — happy path', () => {
   test('"any pictures from offsite?" → LLM says image → returns image', async () => {
     let chatCalled = 0;
-    const chat: NonNullable<ChatProvider> = async () => {
+    const chat: NonNullable<ChatProvider> = async (...args) => {
       chatCalled++;
-      return await chatResponse('image')();
+      return chatResponse('image')(...args);
     };
     expect(await classify('any pictures from offsite?', 'text', chat)).toBe('image');
     expect(chatCalled).toBe(1);
