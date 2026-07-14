@@ -87,6 +87,9 @@ function normalizeSessions(question: LongMemEvalQuestion): LongMemEvalSession[] 
   const sessions: LongMemEvalSession[] = [];
   const ids = question.haystack_session_ids ?? [];
   const raw = question.haystack_sessions;
+  if (!Array.isArray(raw)) {
+    throw new Error(`LongMemEval question ${question.question_id} has no haystack_sessions array`);
+  }
   for (let i = 0; i < raw.length; i++) {
     const item = raw[i] as unknown;
     if (Array.isArray(item)) {
