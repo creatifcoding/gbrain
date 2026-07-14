@@ -1378,33 +1378,6 @@ async function withImportTransactionUnsafe(
 }
 
 /**
- * Eng-1C semaphore helper retained as a Promise adapter for callers outside
- * the domain boundary. Import effects use the scoped Effect semaphore below.
- */
-export function pLimit(concurrency: number) {
-  let active = 0;
-  const queue: Array<() => void> = [];
-  function next() {
-    if (active >= concurrency) return;
-    const run = queue.shift();
-    if (run) {
-      active++;
-      run();
-    }
-  }
-  return async <T>(fn: () => Promise<T>): Promise<T> => {
-    const deferred = Promise.withResolvers<T>();
-    queue.push(() => {
-      fn().then(deferred.resolve, deferred.reject).finally(() => {
-        active--;
-        next();
-      });
-    });
-    next();
-    return deferred.promise;
-  };
-}
-/**
  * Decode HEIC/AVIF bytes to a re-encoded JPEG buffer that Voyage accepts.
  * Pre-loads the WASM via the bun-compile-safe pattern proven in Phase 1's
  * scripts/check-image-decoders-embedded.sh. PNG/JPG/JPEG/GIF/WEBP pass

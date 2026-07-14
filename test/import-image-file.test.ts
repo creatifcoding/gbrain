@@ -9,9 +9,9 @@ import { describe, expect, test, beforeAll, afterAll, beforeEach } from 'bun:tes
 import { mkdtempSync, writeFileSync, copyFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { Effect } from 'effect';
+import { Effect, Semaphore } from 'effect';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
-import { importImageFile, isImageFilePath, pLimit, SUPPORTED_IMAGE_EXTS } from '../src/core/import-file.ts';
+import { importImageFile, isImageFilePath, SUPPORTED_IMAGE_EXTS } from '../src/core/import-file.ts';
 import { resetPgliteState } from './helpers/reset-pglite.ts';
 
 let engine: PGLiteEngine;
@@ -47,36 +47,38 @@ describe('isImageFilePath / SUPPORTED_IMAGE_EXTS', () => {
   });
 });
 
-describe('pLimit semaphore (Eng-1C)', () => {
-  test('serializes work to the configured concurrency', async () => {
-    const limit = pLimit(2);
+describe('Effect semaphore (Eng-1C)', () => {
+  test('bounds work to the configured concurrency', async () => {
+    const limiter = Semaphore.makeUnsafe(2);
     const order: string[] = [];
-    const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
+    const run = (name: string, milliseconds: number) =>
+      Semaphore.withPermits(limiter, 1)(
+        Effect.sync(() => order.push(`${name}-start`)).pipe(
+          Effect.zipRight(Effect.sleep(`${milliseconds} millis`)),
+          Effect.zipRight(Effect.sync(() => order.push(`${name}-end`))),
+        ),
+      );
 
-    const tasks = [
-      limit(async () => { order.push('A-start'); await sleep(20); order.push('A-end'); }),
-      limit(async () => { order.push('B-start'); await sleep(20); order.push('B-end'); }),
-      limit(async () => { order.push('C-start'); await sleep(5);  order.push('C-end'); }),
-      limit(async () => { order.push('D-start'); await sleep(5);  order.push('D-end'); }),
-    ];
+    await Effect.runPromise(Effect.forEach(
+      [['A', 20], ['B', 20], ['C', 5], ['D', 5]] as const,
+      ([name, milliseconds]) => run(name, milliseconds),
+      { concurrency: 'unbounded', discard: true },
+    ));
 
-    await Promise.all(tasks);
-
-    // First two start before either finishes (concurrency=2). C/D wait.
     expect(order.indexOf('A-start')).toBeLessThan(order.indexOf('C-start'));
     expect(order.indexOf('B-start')).toBeLessThan(order.indexOf('C-start'));
-    // All four eventually run.
-    expect(order.filter(s => s.endsWith('-end')).length).toBe(4);
+    expect(order.filter((entry) => entry.endsWith('-end'))).toHaveLength(4);
   });
 
-  test('propagates rejections without leaving the slot held', async () => {
-    const limit = pLimit(1);
-    const reject = limit(async () => { throw new Error('boom'); });
-    let caught: unknown;
-    try { await reject; } catch (e) { caught = e; }
-    expect((caught as Error).message).toBe('boom');
-    // Slot must release; the next call should run promptly.
-    const ok = await limit(async () => 'ok');
+  test('releases the permit after a failure', async () => {
+    const limiter = Semaphore.makeUnsafe(1);
+    const rejected = Semaphore.withPermits(limiter, 1)(Effect.fail(new Error('boom')));
+    const result = await Effect.runPromise(Effect.either(rejected));
+    expect(result._tag).toBe('Left');
+
+    const ok = await Effect.runPromise(
+      Semaphore.withPermits(limiter, 1)(Effect.succeed('ok')),
+    );
     expect(ok).toBe('ok');
   });
 });
