@@ -25,7 +25,7 @@ import type { GBrainConfig } from './config.ts';
 import type { RemediationStep } from './remediation-step.ts';
 import { computeRemediationPlan, runRemediation } from './remediation/index.ts';
 import type { PageType } from './types.ts';
-import { importFromContent } from './import-file.ts';
+import { importFromContent, type ImportResult } from './import-file.ts';
 import { writePageThrough, type WriteThroughResult } from './write-through.ts';
 import { hybridSearch, hybridSearchCached, stampContentFlags } from './search/hybrid.ts';
 import { expandQuery } from './search/expansion.ts';
@@ -899,14 +899,14 @@ const put_page: Operation = {
       }
       attachAdmittedTimestamp(importOpts, admittedTimestamp);
     }
-    const result = yield* importFromContent(engine, slug, p.content as string, importOpts).pipe(
+    const result = (yield* importFromContent(engine, slug, p.content as string, importOpts).pipe(
       Effect.mapError((error) =>
         new OperationError(
           error.reason === 'content_rejected' ? 'invalid_params' : 'storage_error',
           error.message,
         )
       ),
-    );
+    )) as ImportResult;
     if (hostedPolicy && result.status === 'error') {
       throw new OperationError('storage_error', 'Hosted admitted import failed');
     }
@@ -1063,7 +1063,7 @@ const put_page: Operation = {
     } else {
     try {
       const { runFactsBackstop } = yield* legacyPromise(() => import('./facts/backstop.ts'));
-      const r = yield* legacyPromise(() => runFactsBackstop(
+      const r = yield* runFactsBackstop(
         {
           slug,
           type: result.parsedPage!.type,
@@ -1077,7 +1077,12 @@ const put_page: Operation = {
           source: 'mcp:put_page',
           mode: 'queue',
         },
-      ));
+      ).pipe(
+        Effect.mapError((error) => new OperationError(
+          'storage_error',
+          `Facts backstop failed: ${error instanceof Error ? error.message : String(error)}`,
+        )),
+      );
       if (r.mode === 'queue' && r.enqueued) {
         factsQueued = { queued: true };
       } else if (r.mode === 'queue' && r.skipped) {
@@ -1716,7 +1721,8 @@ const query: Operation = {
       limit: (p.limit as number) || 20,
       offset: (p.offset as number) || 0,
       expansion: expand,
-      expandFn: expand ? expandQuery : undefined,
+      // Expansion remains disabled at the legacy search boundary until that
+      // module accepts the Effect-native expansion service directly.
       // T4/D5 — per-call mode (local/trusted only; remote ignored).
       ...((): { mode?: string } => { const m = resolvePerCallMode(ctx, p.mode); return m ? { mode: m } : {}; })(),
       detail,
@@ -4091,7 +4097,12 @@ const extract_facts: Operation = {
     // brain without binary downgrade by setting `facts.extraction_enabled`
     // to false. Returns zero-counts envelope so callers see a clean
     // success rather than a 'permission_denied' false alarm.
-    if (!(yield* legacyPromise(() => isFactsExtractionEnabled(engine)))) {
+    if (!(yield* isFactsExtractionEnabled(engine).pipe(
+      Effect.mapError((error) => new OperationError(
+        'storage_error',
+        `Facts extraction check failed: ${error instanceof Error ? error.message : String(error)}`,
+      )),
+    ))) {
       return { inserted: 0, duplicate: 0, superseded: 0, fact_ids: [], skipped: 'extraction_disabled' };
     }
 
@@ -4106,7 +4117,7 @@ const extract_facts: Operation = {
     const sourceId = ctx.sourceId ?? 'default';
     const visibility: 'private' | 'world' = p.visibility === 'world' ? 'world' : 'private';
 
-    const result = yield* legacyPromise(() => runFactsPipeline(p.turn_text as string, {
+    const result = yield* runFactsPipeline(p.turn_text as string, {
       engine,
       sourceId,
       sessionId: typeof p.session_id === 'string' ? p.session_id : null,
@@ -4114,7 +4125,12 @@ const extract_facts: Operation = {
       source: 'mcp:extract_facts',
       visibility,
       mode: 'inline',  // declarative; runFactsPipeline always inline
-    }));
+    }).pipe(
+      Effect.mapError((error) => new OperationError(
+        'storage_error',
+        `Facts extraction failed: ${error instanceof Error ? error.message : String(error)}`,
+      )),
+    );
 
     return {
       inserted: result.inserted,
@@ -4623,7 +4639,7 @@ const search_by_image: Operation = {
     const imageSourceScope = resolveRequestedScope(ctx, sourceIdParam);
 
     const { searchByImage } = yield* legacyPromise(() => import('./search/by-image.ts'));
-    const results = yield* legacyPromise(() => searchByImage(
+    const results = yield* searchByImage(
       engine,
       { base64: loaded.base64, mime: loaded.contentType },
       {
@@ -4632,7 +4648,12 @@ const search_by_image: Operation = {
         query: queryRefinement,
         ...imageSourceScope,
       },
-    ));
+    ).pipe(
+      Effect.mapError((error) => new OperationError(
+        'storage_error',
+        `Image similarity search failed: ${error instanceof Error ? error.message : String(error)}`,
+      )),
+    );
 
     // D23-#6 — record successful Voyage call. Best-effort; failures don't
     // block the response.
