@@ -150,12 +150,12 @@ export const runPhaseConversationFactsBackfill = Effect.fn('Cycle.runConversatio
       break;
     }
     try {
-      const result = yield* Effect.tryPromise(() => runExtractConversationFactsCore(engine, {
+      const result = yield* runExtractConversationFactsCore(engine, {
         sourceId: source.id,
         types: cfg.types,
         dryRun: opts.dryRun,
         workers: cfg.workers,
-      }, opts.signal));
+      }, opts.signal);
       results[source.id] = result;
       if (result.budget_exhausted) {
         skippedByBrainWideCap = sources.length - index - 1;

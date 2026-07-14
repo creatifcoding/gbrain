@@ -141,11 +141,10 @@ export const runPhaseEnrichThin = Effect.fn('Cycle.runEnrichThin')(function*(
     const budget = yield* tracker.snapshot();
     if (budget.maxCostUsd !== undefined && budget.cumulativeCostUsd >= budget.maxCostUsd) break;
     try {
-      results[source.id] = yield* Effect.tryPromise(() => runEnrichCore(engine, {
+      results[source.id] = yield* runEnrichCore(engine, {
         sourceId: source.id, types: cfg.types, order: cfg.order, limit: cfg.maxPagesPerTick,
         workers: cfg.workers, model: cfg.model, dryRun: opts.dryRun,
-        maxCostUsd: cfg.maxCostUsd,
-      }, opts.signal));
+      }, opts.signal);
     } catch (error) {
       if (error instanceof BudgetExhausted) break;
       results[source.id] = {

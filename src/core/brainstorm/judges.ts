@@ -460,7 +460,12 @@ export const runJudge = Effect.fn('Brainstorm.runJudge')(function*(
 
   const allIdeaResults: JudgeIdeaResult[] = [];
   let lastModel = 'noop';
-  const totalUsage: ChatResult['usage'] = {
+  const totalUsage: {
+    input_tokens: number;
+    output_tokens: number;
+    cache_read_tokens: number;
+    cache_creation_tokens: number;
+  } = {
     input_tokens: 0,
     output_tokens: 0,
     cache_read_tokens: 0,

@@ -36,6 +36,7 @@ export interface SynthesizeConceptsOpts {
   brainDir?: string;
   dryRun?: boolean;
   yieldDuringPhase?: () => Effect.Effect<void, unknown>;
+  progress?: ProgressReporter;
   /**
    * Test seam: alternate Effect-native chat operation.
    */
@@ -93,8 +94,8 @@ export function runPhaseSynthesizeConcepts(
 
     if (atoms.length === 0) {
       return {
-        phase: 'synthesize_concepts',
-        status: 'skipped',
+        phase: 'synthesize_concepts' as const,
+        status: 'skipped' as const,
         duration_ms: 0,
         summary: 'synthesize_concepts: no atoms with concept refs',
         details: { reason: 'no_atoms' },
@@ -124,8 +125,8 @@ export function runPhaseSynthesizeConcepts(
     }
     if (atomGroups.length === 0) {
       return {
-        phase: 'synthesize_concepts',
-        status: 'skipped',
+        phase: 'synthesize_concepts' as const,
+        status: 'skipped' as const,
         duration_ms: 0,
         summary: `synthesize_concepts: no concept groups with ≥${TIER_T3_MIN} atoms`,
         details: { reason: 'no_groups_above_threshold', atoms_seen: atoms.length },
@@ -250,8 +251,8 @@ export function runPhaseSynthesizeConcepts(
     }
 
     return {
-      phase: 'synthesize_concepts',
-      status: failures.length > 0 ? 'warn' : 'ok',
+      phase: 'synthesize_concepts' as const,
+      status: failures.length > 0 ? 'warn' as const : 'ok' as const,
       duration_ms: 0,
       summary:
         `synthesize_concepts: ${conceptsWritten} concepts ` +

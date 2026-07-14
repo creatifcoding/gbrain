@@ -38,6 +38,7 @@
  */
 
 import { Effect, Exit } from 'effect';
+import { AiGateway } from '../ai/gateway.ts';
 import type { BrainEngine, FactInsertStatus, NewFact } from '../engine.ts';
 import { resolveEntitySlug } from '../entities/resolve.ts';
 import { cosineSimilarity } from './classify.ts';
@@ -153,7 +154,7 @@ export const runFactsBackstop = Effect.fn('Facts.runBackstop')(function*(
   }
   if (mode === 'queue') {
     const { getFactsQueue } = yield* Effect.tryPromise(() => import('./queue.ts'));
-    const services = yield* Effect.context();
+    const services = yield* Effect.context<AiGateway>();
     const enqueued = getFactsQueue().enqueue(
       () => new Promise<void>((resolve, reject) => {
         Effect.runCallbackWith(services)(runPipeline(parsedPage, ctx), {
