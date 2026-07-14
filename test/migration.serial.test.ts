@@ -8,6 +8,7 @@ import type { BrainEngine } from '../src/core/engine.ts';
 import type { Page } from '../src/core/types.ts';
 import type { SyncOpts, SyncResult } from '../src/commands/sync.ts';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
+import { runGatewayTest } from './helpers/ai-gateway.ts';
 
 const syncCalls: SyncOpts[] = [];
 let nextSyncResult: SyncResult = {
@@ -201,7 +202,7 @@ describe('gbrain/migration', () => {
     writeFileSync(join(repoPath, 'gbrain.yml'), `storage:\n  db_tracked:\n    - notes/\n  db_only: []\n`);
     nextSyncResult = { ...nextSyncResult, status: 'partial', reason: 'timeout' };
 
-    const rebuild = await Effect.runPromise(migration.rebuildMigrationProjection({
+    const rebuild = await runGatewayTest(migration.rebuildMigrationProjection({
       listAllPageRefs: async () => [],
       getPage: async () => null,
       getTags: async () => [],
