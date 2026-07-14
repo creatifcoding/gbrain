@@ -18,6 +18,8 @@
 
 import { Effect } from 'effect';
 import { describe, test, expect } from 'bun:test';
+import { AiGateway } from '../src/core/ai/gateway.ts';
+import { runGatewayTest } from './helpers/ai-gateway.ts';
 import {
   gateVoice,
   parseJudgeOutput,
@@ -39,6 +41,12 @@ const passJudge: VoiceGateJudge = () => Effect.succeed({ verdict: 'conversationa
 const rejectJudge: VoiceGateJudge = () => Effect.succeed({ verdict: 'academic', reason: 'too clinical' });
 
 const defaultSlots: PatternStatementSlots = { domain: 'macro tech', nRight: 2, nWrong: 5, direction: 'over-confident' };
+
+function runVoiceGateTest<A, E>(
+  program: Effect.Effect<A, E, AiGateway>,
+): Promise<A> {
+  return runGatewayTest(program);
+}
 
 // ─── parseJudgeOutput ───────────────────────────────────────────────
 
@@ -85,7 +93,7 @@ describe('parseJudgeOutput', () => {
 describe('gateVoice — happy path', () => {
   test('first attempt passes → returns LLM text, attempts=1, passed=true', async () => {
     const generate: VoiceGateGenerator = () => Effect.succeed('You got 2 of 7 macro calls right last year — clear pattern.');
-    const result = await Effect.runPromise(gateVoice({
+    const result = await runVoiceGateTest(gateVoice({
       mode: 'pattern_statement',
       generate,
       judge: passJudge,
@@ -109,7 +117,7 @@ describe('gateVoice — happy path', () => {
         ? { verdict: 'academic' as const, reason: 'starts with "per analysis"' }
         : { verdict: 'conversational' as const, reason: 'second-person and concrete' };
     });
-    const result = await Effect.runPromise(gateVoice({
+    const result = await runVoiceGateTest(gateVoice({
       mode: 'pattern_statement',
       generate,
       judge,
@@ -135,7 +143,7 @@ describe('gateVoice — happy path', () => {
         ? { verdict: 'academic' as const, reason: 'too short' }
         : { verdict: 'conversational' as const, reason: '' };
     });
-    await Effect.runPromise(gateVoice({
+    await runVoiceGateTest(gateVoice({
       mode: 'nudge',
       generate,
       judge,
@@ -157,7 +165,7 @@ describe('gateVoice — happy path', () => {
 describe('gateVoice — fallback path', () => {
   test('both attempts rejected → template fallback, passed=false, attempts=2', async () => {
     const generate: VoiceGateGenerator = () => Effect.succeed('Per our analysis, the data indicates...');
-    const result = await Effect.runPromise(gateVoice({
+    const result = await runVoiceGateTest(gateVoice({
       mode: 'pattern_statement',
       generate,
       judge: rejectJudge,
@@ -168,17 +176,17 @@ describe('gateVoice — fallback path', () => {
     expect(result.text).toContain('macro tech');
     expect(result.text).toContain('over-confident');
     expect(result.lastReason).toBe('too clinical');
-    expect(result.templateSlots).toEqual(defaultSlots);
+    expect(result).toMatchObject({ templateSlots: defaultSlots });
   });
 
   test('generator throws on both attempts → template fallback, NO judge calls', async () => {
     let judgeCalls = 0;
-    const generate: VoiceGateGenerator = () => Effect.fail(new Error('LLM timeout'));
+    const generate: VoiceGateGenerator<Error> = () => Effect.fail(new Error('LLM timeout'));
     const judge: VoiceGateJudge = () => Effect.sync(() => {
       judgeCalls++;
       return { verdict: 'conversational' as const, reason: '' };
     });
-    const result = await Effect.runPromise(gateVoice({
+    const result = await runVoiceGateTest(gateVoice({
       mode: 'pattern_statement',
       generate,
       judge,
@@ -191,7 +199,7 @@ describe('gateVoice — fallback path', () => {
 
   test('empty generation counts as a failed attempt + falls through', async () => {
     const generate: VoiceGateGenerator = () => Effect.succeed('');
-    const result = await Effect.runPromise(gateVoice({
+    const result = await runVoiceGateTest(gateVoice({
       mode: 'pattern_statement',
       generate,
       judge: passJudge, // judge would pass but generation is empty
@@ -207,7 +215,7 @@ describe('gateVoice — fallback path', () => {
     // 'academic' / 'parse_failed' verdict the production parser would emit
     // when the Haiku call returns garbage.
     const judge: VoiceGateJudge = () => Effect.succeed({ verdict: 'academic', reason: 'parse_failed' });
-    const result = await Effect.runPromise(gateVoice({
+    const result = await runVoiceGateTest(gateVoice({
       mode: 'pattern_statement',
       generate,
       judge,
@@ -223,7 +231,7 @@ describe('gateVoice — fallback path', () => {
       calls++;
       return `attempt ${calls}`;
     });
-    await Effect.runPromise(gateVoice({
+    await runVoiceGateTest(gateVoice({
       mode: 'pattern_statement',
       generate,
       judge: rejectJudge,
