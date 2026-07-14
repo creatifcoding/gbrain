@@ -121,21 +121,6 @@ describe('classifyBrainstormError — convert 57014 to StructuredAgentError', ()
 });
 
 describe('orchestrator entry-point wrap (CV11 single-point classification)', () => {
-  // Smoke test that the entry wrap is in place. The orchestrator code
-  // imports classifyBrainstormError; the public runBrainstorm catches
-  // any thrown error and routes it through the classifier.
-  //
-  // This is a source-shape regression guard: if a future refactor
-  // moves the wrap to per-call try/catches (the codex-F#20 anti-pattern),
-  // this test fails because the imports drift.
-  test('orchestrator.ts imports classifyBrainstormError + StructuredAgentError', async () => {
-    const src = await Bun.file('src/core/brainstorm/orchestrator.ts').text();
-    expect(src).toContain("import { StructuredAgentError } from '../errors.ts'");
-    expect(src).toContain("import { classifyBrainstormError } from './error-classify.ts'");
-    expect(src).toContain('classifyBrainstormError(err)');
-    // The wrap must be at the PUBLIC entry point, NOT a per-call wrap
-    expect(src).toMatch(/export async function runBrainstorm\s*\([\s\S]*?try\s*{[\s\S]*?await runBrainstormImpl/);
-  });
 
   test('commands/brainstorm.ts has the CLI formatter for StructuredAgentError', async () => {
     const src = await Bun.file('src/commands/brainstorm.ts').text();

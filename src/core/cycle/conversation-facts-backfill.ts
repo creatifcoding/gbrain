@@ -12,12 +12,9 @@
  *     wrapper enumerates `listSources(engine)` and loops over per-source
  *     core invocations directly.
  *
- *   - Brain-wide BudgetTracker created ONCE per phase tick and passed
- *     into every per-source invocation via `opts.budgetTracker`. The
- *     core function uses it as-is — does NOT wrap in
- *     `withBudgetTracker` (nested wraps REPLACE the active tracker per
- *     gateway.ts AsyncLocalStorage semantics, defeating the brain-wide
- *     cap). This is the Codex C5 + Eng-v2 C5 design.
+ *   - A brain-wide BudgetTrackerService is supplied by the phase layer and
+ *     consumed by every per-source invocation. The service owns the shared
+ *     accounting state and enforces the tick cap across the entire loop.
  *
  *   - Brain-wide walltime cap (Eng-v2 A4) enforced by checking
  *     `Date.now() - startedAt > maxTotalWalltimeMs` between sources.
@@ -42,9 +39,9 @@
  * default reads from the same key (Eng-v2 A2).
  */
 
+import { Effect } from 'effect';
 import type { BrainEngine } from '../engine.ts';
-import { BudgetTracker, BudgetExhausted } from '../budget/budget-tracker.ts';
-import { withBudgetTracker } from '../ai/gateway.ts';
+import { BudgetExhausted, BudgetTrackerService } from '../budget/budget-tracker.ts';
 import { listSources } from '../sources-ops.ts';
 import {
   runExtractConversationFactsCore,
@@ -86,234 +83,123 @@ interface ResolvedConfig {
   workers: number;
 }
 
-async function loadCfg(engine: BrainEngine): Promise<ResolvedConfig> {
-  const get = (k: string) => engine.getConfig(`${CFG_PREFIX}.${k}`);
-  const [enabled, maxCost, maxTotalCost, maxWall, maxTotalWall, typesRaw, workersRaw] =
-    await Promise.all([
-      get('enabled'),
-      get('max_cost_usd'),
-      get('max_total_cost_usd'),
-      get('max_walltime_min'),
-      get('max_total_walltime_min'),
-      get('types'),
-      get('workers'),
-    ]);
-
-  // Truthy-string parse mirrors isFactsExtractionEnabled.
-  const enabledFlag = (() => {
-    if (enabled == null) return false;
-    const v = enabled.trim().toLowerCase();
-    return !['false', '0', 'no', 'off', ''].includes(v);
-  })();
-
-  const parseFloatOrDefault = (raw: string | null, fallback: number): number => {
-    if (raw == null) return fallback;
-    const n = parseFloat(raw);
-    return Number.isFinite(n) && n > 0 ? n : fallback;
+const loadCfg = (engine: BrainEngine) => Effect.tryPromise(async () => {
+  const get = (key: string) => engine.getConfig(`${CFG_PREFIX}.${key}`);
+  const [enabled, maxCost, maxTotalCost, maxWall, maxTotalWall, typesRaw, workersRaw] = await Promise.all([
+    get('enabled'), get('max_cost_usd'), get('max_total_cost_usd'), get('max_walltime_min'),
+    get('max_total_walltime_min'), get('types'), get('workers'),
+  ]);
+  const enabledFlag = enabled !== null && !['false', '0', 'no', 'off', ''].includes(enabled.trim().toLowerCase());
+  const numberOr = (raw: string | null, fallback: number) => {
+    const parsed = raw === null ? Number.NaN : Number.parseFloat(raw);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
   };
-
   let types: AllowedType[] = [...ALLOWED_TYPES];
-  if (typesRaw) {
-    try {
-      const parsed = JSON.parse(typesRaw);
-      if (Array.isArray(parsed)) {
-        const filtered = parsed
-          .filter((t): t is string => typeof t === 'string')
-          .filter((t): t is AllowedType =>
-            (ALLOWED_TYPES as readonly string[]).includes(t),
-          );
-        if (filtered.length > 0) types = filtered;
-      }
-    } catch {
-      // fall through to default
+  try {
+    const parsed = typesRaw ? JSON.parse(typesRaw) : null;
+    if (Array.isArray(parsed)) {
+      const valid = parsed.filter((value): value is AllowedType =>
+        typeof value === 'string' && (ALLOWED_TYPES as readonly string[]).includes(value),
+      );
+      if (valid.length > 0) types = valid;
     }
-  }
-
-  // v0.41.15.0 (D9): integer-positive parse for workers config key.
-  const parsedWorkers = (() => {
-    if (workersRaw == null) return 1;
-    const n = parseInt(workersRaw, 10);
-    if (!Number.isFinite(n) || n < 1) return 1;
-    return n;
-  })();
-
+  } catch {}
+  const workers = Math.max(1, Number.parseInt(workersRaw ?? '1', 10) || 1);
   return {
     enabled: enabledFlag,
-    maxCostUsd: parseFloatOrDefault(maxCost, 1.0),
-    maxTotalCostUsd: parseFloatOrDefault(maxTotalCost, 5.0),
-    maxWalltimeMin: parseFloatOrDefault(maxWall, 20),
-    maxTotalWalltimeMin: parseFloatOrDefault(maxTotalWall, 30),
+    maxCostUsd: numberOr(maxCost, 1),
+    maxTotalCostUsd: numberOr(maxTotalCost, 5),
+    maxWalltimeMin: numberOr(maxWall, 20),
+    maxTotalWalltimeMin: numberOr(maxTotalWall, 30),
     types,
-    workers: parsedWorkers,
-  };
-}
+    workers,
+  } satisfies ResolvedConfig;
+});
 
-export async function runPhaseConversationFactsBackfill(
+export const runPhaseConversationFactsBackfill = Effect.fn('Cycle.runConversationFactsBackfill')(function*(
   engine: BrainEngine,
   opts: ConversationFactsBackfillPhaseOpts = {},
-): Promise<ConversationFactsBackfillPhaseResult> {
-  const cfg = await loadCfg(engine);
-
+) {
+  const cfg = yield* loadCfg(engine);
   if (!cfg.enabled) {
     return {
-      phase: 'conversation_facts_backfill',
-      status: 'skipped',
+      phase: 'conversation_facts_backfill' as const,
+      status: 'skipped' as const,
       duration_ms: 0,
       summary: 'cycle.conversation_facts_backfill.enabled=false (default OFF)',
-      details: {
-        reason: 'disabled',
-        enable_hint:
-          'gbrain config set cycle.conversation_facts_backfill.enabled true',
-      },
+      details: { reason: 'disabled', enable_hint: 'gbrain config set cycle.conversation_facts_backfill.enabled true' },
     };
   }
-
   const startedAt = Date.now();
-  const maxTotalWalltimeMs = cfg.maxTotalWalltimeMin * 60_000;
-
-  const sources = await listSources(engine);
+  const sources = yield* Effect.tryPromise(() => listSources(engine));
   if (sources.length === 0) {
     return {
-      phase: 'conversation_facts_backfill',
-      status: 'ok',
-      duration_ms: Date.now() - startedAt,
-      summary: 'no sources to process',
-      details: { sources_count: 0 },
+      phase: 'conversation_facts_backfill' as const, status: 'ok' as const,
+      duration_ms: Date.now() - startedAt, summary: 'no sources to process', details: { sources_count: 0 },
     };
   }
-
-  // Brain-wide tracker — created ONCE, scoped to brain-wide cap. Passed
-  // explicitly into every per-source core invocation via opts.budgetTracker
-  // so the core doesn't wrap (which would REPLACE).
-  const brainTracker = new BudgetTracker({
-    maxCostUsd: cfg.maxTotalCostUsd,
-    label: 'conversation_facts_backfill:brain-wide',
-  });
-
-  const perSourceResults: Record<string, ExtractConversationFactsResult & { error?: string }> = {};
+  const tracker = yield* BudgetTrackerService;
+  const results: Record<string, ExtractConversationFactsResult & { error?: string }> = {};
   let skippedByBrainWideCap = 0;
   let skippedByBrainWideWalltime = 0;
-  let totalSpent = 0;
-
-  try {
-    // Single withBudgetTracker scope wraps the entire loop so the
-    // brain-wide tracker counts EVERY gateway call inside any per-source
-    // invocation. The core uses opts.budgetTracker as-is (no nested wrap),
-    // so the AsyncLocalStorage scope established here remains active.
-    await withBudgetTracker(brainTracker, async () => {
-      for (const src of sources) {
-        if (opts.signal?.aborted) throw new Error('aborted');
-
-        // Brain-wide walltime check.
-        if (Date.now() - startedAt > maxTotalWalltimeMs) {
-          skippedByBrainWideWalltime++;
-          continue;
-        }
-
-        try {
-          const result = await runExtractConversationFactsCore(engine, {
-            sourceId: src.id,
-            types: cfg.types,
-            dryRun: opts.dryRun,
-            // Pass brain-wide tracker so core skips its own auto-wrap.
-            budgetTracker: brainTracker,
-            // v0.41.15.0 (D9 cycle context): cycle config controls
-            // per-source worker count. Default 1 — opt-in concurrency
-            // for cycle paths.
-            workers: cfg.workers,
-          }, opts.signal);
-          perSourceResults[src.id] = result;
-          if (result.budget_exhausted) {
-            // Brain-wide cap hit. Remaining sources skipped.
-            skippedByBrainWideCap = Math.max(
-              0,
-              sources.length - Object.keys(perSourceResults).length,
-            );
-            break;
-          }
-        } catch (err) {
-          if (err instanceof BudgetExhausted) {
-            skippedByBrainWideCap = Math.max(
-              0,
-              sources.length - Object.keys(perSourceResults).length,
-            );
-            break;
-          }
-          // Per-source failure: record + continue with next source.
-          perSourceResults[src.id] = {
-            pages_considered: 0,
-            pages_processed: 0,
-            pages_skipped: 0,
-            pages_skipped_too_large: 0,
-            pages_skipped_disappeared: 0,
-            // v0.41.15.0 (D6 + D11): new counters from the per-page lock
-            // + delete-orphans-first replay safety.
-            pages_lock_skipped: 0,
-            orphan_facts_cleaned: 0,
-            segments_processed: 0,
-            facts_extracted: 0,
-            facts_inserted: 0,
-            error: (err as Error).message,
-          };
-        }
+  for (let index = 0; index < sources.length; index++) {
+    const source = sources[index]!;
+    if (opts.signal?.aborted) return yield* Effect.fail(new Error('conversation_facts_backfill: aborted'));
+    if (Date.now() - startedAt > cfg.maxTotalWalltimeMin * 60_000) {
+      skippedByBrainWideWalltime = sources.length - index;
+      break;
+    }
+    try {
+      const result = yield* Effect.tryPromise(() => runExtractConversationFactsCore(engine, {
+        sourceId: source.id,
+        types: cfg.types,
+        dryRun: opts.dryRun,
+        workers: cfg.workers,
+      }, opts.signal));
+      results[source.id] = result;
+      if (result.budget_exhausted) {
+        skippedByBrainWideCap = sources.length - index - 1;
+        break;
       }
-    });
-  } catch (err) {
-    if (err instanceof BudgetExhausted) {
-      // Brain-wide cap hit during last source.
-    } else if ((err as Error).message === 'aborted' || opts.signal?.aborted) {
-      // Propagate abort.
-      throw err;
-    } else {
-      // Unexpected error.
-      return {
-        phase: 'conversation_facts_backfill',
-        status: 'fail',
-        duration_ms: Date.now() - startedAt,
-        summary: `brain-wide loop failed: ${(err as Error).message}`,
-        details: { error: (err as Error).message, perSourceResults },
+    } catch (error) {
+      if (error instanceof BudgetExhausted) {
+        skippedByBrainWideCap = sources.length - index - 1;
+        break;
+      }
+      results[source.id] = {
+        pages_considered: 0, pages_processed: 0, pages_skipped: 0, pages_skipped_too_large: 0,
+        pages_skipped_disappeared: 0, pages_lock_skipped: 0, orphan_facts_cleaned: 0,
+        segments_processed: 0, facts_extracted: 0, facts_inserted: 0,
+        error: error instanceof Error ? error.message : String(error),
       };
     }
   }
-
-  totalSpent = brainTracker.totalSpent;
-
-  // Aggregate.
-  const totals = {
-    pages_processed: 0,
-    pages_skipped: 0,
-    facts_inserted: 0,
-    sources_processed: 0,
-  };
-  for (const r of Object.values(perSourceResults)) {
-    if (!r.error) totals.sources_processed++;
-    totals.pages_processed += r.pages_processed;
-    totals.pages_skipped += r.pages_skipped;
-    totals.facts_inserted += r.facts_inserted;
-  }
-
-  const anyError = Object.values(perSourceResults).some((r) => r.error);
-  const status = anyError ? 'warn' : 'ok';
-  const summary = `${totals.facts_inserted} facts inserted across ${totals.sources_processed}/${sources.length} sources, ~$${totalSpent.toFixed(4)} spent`;
-
+  const snapshot = yield* tracker.snapshot();
+  const totals = Object.values(results).reduce(
+    (total, result) => ({
+      pages_processed: total.pages_processed + result.pages_processed,
+      pages_skipped: total.pages_skipped + result.pages_skipped,
+      facts_inserted: total.facts_inserted + result.facts_inserted,
+      sources_processed: total.sources_processed + (result.error ? 0 : 1),
+    }),
+    { pages_processed: 0, pages_skipped: 0, facts_inserted: 0, sources_processed: 0 },
+  );
+  const status = Object.values(results).some((result) => result.error) ? 'warn' as const : 'ok' as const;
   return {
-    phase: 'conversation_facts_backfill',
+    phase: 'conversation_facts_backfill' as const,
     status,
     duration_ms: Date.now() - startedAt,
-    summary,
+    summary: `${totals.facts_inserted} facts inserted across ${totals.sources_processed}/${sources.length} sources, ~$${snapshot.cumulativeCostUsd.toFixed(4)} spent`,
     details: {
       sources_count: sources.length,
-      sources_processed: totals.sources_processed,
-      pages_processed: totals.pages_processed,
-      pages_skipped: totals.pages_skipped,
-      facts_inserted: totals.facts_inserted,
-      spent_usd: totalSpent,
+      ...totals,
+      spent_usd: snapshot.cumulativeCostUsd,
       skipped_by_brain_wide_cap: skippedByBrainWideCap,
       skipped_by_brain_wide_walltime: skippedByBrainWideWalltime,
       types: cfg.types,
       max_total_cost_usd: cfg.maxTotalCostUsd,
       max_total_walltime_min: cfg.maxTotalWalltimeMin,
-      per_source: perSourceResults,
+      per_source: results,
     },
   };
-}
+});

@@ -22,7 +22,11 @@
  * graph stays empty and the pure-loop unit tests don't drag in db-lock / cycle.
  */
 
+import { Effect } from 'effect';
 import type { BrainEngine } from '../engine.ts';
+import { LockUnavailableError, tryAcquireDbLock } from '../db-lock.ts';
+import { cycleLockIdFor } from '../cycle.ts';
+import { countExtractAtomsBacklog, runPhaseExtractAtoms } from './extract-atoms.ts';
 
 export interface ExtractAtomsDrainDeps {
   /**
@@ -32,11 +36,11 @@ export interface ExtractAtomsDrainDeps {
    * the caller can report `cycle_already_running` and exit, matching the
    * routine cycle's skip contract.
    */
-  withLock: <T>(work: () => Promise<T>) => Promise<T>;
+  withLock: <A, E, R>(work: () => Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>;
   /** Process one bounded batch (rediscovers eligibility). Returns counts. */
-  runBatch: () => Promise<{ extracted: number; skipped: number }>;
+  runBatch: () => Effect.Effect<{ extracted: number; skipped: number }, unknown, unknown>;
   /** Count remaining eligible-but-unextracted pages, or null on query error. */
-  countRemaining: () => Promise<number | null>;
+  countRemaining: () => Effect.Effect<number | null, unknown, unknown>;
   /** Injectable clock. Production: Date.now. */
   now: () => number;
   /** Optional progress sink (one line per batch). */
@@ -63,41 +67,33 @@ export interface ExtractAtomsDrainResult {
   stopped: 'drained' | 'window' | 'no_progress' | 'max_batches';
 }
 
-export async function runExtractAtomsDrain(
+export const runExtractAtomsDrain = Effect.fn('Cycle.runExtractAtomsDrain')(function*(
   deps: ExtractAtomsDrainDeps,
   opts: ExtractAtomsDrainOpts,
-): Promise<ExtractAtomsDrainResult> {
+) {
   const maxBatches = opts.maxBatches ?? 1000;
-  return deps.withLock(async () => {
+  return yield* deps.withLock(() => Effect.gen(function*() {
     const deadline = deps.now() + opts.windowMs;
     let extracted = 0;
     let skipped = 0;
     let batches = 0;
     let stopped: ExtractAtomsDrainResult['stopped'] = 'window';
-
     while (deps.now() < deadline) {
       if (batches >= maxBatches) { stopped = 'max_batches'; break; }
-
-      const before = await deps.countRemaining();
+      const before = yield* deps.countRemaining();
       if (before === 0) { stopped = 'drained'; break; }
-
-      const r = await deps.runBatch();
-      extracted += r.extracted;
-      skipped += r.skipped;
+      const result = yield* deps.runBatch();
+      extracted += result.extracted;
+      skipped += result.skipped;
       batches++;
-      deps.onBatch?.({ batch: batches, extracted: r.extracted, remaining: before });
-
-      // Stop if a batch made zero forward progress — extraction is failing or
-      // everything left is ineligible (e.g. all skipped). Prevents a hot loop
-      // that spends budget without draining.
-      if (r.extracted === 0 && r.skipped === 0) { stopped = 'no_progress'; break; }
+      deps.onBatch?.({ batch: batches, extracted: result.extracted, remaining: before });
+      if (result.extracted === 0 && result.skipped === 0) { stopped = 'no_progress'; break; }
     }
-
-    const remaining = await deps.countRemaining();
+    const remaining = yield* deps.countRemaining();
     if (remaining === 0) stopped = 'drained';
-    return { phase: 'extract_atoms', status: 'ok', extracted, skipped, remaining, batches, stopped };
-  });
-}
+    return { phase: 'extract_atoms' as const, status: 'ok' as const, extracted, skipped, remaining, batches, stopped };
+  }));
+});
 
 // ─── Shared wiring helper (v0.42.x #1685 DECISION 5A) ──────────────────────
 //
@@ -136,36 +132,37 @@ export interface DrainForSourceOpts {
   onBatch?: ExtractAtomsDrainDeps['onBatch'];
 }
 
-export async function runExtractAtomsDrainForSource(
+export const runExtractAtomsDrainForSource = Effect.fn('Cycle.runExtractAtomsDrainForSource')(function*(
   engine: BrainEngine,
   opts: DrainForSourceOpts,
-): Promise<ExtractAtomsDrainResult> {
-  const { withRefreshingLock } = await import('../db-lock.ts');
-  const { runPhaseExtractAtoms, countExtractAtomsBacklog } = await import('./extract-atoms.ts');
-  const { cycleLockIdFor } = await import('../cycle.ts');
-
+) {
   const extractionSourceId = opts.sourceId ?? 'default';
   const lockId = cycleLockIdFor(opts.sourceId);
-
-  return runExtractAtomsDrain(
+  const handle = yield* Effect.tryPromise(() => tryAcquireDbLock(engine, lockId, 5));
+  if (!handle) return yield* Effect.fail(new LockUnavailableError(lockId));
+  return yield* runExtractAtomsDrain(
     {
-      withLock: (work) => withRefreshingLock(engine, lockId, work, { ttlMinutes: 5 }),
-      runBatch: async () => {
-        const r = await runPhaseExtractAtoms(engine, {
+      withLock: (work) => work(),
+      runBatch: () => Effect.gen(function*() {
+        const result = yield* runPhaseExtractAtoms(engine, {
           sourceId: extractionSourceId,
           dryRun: false,
           brainDir: opts.brainDir,
+          yieldDuringPhase: () => Effect.tryPromise(() => handle.refresh()).pipe(Effect.catch(() => Effect.void)),
         });
-        const d = (r.details ?? {}) as Record<string, unknown>;
+        yield* Effect.tryPromise(() => handle.refresh()).pipe(Effect.catch(() => Effect.void));
+        const details = result.details as Record<string, unknown>;
         return {
-          extracted: Number(d.atoms_extracted ?? 0),
-          skipped: Number(d.duplicates_skipped ?? 0),
+          extracted: Number(details.atoms_extracted ?? 0),
+          skipped: Number(details.duplicates_skipped ?? 0),
         };
-      },
+      }),
       countRemaining: () => countExtractAtomsBacklog(engine, extractionSourceId),
       now: Date.now,
       onBatch: opts.onBatch,
     },
     { windowMs: opts.windowSeconds * 1000, maxBatches: opts.maxBatches },
+  ).pipe(
+    Effect.ensuring(Effect.tryPromise(() => handle.release()).pipe(Effect.catch(() => Effect.void))),
   );
-}
+});

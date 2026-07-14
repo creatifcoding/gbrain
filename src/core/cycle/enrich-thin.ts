@@ -10,9 +10,8 @@
  *
  *   - Per-source iteration HERE. PHASE_SCOPE='source' is taxonomy-only (no
  *     runtime fan-out exists yet); the wrapper loops `listSources(engine)`.
- *   - ONE brain-wide BudgetTracker per tick, passed into every per-source
- *     `runEnrichCore` via `opts.budgetTracker` so the core uses it as-is (no
- *     nested `withBudgetTracker`, which would REPLACE the brain-wide cap).
+ *   - A brain-wide BudgetTrackerService layer is shared by every source
+ *     operation, so the cycle cap applies across the whole tick.
  *   - Brain-wide walltime cap checked between sources.
  *   - Small per-source page cap (`max_pages_per_tick`, default 3) so a tick
  *     trickles rather than draining the whole stub backlog at once.
@@ -29,10 +28,11 @@
  *   cycle.enrich_thin.model                  (configured chat model)
  */
 
+import { Effect } from 'effect';
 import type { BrainEngine } from '../engine.ts';
 import type { PageType } from '../types.ts';
-import { BudgetExhausted } from '../budget/budget-tracker.ts';
-import { isAvailable } from '../ai/gateway.ts';
+import { BudgetExhausted, BudgetTrackerService } from '../budget/budget-tracker.ts';
+import { AiGateway } from '../ai/gateway.ts';
 import { listSources } from '../sources-ops.ts';
 import {
   runEnrichCore,
@@ -69,197 +69,111 @@ interface ResolvedConfig {
   model?: string;
 }
 
-async function loadCfg(engine: BrainEngine): Promise<ResolvedConfig> {
-  const get = (k: string) => engine.getConfig(`${CFG_PREFIX}.${k}`);
-  const [enabled, maxCost, maxTotalCost, maxTotalWall, maxPages, typesRaw, orderRaw, workersRaw, model] =
-    await Promise.all([
-      get('enabled'),
-      get('max_cost_usd'),
-      get('max_total_cost_usd'),
-      get('max_total_walltime_min'),
-      get('max_pages_per_tick'),
-      get('types'),
-      get('order'),
-      get('workers'),
-      get('model'),
-    ]);
-
-  const enabledFlag = (() => {
-    if (enabled == null) return false;
-    const v = enabled.trim().toLowerCase();
-    return !['false', '0', 'no', 'off', ''].includes(v);
-  })();
-
-  const parseFloatOrDefault = (raw: string | null, fallback: number): number => {
-    if (raw == null) return fallback;
-    const n = parseFloat(raw);
-    return Number.isFinite(n) && n > 0 ? n : fallback;
+const loadCfg = (engine: BrainEngine) => Effect.tryPromise(async () => {
+  const get = (key: string) => engine.getConfig(`${CFG_PREFIX}.${key}`);
+  const [enabled, maxCost, maxTotalCost, maxTotalWall, maxPages, typesRaw, orderRaw, workersRaw, model] = await Promise.all([
+    get('enabled'), get('max_cost_usd'), get('max_total_cost_usd'), get('max_total_walltime_min'),
+    get('max_pages_per_tick'), get('types'), get('order'), get('workers'), get('model'),
+  ]);
+  const numberOr = (raw: string | null, fallback: number) => {
+    const parsed = raw === null ? Number.NaN : Number.parseFloat(raw);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
   };
-  const parseIntOrDefault = (raw: string | null, fallback: number): number => {
-    if (raw == null) return fallback;
-    const n = parseInt(raw, 10);
-    return Number.isFinite(n) && n >= 1 ? n : fallback;
-  };
-
   let types: PageType[] = [...DEFAULT_TYPES];
-  if (typesRaw) {
-    try {
-      const parsed = JSON.parse(typesRaw);
-      if (Array.isArray(parsed)) {
-        const filtered = parsed.filter((t): t is string => typeof t === 'string' && t.length > 0);
-        if (filtered.length > 0) types = filtered as PageType[];
-      }
-    } catch {
-      // fall through to default
+  try {
+    const parsed = typesRaw ? JSON.parse(typesRaw) : null;
+    if (Array.isArray(parsed)) {
+      const valid = parsed.filter((value): value is PageType => typeof value === 'string' && value.length > 0);
+      if (valid.length > 0) types = valid;
     }
-  }
-
-  const order: EnrichOrder =
-    orderRaw && (ENRICH_ORDERS as readonly string[]).includes(orderRaw.trim())
-      ? (orderRaw.trim() as EnrichOrder)
-      : 'inbound-links';
-
+  } catch {}
   return {
-    enabled: enabledFlag,
-    maxCostUsd: parseFloatOrDefault(maxCost, 1.0),
-    maxTotalCostUsd: parseFloatOrDefault(maxTotalCost, 5.0),
-    maxTotalWalltimeMin: parseFloatOrDefault(maxTotalWall, 30),
-    maxPagesPerTick: parseIntOrDefault(maxPages, 3),
+    enabled: enabled !== null && !['false', '0', 'no', 'off', ''].includes(enabled.trim().toLowerCase()),
+    maxCostUsd: numberOr(maxCost, 1),
+    maxTotalCostUsd: numberOr(maxTotalCost, 5),
+    maxTotalWalltimeMin: numberOr(maxTotalWall, 30),
+    maxPagesPerTick: Math.max(1, Number.parseInt(maxPages ?? '3', 10) || 3),
     types,
-    order,
-    workers: parseIntOrDefault(workersRaw, 1),
+    order: orderRaw && (ENRICH_ORDERS as readonly string[]).includes(orderRaw.trim())
+      ? orderRaw.trim() as EnrichOrder : 'inbound-links',
+    workers: Math.max(1, Number.parseInt(workersRaw ?? '1', 10) || 1),
     model: model ?? undefined,
-  };
-}
+  } satisfies ResolvedConfig;
+});
 
-export async function runPhaseEnrichThin(
+export const runPhaseEnrichThin = Effect.fn('Cycle.runEnrichThin')(function*(
   engine: BrainEngine,
   opts: EnrichThinPhaseOpts = {},
-): Promise<EnrichThinPhaseResult> {
-  const cfg = await loadCfg(engine);
-
+) {
+  const cfg = yield* loadCfg(engine);
   if (!cfg.enabled) {
     return {
-      phase: 'enrich_thin',
-      status: 'skipped',
-      duration_ms: 0,
+      phase: 'enrich_thin' as const, status: 'skipped' as const, duration_ms: 0,
       summary: 'cycle.enrich_thin.enabled=false (default OFF)',
-      details: {
-        reason: 'disabled',
-        enable_hint: 'gbrain config set cycle.enrich_thin.enabled true',
-      },
+      details: { reason: 'disabled', enable_hint: 'gbrain config set cycle.enrich_thin.enabled true' },
     };
   }
-
   const startedAt = Date.now();
-
-  // Chat gateway required for synthesis (dry-run skips the LLM but still needs
-  // the candidate query; allow dry-run without a gateway).
-  if (!opts.dryRun && !isAvailable('chat')) {
+  const gateway = yield* AiGateway;
+  if (!opts.dryRun && !(yield* gateway.isAvailable('chat', cfg.model))) {
     return {
-      phase: 'enrich_thin',
-      status: 'skipped',
-      duration_ms: Date.now() - startedAt,
-      summary: 'no chat gateway configured',
-      details: { reason: 'no_chat_gateway' },
+      phase: 'enrich_thin' as const, status: 'skipped' as const, duration_ms: Date.now() - startedAt,
+      summary: 'no chat gateway configured', details: { reason: 'no_chat_gateway' },
     };
   }
-
-  const maxTotalWalltimeMs = cfg.maxTotalWalltimeMin * 60_000;
-  const sources = await listSources(engine);
+  const sources = yield* Effect.tryPromise(() => listSources(engine));
   if (sources.length === 0) {
     return {
-      phase: 'enrich_thin',
-      status: 'ok',
-      duration_ms: Date.now() - startedAt,
-      summary: 'no sources to process',
-      details: { sources_count: 0 },
+      phase: 'enrich_thin' as const, status: 'ok' as const, duration_ms: Date.now() - startedAt,
+      summary: 'no sources to process', details: { sources_count: 0 },
     };
   }
-
-  // P2#2 (codex): enforce BOTH a per-source cap AND the brain-wide total. Per
-  // source we run with maxCostUsd = min(per-source cap, brain-wide remaining);
-  // runEnrichCore creates + enforces its own tracker for that cap (its internal
-  // withBudgetTracker). We sum each source's spend and stop the loop once the
-  // brain-wide total is reached. The prior single brain-wide tracker let one
-  // source drain the whole tick; passing a per-source cap fixes that without
-  // nested withBudgetTracker (which REPLACES, not stacks).
-  const perSourceResults: Record<string, EnrichResult & { error?: string }> = {};
+  const tracker = yield* BudgetTrackerService;
+  const results: Record<string, EnrichResult & { error?: string }> = {};
   let skippedByBrainWideWalltime = 0;
-  let totalSpent = 0;
-
-  for (const src of sources) {
-    if (opts.signal?.aborted) throw new Error('aborted'); // propagates; cycle handles
-    if (Date.now() - startedAt > maxTotalWalltimeMs) {
-      skippedByBrainWideWalltime++;
-      continue;
+  for (let index = 0; index < sources.length; index++) {
+    const source = sources[index]!;
+    if (opts.signal?.aborted) return yield* Effect.fail(new Error('enrich_thin: aborted'));
+    if (Date.now() - startedAt > cfg.maxTotalWalltimeMin * 60_000) {
+      skippedByBrainWideWalltime = sources.length - index;
+      break;
     }
-    const remainingBrainWide = cfg.maxTotalCostUsd - totalSpent;
-    if (remainingBrainWide <= 0) break; // brain-wide cap reached
-    const perSourceCap = Math.min(cfg.maxCostUsd, remainingBrainWide);
+    const budget = yield* tracker.snapshot();
+    if (budget.maxCostUsd !== undefined && budget.cumulativeCostUsd >= budget.maxCostUsd) break;
     try {
-      const r = await runEnrichCore(engine, {
-        sourceId: src.id,
-        types: cfg.types,
-        order: cfg.order,
-        limit: cfg.maxPagesPerTick,
-        workers: cfg.workers,
-        model: cfg.model,
-        dryRun: opts.dryRun,
-        maxCostUsd: perSourceCap,
-      }, opts.signal);
-      perSourceResults[src.id] = r;
-      totalSpent += r.spent_usd ?? 0;
-      // r.budget_exhausted here means THIS source hit perSourceCap. Only stop the
-      // whole tick when the brain-wide total is actually reached; otherwise move
-      // on so a cheap source isn't starved by an expensive earlier one.
-      if (totalSpent >= cfg.maxTotalCostUsd) break;
-    } catch (err) {
-      if (err instanceof BudgetExhausted) {
-        // Defensive: runEnrichCore returns partial on budget rather than throwing.
-        continue;
-      }
-      perSourceResults[src.id] = {
-        candidates_considered: 0,
-        pages_enriched: 0,
-        pages_skipped_insufficient: 0,
-        pages_skipped_lock: 0,
-        pages_skipped_disappeared: 0,
-        pages_failed: 0,
-        error: (err as Error).message,
+      results[source.id] = yield* Effect.tryPromise(() => runEnrichCore(engine, {
+        sourceId: source.id, types: cfg.types, order: cfg.order, limit: cfg.maxPagesPerTick,
+        workers: cfg.workers, model: cfg.model, dryRun: opts.dryRun,
+        maxCostUsd: cfg.maxCostUsd,
+      }, opts.signal));
+    } catch (error) {
+      if (error instanceof BudgetExhausted) break;
+      results[source.id] = {
+        candidates_considered: 0, pages_enriched: 0, pages_skipped_insufficient: 0,
+        pages_skipped_lock: 0, pages_skipped_disappeared: 0, pages_failed: 0,
+        error: error instanceof Error ? error.message : String(error),
       };
     }
   }
-
-  const totals = { enriched: 0, skipped_insufficient: 0, sources_processed: 0 };
-  for (const r of Object.values(perSourceResults)) {
-    if (!r.error) totals.sources_processed++;
-    totals.enriched += r.pages_enriched;
-    totals.skipped_insufficient += r.pages_skipped_insufficient;
-  }
-
-  const anyError = Object.values(perSourceResults).some((r) => r.error);
-  const status = anyError ? 'warn' : 'ok';
-  const summary = `${totals.enriched} page(s) enriched across ${totals.sources_processed}/${sources.length} sources, ~$${totalSpent.toFixed(4)} spent`;
-
+  const spent = yield* tracker.snapshot();
+  const totals = Object.values(results).reduce(
+    (total, result) => ({
+      enriched: total.enriched + result.pages_enriched,
+      skipped_insufficient: total.skipped_insufficient + result.pages_skipped_insufficient,
+      sources_processed: total.sources_processed + (result.error ? 0 : 1),
+    }),
+    { enriched: 0, skipped_insufficient: 0, sources_processed: 0 },
+  );
+  const status = Object.values(results).some((result) => result.error) ? 'warn' as const : 'ok' as const;
   return {
-    phase: 'enrich_thin',
-    status,
-    duration_ms: Date.now() - startedAt,
-    summary,
+    phase: 'enrich_thin' as const, status, duration_ms: Date.now() - startedAt,
+    summary: `${totals.enriched} page(s) enriched across ${totals.sources_processed}/${sources.length} sources, ~$${spent.cumulativeCostUsd.toFixed(4)} spent`,
     details: {
-      sources_count: sources.length,
-      sources_processed: totals.sources_processed,
-      pages_enriched: totals.enriched,
-      pages_skipped_insufficient: totals.skipped_insufficient,
-      spent_usd: totalSpent,
-      skipped_by_brain_wide_walltime: skippedByBrainWideWalltime,
-      max_cost_usd: cfg.maxCostUsd,
-      max_total_cost_usd: cfg.maxTotalCostUsd,
-      max_pages_per_tick: cfg.maxPagesPerTick,
-      types: cfg.types,
-      order: cfg.order,
-      per_source: perSourceResults,
+      sources_count: sources.length, ...totals, pages_enriched: totals.enriched,
+      pages_skipped_insufficient: totals.skipped_insufficient, spent_usd: spent.cumulativeCostUsd,
+      skipped_by_brain_wide_walltime: skippedByBrainWideWalltime, max_cost_usd: cfg.maxCostUsd,
+      max_total_cost_usd: cfg.maxTotalCostUsd, max_pages_per_tick: cfg.maxPagesPerTick,
+      types: cfg.types, order: cfg.order, per_source: results,
     },
   };
-}
+});

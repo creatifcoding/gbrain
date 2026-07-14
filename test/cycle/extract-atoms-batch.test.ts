@@ -10,6 +10,7 @@
 // extraction).
 
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
+import { Effect } from 'effect';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { atomsExistingForHashes } from '../../src/core/cycle/extract-atoms.ts';
 import { resetPgliteState } from '../helpers/reset-pglite.ts';
@@ -45,7 +46,7 @@ async function seedAtom(slug: string, sourceHash: string, sourceId = 'default'):
 
 describe('atomsExistingForHashes (T1 batch idempotency)', () => {
   test('empty input short-circuits without a query', async () => {
-    const result = await atomsExistingForHashes(engine, 'default', []);
+    const result = await Effect.runPromise(atomsExistingForHashes(engine, 'default', []));
     expect(result.size).toBe(0);
   });
 
@@ -56,12 +57,12 @@ describe('atomsExistingForHashes (T1 batch idempotency)', () => {
     await seedAtom('atoms/2026-05-26/c', 'cccccccccccccccc');
 
     // Query with a mixed list: 2 existing + 2 new
-    const result = await atomsExistingForHashes(engine, 'default', [
+    const result = await Effect.runPromise(atomsExistingForHashes(engine, 'default', [
       'aaaaaaaaaaaaaaaa',
       'bbbbbbbbbbbbbbbb',
       'dddddddddddddddd', // not seeded
       'eeeeeeeeeeeeeeee', // not seeded
-    ]);
+    ]));
     expect(result.size).toBe(2);
     expect(result.has('aaaaaaaaaaaaaaaa')).toBe(true);
     expect(result.has('bbbbbbbbbbbbbbbb')).toBe(true);
@@ -77,8 +78,8 @@ describe('atomsExistingForHashes (T1 batch idempotency)', () => {
     // Pre-fix the per-hash helper had the same scope; this regression-
     // guards that the batch helper preserves it.
     await seedAtom('atoms/2026-05-26/x', 'xxxxxxxxxxxxxxxx', 'source-a');
-    const fromA = await atomsExistingForHashes(engine, 'source-a', ['xxxxxxxxxxxxxxxx']);
-    const fromB = await atomsExistingForHashes(engine, 'source-b', ['xxxxxxxxxxxxxxxx']);
+    const fromA = await Effect.runPromise(atomsExistingForHashes(engine, 'source-a', ['xxxxxxxxxxxxxxxx']));
+    const fromB = await Effect.runPromise(atomsExistingForHashes(engine, 'source-b', ['xxxxxxxxxxxxxxxx']));
     expect(fromA.size).toBe(1);
     expect(fromB.size).toBe(0);
   });
@@ -89,7 +90,7 @@ describe('atomsExistingForHashes (T1 batch idempotency)', () => {
       `UPDATE pages SET deleted_at = NOW() WHERE slug = $1 AND source_id = 'default'`,
       ['atoms/2026-05-26/deleted'],
     );
-    const result = await atomsExistingForHashes(engine, 'default', ['ffffffffffffffff']);
+    const result = await Effect.runPromise(atomsExistingForHashes(engine, 'default', ['ffffffffffffffff']));
     expect(result.size).toBe(0);
   });
 
@@ -98,7 +99,7 @@ describe('atomsExistingForHashes (T1 batch idempotency)', () => {
     const brokenEngine = {
       executeRaw: async () => { throw new Error('connection refused'); },
     } as unknown as PGLiteEngine;
-    const result = await atomsExistingForHashes(brokenEngine, 'default', ['aaaa']);
+    const result = await Effect.runPromise(atomsExistingForHashes(brokenEngine, 'default', ['aaaa']));
     // Fail-open: empty Set means caller treats all as not-extracted and
     // proceeds. Re-extraction cost is bounded by daily budget cap.
     expect(result.size).toBe(0);

@@ -9,6 +9,7 @@
  */
 
 import { describe, it, expect } from 'bun:test';
+import { Effect } from 'effect';
 import { readFileSync } from 'fs';
 import { join } from 'path';
 import {
@@ -17,25 +18,28 @@ import {
 } from '../src/core/cycle/extract-atoms-drain.ts';
 import { isProtectedJobName, PROTECTED_JOB_NAMES } from '../src/core/minions/protected-names.ts';
 
-function seq(values: Array<number | null>): () => Promise<number | null> {
+function seq(values: Array<number | null>): () => Effect.Effect<number | null> {
   let i = 0;
-  return async () => values[Math.min(i++, values.length - 1)];
+  return () => Effect.succeed(values[Math.min(i++, values.length - 1)]);
 }
 
+
+const execute = <A>(effect: Effect.Effect<A, unknown, unknown>) =>
+  Effect.runPromise(effect as Effect.Effect<A, never, never>);
 const passThroughLock: ExtractAtomsDrainDeps['withLock'] = (work) => work();
 
 describe('runExtractAtomsDrain (issue #1678)', () => {
   it('drains to empty and reports stopped=drained', async () => {
     let batches = 0;
-    const result = await runExtractAtomsDrain(
+    const result = await execute(runExtractAtomsDrain(
       {
         withLock: passThroughLock,
         countRemaining: seq([3, 2, 1, 0, 0]),
-        runBatch: async () => { batches++; return { extracted: 1, skipped: 0 }; },
+        runBatch: () => Effect.sync(() => { batches++; return { extracted: 1, skipped: 0 }; }),
         now: () => 0,
       },
       { windowMs: 1_000_000 },
-    );
+    ));
     expect(result.stopped).toBe('drained');
     expect(result.remaining).toBe(0);
     expect(result.batches).toBe(3);
@@ -49,15 +53,15 @@ describe('runExtractAtomsDrain (issue #1678)', () => {
     const times = [0, 50, 50, 999_999];
     let ti = 0;
     const now = () => times[Math.min(ti++, times.length - 1)];
-    const result = await runExtractAtomsDrain(
+    const result = await execute(runExtractAtomsDrain(
       {
         withLock: passThroughLock,
-        countRemaining: async () => 5, // never drains
-        runBatch: async () => ({ extracted: 1, skipped: 0 }),
+        countRemaining: () => Effect.succeed(5),
+        runBatch: () => Effect.succeed({ extracted: 1, skipped: 0 }),
         now,
       },
       { windowMs: 100 },
-    );
+    ));
     expect(result.stopped).toBe('window');
     expect(result.remaining).toBe(5);
     expect(result.batches).toBe(2);
@@ -65,15 +69,15 @@ describe('runExtractAtomsDrain (issue #1678)', () => {
 
   it('stops on a zero-progress batch (no hot loop)', async () => {
     let batches = 0;
-    const result = await runExtractAtomsDrain(
+    const result = await execute(runExtractAtomsDrain(
       {
         withLock: passThroughLock,
-        countRemaining: async () => 5,
-        runBatch: async () => { batches++; return { extracted: 0, skipped: 0 }; },
+        countRemaining: () => Effect.succeed(5),
+        runBatch: () => Effect.sync(() => { batches++; return { extracted: 0, skipped: 0 }; }),
         now: () => 0,
       },
       { windowMs: 1_000_000 },
-    );
+    ));
     expect(result.stopped).toBe('no_progress');
     expect(batches).toBe(1);
     expect(result.remaining).toBe(5);
@@ -82,29 +86,29 @@ describe('runExtractAtomsDrain (issue #1678)', () => {
   it('propagates a busy-lock error (caller reports cycle_already_running)', async () => {
     class FakeBusy extends Error {}
     await expect(
-      runExtractAtomsDrain(
+      execute(runExtractAtomsDrain(
         {
           withLock: () => { throw new FakeBusy('held'); },
-          countRemaining: async () => 5,
-          runBatch: async () => ({ extracted: 1, skipped: 0 }),
+          countRemaining: () => Effect.succeed(5),
+          runBatch: () => Effect.succeed({ extracted: 1, skipped: 0 }),
           now: () => 0,
         },
         { windowMs: 1000 },
-      ),
+      )),
     ).rejects.toThrow('held');
   });
 
   it('respects maxBatches as a belt-and-suspenders cap', async () => {
     let batches = 0;
-    const result = await runExtractAtomsDrain(
+    const result = await execute(runExtractAtomsDrain(
       {
         withLock: passThroughLock,
-        countRemaining: async () => 999, // never drains
-        runBatch: async () => { batches++; return { extracted: 1, skipped: 0 }; },
-        now: () => 0, // window never elapses
+        countRemaining: () => Effect.succeed(999),
+        runBatch: () => Effect.sync(() => { batches++; return { extracted: 1, skipped: 0 }; }),
+        now: () => 0,
       },
       { windowMs: 1_000_000, maxBatches: 4 },
-    );
+    ));
     expect(result.stopped).toBe('max_batches');
     expect(batches).toBe(4);
   });
@@ -128,9 +132,9 @@ describe('shared wiring helper holds the cycle lock (5A)', () => {
     join(import.meta.dir, '../src/core/cycle/extract-atoms-drain.ts'),
     'utf8',
   );
-  it('runExtractAtomsDrainForSource uses cycleLockIdFor(opts.sourceId) + withRefreshingLock', () => {
+  it('runExtractAtomsDrainForSource acquires the routine cycle lock id', () => {
     expect(src).toContain('runExtractAtomsDrainForSource');
     expect(src).toContain('cycleLockIdFor(opts.sourceId)');
-    expect(src).toContain('withRefreshingLock(engine, lockId');
+    expect(src).toContain('tryAcquireDbLock(engine, lockId, 5)');
   });
 });

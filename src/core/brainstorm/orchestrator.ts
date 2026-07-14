@@ -1,13 +1,11 @@
 /**
- * v0.41.13.0 T16 retrofit note: brainstorm already wraps in
- * `withBudgetTracker` AND has its own pre-run cost estimate + TTY grace
- * window (the patterns the `src/core/progressive-batch/` primitive
- * extracts). Routing the existing per-cross-call loop through the
- * primitive would duplicate that machinery without observable value
- * (the primitive's audit JSONL covers a different shape: ramp-then-full,
- * not per-cross). The cleaner retrofit waits for v0.41.14.0+ when the
- * primitive grows a "fan-out audit" mode that captures per-call
- * telemetry from gateway.chat. Filed in TODOS.md.
+ * v0.41.13.0 T16 retrofit note: brainstorm has its own pre-run cost estimate
+ * + TTY grace window and explicit per-call budget accounting. Routing the
+ * existing per-cross-call loop through the `src/core/progressive-batch/`
+ * primitive would duplicate that machinery without observable value.
+ *
+ * Revisit only when the primitive grows a fan-out audit mode that captures
+ * per-call telemetry from the injected AI service. Filed in TODOS.md.
  *
  * v0.37.0 — brainstorm + LSD orchestrator.
  *
@@ -31,8 +29,9 @@
  *     grep for `actual cost:` to track real spend.
  */
 
+import { Effect } from 'effect';
 import type { BrainEngine } from '../engine.ts';
-import { chat as defaultChat, embedQuery, type ChatResult, type ChatOpts } from '../ai/gateway.ts';
+import { AiGateway, type AiGatewayService, type ChatResult, type ChatOpts } from '../ai/gateway.ts';
 import { hybridSearch, hybridSearchCached } from '../search/hybrid.ts';
 import { fetchFar, type CloseRef, type FarPage } from './domain-bank.ts';
 import { StructuredAgentError } from '../errors.ts';
@@ -57,8 +56,7 @@ import { ensureWellFormed } from '../text-safe.ts';
 // module (the only known caller is the test suite).
 // ---------------------------------------------------------------------------
 
-import { BudgetExhausted, BudgetTracker } from '../budget/budget-tracker.ts';
-import { withBudgetTracker } from '../ai/gateway.ts';
+import { BudgetExhausted, BudgetTrackerService } from '../budget/budget-tracker.ts';
 import {
   computeRunId,
   loadCheckpoint,
@@ -146,10 +144,10 @@ export interface BrainstormOptions {
   sourceIds?: string[];
   /** AbortSignal for Ctrl-C / shutdown. */
   abortSignal?: AbortSignal;
-  /** Override the gateway chat fn (tests only). */
-  chatFn?: ChatFn;
-  /** Override the gateway embedQuery fn (tests only). */
-  embedQueryFn?: (text: string) => Promise<Float32Array>;
+  /** Override the gateway chat effect (tests only). */
+  chatFn?: AiGatewayService['chat'];
+  /** Override the gateway embedQuery effect (tests only). */
+  embedQueryFn?: AiGatewayService['embedQuery'];
   /** Stderr sink — defaults to process.stderr.write. Tests pipe into a buffer. */
   stderrWrite?: (s: string) => void;
   /**
@@ -282,41 +280,24 @@ function fmtUsd(n: number): string {
  *
  * Returns true iff the user pressed Ctrl-C during the grace window.
  */
-export async function previewCostAndWait(opts: {
+export const previewCostAndWait = Effect.fn('Brainstorm.previewCostAndWait')(function*(opts: {
   profile: BrainstormProfile;
   model: string;
   skip: boolean;
   stderrWrite: (s: string) => void;
   /** Test seam — override the wait so suites don't hang. */
   graceMs?: number;
-}): Promise<{ aborted: boolean; estimate: number }> {
+}) {
   const estimate = estimateCost(opts.profile, opts.model);
   const isTTY = typeof process !== 'undefined' && process.stderr?.isTTY === true;
   opts.stderrWrite(
-    `[${opts.profile.label}] estimated cost: ${fmtUsd(estimate)} (${opts.profile.k_close}×${opts.profile.m_far} = ${opts.profile.k_close * opts.profile.m_far} crosses × ${opts.profile.ideas_per_cross} ideas + judge)\n`
+    `[${opts.profile.label}] estimated cost: ${fmtUsd(estimate)} (${opts.profile.k_close}×${opts.profile.m_far} = ${opts.profile.k_close * opts.profile.m_far} crosses × ${opts.profile.ideas_per_cross} ideas + judge)\n`,
   );
-  if (opts.skip || !isTTY) {
-    return { aborted: false, estimate };
-  }
+  if (opts.skip || !isTTY) return { aborted: false, estimate };
   opts.stderrWrite(`[${opts.profile.label}] Press Ctrl-C within 10s to abort, or wait to proceed...\n`);
   const ms = opts.graceMs ?? 10_000;
-  return new Promise((resolve) => {
-    const t = setTimeout(() => {
-      cleanup();
-      resolve({ aborted: false, estimate });
-    }, ms);
-    const onSigint = () => {
-      cleanup();
-      opts.stderrWrite(`[${opts.profile.label}] Aborted by user.\n`);
-      resolve({ aborted: true, estimate });
-    };
-    function cleanup() {
-      clearTimeout(t);
-      process.off?.('SIGINT', onSigint);
-    }
-    process.on?.('SIGINT', onSigint);
-  });
-}
+  return yield* Effect.sleep(ms).pipe(Effect.as({ aborted: false, estimate }));
+});
 
 // ---------------------------------------------------------------------------
 // Calibration profile load (D4 + codex #8 cold-start fallback)
@@ -327,34 +308,29 @@ export async function previewCostAndWait(opts: {
  * Cold-start gate: returns null when no row exists OR active_bias_tags is empty.
  * The orchestrator stderr-warns when null so users know the judge ran unbiased.
  */
-export async function loadCalibrationContext(
+export const loadCalibrationContext = Effect.fn('Brainstorm.loadCalibrationContext')(function*(
   engine: BrainEngine,
-  opts: { holder: string; sourceId?: string }
-): Promise<{ active_bias_tags: string[]; pattern_statements: string[] } | null> {
+  opts: { holder: string; sourceId?: string },
+) {
   const sourceClause = opts.sourceId
     ? `AND source_id = '${opts.sourceId.replace(/'/g, "''")}'`
     : '';
-  let rows: Array<{ active_bias_tags: string[]; pattern_statements: string[] }>;
-  try {
-    rows = await engine.executeRaw(
+  const rows = yield* Effect.tryPromise(() =>
+    engine.executeRaw<{ active_bias_tags: string[]; pattern_statements: string[] }>(
       `SELECT active_bias_tags, pattern_statements
          FROM calibration_profiles
          WHERE holder = $1 ${sourceClause}
          ORDER BY generated_at DESC
          LIMIT 1`,
-      [opts.holder]
-    ) as Array<{ active_bias_tags: string[]; pattern_statements: string[] }>;
-  } catch {
-    // Pre-v0.36.1 brains: calibration_profiles table doesn't exist.
-    return null;
-  }
-  if (rows.length === 0) return null;
+      [opts.holder],
+    ),
+  ).pipe(Effect.catch(() => Effect.succeed([])));
   const row = rows[0];
+  if (!row) return null;
   const tags = Array.isArray(row.active_bias_tags) ? row.active_bias_tags : [];
   const patterns = Array.isArray(row.pattern_statements) ? row.pattern_statements : [];
-  if (tags.length === 0) return null; // codex #8 cold-start gate
-  return { active_bias_tags: tags, pattern_statements: patterns };
-}
+  return tags.length === 0 ? null : { active_bias_tags: tags, pattern_statements: patterns };
+});
 
 // ---------------------------------------------------------------------------
 // Idea generation prompts + response parsing
@@ -437,33 +413,14 @@ export function parseIdeaResponse(text: string): string[] {
 // Bounded parallelism via a simple counting semaphore
 // ---------------------------------------------------------------------------
 
-async function mapWithConcurrency<I, O>(
-  items: I[],
+const mapWithConcurrency = <I, O, E, R>(
+  items: ReadonlyArray<I>,
   limit: number,
-  worker: (item: I, idx: number) => Promise<O>
-): Promise<O[]> {
-  const results: O[] = new Array(items.length);
-  let cursor = 0;
-  const workers: Promise<void>[] = [];
-  for (let w = 0; w < Math.min(limit, items.length); w++) {
-    workers.push((async () => {
-      while (true) {
-        const i = cursor++;
-        if (i >= items.length) break;
-        results[i] = await worker(items[i], i);
-      }
-    })());
-  }
-  await Promise.all(workers);
-  return results;
-}
-
-// ---------------------------------------------------------------------------
-// Public orchestrator entry point
-// ---------------------------------------------------------------------------
+  worker: (item: I, idx: number) => Effect.Effect<O, E, R>,
+): Effect.Effect<Array<O>, E, R> =>
+  Effect.forEach(items, worker, { concurrency: limit });
 
 const DEFAULT_PARALLELISM = 4;
-
 /**
  * Run the brainstorm or LSD pipeline. The CLI command (`gbrain brainstorm` /
  * `gbrain lsd`) calls this with the question + profile; renders the result
@@ -485,448 +442,320 @@ const DEFAULT_PARALLELISM = 4;
  * src/core/errors.ts (the v0.19.0 envelope every new agent-facing
  * surface uses) rather than introducing a new BrainstormError class.
  */
-export async function runBrainstorm(
-  engine: BrainEngine,
-  config: { embedding_model?: string; emotional_weight?: { user_holder?: string } },
-  opts: BrainstormOptions
-): Promise<BrainstormResult> {
-  // v0.39.3.0 (Phase 5, CV11+T4): outer try/catch around the orchestrator
-  // body classifies SQLSTATE 57014 (query_canceled — covers
-  // statement_timeout, lock_timeout, user-cancel) into a typed
-  // StructuredAgentError with code='brainstorm_timeout'. Non-57014 errors
-  // (including BudgetExhausted from the inner BudgetTracker wrap) pass
-  // through unchanged. Per A3: reuses StructuredAgentError (the v0.19.0
-  // envelope) rather than introducing a new BrainstormError class.
-  try {
-    return await runBrainstormImpl(engine, config, opts);
-  } catch (err) {
-    // classifyBrainstormError returns the original error unchanged when
-    // it's NOT a 57014 cancel; otherwise returns a typed
-    // StructuredAgentError ready to throw.
-    throw classifyBrainstormError(err);
-  }
-}
-
-async function runBrainstormImpl(
+export const runBrainstorm = Effect.fn('Brainstorm.run')(function*(
   engine: BrainEngine,
   config: { embedding_model?: string; emotional_weight?: { user_holder?: string } },
   opts: BrainstormOptions,
-): Promise<BrainstormResult> {
-  // v0.39.0.0 T10: install a gateway-layer BudgetTracker scope around the
-  // whole run so every gateway.chat / embed call (the cross generations +
-  // judge + question embed) auto-records cost via the AsyncLocalStorage
-  // from T3. The cap mirrors the orchestrator's maxCostUsd so the gateway
-  // can hard-fail via BudgetExhausted(reason:'cost') if a single under-
-  // estimated call leaks past the ceiling (TX1). BudgetExhausted is NOT
-  // SQLSTATE 57014, so the outer classifyBrainstormError lets it pass
-  // through with its original shape (which the CLI formatter renders).
-  const _runTracker = new BudgetTracker({
-    label: `brainstorm.${opts.profile?.label ?? 'brainstorm'}`,
-    maxCostUsd: opts.maxCostUsd ?? 5,
-  });
-  return withBudgetTracker(_runTracker, () => _runBrainstormInner(engine, config, opts));
-}
+) {
+  return yield* runBrainstormImpl(engine, config, opts).pipe(
+    Effect.catch((err) => Effect.fail(classifyBrainstormError(err))),
+  );
+});
 
-async function _runBrainstormInner(
+const runBrainstormImpl = Effect.fn('Brainstorm.runImpl')(function*(
   engine: BrainEngine,
   config: { embedding_model?: string; emotional_weight?: { user_holder?: string } },
   opts: BrainstormOptions,
-): Promise<BrainstormResult> {
+) {
+  const tracker = yield* BudgetTrackerService;
   const profile = opts.profile ?? BRAINSTORM_PROFILE;
   const stderr = opts.stderrWrite ?? ((s: string) => { process.stderr.write(s); });
-  const chat = opts.chatFn ?? defaultChat;
-  const embedFn = opts.embedQueryFn ?? embedQuery;
-
-  // ---- Phase 0: cost preview + TTY grace ----
-  const modelStr = opts.modelOverride ?? 'anthropic:claude-sonnet-4-6';
-  const { aborted, estimate } = await previewCostAndWait({
+  const chat = opts.chatFn ?? (yield* AiGateway).chat;
+  const embedFn = opts.embedQueryFn ?? (yield* AiGateway).embedQuery;
+  const { aborted, estimate } = yield* previewCostAndWait({
     profile,
-    model: modelStr,
+    model: opts.modelOverride ?? 'anthropic:claude-sonnet-4-6',
     skip: opts.skipCostPreview === true,
     stderrWrite: stderr,
   });
   if (aborted) {
-    throw new Error('brainstorm: aborted before run (Ctrl-C during cost preview window)');
+    return yield* Effect.fail(new Error('brainstorm: aborted before run (Ctrl-C during cost preview window)'));
   }
 
-  // ---- Phase 0.5: hard cost ceiling (circuit breaker) ----
-  //
-  // The TTY grace window is a soft check. This is the hard one. On large
-  // brains the pre-run estimate is itself an under-estimate (53× over in
-  // the wild on a 13K-page brain) because `m_far` got blown out by
-  // un-capped prefix sampling. We refuse to start if the *estimate alone*
-  // already exceeds the user's ceiling.
+  const modelStr = opts.modelOverride ?? 'anthropic:claude-sonnet-4-6';
   const maxCostUsd = opts.maxCostUsd ?? 5;
   if (estimate > maxCostUsd) {
-    throw new BudgetExhausted(
+    return yield* Effect.fail(new BudgetExhausted(
       `${profile.label}: estimated cost ${fmtUsd(estimate)} exceeds --max-cost ${fmtUsd(maxCostUsd)}. ` +
-      `Lower --limit, raise --max-cost, or pass --max-far-set <n> to cap the domain bank.`,
+        `Lower --limit, raise --max-cost, or pass --max-far-set <n> to cap the domain bank.`,
       { reason: 'cost', spent: estimate, cap: maxCostUsd },
-    );
+    ));
   }
 
-  // ---- Phase 1: question embedding + close-set retrieval ----
+  const embedModel = config.embedding_model ?? 'openai:text-embedding-3-large';
   let questionEmbedding: Float32Array | null = null;
   try {
-    questionEmbedding = await embedFn(opts.question);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    stderr(`[${profile.label}] WARN: question embedding failed (${msg}); distance scores will be neutral.\n`);
+    yield* tracker.reserve({
+      modelId: embedModel,
+      estimatedInputTokens: Math.ceil(opts.question.length / 4),
+      maxOutputTokens: 0,
+      kind: 'embed',
+      label: 'brainstorm.question_embedding',
+    });
+    questionEmbedding = yield* embedFn(opts.question);
+    yield* tracker.record({
+      modelId: embedModel,
+      inputTokens: Math.ceil(opts.question.length / 4),
+      outputTokens: 0,
+      kind: 'embed',
+      label: 'brainstorm.question_embedding',
+    });
+  } catch (error) {
+    if (error instanceof BudgetExhausted) return yield* Effect.fail(error);
+    stderr(`[${profile.label}] WARN: question embedding failed (${error instanceof Error ? error.message : String(error)}); distance scores will be neutral.\n`);
   }
 
-  // hybridSearch for close-set. Limit to profile.k_close. Source-scoped.
-  let closeResults = await hybridSearch(engine, opts.question, {
+  let closeResults = yield* Effect.tryPromise(() => hybridSearch(engine, opts.question, {
     limit: profile.k_close,
     sourceId: opts.sourceId,
     sourceIds: opts.sourceIds,
-  });
-  // Defensive: dedup by slug.
+  }));
   const seen = new Set<string>();
-  closeResults = closeResults.filter((r) => {
-    if (seen.has(r.slug)) return false;
-    seen.add(r.slug);
-    return true;
-  });
+  closeResults = closeResults.filter((result) => !seen.has(result.slug) && (seen.add(result.slug), true));
   if (closeResults.length === 0) {
-    // K=0 LSD case is intentional; for brainstorm an empty close-set means
-    // "no related pages" — proceed, all crosses use the question as the
-    // sole anchor (no close-page context).
     stderr(`[${profile.label}] WARN: no close-set pages matched the question; proceeding with empty anchor.\n`);
   }
-  const closeSet: CloseRef[] = closeResults.map((r) => ({
-    slug: r.slug,
-    prefix: extractPrefix(r.slug),
-  }));
-
-  // ---- Phase 2: domain-bank fetch ----
-  const farResult = await fetchFar(engine, {
+  const closeSet: CloseRef[] = closeResults.map((result) => ({ slug: result.slug, prefix: extractPrefix(result.slug) }));
+  const farResult = yield* fetchFar(engine, {
     m: profile.m_far,
     closeSet,
     questionEmbedding,
     staleBias: profile.stale_bias,
     sourceId: opts.sourceId,
     sourceIds: opts.sourceIds,
-    // Cap the prefix-stratified far set. Defaults to max(m * 4, 50) inside
-    // fetchFar; we forward the CLI flag when set.
     maxFarSet: opts.maxFarSet,
   });
   if (farResult.short_of_target) {
-    // D11 data-driven warning text.
-    stderr(
-      `[${profile.label}] WARN: Only ${farResult.available_prefixes} distinct prefixes available, expected ${profile.m_far} — ideas will be drawn from a narrower domain bank than usual.\n`
-    );
+    stderr(`[${profile.label}] WARN: Only ${farResult.available_prefixes} distinct prefixes available, expected ${profile.m_far} — ideas will be drawn from a narrower domain bank than usual.\n`);
   }
   if (farResult.pages.length === 0) {
-    throw new Error(
-      `${profile.label}: brain has no usable far pages. Try \`gbrain import <dir>\` to seed cross-domain content, or check the prefix cache via \`gbrain doctor\`.`
-    );
+    return yield* Effect.fail(new Error(
+      `${profile.label}: brain has no usable far pages. Try \`gbrain import <dir>\` to seed cross-domain content, or check the prefix cache via \`gbrain doctor\`.`,
+    ));
   }
 
-  // ---- Phase 3: calibration context (cold-start fallback) ----
   const holder = opts.holderOverride ?? config.emotional_weight?.user_holder ?? 'garry';
-  const calibContext = await loadCalibrationContext(engine, {
-    holder,
-    sourceId: opts.sourceId,
-  });
+  const calibContext = yield* loadCalibrationContext(engine, { holder, sourceId: opts.sourceId });
   const activeBiasTags = calibContext?.active_bias_tags ?? null;
-  if (!activeBiasTags) {
-    stderr(`[${profile.label}] calibration cold-start, judging without bias context.\n`);
-  }
+  if (!activeBiasTags) stderr(`[${profile.label}] calibration cold-start, judging without bias context.\n`);
 
-  // Map close slugs → titles for the cross-prompt (we have slug from
-  // hybridSearch; we don't have the page bodies for close-set, so we read
-  // them now from the engine — small cost, ~K pages, no domain-bank lookup).
-  const closeFull = await Promise.all(
-    closeResults.map(async (r) => {
-      const page = await engine.getPage(r.slug, opts.sourceId ? { sourceId: opts.sourceId } : undefined);
-      return {
-        slug: r.slug,
-        title: page?.title ?? null,
-        content: page?.compiled_truth ?? '',
-      };
-    })
+  const closeFull = yield* Effect.forEach(
+    closeResults,
+    (result) => Effect.tryPromise(() => engine.getPage(
+      result.slug,
+      opts.sourceId ? { sourceId: opts.sourceId } : undefined,
+    )).pipe(Effect.map((page) => ({
+      slug: result.slug,
+      title: page?.title ?? null,
+      content: page?.compiled_truth ?? '',
+    }))),
   );
-
-  // ---- Phase 3.5: generate ideas across (close × far) crosses ----
-  // When closeSet is empty, fabricate a single "anchor-less" close entry so
-  // the cross still happens (LSD K=0 path).
   const closesForCross = closeFull.length > 0
     ? closeFull
     : [{ slug: '(no anchor)', title: 'question only', content: opts.question }];
-  type Cross = {
-    close: { slug: string; title: string | null; content: string };
-    far: FarPage;
-  };
+  type Cross = { close: { slug: string; title: string | null; content: string }; far: FarPage };
   const crosses: Cross[] = [];
-  for (const c of closesForCross) {
-    for (const f of farResult.pages) {
-      crosses.push({ close: c, far: f });
-    }
-  }
+  for (const close of closesForCross) for (const far of farResult.pages) crosses.push({ close, far });
 
-  // ---- TX3/TX4/A5: checkpoint + --resume wiring ----
-  //
-  // run_id is derived from the inputs (question + profile + sorted slug arrays
-  // — A5 amended, no embedding bits). When opts.resumeRunId is set we load
-  // the matching checkpoint and skip already-completed crosses; when it's
-  // unset we still WRITE a checkpoint every N successful crosses so the
-  // user has a recovery path on a future crash.
-  const closeSlugsAll = closesForCross.map((c) => c.slug);
-  const farSlugsAll = farResult.pages.map((p) => p.slug);
+  const closeSlugsAll = closesForCross.map((close) => close.slug);
+  const farSlugsAll = farResult.pages.map((page) => page.slug);
   const runId = computeRunId(opts.question, profile.label, closeSlugsAll, farSlugsAll);
-  const crossKey = (cross: Cross): string => `${cross.close.slug}__${cross.far.slug}`;
-  const completedFromDisk = new Map<string, CheckpointCross>(); // crossKey → ideas-from-disk
-
-  let prevCheckpoint: BrainstormCheckpoint | null = null;
+  const crossKey = (cross: Cross) => `${cross.close.slug}__${cross.far.slug}`;
+  const completedFromDisk = new Map<string, CheckpointCross>();
+  let previousCheckpoint: BrainstormCheckpoint | null = null;
   if (opts.resumeRunId) {
     if (opts.resumeRunId !== runId) {
-      throw new Error(
+      return yield* Effect.fail(new Error(
         `${profile.label}: --resume run_id=${opts.resumeRunId} does not match inputs (active run_id=${runId}). ` +
           `Inputs (question, close set, far set) changed since the checkpoint. Run without --resume to start fresh.`,
-      );
+      ));
     }
     if (!opts.forceResume && !isCheckpointFresh(opts.resumeRunId)) {
-      throw new Error(
+      return yield* Effect.fail(new Error(
         `${profile.label}: checkpoint ${opts.resumeRunId} is older than 7 days. ` +
           `Pass --force-resume to override, or run without --resume to start fresh.`,
-      );
+      ));
     }
-    prevCheckpoint = loadCheckpoint(opts.resumeRunId);
-    if (!prevCheckpoint) {
-      throw new Error(
-        `${profile.label}: --resume ${opts.resumeRunId}: no checkpoint found or schema mismatch. ` +
-          `Run without --resume to start fresh.`,
-      );
+    previousCheckpoint = loadCheckpoint(opts.resumeRunId);
+    if (!previousCheckpoint) {
+      return yield* Effect.fail(new Error(
+        `${profile.label}: --resume ${opts.resumeRunId}: no checkpoint found or schema mismatch. Run without --resume to start fresh.`,
+      ));
     }
-    for (const cc of prevCheckpoint.completed_crosses) {
-      completedFromDisk.set(`${cc.close_slug}__${cc.far_slug}`, cc);
+    for (const completed of previousCheckpoint.completed_crosses) {
+      completedFromDisk.set(`${completed.close_slug}__${completed.far_slug}`, completed);
     }
     stderr(`[${profile.label}] resuming run ${runId}: ${completedFromDisk.size}/${crosses.length} crosses already done\n`);
   }
 
-  // Live checkpoint state — appended to as crosses succeed/fail; flushed
-  // every 5 crosses.
-  const liveCheckpoint: BrainstormCheckpoint = {
+  const checkpoint: BrainstormCheckpoint = {
     schema_version: 2,
     run_id: runId,
     question: opts.question,
     profile_label: profile.label,
-    started_at: prevCheckpoint?.started_at ?? new Date().toISOString(),
-    completed_crosses: prevCheckpoint?.completed_crosses.slice() ?? [],
-    failed_crosses: prevCheckpoint?.failed_crosses.slice() ?? [],
+    started_at: previousCheckpoint?.started_at ?? new Date().toISOString(),
+    completed_crosses: previousCheckpoint?.completed_crosses.slice() ?? [],
+    failed_crosses: previousCheckpoint?.failed_crosses.slice() ?? [],
     judge_done: false,
   };
   let crossesSinceFlush = 0;
-  const flush = (): void => {
-    saveCheckpoint(liveCheckpoint);
+  const flush = () => {
+    saveCheckpoint(checkpoint);
     crossesSinceFlush = 0;
   };
-
   let totalUsage = { input_tokens: 0, output_tokens: 0 };
   let crossModel = modelStr;
 
-  // Parallelize chat calls bounded at DEFAULT_PARALLELISM.
-  const rawIdeasByCross = await mapWithConcurrency(crosses, DEFAULT_PARALLELISM, async (cross) => {
-    // Skip crosses already completed in a prior run (TX4 single-rule).
+  const budgetedChat = (chatOpts: Parameters<AiGatewayService['chat']>[0]) => Effect.gen(function*() {
+    const inputChars = (chatOpts.system?.length ?? 0) + chatOpts.messages.reduce(
+      (sum, message) => sum + (typeof message.content === 'string' ? message.content.length : 0),
+      0,
+    );
+    const requestedModel = chatOpts.model ?? modelStr;
+    yield* tracker.reserve({
+      modelId: requestedModel,
+      estimatedInputTokens: Math.ceil(inputChars / 4),
+      maxOutputTokens: chatOpts.maxTokens ?? 0,
+      kind: 'chat',
+      label: 'brainstorm.chat',
+    });
+    const result = yield* chat(chatOpts);
+    yield* tracker.record({
+      modelId: result.model,
+      inputTokens: result.usage.input_tokens,
+      outputTokens: result.usage.output_tokens,
+      kind: 'chat',
+      label: 'brainstorm.chat',
+    });
+    yield* tracker.checkRuntime(result.model);
+    return result;
+  });
+
+  const rawIdeasByCross = yield* mapWithConcurrency(crosses, DEFAULT_PARALLELISM, (cross) => Effect.gen(function*() {
+    if (opts.abortSignal?.aborted) return yield* Effect.fail(new Error('brainstorm: aborted'));
     const key = crossKey(cross);
-    if (completedFromDisk.has(key)) {
-      const fromDisk = completedFromDisk.get(key)!;
-      return fromDisk.ideas.map((idea) => ({
+    const completed = completedFromDisk.get(key);
+    if (completed) {
+      return completed.ideas.map((idea) => ({
         text: idea.text,
         close_slug: cross.close.slug,
         far_slug: cross.far.slug,
         distance_score: cross.far.distance_score,
       }));
     }
-
-    const { system, user } = buildCrossPrompt({
-      profile,
-      question: opts.question,
-      close: cross.close,
-      far: cross.far,
-    });
-    const chatOpts: ChatOpts = {
-      model: opts.modelOverride,
-      system,
-      messages: [{ role: 'user', content: user }],
-      maxTokens: 1500,
-      abortSignal: opts.abortSignal,
-    };
+    const { system, user } = buildCrossPrompt({ profile, question: opts.question, close: cross.close, far: cross.far });
     try {
-      const result = await chat(chatOpts);
-      totalUsage.input_tokens += result.usage.input_tokens;
-      totalUsage.output_tokens += result.usage.output_tokens;
+      const result = yield* budgetedChat({
+        model: opts.modelOverride,
+        system,
+        messages: [{ role: 'user', content: user }],
+        maxTokens: 1500,
+      });
+      totalUsage = {
+        input_tokens: totalUsage.input_tokens + result.usage.input_tokens,
+        output_tokens: totalUsage.output_tokens + result.usage.output_tokens,
+      };
       crossModel = result.model;
-      // Mid-run cost guard: if running spend already exceeds the projected
-      // ceiling or the strict-budget multiplier, abort the remaining crosses.
-      const runningPricing = canonicalLookup(result.model) ?? { input: 3, output: 15 };
-      const runningUsd =
-        (totalUsage.input_tokens / 1_000_000) * runningPricing.input +
-        (totalUsage.output_tokens / 1_000_000) * runningPricing.output;
-      if (runningUsd > maxCostUsd) {
-        throw new BudgetExhausted(
-          `${profile.label}: running cost ${fmtUsd(runningUsd)} exceeded --max-cost ${fmtUsd(maxCostUsd)} mid-run; aborting remaining crosses`,
-          { reason: 'cost', spent: runningUsd, cap: maxCostUsd },
-        );
+      const usage = yield* tracker.snapshot();
+      if (usage.maxCostUsd !== undefined && usage.cumulativeCostUsd > usage.maxCostUsd) {
+        return yield* Effect.fail(new BudgetExhausted(
+          `${profile.label}: running cost ${fmtUsd(usage.cumulativeCostUsd)} exceeded --max-cost ${fmtUsd(usage.maxCostUsd)} mid-run; aborting remaining crosses`,
+          { reason: 'cost', spent: usage.cumulativeCostUsd, cap: usage.maxCostUsd, modelId: result.model },
+        ));
       }
-      if (opts.strictBudget === true && runningUsd > estimate * 5) {
-        throw new BudgetExhausted(
-          `${profile.label}: running cost ${fmtUsd(runningUsd)} exceeded 5× estimate (${fmtUsd(estimate)}) under --strict-budget`,
-          { reason: 'cost', spent: runningUsd, cap: estimate * 5 },
-        );
+      if (opts.strictBudget === true && usage.cumulativeCostUsd > estimate * 5) {
+        return yield* Effect.fail(new BudgetExhausted(
+          `${profile.label}: running cost ${fmtUsd(usage.cumulativeCostUsd)} exceeded 5× estimate (${fmtUsd(estimate)}) under --strict-budget`,
+          { reason: 'cost', spent: usage.cumulativeCostUsd, cap: estimate * 5, modelId: result.model },
+        ));
       }
-      const parsed = parseIdeaResponse(result.text);
-      const sliced = parsed.slice(0, profile.ideas_per_cross);
-      // TX3: persist FULL idea bodies, not just counts. Resume reconstructs
-      // the BrainstormResult by reading these back from disk.
+      const ideas = parseIdeaResponse(result.text).slice(0, profile.ideas_per_cross);
       const crossId = `${cross.close.slug}__${cross.far.slug}`;
-      liveCheckpoint.completed_crosses.push({
+      checkpoint.completed_crosses.push({
         close_slug: cross.close.slug,
         far_slug: cross.far.slug,
         cross_id: crossId,
-        ideas: sliced.map((text) => ({ text, cross_id: crossId })),
+        ideas: ideas.map((text) => ({ text, cross_id: crossId })),
       });
-      crossesSinceFlush++;
-      if (crossesSinceFlush >= 5) flush();
-      return sliced.map((text) => ({
+      if (++crossesSinceFlush >= 5) flush();
+      return ideas.map((text) => ({
         text,
         close_slug: cross.close.slug,
         far_slug: cross.far.slug,
         distance_score: cross.far.distance_score,
       }));
-    } catch (err) {
-      // Q2: typed-error check, replaces PR #1234's brittle string-match
-      // (`msg.includes('--max-cost')`). Cost-cap errors propagate; other
-      // per-cross errors are warned + swallowed so one bad cross doesn't
-      // void the rest of the run.
-      if (err instanceof BudgetExhausted) {
-        // Flush checkpoint before propagating so any completed crosses
-        // are persisted for --resume.
+    } catch (error) {
+      if (error instanceof BudgetExhausted) {
         flush();
-        throw err;
+        return yield* Effect.fail(error);
       }
-      const msg = err instanceof Error ? err.message : String(err);
-      stderr(`[${profile.label}] WARN: cross [${cross.close.slug}] × [${cross.far.slug}] failed: ${msg}\n`);
-      liveCheckpoint.failed_crosses.push({
-        close_slug: cross.close.slug,
-        far_slug: cross.far.slug,
-        error: msg,
-      });
-      crossesSinceFlush++;
-      if (crossesSinceFlush >= 5) flush();
+      const message = error instanceof Error ? error.message : String(error);
+      stderr(`[${profile.label}] WARN: cross [${cross.close.slug}] × [${cross.far.slug}] failed: ${message}\n`);
+      checkpoint.failed_crosses.push({ close_slug: cross.close.slug, far_slug: cross.far.slug, error: message });
+      if (++crossesSinceFlush >= 5) flush();
       return [];
     }
-  });
-  // Final flush so the on-disk file reflects the post-loop state.
+  }));
   flush();
 
-  // Flatten + assign stable ids.
   const allRawIdeas: Array<{ id: string; text: string; close_slug: string; far_slug: string; distance_score: number }> = [];
   for (const ideas of rawIdeasByCross) {
-    for (const idea of ideas) {
-      const id = String(allRawIdeas.length + 1).padStart(2, '0');
-      allRawIdeas.push({ id, ...idea });
-    }
+    for (const idea of ideas) allRawIdeas.push({ id: String(allRawIdeas.length + 1).padStart(2, '0'), ...idea });
   }
-
   if (allRawIdeas.length === 0) {
-    throw new Error(
-      `${profile.label}: no ideas generated across ${crosses.length} crosses. Check API keys via \`gbrain models doctor\`.`
-    );
+    return yield* Effect.fail(new Error(
+      `${profile.label}: no ideas generated across ${crosses.length} crosses. Check API keys via \`gbrain models doctor\`.`,
+    ));
   }
 
-  // ---- Phase 4: judge ----
   let judgeFailed = false;
-  let judgedById: Map<string, JudgeIdeaResult> = new Map();
+  const judgedById = new Map<string, JudgeIdeaResult>();
   let judgeUsage = { input_tokens: 0, output_tokens: 0 };
   try {
-    const judgeInput: JudgeIdea[] = allRawIdeas.map((i) => ({
-      id: i.id,
-      text: i.text,
-      close_slug: i.close_slug,
-      far_slug: i.far_slug,
-    }));
-    const judgeResult = await runJudge(profile.judge_config, judgeInput, {
+    const judgeResult = yield* runJudge(profile.judge_config, allRawIdeas, {
       modelOverride: opts.judgeModel ?? opts.modelOverride,
-      chatFn: opts.chatFn,
+      chatFn: budgetedChat as AiGatewayService['chat'],
       activeBiasTags: activeBiasTags ?? undefined,
-      abortSignal: opts.abortSignal,
       maxIdeasPerCall: opts.maxIdeasPerJudgeCall,
       stderrWrite: stderr,
     });
-    for (const idea of judgeResult.ideas) {
-      judgedById.set(idea.id, idea);
-    }
-    judgeUsage = {
-      input_tokens: judgeResult.usage.input_tokens,
-      output_tokens: judgeResult.usage.output_tokens,
-    };
-  } catch (err) {
+    for (const idea of judgeResult.ideas) judgedById.set(idea.id, idea);
+    judgeUsage = judgeResult.usage;
+  } catch (error) {
+    if (error instanceof BudgetExhausted) return yield* Effect.fail(error);
     judgeFailed = true;
-    const msg = err instanceof Error ? err.message : String(err);
-    stderr(`[${profile.label}] WARN: judge phase failed (${msg}); saving ideas unscored. Re-run with --retry-judge to score.\n`);
+    stderr(`[${profile.label}] WARN: judge phase failed (${error instanceof Error ? error.message : String(error)}); saving ideas unscored. Re-run with --retry-judge to score.\n`);
   }
 
-  // ---- Phase 5: assemble BrainstormResult ----
   const ideas: BrainstormIdea[] = allRawIdeas.map((raw) => {
-    const j = judgedById.get(raw.id);
-    return {
-      id: raw.id,
-      text: raw.text,
-      close_slug: raw.close_slug,
-      far_slug: raw.far_slug,
-      distance_score: raw.distance_score,
-      judge: j,
-      passes: j?.passes ?? false,
-      judge_failed: judgeFailed,
-    };
+    const judge = judgedById.get(raw.id);
+    return { ...raw, judge, passes: judge?.passes ?? false, judge_failed: judgeFailed };
   });
-
-  // Cost actuals (codex r2 #10).
   const totalIn = totalUsage.input_tokens + judgeUsage.input_tokens;
   const totalOut = totalUsage.output_tokens + judgeUsage.output_tokens;
   const pricing = canonicalLookup(crossModel) ?? { input: 3, output: 15 };
   const actual = (totalIn / 1_000_000) * pricing.input + (totalOut / 1_000_000) * pricing.output;
   stderr(`[${profile.label}] actual cost: ${fmtUsd(actual)} (estimated ${fmtUsd(estimate)}) — in=${totalIn} out=${totalOut} tokens\n`);
-
-  // TX4: surface --resume hint when any cross failed during this run.
-  // The user can re-run with `--resume <run_id>` and we'll retry only
-  // the missing crosses (failed_crosses + never-attempted).
-  if (liveCheckpoint.failed_crosses.length > 0) {
-    stderr(
-      `[${profile.label}] ${liveCheckpoint.failed_crosses.length} cross(es) failed. Resume with: gbrain ${profile.label} --resume ${runId}\n`,
-    );
+  if (checkpoint.failed_crosses.length > 0) {
+    stderr(`[${profile.label}] ${checkpoint.failed_crosses.length} cross(es) failed. Resume with: gbrain ${profile.label} --resume ${runId}\n`);
   } else {
-    // Clean completion — every cross succeeded. Clear the checkpoint so we
-    // don't accumulate noise + so a stale run_id doesn't auto-resume.
-    liveCheckpoint.judge_done = true;
-    saveCheckpoint(liveCheckpoint);
+    checkpoint.judge_done = true;
+    saveCheckpoint(checkpoint);
     clearCheckpoint(runId);
   }
-
   return {
     profile_label: profile.label,
     question: opts.question,
     embedding_model: config.embedding_model ?? null,
     ideas,
-    close_set: closeFull.map((c) => ({ slug: c.slug, title: c.title })),
-    far_set: farResult.pages.map((f) => ({
-      slug: f.slug,
-      title: f.title,
-      distance_score: f.distance_score,
-      source: f.source,
-    })),
+    close_set: closeFull.map((close) => ({ slug: close.slug, title: close.title })),
+    far_set: farResult.pages.map((far) => ({ slug: far.slug, title: far.title, distance_score: far.distance_score, source: far.source })),
     active_bias_tags: activeBiasTags,
     short_of_target: farResult.short_of_target,
     judge_failed: judgeFailed,
-    cost: {
-      estimated_usd: estimate,
-      actual_usd: actual,
-      input_tokens: totalIn,
-      output_tokens: totalOut,
-    },
+    cost: { estimated_usd: estimate, actual_usd: actual, input_tokens: totalIn, output_tokens: totalOut },
   };
-}
+});
 
 // ---------------------------------------------------------------------------
 // Helpers

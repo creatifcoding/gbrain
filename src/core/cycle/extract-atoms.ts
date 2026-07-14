@@ -44,11 +44,15 @@
 // sourceId arg — atoms always wrote to 'default' regardless of source,
 // which made the NOT EXISTS guard ineffective on federated brains.
 
+import { Effect } from 'effect';
 import type { BrainEngine } from '../engine.ts';
 import type { PhaseResult } from '../cycle.ts';
 import type { GBrainConfig } from '../config.ts';
 import type { ProgressReporter } from '../progress.ts';
-import { chat as gatewayChat } from '../ai/gateway.ts';
+import { AiGateway, type AiGatewayService } from '../ai/gateway.ts';
+import { BudgetTrackerService } from '../budget/budget-tracker.ts';
+import { loadConfigWithEngine } from '../config.ts';
+import { discoverTranscripts } from './transcript-discovery.ts';
 import { writeReceipt } from '../extract/receipt-writer.ts';
 import { upsertExtractRollup } from '../extract/rollup-writer.ts';
 
@@ -77,12 +81,10 @@ export interface ExtractAtomsOpts {
   dryRun?: boolean;
   affectedSlugs?: string[];
   /** Test seam: alternative chat function (bypasses real LLM calls). */
-  _chat?: typeof gatewayChat;
-  /**
-   * Test seam: alternative config loader. Sync OR async — extended in
-   * v0.41.2.1 to allow loadConfigWithEngine() (async) to be the default.
-   */
-  _loadConfig?: () => GBrainConfig | Promise<GBrainConfig | null> | null;
+  /** Test seam: alternative chat effect (bypasses real LLM calls). */
+  _chat?: AiGatewayService['chat'];
+  /** Test seam: alternative Effect config loader. */
+  _loadConfig?: () => Effect.Effect<GBrainConfig | null>;
   /** Test seam: skip transcript discovery; use these transcripts directly. */
   _transcripts?: Array<{ filePath: string; content: string; contentHash: string }>;
   /**
@@ -99,7 +101,7 @@ export interface ExtractAtomsOpts {
    * (Minion job-lock renewal). Without it a long phase loses the lock
    * after the v0.41.19.0 TTL drop 30→5min.
    */
-  yieldDuringPhase?: () => Promise<void>;
+  yieldDuringPhase?: () => Effect.Effect<void>;
   /**
    * v0.41.19.0 (T4): progress reporter for in-phase ticks. Cycle.ts
    * passes the SAME reporter (not a child — codex caught the path-
@@ -163,62 +165,37 @@ interface DiscoveredPage {
  *   #4 dream_generated exclusion — prevents the phase from chewing
  *      its own output (e.g. dream-generated originals).
  */
-export async function discoverExtractablePages(
+export const discoverExtractablePages = Effect.fn('Cycle.discoverExtractablePages')(function*(
   engine: BrainEngine,
   sourceId: string,
   affectedSlugs?: string[],
-): Promise<DiscoveredPage[]> {
+) {
   const hasFilter = Array.isArray(affectedSlugs) && affectedSlugs.length > 0;
   const sql = `
-    SELECT p.slug,
-           p.compiled_truth,
-           p.content_hash
+    SELECT p.slug, p.compiled_truth, p.content_hash
     FROM pages p
     WHERE p.source_id = $1
       AND p.type = ANY($2::text[])
       AND p.deleted_at IS NULL
       AND p.content_hash IS NOT NULL
-      AND COALESCE(p.frontmatter->>'imported_from',   '') <> 'markdown-greenfield'
+      AND COALESCE(p.frontmatter->>'imported_from', '') <> 'markdown-greenfield'
       AND COALESCE(p.frontmatter->>'dream_generated', '') <> 'true'
       AND length(COALESCE(p.compiled_truth, '')) >= $3
       ${hasFilter ? "AND p.slug = ANY($5::text[])" : ''}
       AND NOT EXISTS (
-        SELECT 1
-        FROM pages atom
-        WHERE atom.type = 'atom'
-          AND atom.source_id = $1
+        SELECT 1 FROM pages atom
+        WHERE atom.type = 'atom' AND atom.source_id = $1
           AND atom.frontmatter->>'source_hash' = substring(p.content_hash from 1 for 16)
           AND atom.deleted_at IS NULL
       )
-    ORDER BY p.updated_at DESC
-    LIMIT $4
-  `;
-  const params: unknown[] = [
-    sourceId,
-    EXTRACTABLE_PAGE_TYPES as unknown as string[],
-    MIN_PAGE_CHARS_FOR_EXTRACTION,
-    PAGE_DISCOVERY_BUDGET,
-  ];
+    ORDER BY p.updated_at DESC LIMIT $4`;
+  const params: unknown[] = [sourceId, EXTRACTABLE_PAGE_TYPES as unknown as string[], MIN_PAGE_CHARS_FOR_EXTRACTION, PAGE_DISCOVERY_BUDGET];
   if (hasFilter) params.push(affectedSlugs);
-
-  try {
-    const rows = await engine.executeRaw<{
-      slug: string;
-      compiled_truth: string;
-      content_hash: string;
-    }>(sql, params);
-    return rows.map((r) => ({
-      slug: r.slug,
-      content: r.compiled_truth,
-      contentHash: r.content_hash,
-    }));
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    console.error(`[extract_atoms] page-discovery query failed: ${msg}`);
-    return []; // fail-soft: transcript path still proceeds
-  }
-}
-
+  const rows = yield* Effect.tryPromise(() => engine.executeRaw<{
+    slug: string; compiled_truth: string; content_hash: string;
+  }>(sql, params)).pipe(Effect.catch(() => Effect.succeed([])));
+  return rows.map((row) => ({ slug: row.slug, content: row.compiled_truth, contentHash: row.content_hash }));
+});
 /**
  * issue #1678 (C4) — count DB pages eligible for atom extraction that have NO
  * atom row yet. Single source of truth for the backlog number: the doctor
@@ -234,56 +211,34 @@ export async function discoverExtractablePages(
  * Fail-soft: returns null on error so the doctor check can report a warn
  * (query failed) rather than a misleading 0.
  */
-export async function countExtractAtomsBacklog(
+export const countExtractAtomsBacklog = Effect.fn('Cycle.countExtractAtomsBacklog')(function*(
   engine: BrainEngine,
   sourceId?: string,
-): Promise<number | null> {
-  try {
-    // Two modes: scoped (the phase's per-source `remaining`) vs brain-wide
-    // (doctor — matches the conversation-facts check's cross-source posture).
-    // The atom must live in the SAME source as the page either way, so the
-    // brain-wide form keys the NOT EXISTS on `atom.source_id = p.source_id`.
-    const scoped = sourceId !== undefined;
-    const sql = scoped
-      ? `SELECT COUNT(*) AS cnt FROM pages p
-         WHERE p.source_id = $1
-           AND p.type = ANY($2::text[])
-           AND p.deleted_at IS NULL
-           AND p.content_hash IS NOT NULL
-           AND COALESCE(p.frontmatter->>'imported_from',   '') <> 'markdown-greenfield'
-           AND COALESCE(p.frontmatter->>'dream_generated', '') <> 'true'
-           AND length(COALESCE(p.compiled_truth, '')) >= $3
-           AND NOT EXISTS (
-             SELECT 1 FROM pages atom
-             WHERE atom.type = 'atom' AND atom.source_id = $1
-               AND atom.frontmatter->>'source_hash' = substring(p.content_hash from 1 for 16)
-               AND atom.deleted_at IS NULL
-           )`
-      : `SELECT COUNT(*) AS cnt FROM pages p
-         WHERE p.type = ANY($1::text[])
-           AND p.deleted_at IS NULL
-           AND p.content_hash IS NOT NULL
-           AND COALESCE(p.frontmatter->>'imported_from',   '') <> 'markdown-greenfield'
-           AND COALESCE(p.frontmatter->>'dream_generated', '') <> 'true'
-           AND length(COALESCE(p.compiled_truth, '')) >= $2
-           AND NOT EXISTS (
-             SELECT 1 FROM pages atom
-             WHERE atom.type = 'atom' AND atom.source_id = p.source_id
-               AND atom.frontmatter->>'source_hash' = substring(p.content_hash from 1 for 16)
-               AND atom.deleted_at IS NULL
-           )`;
-    const params = scoped
-      ? [sourceId, EXTRACTABLE_PAGE_TYPES as unknown as string[], MIN_PAGE_CHARS_FOR_EXTRACTION]
-      : [EXTRACTABLE_PAGE_TYPES as unknown as string[], MIN_PAGE_CHARS_FOR_EXTRACTION];
-    const rows = await engine.executeRaw<{ cnt: string | number }>(sql, params);
-    return Number(rows[0]?.cnt ?? 0);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    console.error(`[extract_atoms] backlog count failed: ${msg}`);
-    return null;
-  }
-}
-
+) {
+  const scoped = sourceId !== undefined;
+  const sql = scoped
+    ? `SELECT COUNT(*) AS cnt FROM pages p
+       WHERE p.source_id = $1 AND p.type = ANY($2::text[]) AND p.deleted_at IS NULL
+         AND p.content_hash IS NOT NULL
+         AND COALESCE(p.frontmatter->>'imported_from', '') <> 'markdown-greenfield'
+         AND COALESCE(p.frontmatter->>'dream_generated', '') <> 'true'
+         AND length(COALESCE(p.compiled_truth, '')) >= $3
+         AND NOT EXISTS (SELECT 1 FROM pages atom WHERE atom.type = 'atom' AND atom.source_id = $1
+           AND atom.frontmatter->>'source_hash' = substring(p.content_hash from 1 for 16) AND atom.deleted_at IS NULL)`
+    : `SELECT COUNT(*) AS cnt FROM pages p
+       WHERE p.type = ANY($1::text[]) AND p.deleted_at IS NULL AND p.content_hash IS NOT NULL
+         AND COALESCE(p.frontmatter->>'imported_from', '') <> 'markdown-greenfield'
+         AND COALESCE(p.frontmatter->>'dream_generated', '') <> 'true'
+         AND length(COALESCE(p.compiled_truth, '')) >= $2
+         AND NOT EXISTS (SELECT 1 FROM pages atom WHERE atom.type = 'atom' AND atom.source_id = p.source_id
+           AND atom.frontmatter->>'source_hash' = substring(p.content_hash from 1 for 16) AND atom.deleted_at IS NULL)`;
+  const params = scoped
+    ? [sourceId, EXTRACTABLE_PAGE_TYPES as unknown as string[], MIN_PAGE_CHARS_FOR_EXTRACTION]
+    : [EXTRACTABLE_PAGE_TYPES as unknown as string[], MIN_PAGE_CHARS_FOR_EXTRACTION];
+  const rows = yield* Effect.tryPromise(() => engine.executeRaw<{ cnt: string | number }>(sql, params))
+    .pipe(Effect.catch(() => Effect.succeed([])));
+  return rows.length === 0 ? null : Number(rows[0]?.cnt ?? 0);
+});
 /**
  * Batch source-hash idempotency check. Returns the set of contentHash16
  * values that already have an atom row for this source. One SQL
@@ -300,332 +255,189 @@ export async function countExtractAtomsBacklog(
  * Exported so the unit test can drive it directly without orchestrating
  * the full phase.
  */
-export async function atomsExistingForHashes(
+export const atomsExistingForHashes = Effect.fn('Cycle.atomsExistingForHashes')(function*(
   engine: BrainEngine,
   sourceId: string,
   contentHash16s: string[],
-): Promise<Set<string>> {
-  if (contentHash16s.length === 0) return new Set();
-  try {
-    const rows = await engine.executeRaw<{ h: string }>(
-      `SELECT frontmatter->>'source_hash' AS h
-         FROM pages
-        WHERE type = 'atom'
-          AND source_id = $1
-          AND deleted_at IS NULL
-          AND frontmatter->>'source_hash' = ANY($2::text[])`,
-      [sourceId, contentHash16s],
-    );
-    return new Set(rows.map(r => r.h));
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    console.error(`[extract_atoms] batch idempotency check failed (assuming none extracted): ${msg}`);
-    return new Set();
-  }
-}
-
+) {
+  if (contentHash16s.length === 0) return new Set<string>();
+  const rows = yield* Effect.tryPromise(() => engine.executeRaw<{ h: string }>(
+    `SELECT frontmatter->>'source_hash' AS h FROM pages
+     WHERE type = 'atom' AND source_id = $1 AND deleted_at IS NULL
+       AND frontmatter->>'source_hash' = ANY($2::text[])`,
+    [sourceId, contentHash16s],
+  )).pipe(Effect.catch(() => Effect.succeed([])));
+  return new Set(rows.map((row) => row.h));
+});
 /**
  * v0.41 minimal extract_atoms body, rebuilt for v0.41.2.1.
  *
  * Test-driven minimum: takes _transcripts AND _pages directly when set,
  * skipping filesystem + DB discovery. Production path uses
- * discoverTranscripts + discoverExtractablePages (both lazy-imported
- * to avoid circular module loads and to keep PGLite-only tests fast).
  */
-export async function runPhaseExtractAtoms(
+export const runPhaseExtractAtoms = Effect.fn('Cycle.runExtractAtoms')(function*(
   engine: BrainEngine,
   opts: ExtractAtomsOpts = {},
-): Promise<PhaseResult> {
+) {
   const sourceId = opts.sourceId ?? 'default';
-  const chat = opts._chat ?? gatewayChat;
-
-  // 1a. Get transcripts (test seam OR production discovery).
-  //     v0.41.2.1: config loader switched to loadConfigWithEngine() so the
-  //     dream.* DB-plane merge from Phase 1 reaches this phase.
-  let transcripts: Array<{ filePath: string; content: string; contentHash: string }> = opts._transcripts ?? [];
+  const chat = opts._chat ?? (yield* AiGateway).chat;
+  const tracker = yield* BudgetTrackerService;
+  let transcripts = opts._transcripts ?? [];
   if (transcripts.length === 0 && opts.brainDir !== undefined && opts._transcripts === undefined) {
     try {
-      const { discoverTranscripts } = await import('./transcript-discovery.ts');
-      const { loadConfigWithEngine } = await import('../config.ts');
       const cfgRaw = opts._loadConfig
-        ? await opts._loadConfig()
-        : await loadConfigWithEngine(engine);
-      const cfg = (cfgRaw ?? {}) as unknown as Record<string, unknown>;
-      const dream = cfg.dream as
-        | { synthesize?: { session_corpus_dir?: string; meeting_transcripts_dir?: string } }
-        | undefined;
-      const corpusDir = dream?.synthesize?.session_corpus_dir;
-      const meetingDir = dream?.synthesize?.meeting_transcripts_dir;
-      if (corpusDir !== undefined) {
-        const discovered = discoverTranscripts({
-          corpusDir,
-          meetingTranscriptsDir: meetingDir,
-        });
-        transcripts = discovered.map((d) => ({
-          filePath: d.filePath,
-          content: d.content,
-          contentHash: d.contentHash,
-        }));
+        ? yield* opts._loadConfig()
+        : yield* Effect.tryPromise(() => loadConfigWithEngine(engine));
+      const dream = (cfgRaw ?? {}).dream?.synthesize;
+      if (dream?.session_corpus_dir) {
+        transcripts = discoverTranscripts({
+          corpusDir: dream.session_corpus_dir,
+          meetingTranscriptsDir: dream.meeting_transcripts_dir,
+        }).map((item) => ({ filePath: item.filePath, content: item.content, contentHash: item.contentHash }));
       }
-    } catch {
-      // No transcripts available — phase no-ops cleanly.
-    }
+    } catch {}
   }
-
-  // 1b. Get pages (test seam OR production discovery).
-  //     _pages === undefined triggers discovery; _pages: [] suppresses it
-  //     deliberately (transcript-only regression tests).
-  let pages: Array<{ slug: string; content: string; contentHash: string }>;
-  if (opts._pages !== undefined) {
-    pages = opts._pages;
-  } else {
-    pages = await discoverExtractablePages(engine, sourceId, opts.affectedSlugs);
-  }
-
-  // 2. Apply transcript-side source-hash idempotency in ONE batch query
-  //    instead of N per-hash round trips. Page-side idempotency lives in
-  //    the discovery SQL's NOT EXISTS subquery (already batched).
-  const transcriptsLive: typeof transcripts = [];
+  const pages = opts._pages ?? (yield* discoverExtractablePages(engine, sourceId, opts.affectedSlugs));
+  const hashes = transcripts.map((transcript) => transcript.contentHash.slice(0, 16));
+  opts.progress?.heartbeat(`checking existing atoms for ${hashes.length} transcripts`);
+  const existing = yield* atomsExistingForHashes(engine, sourceId, hashes);
   let duplicatesSkipped = 0;
-  const allHashes16 = transcripts.map(t => t.contentHash.slice(0, 16));
-  // Surface a heartbeat before the batch query so even an instant
-  // short-circuit shows a sign of life (closes Issue 2 silent-phase pain).
-  opts.progress?.heartbeat(`checking existing atoms for ${allHashes16.length} transcripts`);
-  const existingHashes = await atomsExistingForHashes(engine, sourceId, allHashes16);
-  for (const t of transcripts) {
-    if (existingHashes.has(t.contentHash.slice(0, 16))) {
-      duplicatesSkipped++;
-      continue;
-    }
-    transcriptsLive.push(t);
-  }
-
-  // 3. Dual-source merge: transcripts + pages, dedup by contentHash.
-  //    Transcripts win on collision (origin attribution stays with the
-  //    raw transcript file even if the same content was later imported
-  //    as a brain page).
+  const liveTranscripts = transcripts.filter((transcript) => {
+    if (!existing.has(transcript.contentHash.slice(0, 16))) return true;
+    duplicatesSkipped++;
+    return false;
+  });
   type WorkItem =
     | { kind: 'transcript'; filePath: string; content: string; contentHash: string }
     | { kind: 'page'; slug: string; content: string; contentHash: string };
-
-  const seenHashes = new Set<string>();
+  const hashesSeen = new Set<string>();
   const work: WorkItem[] = [];
-  for (const t of transcriptsLive) {
-    if (seenHashes.has(t.contentHash)) { duplicatesSkipped++; continue; }
-    seenHashes.add(t.contentHash);
-    work.push({ kind: 'transcript', ...t });
+  for (const transcript of liveTranscripts) {
+    if (hashesSeen.has(transcript.contentHash)) { duplicatesSkipped++; continue; }
+    hashesSeen.add(transcript.contentHash);
+    work.push({ kind: 'transcript', ...transcript });
   }
-  for (const p of pages) {
-    if (seenHashes.has(p.contentHash)) { duplicatesSkipped++; continue; }
-    seenHashes.add(p.contentHash);
-    work.push({ kind: 'page', ...p });
+  for (const page of pages) {
+    if (hashesSeen.has(page.contentHash)) { duplicatesSkipped++; continue; }
+    hashesSeen.add(page.contentHash);
+    work.push({ kind: 'page', ...page });
   }
-
-  // Phase-level no-op: nothing to extract today.
   if (work.length === 0 && transcripts.length === 0 && pages.length === 0) {
     return {
-      phase: 'extract_atoms',
-      status: 'skipped',
-      duration_ms: 0,
+      phase: 'extract_atoms' as const, status: 'skipped' as const, duration_ms: 0,
       summary: 'extract_atoms: no transcripts or pages to process',
       details: {
-        reason: 'no_work',
-        source_id: sourceId,
-        atoms_extracted: 0,
-        transcripts_processed: 0,
-        transcripts_total: 0,
-        transcripts_skipped_budget: 0,
-        pages_processed: 0,
-        pages_total: 0,
-        duplicates_skipped: 0,
-        failures: [],
-        estimated_spend_usd: 0,
-        budget_usd: DEFAULT_BUDGET_USD,
+        reason: 'no_work', source_id: sourceId, atoms_extracted: 0, transcripts_processed: 0,
+        transcripts_total: 0, transcripts_skipped_budget: 0, pages_processed: 0, pages_total: 0,
+        duplicates_skipped: 0, failures: [], estimated_spend_usd: 0, budget_usd: DEFAULT_BUDGET_USD,
         dry_run: opts.dryRun ?? false,
       },
     };
   }
-
-  // 4. Per work-item: extract atoms via Haiku
-  let totalAtomsExtracted = 0;
+  let atomsExtracted = 0;
   let transcriptsProcessed = 0;
   let pagesProcessed = 0;
   let transcriptsSkipped = 0;
   let pagesSkipped = 0;
   const failures: Array<{ source: string; error: string }> = [];
-  let estimatedSpendUsd = 0;
-  const budgetCap = DEFAULT_BUDGET_USD;
-
-  // v0.41.19.0 (T3): throttled yield helper. Fires `opts.yieldDuringPhase`
-  // every 30s. Cycle.ts threads `buildYieldDuringPhase(lock, outer)` so
-  // each fire refreshes the cycle DB lock. Combined with TTL=5min: a
-  // healthy long phase keeps the lock alive (10× refresh budget before
-  // TTL expires); a crash releases the lock within 5min instead of 30.
-  //
-  // Called both inside the work loop (cheap iterations) AND immediately
-  // after every `await chat()` (long LLM await is the main TTL hazard
-  // codex flagged).
   let lastYieldMs = Date.now();
-  async function maybeYield(): Promise<void> {
-    if (!opts.yieldDuringPhase) return;
-    const now = Date.now();
-    if (now - lastYieldMs < 30_000) return;
-    lastYieldMs = now;
-    try {
-      await opts.yieldDuringPhase();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      console.error(`[extract_atoms] yieldDuringPhase failed (non-fatal): ${msg}`);
-    }
-  }
-
   for (const item of work) {
-    await maybeYield();
-    if (estimatedSpendUsd >= budgetCap) {
-      if (item.kind === 'transcript') transcriptsSkipped++;
-      else pagesSkipped++;
+    if (opts.yieldDuringPhase && Date.now() - lastYieldMs >= 30_000) {
+      lastYieldMs = Date.now();
+      yield* opts.yieldDuringPhase().pipe(Effect.catch(() => Effect.void));
+    }
+    const before = yield* tracker.snapshot();
+    if (before.maxCostUsd !== undefined && before.cumulativeCostUsd >= before.maxCostUsd) {
+      if (item.kind === 'transcript') transcriptsSkipped++; else pagesSkipped++;
       continue;
     }
-
-    const originLabel = item.kind === 'transcript' ? item.filePath : item.slug;
+    const origin = item.kind === 'transcript' ? item.filePath : item.slug;
     try {
-      const result = await chat({
+      const content = `Source: ${origin}\n\n---\n\n${item.content.slice(0, 50_000)}`;
+      yield* tracker.reserve({
+        modelId: 'anthropic:claude-haiku-4-5',
+        estimatedInputTokens: Math.ceil(content.length / 4),
+        maxOutputTokens: 2000,
+        kind: 'chat',
+        label: 'extract_atoms',
+      });
+      const result = yield* chat({
         system: EXTRACT_PROMPT,
-        messages: [
-          {
-            role: 'user',
-            content: `Source: ${originLabel}\n\n---\n\n${item.content.slice(0, 50_000)}`,
-          },
-        ],
+        messages: [{ role: 'user', content }],
         maxTokens: 2000,
       });
-      // Post-await yield: closes the "long LLM call past TTL" hazard
-      // codex flagged. The 30s throttle inside maybeYield bounds the
-      // actual refresh rate so this is cheap when calls are fast.
-      await maybeYield();
-
-      // Rough cost estimate — Haiku at ~$0.80/M input + $4/M output
-      estimatedSpendUsd +=
-        (result.usage.input_tokens * 0.8 + result.usage.output_tokens * 4.0) / 1_000_000;
-
-      const atoms = parseAtomsResponse(result.text);
-      if (atoms.length === 0) {
-        if (item.kind === 'transcript') transcriptsProcessed++;
-        else pagesProcessed++;
-        continue;
+      yield* tracker.record({
+        modelId: result.model,
+        inputTokens: result.usage.input_tokens,
+        outputTokens: result.usage.output_tokens,
+        kind: 'chat',
+        label: 'extract_atoms',
+      });
+      yield* tracker.checkRuntime(result.model);
+      if (opts.yieldDuringPhase && Date.now() - lastYieldMs >= 30_000) {
+        lastYieldMs = Date.now();
+        yield* opts.yieldDuringPhase().pipe(Effect.catch(() => Effect.void));
       }
-
+      const atoms = parseAtomsResponse(result.text);
       if (!opts.dryRun) {
         for (const atom of atoms) {
-          const slug = `atoms/${todayDate()}/${slugify(atom.title)}`;
-          const originFrontmatter =
-            item.kind === 'transcript'
-              ? { source_path: item.filePath }
-              : { source_slug: item.slug };
-          // v0.41.2.1 D9 #1 — thread sourceId through every putPage so
-          // atoms land in the source we discovered them from. Pre-fix
-          // the third arg was missing and atoms always wrote to 'default'.
-          await engine.putPage(
-            slug,
+          const originFrontmatter = item.kind === 'transcript'
+            ? { source_path: item.filePath } : { source_slug: item.slug };
+          yield* Effect.tryPromise(() => engine.putPage(
+            `atoms/${todayDate()}/${slugify(atom.title)}`,
             {
-              title: atom.title,
-              type: 'atom',
-              compiled_truth: atom.body,
+              title: atom.title, type: 'atom', compiled_truth: atom.body,
               frontmatter: {
-                type: 'atom',
-                atom_type: atom.atom_type,
-                ...originFrontmatter,
+                type: 'atom', atom_type: atom.atom_type, ...originFrontmatter,
                 source_hash: item.contentHash.slice(0, 16),
-                ...(atom.source_quote && { source_quote: atom.source_quote }),
-                ...(atom.lesson && { lesson: atom.lesson }),
-                ...(atom.virality_score !== undefined && { virality_score: atom.virality_score }),
-                ...(atom.emotional_register && { emotional_register: atom.emotional_register }),
-                extracted_at: new Date().toISOString(),
-                extracted_by: 'extract_atoms-v0.41.2.1',
+                ...(atom.source_quote ? { source_quote: atom.source_quote } : {}),
+                ...(atom.lesson ? { lesson: atom.lesson } : {}),
+                ...(atom.virality_score !== undefined ? { virality_score: atom.virality_score } : {}),
+                ...(atom.emotional_register ? { emotional_register: atom.emotional_register } : {}),
+                extracted_at: new Date().toISOString(), extracted_by: 'extract_atoms-v0.41.2.1',
               },
               timeline: '',
             },
             { sourceId },
-          );
-          totalAtomsExtracted++;
+          ));
         }
-      } else {
-        totalAtomsExtracted += atoms.length; // count for dry-run reporting
       }
-      if (item.kind === 'transcript') transcriptsProcessed++;
-      else pagesProcessed++;
-      // v0.41.19.0 (T4): one tick per processed item, with a count note.
-      // Reporter rate-limits to ~1 line/sec; safe to tick every iter.
-      opts.progress?.tick(1, `${totalAtomsExtracted} atoms / ${duplicatesSkipped} skipped`);
-    } catch (err) {
-      failures.push({
-        source: originLabel,
-        error: err instanceof Error ? err.message : String(err),
-      });
+      atomsExtracted += atoms.length;
+      if (item.kind === 'transcript') transcriptsProcessed++; else pagesProcessed++;
+      opts.progress?.tick(1, `${atomsExtracted} atoms / ${duplicatesSkipped} skipped`);
+    } catch (error) {
+      failures.push({ source: origin, error: error instanceof Error ? error.message : String(error) });
     }
   }
-
-  // v0.42 Wave B2: write extract receipt + rollup row when the phase
-  // actually extracted atoms. Both are best-effort per F-OUT-19 —
-  // audit-trail / search-visibility surfaces don't block the phase result.
-  if (!opts.dryRun && totalAtomsExtracted > 0) {
-    const runId = `atoms-${Date.now().toString(36)}-${sourceId.slice(0, 4)}`;
-    try {
-      await writeReceipt(engine, {
-        kind: 'atoms',
-        source_id: sourceId,
-        run_id: runId,
-        round: 'single',
-        extracted_at: new Date().toISOString(),
-        total_rows: totalAtomsExtracted,
-        cost_usd: estimatedSpendUsd,
-        summary:
-          `Extracted ${totalAtomsExtracted} atoms from ` +
-          `${transcriptsProcessed} transcripts + ${pagesProcessed} pages.`,
-      });
-    } catch (err) {
-      console.error(`[extract_atoms] receipt write failed: ${(err as Error).message}`);
-    }
+  const spend = yield* tracker.snapshot();
+  if (!opts.dryRun && atomsExtracted > 0) {
+    yield* Effect.tryPromise(() => writeReceipt(engine, {
+      kind: 'atoms', source_id: sourceId, run_id: `atoms-${Date.now().toString(36)}-${sourceId.slice(0, 4)}`,
+      round: 'single', extracted_at: new Date().toISOString(), total_rows: atomsExtracted,
+      cost_usd: spend.cumulativeCostUsd,
+      summary: `Extracted ${atomsExtracted} atoms from ${transcriptsProcessed} transcripts + ${pagesProcessed} pages.`,
+    })).pipe(Effect.catch(() => Effect.void));
   }
   if (!opts.dryRun) {
-    await upsertExtractRollup(engine, {
-      kind: 'atoms',
-      source_id: sourceId,
-      cost_delta: estimatedSpendUsd,
-      round_completed_delta: failures.length === 0 ? 1 : 0,
-      halt_delta: failures.length > 0 ? 1 : 0,
-    });
+    yield* Effect.tryPromise(() => upsertExtractRollup(engine, {
+      kind: 'atoms', source_id: sourceId, cost_delta: spend.cumulativeCostUsd,
+      round_completed_delta: failures.length === 0 ? 1 : 0, halt_delta: failures.length > 0 ? 1 : 0,
+    })).pipe(Effect.catch(() => Effect.void));
   }
-
   return {
-    phase: 'extract_atoms',
-    status: failures.length > 0 ? 'warn' : 'ok',
-    duration_ms: 0,
-    summary:
-      `extract_atoms: ${totalAtomsExtracted} atoms from ` +
-      `${transcriptsProcessed}/${transcripts.length} transcripts + ` +
-      `${pagesProcessed}/${pages.length} pages` +
+    phase: 'extract_atoms' as const, status: failures.length > 0 ? 'warn' as const : 'ok' as const, duration_ms: 0,
+    summary: `extract_atoms: ${atomsExtracted} atoms from ${transcriptsProcessed}/${transcripts.length} transcripts + ${pagesProcessed}/${pages.length} pages` +
       (failures.length > 0 ? ` (${failures.length} failed)` : '') +
-      (transcriptsSkipped + pagesSkipped > 0
-        ? ` (${transcriptsSkipped + pagesSkipped} budget-skipped)`
-        : ''),
+      (transcriptsSkipped + pagesSkipped > 0 ? ` (${transcriptsSkipped + pagesSkipped} budget-skipped)` : ''),
     details: {
-      atoms_extracted: totalAtomsExtracted,
-      transcripts_processed: transcriptsProcessed,
-      transcripts_total: transcripts.length,
-      transcripts_skipped_budget: transcriptsSkipped,
-      pages_processed: pagesProcessed,
-      pages_total: pages.length,
-      pages_skipped_budget: pagesSkipped,
-      duplicates_skipped: duplicatesSkipped,
-      failures,
-      estimated_spend_usd: estimatedSpendUsd,
-      budget_usd: budgetCap,
-      source_id: sourceId,
-      dry_run: opts.dryRun ?? false,
+      atoms_extracted: atomsExtracted, transcripts_processed: transcriptsProcessed, transcripts_total: transcripts.length,
+      transcripts_skipped_budget: transcriptsSkipped, pages_processed: pagesProcessed, pages_total: pages.length,
+      pages_skipped_budget: pagesSkipped, duplicates_skipped: duplicatesSkipped, failures,
+      estimated_spend_usd: spend.cumulativeCostUsd, budget_usd: spend.maxCostUsd ?? DEFAULT_BUDGET_USD,
+      source_id: sourceId, dry_run: opts.dryRun ?? false,
     },
   };
-}
+});
 
 /**
  * Parse the Haiku JSON response into ExtractedAtom[]. Tolerant of
