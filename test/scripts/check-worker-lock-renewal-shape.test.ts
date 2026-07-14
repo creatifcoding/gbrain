@@ -53,7 +53,7 @@ function runGuard(targetPath: string): { status: number; stdout: string; stderr:
 const GOOD_SHAPE = `
 import { runLockRenewalTick } from './lock-renewal-tick.ts';
 
-class MinionWorker {
+class EffectWorkerFixture {
   launchJob(job, lockToken) {
     let cancelled = false;
     let tickInFlight = false;
@@ -71,7 +71,7 @@ class MinionWorker {
 const BUG_PATTERN = `
 import { runLockRenewalTick } from './lock-renewal-tick.ts';
 
-class MinionWorker {
+class EffectWorkerFixture {
   launchJob(job, lockToken) {
     const lockTimer = setInterval(async () => {
       const renewed = await this.queue.renewLock(job.id, lockToken, dur);
@@ -82,7 +82,7 @@ class MinionWorker {
 `;
 
 const MISSING_CALL_SITE = `
-class MinionWorker {
+class EffectWorkerFixture {
   launchJob(job, lockToken) {
     let tickInFlight = false;
     const lockTimer = setInterval(() => {
@@ -101,7 +101,7 @@ import { runLockRenewalTick } from './lock-renewal-tick.ts';
 // stall detector at the real worker.ts line ~269. The shape guard MUST
 // NOT flag this site because the lockTimer assignment uses the safe
 // shape; the unrelated async setInterval is out of scope (codex C13).
-class MinionWorker {
+class EffectWorkerFixture {
   start() {
     const stalledTimer = setInterval(async () => {
       try { await this.queue.handleStalled(); } catch { /* noop */ }
