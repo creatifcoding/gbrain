@@ -22,7 +22,9 @@
  * `chatFn` injection point.
  */
 
-import { chat as defaultChat, getChatModel, type ChatResult, type ChatOpts } from '../ai/gateway.ts';
+import { Effect } from 'effect';
+import { AiGateway, type AiGatewayService } from '../ai/gateway.ts';
+import type { ChatResult } from '../ai/gateway-contract.ts';
 import { splitProviderModelId } from '../model-id.ts';
 
 export const PROMPT_VERSION = 'brainstorm-judge-v1';
@@ -83,20 +85,8 @@ export const ANTHROPIC_OUTPUT_CAPS: Record<string, number> = {
  * provider HTTP 400.
  */
 function resolveOutputCap(modelId: string | undefined): number {
-  let resolved = modelId;
-  if (!resolved) {
-    // Try the gateway's configured chat model. Wrap in try/catch because
-    // judges.ts is sometimes called in test contexts where the gateway
-    // isn't configured yet (`configureGateway` not called); fall through
-    // to the safe ceiling.
-    try {
-      resolved = getChatModel();
-    } catch {
-      return MAX_OUTPUT_TOKENS_CEIL;
-    }
-  }
-  if (!resolved) return MAX_OUTPUT_TOKENS_CEIL;
-  const bare = splitProviderModelId(resolved).model;
+  if (!modelId) return MAX_OUTPUT_TOKENS_CEIL;
+  const bare = splitProviderModelId(modelId).model;
   return ANTHROPIC_OUTPUT_CAPS[bare] ?? MAX_OUTPUT_TOKENS_CEIL;
 }
 
@@ -416,8 +406,8 @@ export function ideaPasses(idea: JudgeIdeaResult, config: JudgeConfig): boolean 
 // Public orchestrator
 // ---------------------------------------------------------------------------
 
-/** Test seam — swap the chat call without touching the real gateway. */
-export type ChatFn = (opts: ChatOpts) => Promise<ChatResult>;
+/** Test seam with the same Effect contract as {@link AiGatewayService.chat}. */
+export type ChatFn = AiGatewayService['chat'];
 
 export interface RunJudgeOptions {
   /** Override the gateway's default chat model (e.g. for `gbrain models doctor` probes). */
@@ -426,8 +416,6 @@ export interface RunJudgeOptions {
   chatFn?: ChatFn;
   /** Anti-bias context from the user's calibration profile (D4 + codex #8). */
   activeBiasTags?: string[];
-  /** AbortSignal for Ctrl-C / shutdown propagation. */
-  abortSignal?: AbortSignal;
   /**
    * Maximum ideas to send in a single judge LLM call. Defaults to 100.
    * Large idea sets (e.g. 15K ideas from a 13K-page brain) blow past the
@@ -443,29 +431,25 @@ export interface RunJudgeOptions {
 const DEFAULT_JUDGE_CHUNK_SIZE = 100;
 
 /**
- * Judge a batch of ideas. Automatically chunks large idea sets into
- * `maxIdeasPerCall`-sized sub-batches (default 100) to avoid blowing past
- * the model's context window. Each chunk is a separate LLM call; results
- * are concatenated. Throws on parse failure of *any* chunk (caller maps to
- * judge_failed:true + saves unscored, per D12), but on a partial failure
- * (some chunks succeed, one fails) we still throw — callers who want
- * partial-result resilience should call `runJudge` per-chunk themselves.
+ * Judge a batch of ideas. The gateway is yielded from Context rather than
+ * received through a Promise seam; tests may explicitly inject `chatFn`.
  */
-export async function runJudge(
+export const runJudge = Effect.fn('Brainstorm.runJudge')(function*(
   config: JudgeConfig,
   ideas: JudgeIdea[],
-  options: RunJudgeOptions = {}
-): Promise<JudgeResult> {
+  options: RunJudgeOptions = {},
+) {
   if (ideas.length === 0) {
-    // Empty input is a no-op success; callers can short-circuit too but
-    // returning a well-formed empty result is more ergonomic.
-    return { ideas: [], pass_count: 0, model: 'noop', usage: { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_creation_tokens: 0 } };
+    return {
+      ideas: [],
+      pass_count: 0,
+      model: 'noop',
+      usage: { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_creation_tokens: 0 },
+    } satisfies JudgeResult;
   }
+  const chat = options.chatFn ?? (yield* AiGateway).chat;
   const chunkSize = Math.max(1, options.maxIdeasPerCall ?? DEFAULT_JUDGE_CHUNK_SIZE);
   const stderr = options.stderrWrite ?? ((s: string) => { process.stderr.write(s); });
-
-  // Split ideas into chunks. For small idea sets (<= chunkSize) this is a
-  // single chunk and behaves identically to the pre-fix single-call path.
   const chunks: JudgeIdea[][] = [];
   for (let i = 0; i < ideas.length; i += chunkSize) {
     chunks.push(ideas.slice(i, i + chunkSize));
@@ -482,91 +466,68 @@ export async function runJudge(
     cache_read_tokens: 0,
     cache_creation_tokens: 0,
   };
-  for (let ci = 0; ci < chunks.length; ci++) {
-    const chunk = chunks[ci];
-    const chunkResult = await runJudgeChunk(config, chunk, options);
+  for (const chunk of chunks) {
+    const chunkResult = yield* runJudgeChunk(config, chunk, options, chat);
     allIdeaResults.push(...chunkResult.ideas);
     lastModel = chunkResult.model;
     totalUsage.input_tokens += chunkResult.usage.input_tokens;
     totalUsage.output_tokens += chunkResult.usage.output_tokens;
-    if (typeof chunkResult.usage.cache_read_tokens === 'number') {
-      totalUsage.cache_read_tokens = (totalUsage.cache_read_tokens ?? 0) + chunkResult.usage.cache_read_tokens;
-    }
-    if (typeof chunkResult.usage.cache_creation_tokens === 'number') {
-      totalUsage.cache_creation_tokens = (totalUsage.cache_creation_tokens ?? 0) + chunkResult.usage.cache_creation_tokens;
-    }
+    totalUsage.cache_read_tokens += chunkResult.usage.cache_read_tokens;
+    totalUsage.cache_creation_tokens += chunkResult.usage.cache_creation_tokens;
   }
 
   return {
     ideas: allIdeaResults,
-    pass_count: allIdeaResults.filter((i) => i.passes).length,
+    pass_count: allIdeaResults.filter((idea) => idea.passes).length,
     model: lastModel,
     usage: totalUsage,
-  };
-}
+  } satisfies JudgeResult;
+});
 
-/** Single-chunk inner loop. Extracted so `runJudge` can chunk + concatenate. */
-async function runJudgeChunk(
+const runJudgeChunk = Effect.fn('Brainstorm.runJudgeChunk')(function*(
   config: JudgeConfig,
   ideas: JudgeIdea[],
-  options: RunJudgeOptions
-): Promise<JudgeResult> {
-  const chat = options.chatFn ?? defaultChat;
+  options: RunJudgeOptions,
+  chat: ChatFn,
+) {
   const prompt = buildJudgePrompt(config, ideas);
-
-  // Anti-bias context (D4 + codex #8): inject the user's known biases so
-  // the judge penalizes ideas that play to them. Cold-start (empty array)
-  // falls through with no anti-bias context — orchestrator stderr-warns.
-  const system = (options.activeBiasTags && options.activeBiasTags.length > 0)
+  const system = options.activeBiasTags && options.activeBiasTags.length > 0
     ? `You are scoring ideas for a user with the following known biases: ${options.activeBiasTags.join(', ')}. Penalize the originality axis when an idea closely matches a known bias pattern.`
     : undefined;
-
-  const result = await chat({
+  const result = yield* chat({
     model: options.modelOverride,
     system,
     messages: [{ role: 'user', content: prompt }],
-    // Judge runs cold (T=0.1) for consistency; the gateway's temperature
-    // knob isn't on ChatOpts (it's set per-provider in instantiateChat),
-    // so we rely on the default. If we ever need temperature control here
-    // we'd extend ChatOpts.
-    //
-    // v0.41.20.0: maxTokens scales with idea count + per-model cap.
-    // See computeJudgeMaxTokens / ANTHROPIC_OUTPUT_CAPS above. Closes #1540
-    // (judge truncation at default 36-96 idea batches).
     maxTokens: computeJudgeMaxTokens(ideas.length, options.modelOverride),
-    abortSignal: options.abortSignal,
   });
-
   const parsed = parseJudgeJSON(result.text);
-  if (typeof parsed !== 'object' || parsed === null || !Array.isArray((parsed as { ideas?: unknown }).ideas)) {
+  if (
+    typeof parsed !== 'object'
+    || parsed === null
+    || !('ideas' in parsed)
+    || !Array.isArray(parsed.ideas)
+  ) {
     throw new Error(`runJudge: response missing 'ideas' array. Got: ${JSON.stringify(parsed).slice(0, 200)}`);
   }
-  const rawIdeas = (parsed as { ideas: unknown[] }).ideas;
-
   const ideaResults: JudgeIdeaResult[] = [];
-  for (const raw of rawIdeas) {
+  for (const raw of parsed.ideas) {
     const validated = validateIdeaShape(raw);
-    if (!validated) {
-      // Skip malformed rows — the orchestrator surfaces a stderr warning if
-      // fewer ideas come back than were submitted.
-      continue;
-    }
+    if (!validated) continue;
     const weighted_score = weightedScore(validated.scores, config.weights);
-    const ir: JudgeIdeaResult = {
+    const idea: JudgeIdeaResult = {
       id: validated.id,
       scores: validated.scores,
       weighted_score,
-      passes: false, // filled below
+      passes: false,
       note: validated.note,
     };
-    ir.passes = ideaPasses(ir, config);
-    ideaResults.push(ir);
+    idea.passes = ideaPasses(idea, config);
+    ideaResults.push(idea);
   }
-
   return {
     ideas: ideaResults,
-    pass_count: ideaResults.filter((i) => i.passes).length,
+    pass_count: ideaResults.filter((idea) => idea.passes).length,
     model: result.model,
     usage: result.usage,
-  };
-}
+  } satisfies JudgeResult;
+});

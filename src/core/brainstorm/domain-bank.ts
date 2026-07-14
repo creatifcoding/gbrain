@@ -37,6 +37,7 @@
  * citation badges so users see how far each collision actually traveled.
  */
 
+import { Effect } from 'effect';
 import type { BrainEngine } from '../engine.ts';
 import type { DomainBankRow } from '../types.ts';
 import { INJECTION_PATTERNS } from '../think/sanitize.ts';
@@ -204,7 +205,7 @@ async function writePrefixCache(
  * codex round 2 #7: source-scoped via `WHERE source_id = ANY($1::text[])`
  * when scope is set; cross-source view otherwise.
  */
-export async function enumeratePrefixes(
+async function enumeratePrefixesPromise(
   engine: BrainEngine,
   opts: { sourceId?: string; sourceIds?: string[] }
 ): Promise<string[]> {
@@ -322,7 +323,7 @@ function distanceFromClosest(
  * we still return an empty result with `short_of_target=true`. The CLI
  * surfaces the paste-ready hint ("Brain has <K+M pages; try gbrain import").
  */
-export async function fetchFar(
+async function fetchFarPromise(
   engine: BrainEngine,
   opts: FetchFarOpts
 ): Promise<FetchFarResult> {
@@ -348,7 +349,7 @@ export async function fetchFar(
     if (cached) {
       allPrefixes = cached;
     } else {
-      allPrefixes = await enumeratePrefixes(engine, {
+      allPrefixes = await enumeratePrefixesPromise(engine, {
         sourceId: opts.sourceId,
         sourceIds: opts.sourceIds,
       });
@@ -485,3 +486,25 @@ export async function fetchFar(
     short_of_target: allPages.length < m,
   };
 }
+
+/** Enumerate source-scoped prefixes at the BrainEngine Promise boundary. */
+export const enumeratePrefixes = Effect.fn('Brainstorm.enumeratePrefixes')(function*(
+  engine: BrainEngine,
+  opts: { sourceId?: string; sourceIds?: string[] },
+) {
+  return yield* Effect.tryPromise({
+    try: () => enumeratePrefixesPromise(engine, opts),
+    catch: (cause) => cause,
+  });
+});
+
+/** Retrieve far pages at the BrainEngine Promise boundary. */
+export const fetchFar = Effect.fn('Brainstorm.fetchFar')(function*(
+  engine: BrainEngine,
+  opts: FetchFarOpts,
+) {
+  return yield* Effect.tryPromise({
+    try: () => fetchFarPromise(engine, opts),
+    catch: (cause) => cause,
+  });
+});
