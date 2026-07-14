@@ -47,6 +47,7 @@ import type { SyncManifest } from '../core/sync.ts';
 import { createProgress } from '../core/progress.ts';
 import { getCliOptions, cliOptsToProgressOptions } from '../core/cli-options.ts';
 import { loadConfig } from '../core/config.ts';
+import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
 import { AiGateway } from '../core/ai/gateway.ts';
 import {
   autoConcurrency,
@@ -580,7 +581,10 @@ type CostGateOutcome =
 async function runInlineCostGate(
   engine: BrainEngine,
   ctx: CostGateContext,
+  gateway: AiGateway,
 ): Promise<CostGateOutcome> {
+  const runGateway = <A, E>(program: Effect.Effect<A, E, AiGateway>) =>
+    Effect.runPromise(program.pipe(Effect.provideService(AiGateway, gateway)));
   const { sources, mode, dryRun, jsonOut, yesFlag, full, label } = ctx;
 
   // Stale backlog: cheap single SQL; fail-open to 0 so a transient DB hiccup
@@ -588,18 +592,16 @@ async function runInlineCostGate(
   let staleChars = 0;
   try {
     staleChars = await engine.sumStaleChunkChars({
-      signature: await runWithAiGateway(
-        buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }),
-        currentEmbeddingSignature(),
-      ),
+      signature: await runGateway(currentEmbeddingSignature()),
     });
   } catch {
     staleChars = 0;
   }
-  const [embeddingPricePerMTok, embeddingModelName] = await Promise.all([
-    runWithAiGateway(buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }), currentEmbeddingPricePerMTok()),
-    runWithAiGateway(buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }), getEmbeddingModelName()),
-  ]);
+  const [embeddingPricePerMTok, embeddingModelName] = await Effect.runPromise(
+    Effect.all([currentEmbeddingPricePerMTok(), getEmbeddingModelName()]).pipe(
+      Effect.provideService(AiGateway, gateway),
+    ),
+  );
   const staleCostUsd = estimateCostFromChars(staleChars, embeddingPricePerMTok);
   const floorUsd = await resolveCostGateFloorUsd(engine);
   const posture = await resolveSpendPosture(engine);
@@ -646,10 +648,7 @@ async function runInlineCostGate(
   const inline = estimateInlineNewTokens(sources, String(CHUNKER_VERSION));
   // D7A: `--full` runs `performFullSync` → `runEmbedCore({stale:true})`, which
   // sweeps the pre-existing stale backlog INLINE on top of the delta. Price it.
-  const costUsd = await runWithAiGateway(
-    buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }),
-    estimateEmbeddingCostUsd(inline.tokens),
-  ) + (full ? staleCostUsd : 0);
+  const costUsd = await runGateway(estimateEmbeddingCostUsd(inline.tokens)) + (full ? staleCostUsd : 0);
   const fullNote = full && staleChars > 0
     ? ` (includes ~${staleChars.toLocaleString()} stale-backlog chars swept by --full)`
     : '';
@@ -3639,7 +3638,7 @@ See also:
       const mode = willEmbedSynchronously({ v2Enabled, serialFlag, noEmbed });
       const gate = await runInlineCostGate(engine, {
         sources, mode, dryRun, jsonOut, yesFlag, full, label: 'sync --all',
-      });
+      }, gateway);
       if (gate.action === 'stop') return;
       autoDeferEmbeds = gate.autoDeferEmbeds;
     }
@@ -3978,7 +3977,7 @@ See also:
       }];
       const gate = await runInlineCostGate(engine, {
         sources: gateSources, mode: 'inline', dryRun: false, jsonOut, yesFlag, full, label: 'sync',
-      });
+      }, gateway);
       if (gate.action === 'stop') return;
       if (gate.autoDeferEmbeds) {
         opts.noEmbed = true;
