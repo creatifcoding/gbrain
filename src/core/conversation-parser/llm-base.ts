@@ -32,7 +32,6 @@
 import { createHash } from 'node:crypto';
 import { Effect } from 'effect';
 import { AiGateway, type AiGatewayService } from '../ai/gateway.ts';
-import type { ChatOpts, ChatResult } from '../ai/gateway-contract.ts';
 import { resolveRecipe } from '../ai/model-resolver.ts';
 import { AIConfigError } from '../ai/errors.ts';
 import { normalizeModelId } from '../model-id.ts';
@@ -139,7 +138,7 @@ export interface RunLlmCallOpts<TOutput> {
    */
   content: string;
   /** System prompt for the LLM. */
-  /** Max output tokens. Default 4000. */
+  system: string;
   maxTokens?: number;
   /** Parse the LLM's text output into the typed shape. */
   parse: (text: string) => TOutput | null;
@@ -149,7 +148,11 @@ export interface RunLlmCallOpts<TOutput> {
   chatTransport?: ChatTransport;
 }
 
-export const runLlmCall = Effect.fn('ConversationParser.runLlmCall')(function*<TOutput>(
+export type RunLlmCallWithTransport<TOutput> = RunLlmCallOpts<TOutput> & {
+  chatTransport: ChatTransport;
+};
+
+const runLlmCallInternal = Effect.fn('ConversationParser.runLlmCall')(function*<TOutput>(
   opts: RunLlmCallOpts<TOutput>,
 ) {
   const modelStr = normalizeModelId(opts.modelStr);
@@ -172,7 +175,8 @@ export const runLlmCall = Effect.fn('ConversationParser.runLlmCall')(function*<T
   }
 
   cacheMisses++;
-  const chat = opts.chatTransport ?? gateway!.chat;
+  const chat = opts.chatTransport ?? gateway?.chat;
+  if (!chat) return null;
   const result = yield* chat({
     model: modelStr,
     system: opts.system,
@@ -195,6 +199,23 @@ export const runLlmCall = Effect.fn('ConversationParser.runLlmCall')(function*<T
   }
   return parsed;
 });
+
+/**
+ * The transport seam is fully Effect-native and therefore does not require an
+ * AiGateway Layer. Production calls without that seam state the gateway
+ * requirement in their return type.
+ */
+export function runLlmCall<TOutput>(
+  opts: RunLlmCallWithTransport<TOutput>,
+): Effect.Effect<TOutput | null>;
+export function runLlmCall<TOutput>(
+  opts: RunLlmCallOpts<TOutput>,
+): Effect.Effect<TOutput | null, never, AiGateway>;
+export function runLlmCall<TOutput>(
+  opts: RunLlmCallOpts<TOutput>,
+) {
+  return runLlmCallInternal(opts);
+}
 
 // ----------------------------------------------------------------
 // DB cache (best-effort, table created in migration v97).
@@ -233,13 +254,18 @@ const writeDbCache = Effect.fn('ConversationParser.writeLlmCache')(function*<T>(
 ) {
   const [, , contentSha] = splitCacheKey(key);
   if (!contentSha) return;
+  const valueJson = yield* Effect.try({
+    try: () => JSON.stringify(value),
+    catch: () => null,
+  });
+  if (valueJson === null) return;
   yield* Effect.tryPromise({
     try: () => engine.executeRaw(
       `INSERT INTO conversation_parser_llm_cache
          (content_sha256, model_id, call_shape, value_json)
        VALUES ($1, $2, $3, $4::text::jsonb)
        ON CONFLICT (content_sha256, model_id, call_shape) DO NOTHING`,
-      [contentSha, modelStr, shape, JSON.stringify(value)],
+      [contentSha, modelStr, shape, valueJson],
     ),
     catch: (error) => error,
   });

@@ -20,8 +20,10 @@
  * probe.
  */
 
+import { Effect } from 'effect';
 import { runLlmCall, parseLlmJson, type ChatTransport } from './llm-base.ts';
 import type { BrainEngine } from '../engine.ts';
+import type { AiGateway } from '../ai/gateway.ts';
 import type { MatchedMessage } from './types.ts';
 
 const FALLBACK_SYSTEM_PROMPT = `You parse messages out of a chat-log body. The body may be from any chat platform (iMessage, Slack, Telegram, Discord, WhatsApp, Signal, IRC, Matrix, Teams, email-thread, etc.).
@@ -53,60 +55,71 @@ export interface RunLlmFallbackOpts {
   /** Sample size — only first N non-empty lines sent to Haiku.
    *  Default 200 (full page) for fallback since regex saw zero. */
   sampleLines?: number;
-  /** Caller's abort signal. */
-  signal?: AbortSignal;
   /** Engine for DB cache (optional). */
   engine?: BrainEngine;
   /** Test seam. */
   chatTransport?: ChatTransport;
 }
 
+export type RunLlmFallbackWithTransport = RunLlmFallbackOpts & {
+  chatTransport: ChatTransport;
+};
+
 /**
  * Returns parsed messages OR null on any failure (fail-open).
  * Returns `[]` when LLM explicitly signals "this isn't a chat log."
  */
-export async function runLlmFallback(
-  opts: RunLlmFallbackOpts,
-): Promise<MatchedMessage[] | null> {
-  const lines = opts.body.split(/\r?\n/);
-  const sampleN = opts.sampleLines ?? 200;
-  // For fallback, send up to N non-empty lines (vs polish which gets
-  // the full body + the regex output).
-  const sampled = lines
-    .filter((l) => l.trim().length > 0)
-    .slice(0, sampleN)
+export function sampleFallbackBody(body: string, sampleLines = 200): string {
+  return body
+    .split(/\r?\n/)
+    .filter((line) => line.trim().length > 0)
+    .slice(0, sampleLines)
     .join('\n');
+}
 
-  return runLlmCall<MatchedMessage[]>({
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object';
+}
+
+/** Decodes only well-formed message values from LLM JSON. */
+export function parseFallbackMessages(value: unknown): MatchedMessage[] {
+  if (!Array.isArray(value)) return [];
+  const messages: MatchedMessage[] = [];
+  for (const item of value) {
+    if (!isRecord(item)) continue;
+    const { speaker, timestamp, text } = item;
+    if (typeof speaker !== 'string' || typeof timestamp !== 'string' || typeof text !== 'string') {
+      continue;
+    }
+    messages.push({ speaker: speaker.trim(), timestamp, text });
+  }
+  return messages;
+}
+
+const runLlmFallbackInternal = Effect.fn('ConversationParser.runLlmFallback')(function*(
+  opts: RunLlmFallbackOpts,
+) {
+  const sampled = sampleFallbackBody(opts.body, opts.sampleLines);
+  return yield* runLlmCall<MatchedMessage[]>({
     shape: 'fallback',
     modelStr: opts.modelStr,
     content: sampled,
     system: FALLBACK_SYSTEM_PROMPT,
-    signal: opts.signal,
     engine: opts.engine,
     chatTransport: opts.chatTransport,
     parse: (text) => {
       const parsed = parseLlmJson<unknown[]>(text, { array: true });
-      if (parsed === null) return null;
-      // Validate shape: every element has speaker (string), timestamp (string), text (string).
-      const out: MatchedMessage[] = [];
-      for (const item of parsed) {
-        if (
-          typeof item === 'object' &&
-          item !== null &&
-          typeof (item as { speaker?: unknown }).speaker === 'string' &&
-          typeof (item as { timestamp?: unknown }).timestamp === 'string' &&
-          typeof (item as { text?: unknown }).text === 'string'
-        ) {
-          const m = item as { speaker: string; timestamp: string; text: string };
-          out.push({
-            speaker: m.speaker.trim(),
-            timestamp: m.timestamp,
-            text: m.text,
-          });
-        }
-      }
-      return out;
+      return parsed === null ? null : parseFallbackMessages(parsed);
     },
   });
+});
+
+export function runLlmFallback(
+  opts: RunLlmFallbackWithTransport,
+): Effect.Effect<MatchedMessage[] | null>;
+export function runLlmFallback(
+  opts: RunLlmFallbackOpts,
+): Effect.Effect<MatchedMessage[] | null, never, AiGateway>;
+export function runLlmFallback(opts: RunLlmFallbackOpts) {
+  return runLlmFallbackInternal(opts);
 }

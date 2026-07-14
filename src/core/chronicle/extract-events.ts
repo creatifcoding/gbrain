@@ -8,7 +8,7 @@
 // The judge is injectable so the deterministic write path is testable without a
 // real gateway. The default judge calls the chat gateway; when no gateway is
 // configured it returns zero events (auto-emit is a no-op, never an error).
-import { Effect } from 'effect';
+import { Context, Effect, Layer } from 'effect';
 import { AiGateway } from '../ai/gateway.ts';
 import type { BrainEngine } from '../engine.ts';
 import { computeContentHash } from '../ingestion/types.ts';
@@ -29,7 +29,73 @@ export interface ChronicleJudgeInput {
   attendees: string[];            // deterministic who from frontmatter
 }
 export interface ChronicleJudgeResult { events: ChronicleEventProposal[] }
-export type ChronicleJudge = (input: ChronicleJudgeInput) => Effect.Effect<ChronicleJudgeResult, unknown>;
+
+/**
+ * Effect-native persistence boundary for Chronicle extraction. The engine
+ * adapter is intentionally the only place this module lifts legacy engine
+ * Promises; extraction itself only composes named Effects.
+ */
+export interface ChroniclePage {
+  readonly type: string;
+  readonly title: string;
+  readonly compiled_truth?: string | null;
+  readonly frontmatter?: Record<string, unknown> | null;
+  readonly effective_date?: Date | string | null;
+}
+
+export interface ChronicleEventPageInput {
+  readonly type: 'event';
+  readonly title: string;
+  readonly compiled_truth: string;
+  readonly frontmatter: Record<string, unknown>;
+  readonly effective_date: Date | null;
+}
+
+export interface ChronicleStoreService {
+  readonly getPage: (
+    slug: string,
+    options: { readonly sourceId: string },
+  ) => Effect.Effect<ChroniclePage | null, unknown>;
+  readonly putEventPage: (
+    slug: string,
+    page: ChronicleEventPageInput,
+    options: { readonly sourceId: string },
+  ) => Effect.Effect<void, unknown>;
+  readonly projectEvent: (input: {
+    readonly depthSlug: string;
+    readonly eventSlug: string;
+    readonly date: string;
+    readonly summary: string;
+    readonly sourceId: string;
+  }) => Effect.Effect<void, unknown>;
+}
+
+export class ChronicleStore extends Context.Service<ChronicleStore, ChronicleStoreService>()(
+  '@gbrain/core/chronicle/ChronicleStore',
+) {}
+
+/** Adapts the legacy Promise-based engine once at the Chronicle boundary. */
+export const makeChronicleStore = (engine: BrainEngine) =>
+  Layer.succeed(ChronicleStore)({
+    getPage: (slug, options) =>
+      Effect.tryPromise({
+        try: () => engine.getPage(slug, options),
+        catch: (error) => error,
+      }),
+    putEventPage: (slug, page, options) =>
+      Effect.tryPromise({
+        try: () => engine.putPage(slug, page, options),
+        catch: (error) => error,
+      }).pipe(Effect.asVoid),
+    projectEvent: (input) =>
+      Effect.tryPromise({
+        try: () => engine.upsertEventProjection(input),
+        catch: (error) => error,
+      }).pipe(Effect.asVoid),
+  });
+export type ChronicleJudge<R = never> = (
+  input: ChronicleJudgeInput,
+) => Effect.Effect<ChronicleJudgeResult, unknown, R>;
 
 export interface ChronicleExtractResult {
   slug: string;
@@ -37,6 +103,17 @@ export interface ChronicleExtractResult {
   events_written: number;
   reason?: string;
 }
+
+export interface RunChronicleExtractOpts<R = never> {
+  readonly slug: string;
+  readonly sourceId?: string;
+  readonly judge?: ChronicleJudge<R>;
+  readonly tz?: string;
+}
+
+export type RunChronicleExtractWithJudge<R> = RunChronicleExtractOpts<R> & {
+  judge: ChronicleJudge<R>;
+};
 
 const KIND_VOCAB = new Set([
   'meeting', 'call', 'meal', 'solo', 'travel', 'work',
@@ -103,16 +180,13 @@ function collectAttendees(fm: Record<string, unknown>): string[] {
  * content-addressed (re-run upserts the same pages) and the projection upserts
  * on (event_page_id, date). A crash between writes re-runs to the same state.
  */
-export const runChronicleExtract = Effect.fn('Chronicle.runExtract')(function*(
-  engine: BrainEngine,
-  opts: { slug: string; sourceId?: string; judge?: ChronicleJudge; tz?: string },
+const runChronicleExtractInternal = Effect.fn('Chronicle.runExtract')(function*<R>(
+  opts: RunChronicleExtractOpts<R>,
 ) {
+  const store = yield* ChronicleStore;
   const sourceId = opts.sourceId ?? 'default';
   const tz = opts.tz ?? 'UTC';
-  const page = yield* Effect.tryPromise({
-    try: () => engine.getPage(opts.slug, { sourceId }),
-    catch: (error) => error,
-  });
+  const page = yield* store.getPage(opts.slug, { sourceId });
   if (!page) return { slug: opts.slug, status: 'skipped' as const, events_written: 0, reason: 'page_not_found' };
 
   const fm = (page.frontmatter ?? {}) as Record<string, unknown>;
@@ -123,7 +197,7 @@ export const runChronicleExtract = Effect.fn('Chronicle.runExtract')(function*(
     : typeof fm.date === 'string' ? fm.date
     : null;
   const attendees = collectAttendees(fm);
-  const judge = opts.judge ?? defaultJudge;
+  const judge: ChronicleJudge<R | AiGateway> = opts.judge ?? defaultJudge;
   const judged = yield* judge({
     slug: opts.slug, type: page.type, title: page.title,
     body: page.compiled_truth ?? '', effectiveDate, attendees,
@@ -148,30 +222,34 @@ export const runChronicleExtract = Effect.fn('Chronicle.runExtract')(function*(
     const day = isoDay(when, tz);
     const hash = computeContentHash(`${who.join(',')}|${ev.what}|${opts.slug}`).slice(0, 8);
     const eventSlug = `life/events/${day}-${hash}`;
-    yield* Effect.tryPromise({
-      try: () => engine.putPage(eventSlug, {
+    yield* store.putEventPage(eventSlug, {
+      type: 'event',
+      title: ev.what.slice(0, 120),
+      compiled_truth: `${ev.what} — see [[${opts.slug}]].`,
+      frontmatter: {
         type: 'event',
-        title: ev.what.slice(0, 120),
-        compiled_truth: `${ev.what} — see [[${opts.slug}]].`,
-        frontmatter: {
-          type: 'event',
-          event: { when, who, what: ev.what, where: ev.where ?? null, kind: normalizeKind(ev.kind), depth: opts.slug },
-          captured_via: 'life-chronicle:auto',
-        },
-        effective_date: safeDate(when),
-      }, { sourceId }),
-      catch: (error) => error,
-    });
-    yield* Effect.tryPromise({
-      try: () => engine.upsertEventProjection({ depthSlug: opts.slug, eventSlug, date: day, summary: ev.what, sourceId }),
-      catch: (error) => error,
-    });
+        event: { when, who, what: ev.what, where: ev.where ?? null, kind: normalizeKind(ev.kind), depth: opts.slug },
+        captured_via: 'life-chronicle:auto',
+      },
+      effective_date: safeDate(when),
+    }, { sourceId });
+    yield* store.projectEvent({ depthSlug: opts.slug, eventSlug, date: day, summary: ev.what, sourceId });
     written++;
   }
   return { slug: opts.slug, status: 'extracted' as const, events_written: written };
 });
 
-const defaultJudge: ChronicleJudge = Effect.fn('Chronicle.defaultJudge')(function*(input: ChronicleJudgeInput) {
+export function runChronicleExtract<R>(
+  opts: RunChronicleExtractWithJudge<R>,
+): Effect.Effect<ChronicleExtractResult, unknown, ChronicleStore | R>;
+export function runChronicleExtract(
+  opts: RunChronicleExtractOpts,
+): Effect.Effect<ChronicleExtractResult, unknown, ChronicleStore | AiGateway>;
+export function runChronicleExtract<R>(opts: RunChronicleExtractOpts<R>) {
+  return runChronicleExtractInternal(opts);
+}
+
+const defaultJudge: ChronicleJudge<AiGateway> = Effect.fn('Chronicle.defaultJudge')(function*(input: ChronicleJudgeInput) {
   const gateway = yield* AiGateway;
   if (!(yield* gateway.isAvailable('chat'))) return { events: [] };
   const body = (input.body || '').slice(0, 12_000);

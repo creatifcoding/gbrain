@@ -6,7 +6,7 @@
  */
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
-import { runChronicleExtract, type ChronicleJudge } from '../src/core/chronicle/extract-events.ts';
+
 
 let engine: PGLiteEngine;
 
@@ -24,8 +24,18 @@ afterAll(async () => { await engine.disconnect(); });
 describe('chronicle_projection_health detection', () => {
   test('counts projections whose event page is soft-deleted; zero otherwise', async () => {
     await engine.putPage('meetings/d', { type: 'meeting', title: 'd', compiled_truth: 'x'.repeat(120), effective_date: new Date('2026-06-18T12:00:00Z') });
-    const judge: ChronicleJudge = async () => ({ events: [{ when: '2026-06-18T12:00:00Z', who: [], what: 'an event', kind: 'meeting' }] });
-    await runChronicleExtract(engine, { slug: 'meetings/d', judge });
+    await engine.putPage('life/events/2026-06-18-doctor', {
+      type: 'event',
+      title: 'an event',
+      compiled_truth: 'an event — see [[meetings/d]].',
+      effective_date: new Date('2026-06-18T12:00:00Z'),
+    });
+    await engine.upsertEventProjection({
+      depthSlug: 'meetings/d',
+      eventSlug: 'life/events/2026-06-18-doctor',
+      date: '2026-06-18',
+      summary: 'an event',
+    });
 
     let r = await engine.executeRaw<{ n: number }>(orphanQuery);
     expect(Number(r[0].n)).toBe(0); // healthy: event page live

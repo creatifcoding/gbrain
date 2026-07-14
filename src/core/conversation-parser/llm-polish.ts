@@ -23,6 +23,7 @@
 import { Effect } from 'effect';
 import { runLlmCall, parseLlmJson, type ChatTransport } from './llm-base.ts';
 import type { BrainEngine } from '../engine.ts';
+import type { AiGateway } from '../ai/gateway.ts';
 import { BudgetTrackerService } from '../budget/budget-tracker.ts';
 import type { MatchedMessage } from './types.ts';
 
@@ -52,10 +53,36 @@ If the parse looks already-clean, return {"merge_indices": [], "drop_indices": [
 
 Output ONLY the JSON object. No prose, no fences.`;
 
-interface PolishOps {
+export interface PolishOps {
   merge_indices: number[][];
   drop_indices: number[];
   edits: Array<{ index: number; field: 'speaker' | 'text'; value: string }>;
+}
+
+function isPolishOps(value: unknown): value is PolishOps {
+  if (
+    value === null ||
+    typeof value !== 'object' ||
+    !('merge_indices' in value) ||
+    !('drop_indices' in value) ||
+    !('edits' in value)
+  ) return false;
+  const { merge_indices, drop_indices, edits } = value;
+  return (
+    Array.isArray(merge_indices) &&
+    merge_indices.every((group) => Array.isArray(group) && group.every(Number.isInteger)) &&
+    Array.isArray(drop_indices) &&
+    drop_indices.every(Number.isInteger) &&
+    Array.isArray(edits) &&
+    edits.every((edit) =>
+      edit !== null &&
+      typeof edit === 'object' &&
+      typeof edit.index === 'number' &&
+      Number.isInteger(edit.index) &&
+      (edit.field === 'speaker' || edit.field === 'text') &&
+      typeof edit.value === 'string'
+    )
+  );
 }
 
 export interface RunLlmPolishOpts {
@@ -72,6 +99,10 @@ export interface RunLlmPolishOpts {
   chatTransport?: ChatTransport;
 }
 
+export type RunLlmPolishWithTransport = RunLlmPolishOpts & {
+  chatTransport: ChatTransport;
+};
+
 /**
  * Returns the polished `MatchedMessage[]` OR the input `messages`
  * unchanged on any failure (fail-open).
@@ -84,7 +115,7 @@ export interface RunLlmPolishOpts {
  * Returns the polish delta as the second tuple element so callers
  * (orchestrator → ParseResult) can surface it for debug.
  */
-export const runLlmPolish = Effect.fn('ConversationParser.runLlmPolish')(function*(
+const runLlmPolishInternal = Effect.fn('ConversationParser.runLlmPolish')(function*(
   opts: RunLlmPolishOpts,
 ) {
   const snapshot = yield* (yield* BudgetTrackerService).snapshot();
@@ -108,16 +139,8 @@ export const runLlmPolish = Effect.fn('ConversationParser.runLlmPolish')(functio
     engine: opts.engine,
     chatTransport: opts.chatTransport,
     parse: (text) => {
-      const parsed = parseLlmJson<PolishOps>(text, { array: false });
-      if (
-        parsed === null ||
-        !Array.isArray(parsed.merge_indices) ||
-        !Array.isArray(parsed.drop_indices) ||
-        !Array.isArray(parsed.edits)
-      ) {
-        return null;
-      }
-      return parsed;
+      const parsed = parseLlmJson<unknown>(text, { array: false });
+      return isPolishOps(parsed) ? parsed : null;
     },
   });
   if (ops === null) {
@@ -131,6 +154,24 @@ export const runLlmPolish = Effect.fn('ConversationParser.runLlmPolish')(functio
   const merged = applyPolish(opts.messages, ops);
   return { messages: merged.messages, delta: merged.delta };
 });
+
+export function runLlmPolish(
+  opts: RunLlmPolishWithTransport,
+): Effect.Effect<{
+  messages: MatchedMessage[];
+  delta: { merged: number; dropped: number; edits: number };
+  skipped?: 'headroom' | 'provider';
+}, never, BudgetTrackerService>;
+export function runLlmPolish(
+  opts: RunLlmPolishOpts,
+): Effect.Effect<{
+  messages: MatchedMessage[];
+  delta: { merged: number; dropped: number; edits: number };
+  skipped?: 'headroom' | 'provider';
+}, never, BudgetTrackerService | AiGateway>;
+export function runLlmPolish(opts: RunLlmPolishOpts) {
+  return runLlmPolishInternal(opts);
+}
 
 /**
  * Apply a `PolishOps` to a `MatchedMessage[]`. Pure function;
@@ -146,10 +187,14 @@ export function applyPolish(
   const dropSet = new Set(ops.drop_indices.filter((i) => Number.isInteger(i) && i >= 0));
   const out: MatchedMessage[] = [];
   const idxMap: Map<number, number> = new Map();
+  const appliedMergeKeepers = new Set<number>();
+  let dropped = 0;
 
   for (let i = 0; i < messages.length; i++) {
-    if (dropSet.has(i)) continue;
-    // Skip if this index is being merged INTO a prior group (not the keeper).
+    if (dropSet.has(i)) {
+      dropped++;
+      continue;
+    }
     let mergedInto = -1;
     for (const group of ops.merge_indices) {
       if (group.length < 2) continue;
@@ -158,12 +203,16 @@ export function applyPolish(
         break;
       }
     }
+    if (mergedInto >= 0 && dropSet.has(mergedInto)) {
+      mergedInto = -1;
+    }
     if (mergedInto >= 0) {
       // Append this message's text to the keeper if the keeper is
       // already in `out`.
       const keeperOutIdx = idxMap.get(mergedInto);
       if (keeperOutIdx !== undefined) {
         out[keeperOutIdx].text = `${out[keeperOutIdx].text}\n${messages[i].text}`;
+        appliedMergeKeepers.add(mergedInto);
       }
       continue;
     }
@@ -186,9 +235,9 @@ export function applyPolish(
   return {
     messages: out,
     delta: {
-      merged: ops.merge_indices.filter((g) => g.length >= 2).length,
-      dropped: dropSet.size,
-      edits: ops.edits.length,
+      merged: appliedMergeKeepers.size,
+      dropped,
+      edits: ops.edits.filter((edit) => idxMap.has(edit.index)).length,
     },
   };
 }

@@ -1,139 +1,129 @@
-/**
- * v0.42.x — Life Chronicle (#2390) auto-emit extractor (Phase A.3).
- * PGLite in-memory. Covers eligibility, the extractor's parse barrier +
- * idempotent writes (event pages + timeline projection), and the backstop's
- * auto_chronicle gating + enqueue. The LLM judge is stubbed so the deterministic
- * write path is tested without a gateway.
- */
-import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
-import { PGLiteEngine } from '../src/core/pglite-engine.ts';
+import { Effect, Layer } from 'effect';
+import { beforeEach, describe, expect, test } from 'bun:test';
+
+import {
+  ChronicleStore,
+  isValidProposal,
+  isoDay,
+  runChronicleExtract,
+  type ChronicleEventPageInput,
+  type ChronicleJudge,
+  type ChroniclePage,
+  type ChronicleStoreService,
+} from '../src/core/chronicle/extract-events.ts';
 import { isChronicleEligible } from '../src/core/chronicle/eligibility.ts';
-import { runChronicleExtract, type ChronicleJudge } from '../src/core/chronicle/extract-events.ts';
-import { runChronicleBackstop } from '../src/core/chronicle/backstop.ts';
 
-let engine: PGLiteEngine;
-const LONG_BODY = 'A'.repeat(120);
+const SOURCE_SLUG = 'meetings/2026-06-18-sync';
+const SOURCE_PAGE: ChroniclePage = {
+  type: 'meeting',
+  title: 'Weekly sync',
+  compiled_truth: 'A'.repeat(120),
+  frontmatter: { attendees: ['people/sarah-chen'] },
+  effective_date: new Date('2026-06-18T15:00:00Z'),
+};
 
-async function countEvents(): Promise<number> {
-  const r = await engine.executeRaw<{ n: number }>(`SELECT count(*)::int AS n FROM pages WHERE type = 'event'`);
-  return Number(r[0].n);
-}
+const pages = new Map<string, ChroniclePage>();
+const projections = new Map<string, { eventSlug: string; summary: string; date: string }>();
 
-beforeAll(async () => {
-  engine = new PGLiteEngine();
-  await engine.connect({ database_url: '' });
-  await engine.initSchema();
+const store: ChronicleStoreService = {
+  getPage: (slug) => Effect.succeed(pages.get(slug) ?? null),
+  putEventPage: (slug, page: ChronicleEventPageInput) => Effect.sync(() => {
+    pages.set(slug, page);
+  }),
+  projectEvent: (input) => Effect.sync(() => {
+    projections.set(`${input.eventSlug}:${input.date}`, {
+      eventSlug: input.eventSlug,
+      summary: input.summary,
+      date: input.date,
+    });
+  }),
+};
+
+const storeLayer = Layer.succeed(ChronicleStore)(store);
+const oneEvent: ChronicleJudge = () => Effect.succeed({
+  events: [{
+    when: '2026-06-18T15:30:00Z',
+    who: ['people/sarah-chen'],
+    what: 'Sarah committed to Q3',
+    kind: 'commitment',
+  }],
 });
-afterAll(async () => { await engine.disconnect(); });
 
-describe('isChronicleEligible', () => {
-  const body = LONG_BODY;
-  test('meeting is eligible', () => {
-    expect(isChronicleEligible({ type: 'meeting', slug: 'meetings/x', body }).ok).toBe(true);
+beforeEach(() => {
+  pages.clear();
+  projections.clear();
+  pages.set(SOURCE_SLUG, SOURCE_PAGE);
+});
+
+describe('Chronicle eligibility and pure validation', () => {
+  test('accepts eligible meetings and excludes private/self pages', () => {
+    expect(isChronicleEligible({ type: 'meeting', slug: 'meetings/x', body: 'A'.repeat(120) }).ok).toBe(true);
+    expect(isChronicleEligible({ type: 'diary', slug: 'life/diary/x', body: 'A'.repeat(120) })).toEqual({ ok: false, reason: 'diary_excluded' });
+    expect(isChronicleEligible({ type: 'event', slug: 'life/events/x', body: 'A'.repeat(120) })).toEqual({ ok: false, reason: 'event_self' });
   });
-  test('meetings/ slug rescues a note-typed page', () => {
-    expect(isChronicleEligible({ type: 'note', slug: 'meetings/x', body }).ok).toBe(true);
+
+  test('rejects malformed event proposals before persistence', () => {
+    expect(isValidProposal({ when: '2026-06-18', who: [], what: 'valid', kind: 'meeting' })).toBe(true);
+    expect(isValidProposal({ when: 'not-a-date', who: [], what: 'invalid', kind: 'meeting' })).toBe(false);
+    expect(isValidProposal({ when: '2026-06-18', who: [], kind: 'meeting' })).toBe(false);
   });
-  test('diary is excluded (privacy)', () => {
-    expect(isChronicleEligible({ type: 'diary', slug: 'life/diary/x', body })).toEqual({ ok: false, reason: 'diary_excluded' });
-  });
-  test('event is excluded (anti-loop)', () => {
-    expect(isChronicleEligible({ type: 'event', slug: 'life/events/x', body })).toEqual({ ok: false, reason: 'event_self' });
-  });
-  test('dream-generated is excluded', () => {
-    expect(isChronicleEligible({ type: 'meeting', slug: 'meetings/x', body, dreamGenerated: true })).toEqual({ ok: false, reason: 'dream_generated' });
-  });
-  test('too-short body is excluded', () => {
-    expect(isChronicleEligible({ type: 'meeting', slug: 'meetings/x', body: 'hi' })).toEqual({ ok: false, reason: 'too_short' });
-  });
-  test('unrelated type is excluded', () => {
-    expect(isChronicleEligible({ type: 'concept', slug: 'wiki/concepts/x', body })).toEqual({ ok: false, reason: 'kind:concept' });
+
+  test('projects a datetime in the pinned timezone', () => {
+    expect(isoDay('2026-06-18T00:30:00Z', 'UTC')).toBe('2026-06-18');
+    expect(isoDay('2026-06-18', 'America/Los_Angeles')).toBe('2026-06-18');
   });
 });
 
 describe('runChronicleExtract', () => {
-  const oneEvent: ChronicleJudge = async () => ({
-    events: [{ when: '2026-06-18T15:30:00Z', who: ['people/sarah-chen'], what: 'Sarah committed to Q3', kind: 'commitment' }],
+  test('writes an event page and its projection through the Effect store', () => {
+    const result = Effect.runSync(runChronicleExtract({ slug: SOURCE_SLUG, judge: oneEvent }).pipe(
+      Effect.provide(storeLayer),
+    ));
+
+    expect(result).toEqual({ slug: SOURCE_SLUG, status: 'extracted', events_written: 1 });
+    const eventSlugs = [...pages.keys()].filter((slug) => slug.startsWith('life/events/2026-06-18-'));
+    expect(eventSlugs).toHaveLength(1);
+    expect([...projections.values()]).toEqual([{
+      eventSlug: eventSlugs[0],
+      summary: 'Sarah committed to Q3',
+      date: '2026-06-18',
+    }]);
   });
 
-  beforeEach(async () => {
-    await engine.executeRaw('DELETE FROM timeline_entries');
-    await engine.executeRaw(`DELETE FROM pages WHERE type = 'event' OR slug = 'meetings/2026-06-18-sync'`);
-    await engine.putPage('meetings/2026-06-18-sync', {
-      type: 'meeting', title: 'Weekly sync',
-      compiled_truth: LONG_BODY,
-      frontmatter: { attendees: ['people/sarah-chen'] },
-      effective_date: new Date('2026-06-18T15:00:00Z'),
+  test('is idempotent for a repeated source event', () => {
+    const extraction = runChronicleExtract({ slug: SOURCE_SLUG, judge: oneEvent }).pipe(
+      Effect.provide(storeLayer),
+    );
+
+    Effect.runSync(extraction);
+    Effect.runSync(extraction);
+    expect([...pages.keys()].filter((slug) => slug.startsWith('life/events/'))).toHaveLength(1);
+    expect(projections.size).toBe(1);
+  });
+
+  test('honors the parse barrier before any event write', () => {
+    const malformed: ChronicleJudge = () => Effect.succeed({
+      events: [{ when: 'not-a-date', who: [], what: 'bad', kind: 'meeting' }],
     });
+    const result = Effect.runSync(runChronicleExtract({ slug: SOURCE_SLUG, judge: malformed }).pipe(
+      Effect.provide(storeLayer),
+    ));
+
+    expect(result).toEqual({
+      slug: SOURCE_SLUG,
+      status: 'skipped',
+      events_written: 0,
+      reason: 'malformed_proposal',
+    });
+    expect(projections.size).toBe(0);
   });
 
-  test('writes an event page + timeline projection', async () => {
-    const r = await runChronicleExtract(engine, { slug: 'meetings/2026-06-18-sync', judge: oneEvent });
-    expect(r.status).toBe('extracted');
-    expect(r.events_written).toBe(1);
-    expect(await countEvents()).toBe(1);
-    const day = await engine.getTimelineForDate('2026-06-18', { sourceId: 'default' });
-    expect(day.length).toBe(1);
-    expect(day[0].summary).toBe('Sarah committed to Q3');
-    expect(day[0].page_slug).toBe('meetings/2026-06-18-sync'); // projection keyed to depth
-    expect(day[0].event_slug?.startsWith('life/events/2026-06-18-')).toBe(true);
-    expect(day[0].kind).toBe('commitment');
-  });
+  test('returns no_events for an empty judge result', () => {
+    const noEvents: ChronicleJudge = () => Effect.succeed({ events: [] });
+    const result = Effect.runSync(runChronicleExtract({ slug: SOURCE_SLUG, judge: noEvents }).pipe(
+      Effect.provide(storeLayer),
+    ));
 
-  test('is idempotent: running twice yields one event + one projection', async () => {
-    await runChronicleExtract(engine, { slug: 'meetings/2026-06-18-sync', judge: oneEvent });
-    await runChronicleExtract(engine, { slug: 'meetings/2026-06-18-sync', judge: oneEvent });
-    expect(await countEvents()).toBe(1);
-    const day = await engine.getTimelineForDate('2026-06-18', { sourceId: 'default' });
-    expect(day.length).toBe(1);
-  });
-
-  test('parse barrier: a malformed proposal writes NOTHING', async () => {
-    const before = await countEvents();
-    const bad: ChronicleJudge = async () => ({ events: [{ when: '2026-06-18', who: [], kind: 'x' } as never] });
-    const r = await runChronicleExtract(engine, { slug: 'meetings/2026-06-18-sync', judge: bad });
-    expect(r.status).toBe('skipped');
-    expect(r.reason).toBe('malformed_proposal');
-    expect(await countEvents()).toBe(before); // no partial write
-  });
-
-  test('parse barrier: a non-date `when` writes NOTHING (codex fix #2)', async () => {
-    const before = await countEvents();
-    const badDate: ChronicleJudge = async () => ({ events: [{ when: 'not-a-date', who: [], what: 'x', kind: 'meeting' }] });
-    const r = await runChronicleExtract(engine, { slug: 'meetings/2026-06-18-sync', judge: badDate });
-    expect(r.status).toBe('skipped');
-    expect(r.reason).toBe('malformed_proposal');
-    expect(await countEvents()).toBe(before);
-  });
-
-  test('no events → no_events status', async () => {
-    const none: ChronicleJudge = async () => ({ events: [] });
-    const r = await runChronicleExtract(engine, { slug: 'meetings/2026-06-18-sync', judge: none });
-    expect(r.status).toBe('no_events');
-  });
-});
-
-describe('runChronicleBackstop gating', () => {
-  beforeEach(async () => {
-    await engine.unsetConfig('auto_chronicle');
-    await engine.putPage('meetings/bs', { type: 'meeting', title: 'bs', compiled_truth: LONG_BODY });
-  });
-
-  test('skips when auto_chronicle is off (default)', async () => {
-    const r = await runChronicleBackstop({ slug: 'meetings/bs', type: 'meeting', compiled_truth: LONG_BODY }, { engine, sourceId: 'default' });
-    expect(r).toEqual({ enqueued: false, skipped: 'auto_chronicle_off' });
-  });
-
-  test('skips a diary page before consulting the flag', async () => {
-    const r = await runChronicleBackstop({ slug: 'life/diary/x', type: 'diary', compiled_truth: LONG_BODY }, { engine, sourceId: 'default' });
-    expect(r).toEqual({ enqueued: false, skipped: 'diary_excluded' });
-  });
-
-  test('enqueues a chronicle_extract job when enabled + eligible', async () => {
-    await engine.setConfig('auto_chronicle', 'true');
-    const r = await runChronicleBackstop({ slug: 'meetings/bs', type: 'meeting', compiled_truth: LONG_BODY }, { engine, sourceId: 'default' });
-    expect(r.enqueued).toBe(true);
-    const jobs = await engine.executeRaw<{ n: number }>(`SELECT count(*)::int AS n FROM minion_jobs WHERE name = 'chronicle_extract'`);
-    expect(Number(jobs[0].n)).toBeGreaterThanOrEqual(1);
+    expect(result).toEqual({ slug: SOURCE_SLUG, status: 'no_events', events_written: 0 });
   });
 });

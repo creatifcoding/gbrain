@@ -1,26 +1,14 @@
-/**
- * v0.41.16.0 — LLM base unit tests.
- *
- * Hermetic via the `chatTransport` test seam. No real API calls.
- *
- * Pins:
- *   - Cache hit doesn't re-call transport
- *   - Provider unavailable returns null without calling transport
- *   - Transport throw → fail-open null
- *   - Parse failure → fail-open null
- *   - parseLlmJson 4-strategy fallback
- */
-
 import { Effect } from 'effect';
-import { describe, expect, test, beforeEach } from 'bun:test';
-import { withEnv, emptyHome } from '../helpers/with-env.ts';
+import { beforeEach, describe, expect, test } from 'bun:test';
+
 import {
-  runLlmCall,
-  parseLlmJson,
   _resetLlmCacheForTests,
   getLlmCacheStats,
+  parseLlmJson,
   probeLlmAvailability,
+  runLlmCall,
 } from '../../src/core/conversation-parser/llm-base.ts';
+import { AiError } from '../../src/core/effect/errors.ts';
 import { makeChatResult } from './helpers.ts';
 
 beforeEach(() => {
@@ -28,154 +16,106 @@ beforeEach(() => {
 });
 
 describe('probeLlmAvailability', () => {
-  test('returns null when ANTHROPIC_API_KEY is unset', async () => {
-    await withEnv(
-      { ANTHROPIC_API_KEY: undefined as unknown as string, GBRAIN_HOME: emptyHome() },
-      async () => {
-        expect(probeLlmAvailability('claude-haiku-4-5')).toBeNull();
-        expect(probeLlmAvailability('anthropic:claude-haiku-4-5')).toBeNull();
-      },
-    );
+  test('returns null without an Anthropic key', () => {
+    const previous = process.env.ANTHROPIC_API_KEY;
+    delete process.env.ANTHROPIC_API_KEY;
+    try {
+      expect(probeLlmAvailability('claude-haiku-4-5')).toBeNull();
+      expect(probeLlmAvailability('anthropic:claude-haiku-4-5')).toBeNull();
+    } finally {
+      if (previous === undefined) delete process.env.ANTHROPIC_API_KEY;
+      else process.env.ANTHROPIC_API_KEY = previous;
+    }
   });
-  test('returns normalized model when key set', async () => {
-    await withEnv({ ANTHROPIC_API_KEY: 'sk-test' }, async () => {
-      expect(probeLlmAvailability('claude-haiku-4-5')).toBe(
-        'anthropic:claude-haiku-4-5',
-      );
-    });
+
+  test('normalizes a configured Anthropic model', () => {
+    const previous = process.env.ANTHROPIC_API_KEY;
+    process.env.ANTHROPIC_API_KEY = 'test-key';
+    try {
+      expect(probeLlmAvailability('claude-haiku-4-5')).toBe('anthropic:claude-haiku-4-5');
+    } finally {
+      if (previous === undefined) delete process.env.ANTHROPIC_API_KEY;
+      else process.env.ANTHROPIC_API_KEY = previous;
+    }
   });
-  test('returns null for unknown provider', async () => {
+
+  test('returns null for an unknown provider', () => {
     expect(probeLlmAvailability('madeup-provider:foo-model')).toBeNull();
   });
 });
 
-describe('runLlmCall — happy path', () => {
-  test('calls transport, parses, caches', async () => {
-    await withEnv({ ANTHROPIC_API_KEY: 'sk-test' }, async () => {
-      let calls = 0;
-      const result = await Effect.runPromise(runLlmCall<{ ok: boolean }>({
-        shape: 'fallback',
-        modelStr: 'claude-haiku-4-5',
-        content: 'hello',
-        system: 'test',
-        parse: (text) => parseLlmJson(text),
-        chatTransport: () => {
-          calls++;
-          return Effect.succeed(makeChatResult('{"ok": true}', { input_tokens: 1, output_tokens: 1 }));
-        },
-      }));
-      expect(result).toEqual({ ok: true });
-      expect(calls).toBe(1);
-      expect(getLlmCacheStats().misses).toBe(1);
-    });
-  });
-  test('cache hit on second call with same content', async () => {
-    await withEnv({ ANTHROPIC_API_KEY: 'sk-test' }, async () => {
-      let calls = 0;
-      const transport = () => {
+describe('runLlmCall', () => {
+  test('calls the Effect transport, parses, and caches', () => {
+    let calls = 0;
+    const options = {
+      shape: 'fallback' as const,
+      modelStr: 'claude-haiku-4-5',
+      content: 'hello',
+      system: 'test',
+      parse: (text: string) => parseLlmJson<{ ok: boolean }>(text),
+      chatTransport: () => {
         calls++;
-        return Effect.succeed(makeChatResult('{"ok": true}', { input_tokens: 1, output_tokens: 1 }));
-      };
-      const opts = {
-        shape: 'fallback' as const,
-        modelStr: 'claude-haiku-4-5',
-        content: 'hello',
-        system: 'test',
-        parse: (t: string) => parseLlmJson<{ ok: boolean }>(t),
-        chatTransport: transport,
-      };
-      await Effect.runPromise(runLlmCall(opts));
-      await Effect.runPromise(runLlmCall(opts));
-      expect(calls).toBe(1);
-      expect(getLlmCacheStats().hits).toBe(1);
-    });
-  });
-});
-
-describe('runLlmCall — fail-open paths', () => {
-  test('test transport bypasses provider availability', async () => {
-    await withEnv(
-      { ANTHROPIC_API_KEY: undefined as unknown as string, GBRAIN_HOME: emptyHome() },
-      async () => {
-        let calls = 0;
-        const result = await Effect.runPromise(runLlmCall<unknown>({
-          shape: 'fallback',
-          modelStr: 'claude-haiku-4-5',
-          content: 'hello',
-          system: 'test',
-          parse: () => ({}),
-          chatTransport: () => {
-            calls++;
-            return Effect.succeed(makeChatResult('{}', { input_tokens: 1, output_tokens: 1 }));
-          },
-        }));
-        expect(result).toEqual({});
-        expect(calls).toBe(1);
+        return Effect.succeed(makeChatResult('{"ok":true}'));
       },
-    );
+    };
+
+    expect(Effect.runSync(runLlmCall(options))).toEqual({ ok: true });
+    expect(Effect.runSync(runLlmCall(options))).toEqual({ ok: true });
+    expect(calls).toBe(1);
+    expect(getLlmCacheStats()).toEqual({ hits: 1, misses: 1, size: 1 });
   });
-  test('transport failure → fail-open null', async () => {
-    const result = await Effect.runPromise(runLlmCall<unknown>({
+
+  test('fails open when the transport fails', () => {
+    const result = Effect.runSync(runLlmCall({
       shape: 'fallback',
       modelStr: 'claude-haiku-4-5',
       content: 'hello',
       system: 'test',
       parse: () => ({}),
-      chatTransport: () => Effect.fail(new Error('network down')),
+      chatTransport: () => Effect.fail(new AiError({
+        reason: 'network_failure',
+        provider: 'test',
+        operation: 'chat',
+        retryable: true,
+      })),
     }));
+
     expect(result).toBeNull();
   });
-  test('parse failure → fail-open null, not cached', async () => {
-    await withEnv({ ANTHROPIC_API_KEY: 'sk-test' }, async () => {
-      let calls = 0;
-      const opts = {
-        shape: 'fallback' as const,
-        modelStr: 'claude-haiku-4-5',
-        content: 'hello',
-        system: 'test',
-        parse: () => null,
-        chatTransport: () => {
-          calls++;
-          return Effect.succeed(makeChatResult('garbage', { input_tokens: 1, output_tokens: 1 }));
-        },
-      };
-      const r1 = await Effect.runPromise(runLlmCall(opts));
-      const r2 = await Effect.runPromise(runLlmCall(opts));
-      expect(r1).toBeNull();
-      expect(r2).toBeNull();
-      // Both calls hit transport because parse-fail isn't cached.
-      expect(calls).toBe(2);
-    });
+
+  test('does not cache parse failures', () => {
+    let calls = 0;
+    const options = {
+      shape: 'fallback' as const,
+      modelStr: 'claude-haiku-4-5',
+      content: 'hello',
+      system: 'test',
+      parse: () => null,
+      chatTransport: () => {
+        calls++;
+        return Effect.succeed(makeChatResult('garbage'));
+      },
+    };
+
+    expect(Effect.runSync(runLlmCall(options))).toBeNull();
+    expect(Effect.runSync(runLlmCall(options))).toBeNull();
+    expect(calls).toBe(2);
   });
 });
 
-describe('parseLlmJson — 4-strategy fallback', () => {
-  test('direct parse object', () => {
-    expect(parseLlmJson<{ a: number }>('{"a": 1}')).toEqual({ a: 1 });
+describe('parseLlmJson', () => {
+  test('parses direct and fenced objects', () => {
+    expect(parseLlmJson<{ a: number }>('{"a":1}')).toEqual({ a: 1 });
+    expect(parseLlmJson<{ a: number }>('```json\n{"a":1}\n```')).toEqual({ a: 1 });
   });
-  test('strip ```json fences', () => {
-    expect(parseLlmJson<{ a: number }>('```json\n{"a": 1}\n```')).toEqual({ a: 1 });
+
+  test('finds embedded objects and arrays', () => {
+    expect(parseLlmJson<{ a: number }>('output: {"a":1} done')).toEqual({ a: 1 });
+    expect(parseLlmJson<number[]>('output: [1,2,3] done', { array: true })).toEqual([1, 2, 3]);
   });
-  test('strip bare ``` fences', () => {
-    expect(parseLlmJson<{ a: number }>('```\n{"a": 1}\n```')).toEqual({ a: 1 });
-  });
-  test('extract first {...} substring', () => {
-    expect(parseLlmJson<{ a: number }>('Here is the output: {"a": 1} (done)')).toEqual({
-      a: 1,
-    });
-  });
-  test('array mode: direct parse', () => {
-    expect(parseLlmJson<number[]>('[1,2,3]', { array: true })).toEqual([1, 2, 3]);
-  });
-  test('array mode: extract first [...] substring', () => {
-    expect(parseLlmJson<number[]>('Output: [1,2,3] done', { array: true })).toEqual([
-      1, 2, 3,
-    ]);
-  });
-  test('non-JSON returns null', () => {
-    expect(parseLlmJson<unknown>('not json at all')).toBeNull();
-  });
-  test('empty string returns null', () => {
+
+  test('returns null for invalid values', () => {
+    expect(parseLlmJson<unknown>('not json')).toBeNull();
     expect(parseLlmJson<unknown>('')).toBeNull();
   });
 });

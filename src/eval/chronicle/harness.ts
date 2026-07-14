@@ -1,7 +1,7 @@
 import { Effect, Schema } from 'effect';
 
 import type { BrainEngine } from '../../core/engine.ts';
-import { runChronicleExtract, type ChronicleJudge } from '../../core/chronicle/extract-events.ts';
+import { makeChronicleStore, runChronicleExtract, type ChronicleJudge } from '../../core/chronicle/extract-events.ts';
 
 export interface ChronicleEvalTask {
   readonly id: string;
@@ -44,8 +44,14 @@ export const seedChronicleEvalCorpus = Effect.fn('ChronicleHarness.seed')(
     const judge = (when: string, what: string): ChronicleJudge => () => Effect.succeed({
       events: [{ when, who: [ALICE], what, kind: 'meeting' }],
     });
-    yield* runChronicleExtract(engine, { slug: 'meetings/2026-03-02-am', judge: judge('2026-03-02T09:00:00Z', 'Morning standup') });
-    yield* runChronicleExtract(engine, { slug: 'meetings/2026-03-02-pm', judge: judge('2026-03-02T15:00:00Z', 'Afternoon review') });
+    yield* runChronicleExtract({
+      slug: 'meetings/2026-03-02-am',
+      judge: judge('2026-03-02T09:00:00Z', 'Morning standup'),
+    }).pipe(Effect.provide(makeChronicleStore(engine)));
+    yield* runChronicleExtract({
+      slug: 'meetings/2026-03-02-pm',
+      judge: judge('2026-03-02T15:00:00Z', 'Afternoon review'),
+    }).pipe(Effect.provide(makeChronicleStore(engine)));
 
     yield* enginePromise('merge founder fact', () => engine.mergeOntologyFact({
       entitySlug: ALICE, dimension: 'role', value: 'founder', source: 'meetings/2024-01-10', validFrom: '2024-01-01',

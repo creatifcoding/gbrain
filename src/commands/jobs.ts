@@ -30,6 +30,8 @@ import { makeAiGatewayLiveLayer } from '../core/ai/provider-adapter-live.ts';
 import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
 import { makeBudgetTrackerLayer } from '../core/budget/budget-tracker.ts';
 import { parseNiceValue, applyNiceness, getEffectiveNiceness, formatNice } from '../core/minions/niceness.ts';
+import { runChronicleExtract, makeChronicleStore } from '../core/chronicle/extract-events.ts';
+import { chronicleTz } from '../core/chronicle/config.ts';
 
 function parseFlag(args: string[], flag: string): string | undefined {
   const idx = args.indexOf(flag);
@@ -1527,24 +1529,28 @@ export const registerBuiltinHandlers = (
   // LLM spend per page; no shell). Enqueued by the put_page chronicle backstop
   // and by `gbrain chronicle backfill`. Idempotent (content-addressed event
   // slugs + projection upsert), so a retry re-runs to the same state.
-  register('chronicle_extract', (job) => Effect.tryPromise({
-      try: async () => {
+  register('chronicle_extract', (job) => Effect.gen(function*() {
     const slug = typeof job.data.slug === 'string' ? job.data.slug : undefined;
-    if (!slug) throw new Error('chronicle_extract job requires data.slug');
+    if (!slug) {
+      return yield* Effect.fail(new MinionError({
+        reason: 'job_not_found',
+        operation: 'chronicle_extract',
+        retryable: false,
+      }));
+    }
     const sourceId = typeof job.data.sourceId === 'string' ? job.data.sourceId : undefined;
-    const { runChronicleExtract } = await import('../core/chronicle/extract-events.ts');
-    const { chronicleTz } = await import('../core/chronicle/config.ts');
-    const tz = await chronicleTz(engine);
-    return await runChronicleExtract(engine, {
-      slug,
-      sourceId,
-      tz,
-      signal: (job as { signal?: AbortSignal }).signal,
+    const tz = yield* Effect.tryPromise({
+      try: () => chronicleTz(engine),
+      catch: () => new MinionError({
+        reason: 'sql_failure',
+        operation: 'minion_handler',
+        retryable: false,
+      }),
     });
-
-      },
-      catch: () => new MinionError({ reason: 'sql_failure', operation: 'minion_handler', retryable: false }),
-    }));
+    return yield* runChronicleExtract({ slug, sourceId, tz }).pipe(
+      Effect.provide(makeChronicleStore(engine)),
+    );
+  }));
 
   // v0.41.39 (#1700) — enrich. NOT in PROTECTED_JOB_NAMES: per-call cost is
   // bounded by data.maxCostUsd (default DEFAULT_MAX_COST_USD) and the handler
