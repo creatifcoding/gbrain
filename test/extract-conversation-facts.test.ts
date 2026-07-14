@@ -12,13 +12,16 @@
  */
 
 import { describe, expect, test, beforeAll, afterAll, beforeEach } from 'bun:test';
+import { Effect, Layer, Redacted } from 'effect';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import {
-  __setChatTransportForTests,
-  __setEmbedTransportForTests,
-  resetGateway,
+  AiGateway,
+  AiProviderAdapter,
+  makeAiGatewayLayer,
+  type AiProviderAdapterService,
   type ChatResult,
 } from '../src/core/ai/gateway.ts';
+import { makeBudgetTrackerLayer } from '../src/core/budget/budget-tracker.ts';
 import {
   parseConversationMessages,
   splitIntoSegments,
@@ -41,6 +44,48 @@ import {
 
 function fmt(name: string, date: string, time: string, body: string): string {
   return `**${name}** (${date} ${time}): ${body}`;
+}
+let chatCallIndex = 0;
+
+const factsProvider: AiProviderAdapterService = {
+  embed: async (_config, texts) => texts.map(() => Float32Array.from({ length: 1280 }, () => 0.1)),
+  embedMultimodal: async (_config, inputs) => inputs.map(() => Float32Array.of(0.1)),
+  chat: async (): Promise<ChatResult> => {
+    chatCallIndex++;
+    return {
+      text: JSON.stringify({
+        facts: [{
+          fact: `synthetic fact #${chatCallIndex}`,
+          kind: 'event',
+          entity: 'companies/acme-corp',
+          confidence: 1.0,
+          notability: 'high',
+        }],
+      }),
+      blocks: [],
+      stopReason: 'end',
+      usage: { input_tokens: 100, output_tokens: 50, cache_read_tokens: 0, cache_creation_tokens: 0 },
+      model: 'anthropic:claude-sonnet-4-6',
+      providerId: 'anthropic',
+    };
+  },
+  expand: async () => [],
+  toolLoop: async () => ({} as never),
+  rerank: async () => [],
+};
+
+const factsCoreTestLayer = Layer.merge(
+  makeAiGatewayLayer({
+    chat_model: 'anthropic:claude-sonnet-4-6',
+    embedding_model: 'zeroentropyai:zembed-1',
+    embedding_dimensions: 1280,
+    credentials: Redacted.make({ ANTHROPIC_API_KEY: 'test', ZEROENTROPY_API_KEY: 'test' }),
+  }).pipe(Layer.provide(Layer.succeed(AiProviderAdapter)(factsProvider))),
+  makeBudgetTrackerLayer({ label: 'extract-conversation-facts:test', maxCostUsd: 5 }),
+);
+
+function runFactsCore(engine: PGLiteEngine, opts: Parameters<typeof runExtractConversationFactsCore>[1]) {
+  return Effect.runPromise(runExtractConversationFactsCore(engine, opts).pipe(Effect.provide(factsCoreTestLayer)));
 }
 
 // ---------------------------------------------------------------------------
@@ -252,46 +297,9 @@ describe('runExtractConversationFactsCore', () => {
     await engine.connect({});
     await engine.initSchema();
 
-    // Deterministic chat-transport stub. Records calls + returns one
-    // fact per turn. Real-LLM extraction quality is the eval suite's job.
-    let callIndex = 0;
-    __setChatTransportForTests(async (): Promise<ChatResult> => {
-      callIndex++;
-      return {
-        text: JSON.stringify({
-          facts: [{
-            fact: `synthetic fact #${callIndex}`,
-            kind: 'event',
-            entity: 'companies/acme-corp',
-            confidence: 1.0,
-            notability: 'high',
-          }],
-        }),
-        blocks: [],
-        stopReason: 'end',
-        usage: {
-          input_tokens: 100,
-          output_tokens: 50,
-          cache_read_tokens: 0,
-          cache_creation_tokens: 0,
-        },
-        model: 'stub:stub',
-        providerId: 'stub',
-      };
-    });
-
-    // Deterministic embedding stub.
-    __setEmbedTransportForTests(
-      (async () => ({
-        embeddings: [Array.from({ length: 1536 }, () => 0.1)],
-      })) as never,
-    );
   });
 
   afterAll(async () => {
-    __setChatTransportForTests(null);
-    __setEmbedTransportForTests(null);
-    resetGateway();
     await engine.disconnect();
   });
 
@@ -321,7 +329,7 @@ describe('runExtractConversationFactsCore', () => {
   });
 
   test('dry-run reports segmentation without writing facts', async () => {
-    const result = await runExtractConversationFactsCore(engine, {
+    const result = await runFactsCore(engine, {
       sourceId: 'default',
       slug: 'conversations/imessage/alice-example',
       dryRun: true,
@@ -334,7 +342,7 @@ describe('runExtractConversationFactsCore', () => {
   });
 
   test('non-conversation pages are skipped', async () => {
-    const result = await runExtractConversationFactsCore(engine, {
+    const result = await runFactsCore(engine, {
       sourceId: 'default',
       slug: 'people/alice-example',
       dryRun: true,
@@ -345,7 +353,7 @@ describe('runExtractConversationFactsCore', () => {
   });
 
   test('sinceIso filters already-processed history', async () => {
-    const result = await runExtractConversationFactsCore(engine, {
+    const result = await runFactsCore(engine, {
       sourceId: 'default',
       slug: 'conversations/imessage/alice-example',
       dryRun: true,
@@ -357,7 +365,7 @@ describe('runExtractConversationFactsCore', () => {
   });
 
   test('writes facts with per-segment source_session AND terminal audit row (E16)', async () => {
-    const result = await runExtractConversationFactsCore(engine, {
+    const result = await runFactsCore(engine, {
       sourceId: 'default',
       slug: 'conversations/imessage/alice-example',
       sleepMs: 0,
@@ -381,7 +389,7 @@ describe('runExtractConversationFactsCore', () => {
   });
 
   test('row_num accumulator: segment 2 facts start after segment 1 (Codex C1)', async () => {
-    await runExtractConversationFactsCore(engine, {
+    await runFactsCore(engine, {
       sourceId: 'default',
       slug: 'conversations/imessage/alice-example',
       sleepMs: 0,
@@ -402,21 +410,21 @@ describe('runExtractConversationFactsCore', () => {
   });
 
   test('--force clears resume entry, allowing re-run', async () => {
-    const first = await runExtractConversationFactsCore(engine, {
+    const first = await runFactsCore(engine, {
       sourceId: 'default',
       slug: 'conversations/imessage/alice-example',
       sleepMs: 0,
     });
     expect(first.pages_processed).toBe(1);
     // Re-run without force: no new segments (sinceIso > newest segment endIso).
-    const second = await runExtractConversationFactsCore(engine, {
+    const second = await runFactsCore(engine, {
       sourceId: 'default',
       slug: 'conversations/imessage/alice-example',
       sleepMs: 0,
     });
     expect(second.pages_skipped).toBe(1);
     // Re-run with force: re-processes.
-    const third = await runExtractConversationFactsCore(engine, {
+    const third = await runFactsCore(engine, {
       sourceId: 'default',
       slug: 'conversations/imessage/alice-example',
       sleepMs: 0,
@@ -429,7 +437,7 @@ describe('runExtractConversationFactsCore', () => {
   test('honors facts.extraction_enabled kill-switch (F2)', async () => {
     await engine.setConfig('facts.extraction_enabled', 'false');
     await expect(
-      runExtractConversationFactsCore(engine, {
+      runFactsCore(engine, {
         sourceId: 'default',
         slug: 'conversations/imessage/alice-example',
         sleepMs: 0,
@@ -439,7 +447,7 @@ describe('runExtractConversationFactsCore', () => {
 
   test('--override-disabled bypasses kill-switch', async () => {
     await engine.setConfig('facts.extraction_enabled', 'false');
-    const result = await runExtractConversationFactsCore(engine, {
+    const result = await runFactsCore(engine, {
       sourceId: 'default',
       slug: 'conversations/imessage/alice-example',
       sleepMs: 0,

@@ -13,10 +13,9 @@
  *     `cpMapToEntries`-shape via the public API) match the load-bearing
  *     contracts D2 / D11 / D6 rely on.
  *   - Source-grep structural assertions on the production file: workers
- *     is threaded through, runSlidingPool is wired in, withRefreshingLock
- *     wraps each page, delete-orphans-first is called, preflight fires
- *     at startup, lock-busy is caught + counted + skipped, exit 3 path
- *     exists.
+ *     is threaded through an Effect-native bounded fan-out, each page owns a
+ *     refreshing lease, delete-orphans-first is called, preflight fires
+ *     before work, lock-busy is caught + counted + skipped, and exit 3 remains.
  *
  * End-to-end behavioral test (workers=3 on a seeded PGLite brain with
  * stubbed LLM extractor + cross-process safety simulation) is filed as
@@ -73,10 +72,8 @@ describe('extract-conversation-facts — exported helpers (T5)', () => {
 });
 
 describe('extract-conversation-facts — structural contracts (T5)', () => {
-  test('imports runSlidingPool from worker-pool helper', () => {
-    expect(SRC).toMatch(
-      /import\s*\{\s*runSlidingPool\s*\}\s*from\s*['"]\.\.\/core\/worker-pool\.ts['"]/,
-    );
+  test('uses Effect.forEach with the resolved worker concurrency', () => {
+    expect(SRC).toMatch(/Effect\.forEach\(\s*claimable,\s*processPageWithLock,\s*\{\s*concurrency:\s*workers/);
   });
 
   test('imports parseWorkers + resolveWorkersWithClamp from sync-concurrency', () => {
@@ -84,9 +81,9 @@ describe('extract-conversation-facts — structural contracts (T5)', () => {
     expect(SRC).toMatch(/from\s*['"]\.\.\/core\/sync-concurrency\.ts['"]/);
   });
 
-  test('imports withRefreshingLock + LockUnavailableError from db-lock', () => {
+  test('imports tryAcquireDbLock + LockUnavailableError from db-lock', () => {
     expect(SRC).toMatch(
-      /import\s*\{\s*withRefreshingLock,\s*LockUnavailableError\s*\}\s*from\s*['"]\.\.\/core\/db-lock\.ts['"]/,
+      /import\s*\{\s*tryAcquireDbLock,\s*LockUnavailableError\s*\}\s*from\s*['"]\.\.\/core\/db-lock\.ts['"]/,
     );
   });
 
@@ -101,19 +98,16 @@ describe('extract-conversation-facts — structural contracts (T5)', () => {
   });
 
   test('preflight fires inside runExtractConversationFactsCore body, BEFORE work loop', () => {
-    // Locate the preflight call and the workers resolution; preflight
-    // must appear before the worker-pool fanout so dim drift surfaces
-    // before any LLM spend.
     const preflightIdx = SRC.indexOf('assertFactsEmbeddingDimMatchesConfig(engine)');
-    const poolCallIdx = SRC.indexOf('runSlidingPool(');
+    const poolCallIdx = SRC.indexOf('Effect.forEach(claimable, processPageWithLock');
     expect(preflightIdx).toBeGreaterThan(0);
     expect(poolCallIdx).toBeGreaterThan(0);
     expect(preflightIdx).toBeLessThan(poolCallIdx);
   });
 
-  test('per-page work wrapped in withRefreshingLock (D2 + D12)', () => {
-    expect(SRC).toMatch(/withRefreshingLock\(\s*engine,\s*lockId/);
-    expect(SRC).toMatch(/ttlMinutes:\s*PER_PAGE_LOCK_TTL_MINUTES/);
+  test('per-page work owns and releases an Effect-managed refresh lease (D2 + D12)', () => {
+    expect(SRC).toMatch(/tryAcquireDbLock\(engine,\s*lockId,\s*PER_PAGE_LOCK_TTL_MINUTES\)/);
+    expect(SRC).toMatch(/Effect\.ensuring\(/);
   });
 
   test('LockUnavailableError caught + pages_lock_skipped incremented (D6)', () => {

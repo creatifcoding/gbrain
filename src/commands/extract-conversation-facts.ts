@@ -47,11 +47,8 @@
  *     marks the page complete. Doctor's backlog query checks for the
  *     terminal row, NOT any fact — partial extraction → no terminal →
  *     next run resumes.
- *   - Optional budgetTracker via opts. If a tracker is in opts, use it
- *     as-is (NO `withBudgetTracker` wrap, which would REPLACE the active
- *     tracker per gateway.ts AsyncLocalStorage semantics, defeating an
- *     outer brain-wide cap). If absent, auto-create from `maxCostUsd`
- *     and wrap. Callers explicitly own lifecycle.
+ *   - Budget accounting is a required Effect service. The command core
+ *     never constructs or replaces its operation budget.
  *   - Op-checkpoint string-encoded resume state. Entries are
  *     "<sourceId>|<slug>|<endIso>" strings (op_checkpoints stores
  *     string[] only and is GC'd at 7 days; durable audit is the facts
@@ -64,14 +61,21 @@
  *   `--override-disabled` to force-run.
  */
 
+import { Effect, Layer } from 'effect';
 import type { BrainEngine, NewFact } from '../core/engine.ts';
 import type { Page } from '../core/types.ts';
 import {
   extractFactsFromTurn,
   isFactsExtractionEnabled,
 } from '../core/facts/extract.ts';
-import { isAvailable, withBudgetTracker } from '../core/ai/gateway.ts';
-import { BudgetTracker, BudgetExhausted } from '../core/budget/budget-tracker.ts';
+import { AiGateway } from '../core/ai/gateway.ts';
+import { makeAiGatewayLiveLayer } from '../core/ai/provider-adapter-live.ts';
+import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
+import {
+  BudgetExhausted,
+  BudgetTrackerService,
+  makeBudgetTrackerLayer,
+} from '../core/budget/budget-tracker.ts';
 import { listSources } from '../core/sources-ops.ts';
 import {
   loadOpCheckpoint,
@@ -86,11 +90,10 @@ import { createHash } from 'crypto';
 // per-page advisory lock + delete-orphans-first replay safety. See plan
 // `~/.claude/plans/system-instruction-you-are-working-fancy-creek.md`
 // decisions D2, D6, D9, D11, D12, D13, D15.
-import { runSlidingPool } from '../core/worker-pool.ts';
 import { parseWorkers, resolveWorkersWithClamp } from '../core/sync-concurrency.ts';
-import { withRefreshingLock, LockUnavailableError } from '../core/db-lock.ts';
+import { tryAcquireDbLock, LockUnavailableError } from '../core/db-lock.ts';
 import { assertFactsEmbeddingDimMatchesConfig } from '../core/embedding-dim-check.ts';
-import { writeReceipt, shortRunId } from '../core/extract/receipt-writer.ts';
+import { writeReceipt } from '../core/extract/receipt-writer.ts';
 import { upsertExtractRollup } from '../core/extract/rollup-writer.ts';
 
 // ---------------------------------------------------------------------------
@@ -211,17 +214,6 @@ export interface ExtractConversationFactsCoreOpts {
   sleepMs?: number;
   /** Max segments to process per page (0 = unlimited). */
   segmentLimit?: number;
-  /**
-   * Cost cap (USD). Used when budgetTracker is NOT passed; core
-   * creates a fresh tracker. Default DEFAULT_MAX_COST_USD.
-   */
-  maxCostUsd?: number;
-  /**
-   * Externally-managed BudgetTracker (Eng-v2 C5). If present, core
-   * uses it as-is — no `withBudgetTracker` wrap. Cycle phase passes
-   * a brain-wide tracker; CLI/Minion pass nothing.
-   */
-  budgetTracker?: BudgetTracker;
   /** Bypass `facts.extraction_enabled=false`. Power-user escape. */
   overrideDisabled?: boolean;
   /**
@@ -490,29 +482,29 @@ function readPageBody(page: Page): string {
 
 const TYPES_CONFIG_KEY = 'cycle.conversation_facts_backfill.types';
 
-async function resolveTypesFromConfig(
-  engine: BrainEngine,
-  explicit?: AllowedType[],
-): Promise<AllowedType[]> {
-  if (explicit && explicit.length > 0) return explicit;
-  const raw = await engine.getConfig(TYPES_CONFIG_KEY);
-  if (raw) {
-    try {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) {
-        const filtered = parsed
-          .filter((t): t is string => typeof t === 'string')
-          .filter((t): t is AllowedType => (ALLOWED_TYPES as readonly string[]).includes(t));
-        if (filtered.length > 0) return filtered;
+const resolveTypesFromConfig = Effect.fn('ExtractConversationFacts.resolveTypesFromConfig')(
+  function*(engine: BrainEngine, explicit?: AllowedType[]) {
+    if (explicit && explicit.length > 0) return explicit;
+    const raw = yield* Effect.tryPromise({
+      try: () => engine.getConfig(TYPES_CONFIG_KEY),
+      catch: (error) => error,
+    });
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          const filtered = parsed
+            .filter((t): t is string => typeof t === 'string')
+            .filter((t): t is AllowedType => (ALLOWED_TYPES as readonly string[]).includes(t));
+          if (filtered.length > 0) return filtered;
+        }
+      } catch {
+        // Fall through to the default allowlist.
       }
-    } catch {
-      // fall through to default
     }
-  }
-  // Default: full allowlist when no config and no explicit override.
-  // Mirrors cycle.conversation_facts_backfill.types default.
-  return [...ALLOWED_TYPES];
-}
+    return [...ALLOWED_TYPES];
+  },
+);
 
 // ---------------------------------------------------------------------------
 // v0.41.15.0 helpers (D2 lock + D6 rate-limited log + D11 delete-orphans).
@@ -580,37 +572,27 @@ function logLockBusyRateLimited(sourceId: string, slug: string): void {
  * Returns the number of rows deleted (surfaced in the result counter
  * for operator observability; non-zero means a prior run crashed).
  */
-async function deleteOrphanFactsForPage(
-  engine: BrainEngine,
-  sourceId: string,
-  slug: string,
-): Promise<number> {
-  try {
-    // The two write-source variants this command may have left behind:
-    //   - PER_SEGMENT_SOURCE_PREFIX  ('cli:extract-conversation-facts')
-    //   - TERMINAL_AUDIT_SOURCE      ('cli:extract-conversation-facts:terminal')
-    // Using a LIKE prefix match covers both with one statement.
-    const rows = await engine.executeRaw<{ count: string }>(
-      `WITH del AS (
-         DELETE FROM facts
-         WHERE source_id = $1
-           AND source_markdown_slug = $2
-           AND source LIKE 'cli:extract-conversation-facts%'
-         RETURNING 1
-       )
-       SELECT COUNT(*)::text AS count FROM del`,
-      [sourceId, slug],
-    );
-    const n = parseInt(rows[0]?.count ?? '0', 10);
-    return Number.isFinite(n) ? n : 0;
-  } catch {
-    // Best-effort: a missing source_markdown_slug column on pre-v0.32
-    // brains (or other rare DDL drift) falls through to "no orphans
-    // cleaned." The subsequent insertFacts call will surface any real
-    // schema issues with a clearer error.
-    return 0;
-  }
-}
+const deleteOrphanFactsForPage = Effect.fn('ExtractConversationFacts.deleteOrphans')(
+  function*(engine: BrainEngine, sourceId: string, slug: string) {
+    const rows = yield* Effect.tryPromise({
+      try: () => engine.executeRaw<{ count: string }>(
+        `WITH del AS (
+           DELETE FROM facts
+           WHERE source_id = $1
+             AND source_markdown_slug = $2
+             AND source LIKE 'cli:extract-conversation-facts%'
+           RETURNING 1
+         )
+         SELECT COUNT(*)::text AS count FROM del`,
+        [sourceId, slug],
+      ),
+      catch: () => null,
+    });
+    if (rows === null) return 0;
+    const count = parseInt(rows[0]?.count ?? '0', 10);
+    return Number.isFinite(count) ? count : 0;
+  },
+);
 
 // ---------------------------------------------------------------------------
 // Core extraction loop (single source).
@@ -665,516 +647,287 @@ function cpEntriesToMap(entries: string[]): Map<string, string> {
   return map;
 }
 
-async function processPage(
-  state: ExtractCoreState,
-  page: Page,
-  sinceIso: string | undefined,
-): Promise<{ newEndIso: string | null }> {
-  state.result.pages_considered++;
-
-  // Body cap check first — pre-parse, pre-segment, pre-extraction.
-  const bytes = pageBodyBytes(page);
-  if (bytes > MAX_PAGE_BODY_BYTES) {
-    state.result.pages_skipped_too_large++;
-    process.stderr.write(
-      `[extract-conversation-facts] SKIP ${page.slug}: ${(bytes / 1024 / 1024).toFixed(1)}MB exceeds 25MB cap\n`,
-    );
-    return { newEndIso: null };
-  }
-
-  const body = readPageBody(page);
-  // v0.41.13.0: thread the full Page through the orchestrator so D8
-  // date-derivation chain (frontmatter.date > effective_date >
-  // '1970-01-01') AND timezone_policy warnings apply. The historical
-  // `parseConversationMessages(body)` shape only saw the body, which
-  // meant Telegram-bracket pages with frontmatter dates landed at
-  // 1970-01-01. Now they pick up the correct date.
-  const parseResult = parseConversation(body, { page });
-  const messages = parseResult.messages;
-  if (parseResult.timezone_warning) {
-    process.stderr.write(parseResult.timezone_warning + '\n');
-  }
-  const segments = splitIntoSegments(messages, { sinceIso });
-  if (segments.length === 0) {
-    state.result.pages_skipped++;
-    return { newEndIso: null };
-  }
-
-  // D11: delete-orphans-first replay safety. Wipes any facts written by
-  // a prior crashed / killed / partial run for this (sourceId, slug)
-  // pair before we re-extract. The lock we hold (D2 + D12 refreshing
-  // lock above the caller) guarantees no other worker is writing to
-  // this page right now, so the DELETE+INSERT pair is safe.
-  if (!state.dryRun) {
-    const cleaned = await deleteOrphanFactsForPage(state.engine, state.sourceId, page.slug);
-    if (cleaned > 0) {
-      state.result.orphan_facts_cleaned += cleaned;
-      process.stderr.write(
-        `[extract-conversation-facts] cleaned ${cleaned} orphan fact(s) for ${page.slug} from prior partial run\n`,
-      );
+const processPage = Effect.fn('ExtractConversationFacts.processPage')(
+  function*(state: ExtractCoreState, page: Page, sinceIso: string | undefined) {
+    state.result.pages_considered++;
+    const bytes = pageBodyBytes(page);
+    if (bytes > MAX_PAGE_BODY_BYTES) {
+      state.result.pages_skipped_too_large++;
+      yield* Effect.sync(() => process.stderr.write(
+        `[extract-conversation-facts] SKIP ${page.slug}: ${(bytes / 1024 / 1024).toFixed(1)}MB exceeds 25MB cap\n`,
+      ));
+      return { newEndIso: null };
     }
-  }
 
-  // Page-global row_num: after delete-orphans-first the table has no
-  // rows for this (sourceId, slug), so we always start from 0. Peek
-  // is kept as a defensive fallback for dry-run + non-deleting paths.
-  let rowNum = state.dryRun
-    ? await peekRowNumStart(state.engine, state.sourceId, page.slug)
-    : 0;
-  let newestEnd: string | null = null;
-  let segmentsThisPage = 0;
-  let pageInsertedTotal = 0;
+    const parseResult = parseConversation(readPageBody(page), { page });
+    if (parseResult.timezone_warning) yield* Effect.sync(() => process.stderr.write(parseResult.timezone_warning + '\n'));
+    const segments = splitIntoSegments(parseResult.messages, { sinceIso });
+    if (segments.length === 0) {
+      state.result.pages_skipped++;
+      return { newEndIso: null };
+    }
 
-  for (const seg of segments) {
-    if (state.segmentLimit > 0 && segmentsThisPage >= state.segmentLimit) break;
-    if (state.signal?.aborted) throw new Error('aborted');
+    if (!state.dryRun) {
+      const cleaned = yield* deleteOrphanFactsForPage(state.engine, state.sourceId, page.slug);
+      if (cleaned > 0) {
+        state.result.orphan_facts_cleaned += cleaned;
+        yield* Effect.sync(() => process.stderr.write(
+          `[extract-conversation-facts] cleaned ${cleaned} orphan fact(s) for ${page.slug} from prior partial run\n`,
+        ));
+      }
+    }
 
-    const text = renderSegmentForExtraction(page.title || page.slug, seg);
-    const sessionId = `${PER_SEGMENT_SOURCE_PREFIX}:${page.slug}`;
+    let rowNum = state.dryRun
+      ? yield* peekRowNumStart(state.engine, state.sourceId, page.slug)
+      : 0;
+    let newestEnd: string | null = null;
+    let segmentsThisPage = 0;
+    let pageInsertedTotal = 0;
 
-    let extracted: Awaited<ReturnType<typeof extractFactsFromTurn>> = [];
-    try {
-      extracted = await extractFactsFromTurn({
-        turnText: text,
+    for (const seg of segments) {
+      if (state.segmentLimit > 0 && segmentsThisPage >= state.segmentLimit) break;
+      if (state.signal?.aborted) return yield* Effect.fail(new Error('aborted'));
+      const sessionId = `${PER_SEGMENT_SOURCE_PREFIX}:${page.slug}`;
+      const extracted = yield* extractFactsFromTurn({
+        turnText: renderSegmentForExtraction(page.title || page.slug, seg),
         sessionId,
         source: PER_SEGMENT_SOURCE_PREFIX,
         engine: state.engine,
-        abortSignal: state.signal,
-      });
-    } catch (err) {
-      if (isAbortError(err)) throw err;
-      if (err instanceof BudgetExhausted) throw err;
-      // Per-segment LLM failures are best-effort; loop continues.
-      process.stderr.write(
-        `[extract-conversation-facts] segment ${seg.startIso}..${seg.endIso} extractor failed: ${(err as Error).message}\n`,
+      }).pipe(
+        Effect.catch((error) => {
+          if (error instanceof BudgetExhausted || isAbortError(error)) return Effect.fail(error);
+          return Effect.sync(() => {
+            process.stderr.write(
+              `[extract-conversation-facts] segment ${seg.startIso}..${seg.endIso} extractor failed: ${String(error)}\n`,
+            );
+            return [];
+          });
+        }),
       );
-      extracted = [];
-    }
+      state.result.segments_processed++;
+      segmentsThisPage++;
+      state.result.facts_extracted += extracted.length;
 
-    state.result.segments_processed++;
-    segmentsThisPage++;
-    state.result.facts_extracted += extracted.length;
-
-    if (!state.dryRun && extracted.length > 0) {
-      // Eng-v2 C1 / E11: page-global row_num. Each fact in this batch gets
-      // a unique row_num within (source_id, source_markdown_slug); the
-      // accumulator increments across the segment loop.
-      const rows = extracted.map((fact, i) => ({
-        ...fact,
-        row_num: rowNum + i,
-        source_markdown_slug: page.slug,
-        source: PER_SEGMENT_SOURCE_PREFIX,
-        source_session: sessionId,
-        context:
-          fact.context ?? `from ${page.slug} segment ${seg.startIso}..${seg.endIso}`,
-      }));
-      try {
-        const ins = await state.engine.insertFacts(rows, { source_id: state.sourceId }); // gbrain-allow-direct-insert: canonical bulk extraction path for conversation pages — fences-as-system-of-record doesn't apply because conversations don't carry `## Facts` fences (the chat-log shape is the source-of-truth)
-        pageInsertedTotal += ins.inserted;
-        state.result.facts_inserted += ins.inserted;
-      } catch (err) {
-        if (isAbortError(err)) throw err;
-        // Batch failure is best-effort — segment is the transactional
-        // boundary, so a duplicate-key or constraint error rolls back
-        // this segment only. Loop continues.
-        process.stderr.write(
-          `[extract-conversation-facts] segment ${seg.startIso}..${seg.endIso} insertFacts failed: ${(err as Error).message}\n`,
+      if (!state.dryRun && extracted.length > 0) {
+        const rows = extracted.map((fact, index) => ({
+          ...fact,
+          row_num: rowNum + index,
+          source_markdown_slug: page.slug,
+          source: PER_SEGMENT_SOURCE_PREFIX,
+          source_session: sessionId,
+          context: fact.context ?? `from ${page.slug} segment ${seg.startIso}..${seg.endIso}`,
+        }));
+        const inserted = yield* Effect.tryPromise({
+          try: () => state.engine.insertFacts(rows, { source_id: state.sourceId }),
+          catch: (error) => error,
+        }).pipe(
+          Effect.catch((error) => {
+            if (isAbortError(error)) return Effect.fail(error);
+            return Effect.sync(() => {
+              process.stderr.write(
+                `[extract-conversation-facts] segment ${seg.startIso}..${seg.endIso} insertFacts failed: ${String(error)}\n`,
+              );
+              return { inserted: 0 };
+            });
+          }),
         );
+        pageInsertedTotal += inserted.inserted;
+        state.result.facts_inserted += inserted.inserted;
       }
       rowNum += extracted.length;
-    } else {
-      // dry-run: count for reporting, no DB write.
-      rowNum += extracted.length;
+      newestEnd = seg.endIso;
+      if (state.sleepMs > 0) yield* Effect.sleep(state.sleepMs);
     }
 
-    newestEnd = seg.endIso;
-    if (state.sleepMs > 0) await sleep(state.sleepMs);
-  }
-
-  // Eng-v2 C7 / E16: write terminal audit row after all segments commit
-  // successfully. Only run when not dry-run AND we got through every
-  // segment (no break on segmentLimit; that's an explicit partial run).
-  const fullyProcessed =
-    state.segmentLimit === 0 || segmentsThisPage < state.segmentLimit;
-  if (!state.dryRun && fullyProcessed && newestEnd !== null) {
-    try {
-      await writeTerminalAuditRow(state.engine, state.sourceId, page.slug, rowNum);
-      rowNum++;
-    } catch (err) {
-      if (isAbortError(err)) throw err;
-      // Terminal-row write failure: page is NOT marked complete; next
-      // run resumes. Loud stderr so users see partial-success state.
-      process.stderr.write(
-        `[extract-conversation-facts] ${page.slug} terminal audit write failed: ${(err as Error).message}\n`,
+    const fullyProcessed = state.segmentLimit === 0 || segmentsThisPage < state.segmentLimit;
+    if (!state.dryRun && fullyProcessed && newestEnd !== null) {
+      const terminalWritten = yield* writeTerminalAuditRow(state.engine, state.sourceId, page.slug, rowNum).pipe(
+        Effect.as(true),
+        Effect.catch((error) => {
+          if (isAbortError(error)) return Effect.fail(error);
+          return Effect.sync(() => {
+            process.stderr.write(`[extract-conversation-facts] ${page.slug} terminal audit write failed: ${String(error)}\n`);
+            return false;
+          });
+        }),
       );
-      // Suppress the resume-state update so doctor still flags this page.
-      newestEnd = null;
+      if (terminalWritten) rowNum++;
+      else newestEnd = null;
     }
-  }
+    if (!state.dryRun && newestEnd !== null) state.cpMap.set(cpMapKey(state.sourceId, page.slug), newestEnd);
+    yield* Effect.sync(() => process.stderr.write(
+      `[extract-conversation-facts] ${page.slug}: ${pageInsertedTotal} facts inserted across ${segmentsThisPage} segments\n`,
+    ));
+    state.result.pages_processed++;
+    return { newEndIso: newestEnd };
+  },
+);
 
-  if (!state.dryRun && newestEnd !== null) {
-    // v0.41.15.0 (codex #5/#6): per-page atomic checkpoint write. Mutate
-    // the shared Map in place — JS single-threaded event loop makes
-    // Map.set atomic across parallel workers; we don't need a load-mutate-
-    // flush race. Map serializes back to op-checkpoint string[] at batch
-    // boundaries via the caller's periodic recordCompleted call.
-    state.cpMap.set(cpMapKey(state.sourceId, page.slug), newestEnd);
-  }
-
-  process.stderr.write(
-    `[extract-conversation-facts] ${page.slug}: ${pageInsertedTotal} facts inserted across ${segmentsThisPage} segments\n`,
-  );
-
-  state.result.pages_processed++;
-  return { newEndIso: newestEnd };
-}
-
-async function writeTerminalAuditRow(
-  engine: BrainEngine,
-  sourceId: string,
-  slug: string,
-  rowNum: number,
-): Promise<void> {
-  const fact: NewFact & { row_num: number; source_markdown_slug: string } = {
-    fact: 'EXTRACTION_COMPLETE',
-    kind: 'fact',
-    entity_slug: null,
-    source: TERMINAL_AUDIT_SOURCE,
-    source_session: `${TERMINAL_AUDIT_SOURCE}:${slug}`,
-    confidence: 1.0,
-    notability: 'low',
-    row_num: rowNum,
-    source_markdown_slug: slug,
-  };
-  await engine.insertFacts([fact], { source_id: sourceId }); // gbrain-allow-direct-insert: page-level TERMINAL audit row (Codex C7 / E16) marks extraction completion in the durable facts table — there's no fence equivalent because this is internal audit state, not user-facing knowledge
-}
-
-/**
- * Core entry point — one source per call. Caller (CLI / Minion / cycle
- * phase) handles multi-source iteration externally.
- *
- * Budget tracker semantics:
- *   - If `opts.budgetTracker` is set: use it as-is (no wrap). Caller
- *     owns lifecycle; nested wrap would REPLACE the active tracker.
- *   - If absent: create a fresh tracker scoped to `opts.maxCostUsd`
- *     and run the body inside `withBudgetTracker`.
- */
-export async function runExtractConversationFactsCore(
-  engine: BrainEngine,
-  opts: ExtractConversationFactsCoreOpts,
-  signal?: AbortSignal,
-): Promise<ExtractConversationFactsResult> {
-  const sourceId = opts.sourceId;
-  if (!sourceId) {
-    throw new Error('runExtractConversationFactsCore: opts.sourceId is required');
-  }
-
-  const result: ExtractConversationFactsResult = {
-    pages_considered: 0,
-    pages_processed: 0,
-    pages_skipped: 0,
-    pages_skipped_too_large: 0,
-    pages_skipped_disappeared: 0,
-    pages_lock_skipped: 0,
-    orphan_facts_cleaned: 0,
-    segments_processed: 0,
-    facts_extracted: 0,
-    facts_inserted: 0,
-  };
-
-  // F2: honor brain-wide kill-switch unless overridden.
-  if (!opts.overrideDisabled) {
-    const enabled = await isFactsExtractionEnabled(engine);
-    if (!enabled) {
-      throw new Error(
-        'facts.extraction_enabled=false; pass --override-disabled to force-run',
-      );
-    }
-  }
-
-  // v0.41.15.0 (D15): preflight facts.embedding dim check. Throws a
-  // paste-ready ALTER hint BEFORE the first insert if the configured
-  // embedding_dimensions differs from the facts column width. Doctor
-  // also warns, but doctor-only doesn't close the bug class: new users
-  // who skip doctor crash on first insert with the opaque pgvector
-  // error. Preflight catches them up-front. Result cached per process.
-  if (!opts.dryRun) {
-    await assertFactsEmbeddingDimMatchesConfig(engine);
-  }
-
-  const types = await resolveTypesFromConfig(engine, opts.types);
-  const dryRun = !!opts.dryRun;
-  const sleepMs = opts.sleepMs ?? DEFAULT_INTER_CALL_SLEEP_MS;
-  const segmentLimit = opts.segmentLimit ?? 0;
-
-  // v0.41.15.0 (D9): resolve effective worker count via the PGLite-clamp
-  // wrapper. Embedded engines silently become serial; the explicit
-  // override + auto-concurrency rules from sync-concurrency.ts apply on
-  // Postgres. Page count for the auto-path is unknown ahead of
-  // enumeration, so pass 0 — the wrapper falls back to override-or-1.
-  const workersResolved = resolveWorkersWithClamp(
-    engine,
-    opts.workers,
-    'extract-conversation-facts',
-    0,
-  );
-  const workers = workersResolved.workers;
-
-  const state: ExtractCoreState = {
-    result,
-    engine,
-    sourceId,
-    dryRun,
-    sleepMs,
-    segmentLimit,
-    types,
-    signal,
-    cpMap: new Map(),
-  };
-
-  // Run body. Either inside the externally-provided tracker scope (no
-  // wrap; opts.budgetTracker is in scope upstream OR caller passes it
-  // explicitly via withBudgetTracker), or inside a fresh local wrap.
-  const body = async () => {
-    const cpKey = checkpointKey(sourceId);
-    const initialEntries = await loadOpCheckpoint(engine, cpKey);
-    // v0.41.15.0 (codex #5/#6): hold checkpoint state as a Map so
-    // parallel workers (D9) can mutate it atomically per-page. Serialize
-    // back to op-checkpoint string[] at batch boundaries + final flush.
-    state.cpMap = cpEntriesToMap(initialEntries);
-
-    /**
-     * Wrap processPage in the per-page advisory lock (D2 + D12). The
-     * pool's onItem closes over this so D6's skip-and-continue semantics
-     * land at the right level: a lock-busy page increments the counter,
-     * logs once per (source, minute), and the worker claims the next
-     * page rather than blocking. A hard error from processPage propagates
-     * up; the pool's onError='continue' captures it into failures[].
-     */
-    const processPageWithLock = async (page: Page): Promise<void> => {
-      const lockId = extractConversationFactsLockId(sourceId, page.slug);
-
-      let sinceIso: string | undefined;
-      // Per-page resume: --force clears prior entries; normal path uses
-      // the latest endIso for this (sourceId, slug) from the shared map.
-      if (opts.force) {
-        state.cpMap.delete(cpMapKey(sourceId, page.slug));
-      }
-      const checkpointed = state.cpMap.get(cpMapKey(sourceId, page.slug)) ?? null;
-      sinceIso = pickLaterIso(checkpointed, opts.sinceIso);
-
-      try {
-        await withRefreshingLock(
-          engine,
-          lockId,
-          () => processPage(state, page, sinceIso),
-          { ttlMinutes: PER_PAGE_LOCK_TTL_MINUTES },
-        ).then(() => undefined);
-      } catch (err) {
-        if (err instanceof LockUnavailableError) {
-          // D6: skip-and-continue. Page stays in backlog; next
-          // enumeration picks it up after the holder's terminal row
-          // lands. Rate-limited log so contention doesn't spam stderr.
-          state.result.pages_lock_skipped++;
-          logLockBusyRateLimited(sourceId, page.slug);
-          return;
-        }
-        throw err;
-      }
+const writeTerminalAuditRow = Effect.fn('ExtractConversationFacts.writeTerminalAuditRow')(
+  function*(engine: BrainEngine, sourceId: string, slug: string, rowNum: number) {
+    const fact: NewFact & { row_num: number; source_markdown_slug: string } = {
+      fact: 'EXTRACTION_COMPLETE', kind: 'fact', entity_slug: null,
+      source: TERMINAL_AUDIT_SOURCE,
+      source_session: `${TERMINAL_AUDIT_SOURCE}:${slug}`,
+      confidence: 1.0, notability: 'low', row_num: rowNum, source_markdown_slug: slug,
     };
+    yield* Effect.tryPromise({
+      try: () => engine.insertFacts([fact], { source_id: sourceId }),
+      catch: (error) => error,
+    });
+  },
+);
 
-    if (opts.slug) {
-      const page = await engine.getPage(opts.slug, { sourceId });
-      if (!page) {
-        result.pages_skipped_disappeared++;
-        return;
-      }
-      if (!types.includes(page.type as AllowedType)) {
-        result.pages_skipped++;
-        return;
-      }
+const withPageLock = Effect.fn('ExtractConversationFacts.withPageLock')(
+  function*(engine: BrainEngine, lockId: string, work: Effect.Effect<void, unknown, AiGateway | BudgetTrackerService>) {
+    const handle = yield* Effect.tryPromise({
+      try: () => tryAcquireDbLock(engine, lockId, PER_PAGE_LOCK_TTL_MINUTES),
+      catch: (error) => error,
+    });
+    if (!handle) return yield* Effect.fail(new LockUnavailableError(lockId));
+    const interval = setInterval(() => {
+      void handle.refresh().catch((error) => {
+        process.stderr.write(`[lock-refresh] ${lockId}: ${String(error)}; will retry next tick\n`);
+      });
+    }, Math.max(15_000, (PER_PAGE_LOCK_TTL_MINUTES * 60_000) / 6));
+    interval.unref?.();
+    return yield* work.pipe(Effect.ensuring(
+      Effect.sync(() => clearInterval(interval)).pipe(
+        Effect.andThen(Effect.tryPromise({ try: () => handle.release(), catch: () => undefined })),
+        Effect.asVoid,
+      ),
+    ));
+  },
+);
 
-      await processPageWithLock(page);
-    } else {
-      // Multi-page enumeration: paginate per-type at small batch size to
-      // bound memory (Eng-v2 C8 — 10 × 25MB = 250MB worst case).
-      // v0.41.15.0 (D9): inner per-page loop replaced with runSlidingPool
-      // so parallel workers can claim pages from the batch. The pool
-      // honors AbortSignal at each claim boundary and threads
-      // BudgetExhausted abort (D13) automatically.
-      let processedPagesCount = 0;
-      pageLoop: for (const type of types) {
-        let offset = 0;
-        // eslint-disable-next-line no-constant-condition
-        while (true) {
-          if (signal?.aborted) throw new Error('aborted');
-          if (opts.limit && processedPagesCount >= opts.limit) break pageLoop;
-
-          const batch = await engine.listPages({
-            type,
-            sourceId,
-            limit: PAGE_LIST_BATCH,
-            offset,
-          });
-          if (batch.length === 0) break;
-
-          // Respect --limit at batch granularity: clip the batch so we
-          // never overshoot the cap by `workers - 1` extra pages.
-          let claimable = batch;
-          if (opts.limit) {
-            const remaining = opts.limit - processedPagesCount;
-            if (remaining < batch.length) claimable = batch.slice(0, remaining);
+/** Strict per-source Effect program. Infrastructure is supplied by the caller. */
+export const runExtractConversationFactsCore = Effect.fn('ExtractConversationFacts.runCore')(
+  function*(engine: BrainEngine, opts: ExtractConversationFactsCoreOpts, signal?: AbortSignal) {
+    if (!opts.sourceId) return yield* Effect.fail(new Error('runExtractConversationFactsCore: opts.sourceId is required'));
+    const sourceId = opts.sourceId;
+    const budget = yield* BudgetTrackerService;
+    yield* AiGateway;
+    const result: ExtractConversationFactsResult = {
+      pages_considered: 0, pages_processed: 0, pages_skipped: 0, pages_skipped_too_large: 0,
+      pages_skipped_disappeared: 0, pages_lock_skipped: 0, orphan_facts_cleaned: 0,
+      segments_processed: 0, facts_extracted: 0, facts_inserted: 0,
+    };
+    if (!opts.overrideDisabled && !(yield* isFactsExtractionEnabled(engine))) {
+      return yield* Effect.fail(new Error('facts.extraction_enabled=false; pass --override-disabled to force-run'));
+    }
+    if (!opts.dryRun) yield* assertFactsEmbeddingDimMatchesConfig(engine);
+    const types = yield* resolveTypesFromConfig(engine, opts.types);
+    const dryRun = !!opts.dryRun;
+    const workers = resolveWorkersWithClamp(engine, opts.workers, 'extract-conversation-facts', 0).workers;
+    const state: ExtractCoreState = {
+      result, engine, sourceId, dryRun, sleepMs: opts.sleepMs ?? DEFAULT_INTER_CALL_SLEEP_MS,
+      segmentLimit: opts.segmentLimit ?? 0, types, signal, cpMap: new Map(),
+    };
+    const body = Effect.fn('ExtractConversationFacts.runPages')(function*() {
+      const cpKey = checkpointKey(sourceId);
+      state.cpMap = cpEntriesToMap(yield* Effect.tryPromise({
+        try: () => loadOpCheckpoint(engine, cpKey),
+        catch: (error) => error,
+      }));
+      const processPageWithLock = (page: Page) => Effect.gen(function*() {
+        if (opts.force) state.cpMap.delete(cpMapKey(sourceId, page.slug));
+        const sinceIso = pickLaterIso(state.cpMap.get(cpMapKey(sourceId, page.slug)), opts.sinceIso);
+        yield* withPageLock(engine, extractConversationFactsLockId(sourceId, page.slug), processPage(state, page, sinceIso).pipe(Effect.asVoid)).pipe(
+          Effect.catch((error) => error instanceof LockUnavailableError
+            ? Effect.sync(() => {
+              state.result.pages_lock_skipped++;
+              logLockBusyRateLimited(sourceId, page.slug);
+            })
+            : Effect.fail(error)),
+        );
+      });
+      if (opts.slug) {
+        const page = yield* Effect.tryPromise({ try: () => engine.getPage(opts.slug!, { sourceId }), catch: (error) => error });
+        if (!page) result.pages_skipped_disappeared++;
+        else if (!types.includes(page.type as AllowedType)) result.pages_skipped++;
+        else yield* processPageWithLock(page);
+      } else {
+        let processedPagesCount = 0;
+        for (const type of types) {
+          let offset = 0;
+          while (true) {
+            if (signal?.aborted) return yield* Effect.fail(new Error('aborted'));
+            if (opts.limit && processedPagesCount >= opts.limit) break;
+            const batch = yield* Effect.tryPromise({
+              try: () => engine.listPages({ type, sourceId, limit: PAGE_LIST_BATCH, offset }),
+              catch: (error) => error,
+            });
+            if (batch.length === 0) break;
+            const claimable = opts.limit ? batch.slice(0, opts.limit - processedPagesCount) : batch;
+            yield* Effect.forEach(claimable, processPageWithLock, { concurrency: workers, discard: true });
+            processedPagesCount += claimable.length;
+            offset += batch.length;
+            if (batch.length < PAGE_LIST_BATCH) break;
+            if (!dryRun) yield* Effect.tryPromise({
+              try: () => recordCompleted(engine, cpKey, cpMapToEntries(state.cpMap)),
+              catch: (error) => error,
+            });
           }
-
-          await runSlidingPool({
-            items: claimable,
-            workers,
-            signal,
-            onItem: (page) => processPageWithLock(page),
-            failureLabel: (page) => page.slug,
-          });
-
-          processedPagesCount += claimable.length;
-          offset += batch.length;
-          if (batch.length < PAGE_LIST_BATCH) break;
-
-          // Persist checkpoint between batches so a crash mid-walk
-          // doesn't lose all progress.
-          if (!dryRun) {
-            await recordCompleted(engine, checkpointKey(sourceId), cpMapToEntries(state.cpMap));
-          }
+          if (opts.limit && processedPagesCount >= opts.limit) break;
         }
       }
-    }
-
-    // Final checkpoint flush.
-    if (!dryRun) {
-      await recordCompleted(engine, checkpointKey(sourceId), cpMapToEntries(state.cpMap));
-    }
-  };
-
-  try {
-    if (opts.budgetTracker) {
-      // Caller-managed scope — use as-is, no wrap (nested wrap REPLACES
-      // tracker per gateway.ts AsyncLocalStorage semantics).
-      await body();
-    } else {
-      const tracker = new BudgetTracker({
-        maxCostUsd: opts.maxCostUsd ?? DEFAULT_MAX_COST_USD,
-        label: `extract-conversation-facts:${sourceId}`,
+      if (!dryRun) yield* Effect.tryPromise({
+        try: () => recordCompleted(engine, cpKey, cpMapToEntries(state.cpMap)),
+        catch: (error) => error,
       });
-      try {
-        await withBudgetTracker(tracker, body);
-      } finally {
-        result.spent_usd = tracker.totalSpent;
-      }
+    });
+    yield* body().pipe(Effect.catch((error) => error instanceof BudgetExhausted
+      ? Effect.gen(function*() {
+        result.budget_exhausted = true;
+        result.spent_usd = (yield* budget.snapshot()).cumulativeCostUsd;
+        yield* writeRunReceiptAndRollup(engine, sourceId, result, true);
+      })
+      : Effect.fail(error),
+    ));
+    if (!result.budget_exhausted) {
+      result.spent_usd = (yield* budget.snapshot()).cumulativeCostUsd;
+      yield* writeRunReceiptAndRollup(engine, sourceId, result, false);
     }
-  } catch (err) {
-    if (err instanceof BudgetExhausted) {
-      result.budget_exhausted = true;
-      if (opts.budgetTracker) {
-        result.spent_usd = opts.budgetTracker.totalSpent;
-      }
-      // Fall through to receipt+rollup write so the partial run is
-      // still observable in extract_health doctor + extracts/ pages.
-      await writeRunReceiptAndRollup(engine, sourceId, result, /* halted */ true);
-      // Return partial result — caller (CLI / Minion) decides how to
-      // surface. NOT a thrown failure.
-      return result;
-    }
-    throw err;
-  }
+    return result;
+  },
+);
 
-  // v0.42 — Wave B1: extract-conversation-facts writes a receipt page
-  // (queryable + citable per D-EXTRACT-17/19) AND UPSERTs the per-day
-  // rollup row (best-effort cache per F-OUT-19). Both are best-effort —
-  // failures stderr-warn but never fail the parent operation.
-  await writeRunReceiptAndRollup(engine, sourceId, result, /* halted */ false);
-
-  return result;
-}
-
-/**
- * v0.42 — Wave B1: best-effort receipt + rollup writes at the end of an
- * extract-conversation-facts run. Skips the receipt page when the run
- * extracted ZERO facts (no-op runs don't need brain memory) but always
- * UPSERTs the rollup row so doctor sees the cycle ran.
- *
- * `halted` true means the run hit a budget cap mid-flight; receipt
- * carries that state in its frontmatter (round='full' regardless; the
- * halt is recorded as a halt_delta=1 in the rollup table).
- */
-async function writeRunReceiptAndRollup(
-  engine: BrainEngine,
-  sourceId: string,
-  result: ExtractConversationFactsResult,
-  halted: boolean,
-): Promise<void> {
-  const now = new Date().toISOString();
-  // run_id: stable-ish identifier for this run. Includes day so multiple
-  // runs of the same source on different days don't collide on the
-  // receipt slug. shortRunId() truncates to 8 chars.
-  const runId = `ecf-${Date.now().toString(36)}-${sourceId.slice(0, 4)}`;
-
-  // Receipt write: only when the run actually inserted facts.
-  if (result.facts_inserted > 0) {
-    try {
-      await writeReceipt(engine, {
-        kind: 'facts.conversation',
-        source_id: sourceId,
-        run_id: runId,
-        round: 'full',
-        extracted_at: now,
-        total_rows: result.facts_inserted,
-        cost_usd: result.spent_usd ?? 0,
-        summary: `Extracted ${result.facts_inserted} facts from ${result.pages_processed}/${result.pages_considered} eligible pages.`,
+const writeRunReceiptAndRollup = Effect.fn('ExtractConversationFacts.writeReceiptAndRollup')(
+  function*(engine: BrainEngine, sourceId: string, result: ExtractConversationFactsResult, halted: boolean) {
+    const runId = `ecf-${Date.now().toString(36)}-${sourceId.slice(0, 4)}`;
+    if (result.facts_inserted > 0) {
+      yield* Effect.tryPromise({
+        try: () => writeReceipt(engine, {
+          kind: 'facts.conversation', source_id: sourceId, run_id: runId, round: 'full',
+          extracted_at: new Date().toISOString(), total_rows: result.facts_inserted,
+          cost_usd: result.spent_usd ?? 0,
+          summary: `Extracted ${result.facts_inserted} facts from ${result.pages_processed}/${result.pages_considered} eligible pages.`,
+        }),
+        catch: () => undefined,
       });
-    } catch (err) {
-      // Best-effort: receipt write failure shouldn't kill the run.
-      // The audit trail lives in the facts table (terminal rows) +
-      // optionally the new audit JSONL once wired.
-      const msg = (err as Error).message || String(err);
-      console.error(`[extract-conversation-facts] receipt write failed: ${msg}`);
     }
-  }
+    yield* Effect.tryPromise({
+      try: () => upsertExtractRollup(engine, {
+        kind: 'facts.conversation', source_id: sourceId, cost_delta: result.spent_usd ?? 0,
+        round_completed_delta: halted ? 0 : 1, halt_delta: halted ? 1 : 0,
+      }),
+      catch: () => undefined,
+    });
+  },
+);
 
-  // Rollup UPSERT: ALWAYS fire so doctor's extract_health sees the
-  // cycle ran (even no-op runs are signal — they prove the extractor
-  // was alive). Best-effort per F-OUT-19.
-  await upsertExtractRollup(engine, {
-    kind: 'facts.conversation',
-    source_id: sourceId,
-    cost_delta: result.spent_usd ?? 0,
-    round_completed_delta: halted ? 0 : 1,
-    halt_delta: halted ? 1 : 0,
-  });
-}
-
-/**
- * Look up the max row_num already in facts for this (source_id, slug),
- * so the page-global accumulator continues from the right place on resume.
- */
-async function peekRowNumStart(
-  engine: BrainEngine,
-  sourceId: string,
-  slug: string,
-): Promise<number> {
-  try {
-    const rows = await engine.executeRaw<{ max_row: number | null }>(
-      `SELECT COALESCE(MAX(row_num), -1) AS max_row
-         FROM facts
-        WHERE source_id = $1 AND source_markdown_slug = $2`,
-      [sourceId, slug],
-    );
-    const maxRow = rows[0]?.max_row ?? -1;
-    return Number(maxRow) + 1;
-  } catch {
-    // Pre-migration brains may not have source_markdown_slug populated.
-    // Fall back to 0; insertFacts will fail with a clearer error if
-    // there's a real collision.
-    return 0;
-  }
-}
+const peekRowNumStart = Effect.fn('ExtractConversationFacts.peekRowNumStart')(
+  function*(engine: BrainEngine, sourceId: string, slug: string) {
+    const rows = yield* Effect.tryPromise({
+      try: () => engine.executeRaw<{ max_row: number | null }>(
+        `SELECT COALESCE(MAX(row_num), -1) AS max_row FROM facts WHERE source_id = $1 AND source_markdown_slug = $2`,
+        [sourceId, slug],
+      ),
+      catch: () => null,
+    });
+    return rows === null ? 0 : Number(rows[0]?.max_row ?? -1) + 1;
+  },
+);
 
 // ---------------------------------------------------------------------------
 // CLI parsing + handler.
@@ -1333,80 +1086,50 @@ function buildJobParams(args: string[]): Record<string, unknown> {
   };
 }
 
-export async function runExtractConversationFacts(
-  engine: BrainEngine,
-  args: string[],
-): Promise<void> {
-  // --help short-circuit.
-  if (args.includes('--help') || args.includes('-h')) {
-    console.log(HELP);
-    return;
-  }
+const runExtractConversationFactsProgram = Effect.fn('ExtractConversationFacts.runCli')(
+  function*(engine: BrainEngine, args: string[]) {
+    if (args.includes('--help') || args.includes('-h')) {
+      yield* Effect.sync(() => console.log(HELP));
+      return;
+    }
+    const backgrounded = yield* Effect.tryPromise({
+      try: () => maybeBackground({ engine, args, jobName: 'extract-conversation-facts', paramBuilder: buildJobParams }),
+      catch: (error) => error,
+    });
+    if (backgrounded) return;
 
-  // --background path.
-  const backgrounded = await maybeBackground({
-    engine,
-    args,
-    jobName: 'extract-conversation-facts',
-    paramBuilder: buildJobParams,
-  });
-  if (backgrounded) return;
-
-  const parsed = parseArgs(args);
-  if (parsed.error) {
-    console.error(parsed.error);
-    console.error(HELP);
-    process.exit(1);
-  }
-
-  // Chat gateway is required for non-dry-run.
-  if (!parsed.dryRun && !isAvailable('chat')) {
-    console.error('Chat gateway unavailable. Configure an Anthropic or compatible chat model, or pass --dry-run to preview segmentation.');
-    process.exit(1);
-  }
-
-  // Aggregate result across all sources.
-  const aggregate: ExtractConversationFactsResult = {
-    pages_considered: 0,
-    pages_processed: 0,
-    pages_skipped: 0,
-    pages_skipped_too_large: 0,
-    pages_skipped_disappeared: 0,
-    pages_lock_skipped: 0,
-    orphan_facts_cleaned: 0,
-    segments_processed: 0,
-    facts_extracted: 0,
-    facts_inserted: 0,
-  };
-  let totalSpent = 0;
-  let anyBudgetExhausted = false;
-
-  const progress = createProgress(cliOptsToProgressOptions(getCliOptions()));
-
-  // Multi-source enumeration when --source-id NOT set.
-  const sourceIds: string[] = parsed.sourceId
-    ? [parsed.sourceId]
-    : (await listSources(engine)).map((s) => s.id);
-
-  progress.start('extract.conversation_facts', sourceIds.length);
-
-  try {
-    for (const sourceId of sourceIds) {
-      const perSource = await runExtractConversationFactsCore(engine, {
-        sourceId,
-        types: parsed.types,
-        slug: parsed.slug,
-        dryRun: parsed.dryRun,
-        limit: parsed.limit,
-        sinceIso: parsed.sinceIso,
-        force: parsed.force,
-        sleepMs: parsed.sleepMs,
-        segmentLimit: parsed.segmentLimit,
-        maxCostUsd: parsed.maxCostUsd,
-        overrideDisabled: parsed.overrideDisabled,
-        workers: parsed.workers,
+    const parsed = parseArgs(args);
+    if (parsed.error) {
+      yield* Effect.sync(() => {
+        console.error(parsed.error);
+        console.error(HELP);
       });
+      return yield* Effect.fail(new Error(parsed.error));
+    }
+    const gateway = yield* AiGateway;
+    if (!parsed.dryRun && !(yield* gateway.isAvailable('chat'))) {
+      return yield* Effect.fail(new Error(
+        'Chat gateway unavailable. Configure an Anthropic or compatible chat model, or pass --dry-run to preview segmentation.',
+      ));
+    }
 
+    const aggregate: ExtractConversationFactsResult = {
+      pages_considered: 0, pages_processed: 0, pages_skipped: 0, pages_skipped_too_large: 0,
+      pages_skipped_disappeared: 0, pages_lock_skipped: 0, orphan_facts_cleaned: 0,
+      segments_processed: 0, facts_extracted: 0, facts_inserted: 0,
+    };
+    let totalSpent = 0;
+    let anyBudgetExhausted = false;
+    const sourceIds = parsed.sourceId
+      ? [parsed.sourceId]
+      : (yield* Effect.tryPromise({ try: () => listSources(engine), catch: (error) => error })).map((source) => source.id);
+    const progress = createProgress(cliOptsToProgressOptions(getCliOptions()));
+    yield* Effect.sync(() => progress.start('extract.conversation_facts', sourceIds.length));
+    yield* Effect.forEach(sourceIds, (sourceId) => runExtractConversationFactsCore(engine, {
+      sourceId, types: parsed.types, slug: parsed.slug, dryRun: parsed.dryRun, limit: parsed.limit,
+      sinceIso: parsed.sinceIso, force: parsed.force, sleepMs: parsed.sleepMs,
+      segmentLimit: parsed.segmentLimit, overrideDisabled: parsed.overrideDisabled, workers: parsed.workers,
+    }).pipe(Effect.tap((perSource) => Effect.sync(() => {
       aggregate.pages_considered += perSource.pages_considered;
       aggregate.pages_processed += perSource.pages_processed;
       aggregate.pages_skipped += perSource.pages_skipped;
@@ -1417,52 +1140,43 @@ export async function runExtractConversationFacts(
       aggregate.segments_processed += perSource.segments_processed;
       aggregate.facts_extracted += perSource.facts_extracted;
       aggregate.facts_inserted += perSource.facts_inserted;
-      if (perSource.budget_exhausted) anyBudgetExhausted = true;
-      if (perSource.spent_usd) totalSpent += perSource.spent_usd;
-
+      anyBudgetExhausted ||= perSource.budget_exhausted === true;
+      totalSpent += perSource.spent_usd ?? 0;
       progress.tick(1, `${sourceId}: ${perSource.facts_inserted} facts inserted`);
+    }))), { discard: true }).pipe(Effect.ensuring(Effect.sync(() => progress.finish())));
+
+    yield* Effect.sync(() => {
+      const verb = parsed.dryRun ? '(dry run) would extract' : 'extracted';
+      console.log(`\nDone: ${verb} ${aggregate.facts_extracted} facts (${aggregate.facts_inserted} inserted) across ${aggregate.segments_processed} segments from ${aggregate.pages_processed}/${aggregate.pages_considered} pages in ${sourceIds.length} source(s). Spent ~$${totalSpent.toFixed(4)}.`);
+      if (aggregate.pages_skipped > 0) console.log(`  Skipped ${aggregate.pages_skipped} page(s) with no new segments since last checkpoint.`);
+      if (aggregate.pages_skipped_too_large > 0) console.log(`  Skipped ${aggregate.pages_skipped_too_large} page(s) exceeding ${MAX_PAGE_BODY_BYTES / 1024 / 1024}MB body cap.`);
+      if (aggregate.pages_skipped_disappeared > 0) console.log(`  Skipped ${aggregate.pages_skipped_disappeared} page(s) that disappeared between enumeration and fetch.`);
+      if (aggregate.pages_lock_skipped > 0) console.log(`  Skipped ${aggregate.pages_lock_skipped} page(s) held by another worker / process (will retry next run).`);
+      if (aggregate.orphan_facts_cleaned > 0) console.log(`  Cleaned ${aggregate.orphan_facts_cleaned} orphan fact(s) from prior partial runs (D11 replay safety).`);
+      if (anyBudgetExhausted) console.log('  Budget cap reached. Re-run with a higher --max-cost-usd to continue.');
+    });
+    if (aggregate.pages_lock_skipped > 0 && !anyBudgetExhausted) {
+      yield* Effect.sync(() => process.exit(3));
     }
-  } finally {
-    progress.finish();
-  }
+  },
+);
 
-  const verb = parsed.dryRun ? '(dry run) would extract' : 'extracted';
-  console.log(
-    `\nDone: ${verb} ${aggregate.facts_extracted} facts ` +
-    `(${aggregate.facts_inserted} inserted) across ${aggregate.segments_processed} segments ` +
-    `from ${aggregate.pages_processed}/${aggregate.pages_considered} pages ` +
-    `in ${sourceIds.length} source(s). ` +
-    `Spent ~$${totalSpent.toFixed(4)}.`,
+/**
+ * CLI-edge composition for the command's gateway and budget services.
+ * Dispatch owns evaluation at the process boundary.
+ */
+export const runExtractConversationFacts = (engine: BrainEngine, args: string[]) => {
+  const parsed = parseArgs(args);
+  return runExtractConversationFactsProgram(engine, args).pipe(
+    Effect.provide(Layer.merge(
+      makeAiGatewayLiveLayer(buildGatewayConfig(loadConfig() ?? {})),
+      makeBudgetTrackerLayer({
+        maxCostUsd: parsed.maxCostUsd ?? DEFAULT_MAX_COST_USD,
+        label: 'extract-conversation-facts',
+      }),
+    )),
   );
-  if (aggregate.pages_skipped > 0) {
-    console.log(`  Skipped ${aggregate.pages_skipped} page(s) with no new segments since last checkpoint.`);
-  }
-  if (aggregate.pages_skipped_too_large > 0) {
-    console.log(`  Skipped ${aggregate.pages_skipped_too_large} page(s) exceeding ${MAX_PAGE_BODY_BYTES / 1024 / 1024}MB body cap.`);
-  }
-  if (aggregate.pages_skipped_disappeared > 0) {
-    console.log(`  Skipped ${aggregate.pages_skipped_disappeared} page(s) that disappeared between enumeration and fetch.`);
-  }
-  if (aggregate.pages_lock_skipped > 0) {
-    console.log(`  Skipped ${aggregate.pages_lock_skipped} page(s) held by another worker / process (will retry next run).`);
-  }
-  if (aggregate.orphan_facts_cleaned > 0) {
-    console.log(`  Cleaned ${aggregate.orphan_facts_cleaned} orphan fact(s) from prior partial runs (D11 replay safety).`);
-  }
-  if (anyBudgetExhausted) {
-    console.log(`  Budget cap reached. Re-run with a higher --max-cost-usd to continue.`);
-  }
-
-  // v0.41.15.0 (codex #3): exit 3 when pages were skipped due to
-  // lock-busy AND no hard failures fired. "Incomplete run, please
-  // re-run" — distinct from exit 1 (hard failure) and 0 (clean).
-  // anyBudgetExhausted doesn't trigger exit 3; the budget message
-  // above already tells the user what to do, and exit 0 is the right
-  // signal for "ran to the cap intentionally."
-  if (aggregate.pages_lock_skipped > 0 && !anyBudgetExhausted) {
-    process.exit(3);
-  }
-}
+};
 
 // ---------------------------------------------------------------------------
 // Helpers.
@@ -1480,9 +1194,6 @@ function pickLaterIso(
   return undefined;
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
 
 function isAbortError(err: unknown): boolean {
   if (!(err instanceof Error)) return false;
