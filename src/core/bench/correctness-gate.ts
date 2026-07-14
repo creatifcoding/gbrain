@@ -18,6 +18,7 @@
  */
 
 import { Effect } from 'effect';
+import type { AiGateway } from '../ai/gateway.ts';
 import type { BrainEngine } from '../engine.ts';
 import { hybridSearch } from '../search/hybrid.ts';
 import {
@@ -38,7 +39,7 @@ export interface CorrectnessGateOpts {
    * Tests inject a stub to drive deterministic per-query behavior without
    * a real brain.
    */
-  searchFn?: (engine: BrainEngine, query: string, opts: { limit: number }) => Effect.Effect<Array<{ source_id?: string; slug: string }>, unknown>;
+  searchFn?: (engine: BrainEngine, query: string, opts: { limit: number }) => Effect.Effect<Array<{ source_id?: string; slug: string }>, unknown, AiGateway>;
 }
 
 export interface PerQueryResult {

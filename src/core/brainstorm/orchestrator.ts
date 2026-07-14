@@ -42,6 +42,7 @@ import {
   type JudgeIdeaResult,
   type JudgeConfig,
 } from './judges.ts';
+import { classifyBrainstormError } from './error-classify.ts';
 import { canonicalLookup } from '../model-pricing.ts';
 import { ensureWellFormed } from '../text-safe.ts';
 
@@ -464,7 +465,7 @@ const runBrainstormImpl = Effect.fn('Brainstorm.runImpl')(function*(
     model: opts.modelOverride ?? 'anthropic:claude-sonnet-4-6',
     skip: opts.skipCostPreview === true,
     stderrWrite: stderr,
-  }));
+  });
   if (aborted) {
     return yield* Effect.fail(new Error('brainstorm: aborted before run (Ctrl-C during cost preview window)'));
   }
@@ -502,11 +503,11 @@ const runBrainstormImpl = Effect.fn('Brainstorm.runImpl')(function*(
     stderr(`[${profile.label}] WARN: question embedding failed (${error instanceof Error ? error.message : String(error)}); distance scores will be neutral.\n`);
   }
 
-  let closeResults = yield* Effect.tryPromise(() => hybridSearch(engine, opts.question, {
+  let closeResults = yield* hybridSearch(engine, opts.question, {
     limit: profile.k_close,
     sourceId: opts.sourceId,
     sourceIds: opts.sourceIds,
-  }));
+  });
   const seen = new Set<string>();
   closeResults = closeResults.filter((result) => !seen.has(result.slug) && (seen.add(result.slug), true));
   if (closeResults.length === 0) {
@@ -521,7 +522,7 @@ const runBrainstormImpl = Effect.fn('Brainstorm.runImpl')(function*(
     sourceId: opts.sourceId,
     sourceIds: opts.sourceIds,
     maxFarSet: opts.maxFarSet,
-  }));
+  });
   if (farResult.short_of_target) {
     stderr(`[${profile.label}] WARN: Only ${farResult.available_prefixes} distinct prefixes available, expected ${profile.m_far} — ideas will be drawn from a narrower domain bank than usual.\n`);
   }
