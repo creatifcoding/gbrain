@@ -311,14 +311,14 @@ function uniqSessionIds(results: SearchResult[]): string[] {
   return out;
 }
 
-async function generateAnswer(
+const generateAnswer = Effect.fn('LongMemEval.generateAnswer')(function*(
   client: ThinkLLMClient,
   question: string,
   results: SearchResult[],
   pages: { slug: string; content: string; date?: string }[],
   model: string,
   trajectoryBlock: string = '',
-): Promise<string> {
+) {
   // Build a slug -> {body, date} lookup so we can render the retrieved chunks
   // with their session_id and date for the prompt.
   const byId = new Map<string, { body: string; date?: string }>();
@@ -355,7 +355,7 @@ async function generateAnswer(
   const userText =
     `Question:\n${question}\n\n${trajectorySection}Retrieved sessions:\n${rendered}`;
 
-  const response = await client.create({
+  const response = yield* client.create({
     model,
     max_tokens: 512,
     system: systemText,
@@ -365,7 +365,7 @@ async function generateAnswer(
     if (block.type === 'text') return block.text.trim();
   }
   return '';
-}
+});
 
 export interface RunOpts {
   /** Inject an Anthropic client for tests; defaults to a fresh SDK client. */
@@ -398,7 +398,7 @@ export interface RunOpts {
   engine?: PGLiteEngine;
 }
 
-async function runEvalLongMemEvalImpl(args: string[], runOpts: RunOpts = {}): Promise<void> {
+const runEvalLongMemEvalImpl = Effect.fn('LongMemEval.commandImpl')(function*(args: string[], runOpts: RunOpts = {}) {
   const opts = parseArgs(args);
   if (opts.help) { printHelp(); return; }
   if (!opts.datasetPath) {
@@ -465,30 +465,30 @@ async function runEvalLongMemEvalImpl(args: string[], runOpts: RunOpts = {}): Pr
     }
   }
 
-  const model = await resolveModel(null, {
+  const model = yield* Effect.tryPromise(() => resolveModel(null, {
     cliFlag: opts.model,
     configKey: 'models.eval.longmemeval',
     envVar: 'GBRAIN_MODEL',
     fallback: 'sonnet',
-  });
+  }));
 
   // Wrap Anthropic SDK so its `.messages.create` shape matches ThinkLLMClient.
   // Same pattern as src/core/think/index.ts:247-249.
   const realClient = new Anthropic();
   const client: ThinkLLMClient = runOpts.client ?? {
-    create: (params, callOpts) => realClient.messages.create(params, callOpts),
+    create: (params) => Effect.tryPromise(() => realClient.messages.create(params)),
   };
   // v0.40.2.0 — separate extractor client (defaults to same SDK).
   const extractorClient: ThinkLLMClient = runOpts.extractorClient ?? {
-    create: (params, callOpts) => realClient.messages.create(params, callOpts),
+    create: (params) => Effect.tryPromise(() => realClient.messages.create(params)),
   };
   const trajectoryEnabled = !opts.noTrajectory;
   const extractorModel = trajectoryEnabled
-    ? await resolveModel(null, {
+    ? yield* Effect.tryPromise(() => resolveModel(null, {
         cliFlag: runOpts.extractorModel,
         tier: 'utility',
         fallback: 'haiku',
-      })
+      }))
     : '';
 
   process.stderr.write(`[longmemeval] estimated 20-60 minutes for ${questions.length} questions; use --limit N for shorter runs\n`);
@@ -520,17 +520,18 @@ async function runEvalLongMemEvalImpl(args: string[], runOpts: RunOpts = {}): Pr
   // the cold-create cost once per CLI invocation as before. runOneQuestion
   // already calls resetTables() as its first line so the prior caller's
   // pages are cleared on the first question of this run.
-  const work = async (engine: PGLiteEngine): Promise<void> => {
+  const work = Effect.fn('LongMemEval.work')(function*(engine: PGLiteEngine) {
     // v0.32.3 search-lite: thread --mode into the in-memory brain's config.
     // resetTables preserves `config` between questions, so this fires once
     // for the run. hybridSearch resolves it through the standard chain.
-    if (opts.mode) {
-      await engine.setConfig('search.mode', opts.mode);
+    const mode = opts.mode;
+    if (mode) {
+      yield* Effect.tryPromise(() => engine.setConfig('search.mode', mode));
     }
     for (const q of questions) {
       const qStart = Date.now();
       try {
-        await runOneQuestion(engine, q, opts, model, client, emitter, recallByType, {
+        yield* runOneQuestion(engine, q, opts, model, client, emitter, recallByType, {
           trajectoryEnabled,
           extractorClient,
           extractorModel,
@@ -558,15 +559,15 @@ async function runEvalLongMemEvalImpl(args: string[], runOpts: RunOpts = {}): Pr
         process.stderr.write(`[longmemeval] ${q.question_id} ${Date.now() - qStart}ms\n`);
       }
     }
-  };
+  });
 
   if (runOpts.engine) {
     // Caller owns engine lifecycle (typically a test beforeAll/afterAll).
     // Do NOT disconnect on exit.
-    await work(runOpts.engine);
+    yield* work(runOpts.engine);
   } else {
     // Production / CLI path: fresh engine per invocation, disconnect on exit.
-    await withBenchmarkBrain(work);
+    yield* withBenchmarkBrain(work);
   }
 
   progress.finish();
@@ -612,12 +613,12 @@ async function runEvalLongMemEvalImpl(args: string[], runOpts: RunOpts = {}): Pr
       }
     }
   }
-}
+});
 
 /** Effect-native LongMemEval command operation. */
 export const runEvalLongMemEval = Effect.fn('LongMemEval.command')(
   function*(args: string[], runOpts: RunOpts = {}) {
-    yield* Effect.tryPromise(() => runEvalLongMemEvalImpl(args, runOpts));
+    yield* runEvalLongMemEvalImpl(args, runOpts);
   },
 );
 
@@ -627,7 +628,7 @@ interface TrajectoryRunOpts {
   extractorModel: string;
 }
 
-async function runOneQuestion(
+const runOneQuestion = Effect.fn('LongMemEval.runOneQuestion')(function*(
   engine: PGLiteEngine,
   q: LongMemEvalQuestion,
   opts: ParsedArgs,
@@ -636,8 +637,8 @@ async function runOneQuestion(
   emitter: JsonlEmitter,
   recallByType: Record<string, { hit: number; total: number }>,
   traj: TrajectoryRunOpts,
-): Promise<void> {
-  await resetTables(engine);
+) {
+  yield* resetTables(engine);
   const adapterPages = haystackToPages(q);
   // Track date per slug so generateAnswer can pass it through structural framing.
   const dates = q.haystack_dates ?? [];
@@ -649,14 +650,14 @@ async function runOneQuestion(
     const p = adapterPages[i];
     const date = dates[i];
     pageMeta.push({ slug: p.slug, content: p.content, date });
-    await runWithAiGateway(buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }), importFromContent(engine, p.slug, p.content, { noEmbed: opts.keywordOnly }));
+    yield* Effect.tryPromise(() => runWithAiGateway(buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }), importFromContent(engine, p.slug, p.content, { noEmbed: opts.keywordOnly })));
     // v0.40.2.0 — inline Haiku extractor populates the facts table so
     // trajectory routing has data to retrieve. Full-haystack
     // preprocessing — methodology disclosed at the envelope + stderr
     // summary level. Each call is fail-open; one bad session never
     // kills the per-question loop.
     if (traj.trajectoryEnabled) {
-      await extractAndInsertClaims({
+      yield* extractAndInsertClaims({
         engine,
         client: traj.extractorClient,
         model: traj.extractorModel,
@@ -671,7 +672,7 @@ async function runOneQuestion(
 
   let results: SearchResult[];
   if (opts.keywordOnly) {
-    results = await engine.searchKeyword(q.question, { limit: opts.topK });
+    results = yield* Effect.tryPromise(() => engine.searchKeyword(q.question, { limit: opts.topK }));
   } else {
     const searchOpts = opts.expansion
       ? {
@@ -683,7 +684,7 @@ async function runOneQuestion(
         ),
       }
       : { limit: opts.topK, expansion: false };
-    results = await hybridSearch(engine, q.question, searchOpts);
+    results = yield* hybridSearch(engine, q.question, searchOpts);
   }
 
   const retrievedSessionIds = uniqSessionIds(results);
@@ -708,7 +709,7 @@ async function runOneQuestion(
       const retrievedSlugs = results.map(r => r.slug);
       const candidates = extractCandidateEntities(q.question, retrievedSlugs);
       for (const cand of candidates) {
-        const resolved = await resolveEntitySlugWithSource(engine, 'default', cand.raw);
+        const resolved = yield* Effect.tryPromise(() => resolveEntitySlugWithSource(engine, 'default', cand.raw));
         if (!resolved) continue;
         // NOTE: unlike the think production path, the longmemeval harness
         // does NOT skip fallback_slugify results. The extractor (Commit 3)
@@ -720,7 +721,7 @@ async function runOneQuestion(
         // permanently block trajectory injection.
         // 5s per-candidate timeout via Promise.race; defensive against
         // an engine-side stall.
-        const points = await Promise.race([
+        const points = yield* Effect.tryPromise(() => Promise.race([
           engine.findTrajectory({
             entitySlug: resolved.slug,
             sourceId: 'default',
@@ -731,7 +732,7 @@ async function runOneQuestion(
           new Promise<import('../core/engine.ts').TrajectoryPoint[]>(resolve => {
             setTimeout(() => resolve([]), 5000);
           }),
-        ]);
+        ]));
         if (points.length === 0) continue;
         const fmt = formatTrajectoryBlock(points, resolved.slug, { intent });
         if (fmt.rendered.length === 0) continue;
@@ -749,7 +750,7 @@ async function runOneQuestion(
 
   const hypothesis = opts.retrievalOnly
     ? renderRetrievedAsHypothesis(results)
-    : await generateAnswer(client, q.question, results, pageMeta, model, trajectoryBlock);
+    : yield* generateAnswer(client, q.question, results, pageMeta, model, trajectoryBlock);
 
   // v0.40.1.0 (Track D / T2) — compute per-row hit/miss so resume runs can
   // rebuild the cumulative recallByType from the file alone. Undefined when
@@ -785,7 +786,7 @@ async function runOneQuestion(
       methodology_note: TRAJECTORY_METHODOLOGY_NOTE,
     } : {}),
   });
-}
+});
 
 /**
  * v0.40.1.0 (Track D / T2) — Seed `recallByType` from an existing output

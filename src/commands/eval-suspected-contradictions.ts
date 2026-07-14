@@ -36,6 +36,7 @@ import {
   PreFlightBudgetError,
   runContradictionProbe,
 } from '../core/eval-contradictions/runner.ts';
+import { makeBudgetTrackerLayer } from '../core/budget/budget-tracker.ts';
 import { loadTrend, renderTrendChart, writeRunRow } from '../core/eval-contradictions/trends.ts';
 import {
   bucketBySeverity,
@@ -238,7 +239,7 @@ function exclusiveOneOf(...flags: Array<unknown>): boolean {
   return count === 1;
 }
 
-async function runRun(engine: BrainEngine, f: ParsedFlags): Promise<void> {
+const runRun = Effect.fn('EvalContradictions.run')(function*(engine: BrainEngine, f: ParsedFlags) {
   if (!exclusiveOneOf(f.queriesFile, f.query, f.fromCapture)) {
     console.error(
       `Must pass exactly one of: --queries-file FILE, --query "...", --from-capture.`,
@@ -249,7 +250,7 @@ async function runRun(engine: BrainEngine, f: ParsedFlags): Promise<void> {
   let queries: string[] = [];
   if (f.queriesFile) queries = readQueriesFile(f.queriesFile);
   else if (f.query) queries = [f.query];
-  else if (f.fromCapture) queries = await loadFromCapture(engine, f.limit);
+  else if (f.fromCapture) queries = yield* Effect.tryPromise(() => loadFromCapture(engine, f.limit));
 
   if (typeof f.limit === 'number' && f.limit > 0) {
     queries = queries.slice(0, f.limit);
@@ -264,13 +265,13 @@ async function runRun(engine: BrainEngine, f: ParsedFlags): Promise<void> {
   // models.eval.contradictions_judge config key + Haiku-tier default + global
   // models.default override + env var all compose correctly. The --judge CLI
   // flag still wins as the highest-precedence override.
-  const judgeModel = await resolveModel(engine, {
+  const judgeModel = yield* Effect.tryPromise(() => resolveModel(engine, {
     cliFlag: f.judge,
     configKey: 'models.eval.contradictions_judge',
     tier: 'utility',
     envVar: 'GBRAIN_CONTRADICTIONS_JUDGE_MODEL',
     fallback: 'anthropic:claude-haiku-4-5',
-  });
+  }));
 
   // #1784: annotate the budget when it's the silent non-TTY default ($1) so the
   // 5-vs-1 difference isn't a surprise to pipe / cron / subagent callers.
@@ -284,7 +285,7 @@ async function runRun(engine: BrainEngine, f: ParsedFlags): Promise<void> {
   // v0.34 / Lane C: cost-estimate prompt — TTY-only Ctrl-C window before
   // the runner spends any tokens when PROMPT_VERSION changed since the last
   // persisted run. Non-TTY and env-skip paths auto-proceed.
-  const promptResult = await maybePromptForCostBeforeProbe({
+  const promptResult = yield* maybePromptForCostBeforeProbe({
     engine,
     queryCount: queries.length,
     topK: f.topK,
@@ -297,12 +298,12 @@ async function runRun(engine: BrainEngine, f: ParsedFlags): Promise<void> {
 
   // Refresh-cache: sweep before run so the cache misses on this pass.
   if (f.refreshCache) {
-    const swept = await engine.sweepContradictionCache();
+    const swept = yield* Effect.tryPromise(() => engine.sweepContradictionCache());
     console.error(`Swept ${swept} expired cache rows before run.`);
   }
 
   try {
-    const out = await runContradictionProbe({
+    const out = yield* runContradictionProbe({
       engine,
       queries,
       judgeModel,
@@ -315,7 +316,7 @@ async function runRun(engine: BrainEngine, f: ParsedFlags): Promise<void> {
     });
 
     // Persist to runs table (M5).
-    await writeRunRow(engine, out.report, out.report.duration_ms);
+    yield* writeRunRow(engine, out.report, out.report.duration_ms);
 
     // Human summary.
     const r = out.report;
@@ -362,7 +363,7 @@ async function runRun(engine: BrainEngine, f: ParsedFlags): Promise<void> {
     console.error(lines.join('\n'));
 
     if (f.output) {
-      const { writeFileSync } = await import('node:fs');
+      const { writeFileSync } = yield* Effect.tryPromise(() => import('node:fs'));
       writeFileSync(f.output, JSON.stringify(r, null, 2));
       console.error(`Details: ${f.output}`);
     }
@@ -382,19 +383,19 @@ async function runRun(engine: BrainEngine, f: ParsedFlags): Promise<void> {
     }
     throw err;
   }
-}
+});
 
-async function runTrend(engine: BrainEngine, f: ParsedFlags): Promise<void> {
-  const rows = await loadTrend(engine, f.days);
+const runTrend = Effect.fn('EvalContradictions.trend')(function*(engine: BrainEngine, f: ParsedFlags) {
+  const rows = yield* loadTrend(engine, f.days);
   if (f.json) {
     console.log(JSON.stringify({ schema_version: 1, days: f.days, rows }, null, 2));
     return;
   }
   console.error(renderTrendChart(rows));
-}
+});
 
-async function runReview(engine: BrainEngine, f: ParsedFlags): Promise<void> {
-  const rows = await loadTrend(engine, 90);
+const runReview = Effect.fn('EvalContradictions.review')(function*(engine: BrainEngine, f: ParsedFlags) {
+  const rows = yield* loadTrend(engine, 90);
   if (rows.length === 0) {
     console.error('No probe runs in the last 90 days. Run the probe first.');
     process.exit(1);
@@ -427,32 +428,30 @@ async function runReview(engine: BrainEngine, f: ParsedFlags): Promise<void> {
       console.error(`    → ${item.resolution_command}`);
     }
   }
-}
-
-async function runEvalSuspectedContradictionsImpl(
-  engine: BrainEngine,
-  args: string[],
-): Promise<void> {
-  let flags: ParsedFlags;
-  try {
-    flags = parseFlags(args);
-  } catch (err) {
-    console.error(`Error: ${(err as Error).message}`);
-    printHelp();
-    process.exit(2);
-  }
-  if (flags.help) {
-    printHelp();
-    return;
-  }
-  if (flags.sub === 'run') return runRun(engine, flags);
-  if (flags.sub === 'trend') return runTrend(engine, flags);
-  if (flags.sub === 'review') return runReview(engine, flags);
-}
+});
 
 /** Effect-native command operation; process I/O and the connected engine are explicit inputs. */
 export const runEvalSuspectedContradictions = Effect.fn('EvalContradictions.command')(
   function*(engine: BrainEngine, args: string[]) {
-    yield* Effect.tryPromise(() => runEvalSuspectedContradictionsImpl(engine, args));
+    let flags: ParsedFlags;
+    try {
+      flags = parseFlags(args);
+    } catch (err) {
+      console.error(`Error: ${(err as Error).message}`);
+      printHelp();
+      process.exit(2);
+    }
+    if (flags.help) {
+      printHelp();
+      return;
+    }
+    if (flags.sub === 'run') {
+      return yield* runRun(engine, flags).pipe(Effect.provide(makeBudgetTrackerLayer({
+        maxCostUsd: flags.budgetUsd,
+        label: 'eval-contradictions',
+      })));
+    }
+    if (flags.sub === 'trend') return yield* runTrend(engine, flags);
+    return yield* runReview(engine, flags);
   },
 );
