@@ -11,17 +11,13 @@
  * Default: DISABLED. Opt-in via `gbrain config set
  * autopilot.nightly_quality_probe.enabled true`. Doctor surfaces a
  * paste-ready enable hint when disabled.
- *
- * Embedding-key dependency: longmemeval needs `gateway.embedQuery()`.
- * Short-circuits with `outcome: no_embedding_key` + stderr warn when no
- * provider is configured (mirrors how the v0.31.12 model-routing infra
- * handles missing-provider cases).
  */
 
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { tmpdir } from 'node:os';
+import { Effect } from 'effect';
 
 import { logQualityProbeEvent, readRecentQualityProbeEvents } from '../audit-quality-probe.ts';
 
@@ -41,23 +37,35 @@ export interface NightlyProbeResult {
   detail?: string;
 }
 
-export interface NightlyProbeDeps {
+export interface CrossModalProbeSummary {
+  pass_count: number;
+  fail_count: number;
+  inconclusive_count: number;
+  error_count: number;
+  est_cost_usd: number;
+  verdict: string;
+}
+
+type ProbeEffect<A, R> = Effect.Effect<A, unknown, R>;
+
+/** Every injectable side effect remains an Effect so the phase composes. */
+export interface NightlyProbeDeps<R = never> {
   /** Returns true when the feature config flag is on. */
-  isEnabled: () => boolean | Promise<boolean>;
+  isEnabled: () => ProbeEffect<boolean, R>;
   /** Returns true when an embedding provider is configured + reachable. */
-  hasEmbeddingProvider: () => boolean | Promise<boolean>;
+  hasEmbeddingProvider: () => ProbeEffect<boolean, R>;
   /** Resolves the cost cap (config override OR DEFAULT_MAX_USD). */
-  resolveMaxUsd: () => number | Promise<number>;
+  resolveMaxUsd: () => ProbeEffect<number, R>;
   /** Resolves the repo root so we can find the committed fixture. */
-  resolveRepoRoot: () => string | Promise<string>;
+  resolveRepoRoot: () => ProbeEffect<string, R>;
   /** Runs the longmemeval command; returns the path to the JSONL output. */
-  runLongMemEval: (args: { fixturePath: string; outputPath: string }) => Promise<void>;
-  /** Runs the cross-modal batch; returns exit code (0/1/2). */
+  runLongMemEval: (args: { fixturePath: string; outputPath: string }) => ProbeEffect<void, R>;
+  /** Runs the cross-modal batch; returns its exit code and parsed summary. */
   runCrossModalBatch: (args: {
     batchPath: string;
     summaryPath: string;
     maxUsd: number;
-  }) => Promise<{ exitCode: number; summary?: { pass_count: number; fail_count: number; inconclusive_count: number; error_count: number; est_cost_usd: number; verdict: string } }>;
+  }) => ProbeEffect<{ exitCode: number; summary?: CrossModalProbeSummary }, R>;
   /** Now provider — overridable for tests of the 24h rate limit. */
   now: () => Date;
 }
@@ -90,115 +98,124 @@ function sha8File(p: string): string | undefined {
   }
 }
 
+function logProbeEvent(event: Parameters<typeof logQualityProbeEvent>[0]): Effect.Effect<void> {
+  return Effect.sync(() => logQualityProbeEvent(event));
+}
+
 /**
- * Run the nightly probe. Pure DI surface — `deps` controls every external
- * effect so tests can stub long-running paths.
+ * Run the nightly probe. The dependency surface carries all provider and
+ * command requirements; only the outer CLI/process edge executes it.
  */
-export async function runNightlyQualityProbe(deps: NightlyProbeDeps): Promise<NightlyProbeResult> {
-  const enabled = await deps.isEnabled();
-  if (!enabled) {
-    // Disabled-by-default; no audit row (doctor reads config separately).
-    return { outcome: 'disabled', exit_code: 0, detail: 'feature flag off' };
-  }
+export function runNightlyQualityProbe<R>(
+  deps: NightlyProbeDeps<R>,
+): Effect.Effect<NightlyProbeResult, never, R> {
+  let fixtureSha8: string | undefined;
 
-  // 24h rate limit — skip + audit "rate_limited".
-  const now = deps.now();
-  const recent = readRecentQualityProbeEvents(2, now); // 2-day window is enough for 24h check
-  const decision = shouldRunNightly(now, recent);
-  if (!decision.run) {
-    logQualityProbeEvent({
-      outcome: 'rate_limited',
-      exit_code: 0,
-      pass_count: 0,
-      fail_count: 0,
-      inconclusive_count: 0,
-      error_count: 0,
-      est_cost_usd: 0,
-      detail: 'already ran within 24h window',
+  const program = Effect.fn('runNightlyQualityProbe')(function* () {
+    const enabled = yield* deps.isEnabled();
+    if (!enabled) {
+      return { outcome: 'disabled' as const, exit_code: 0, detail: 'feature flag off' };
+    }
+
+    const now = deps.now();
+    const recent = yield* Effect.sync(() => readRecentQualityProbeEvents(2, now));
+    const decision = shouldRunNightly(now, recent);
+    if (!decision.run) {
+      yield* logProbeEvent({
+        outcome: 'rate_limited',
+        exit_code: 0,
+        pass_count: 0,
+        fail_count: 0,
+        inconclusive_count: 0,
+        error_count: 0,
+        est_cost_usd: 0,
+        detail: 'already ran within 24h window',
+      });
+      return { outcome: 'rate_limited' as const, exit_code: 0, detail: 'already ran within 24h' };
+    }
+
+    const hasEmbed = yield* deps.hasEmbeddingProvider();
+    if (!hasEmbed) {
+      yield* Effect.sync(() => process.stderr.write(
+        '[nightly-quality-probe] no embedding provider configured; skipping. ' +
+        'Configure OPENAI_API_KEY / VOYAGE_API_KEY / ZEROENTROPY_API_KEY and re-enable.\n',
+      ));
+      yield* logProbeEvent({
+        outcome: 'no_embedding_key',
+        exit_code: 0,
+        pass_count: 0,
+        fail_count: 0,
+        inconclusive_count: 0,
+        error_count: 0,
+        est_cost_usd: 0,
+        detail: 'no embedding provider configured',
+      });
+      return { outcome: 'no_embedding_key' as const, exit_code: 0, detail: 'no embedding provider' };
+    }
+
+    const repoRoot = yield* deps.resolveRepoRoot();
+    const fixturePath = path.join(repoRoot, NIGHTLY_FIXTURE_REL_PATH);
+    const fixtureExists = yield* Effect.sync(() => fs.existsSync(fixturePath));
+    if (!fixtureExists) {
+      const detail = `nightly fixture not found at ${fixturePath}`;
+      yield* Effect.sync(() => process.stderr.write(`[nightly-quality-probe] ${detail}\n`));
+      yield* logProbeEvent({
+        outcome: 'error',
+        exit_code: 1,
+        pass_count: 0,
+        fail_count: 0,
+        inconclusive_count: 0,
+        error_count: 0,
+        est_cost_usd: 0,
+        detail,
+      });
+      return { outcome: 'error' as const, exit_code: 1, detail };
+    }
+
+    fixtureSha8 = yield* Effect.sync(() => sha8File(fixturePath));
+    const maxUsd = (yield* deps.resolveMaxUsd()) ?? DEFAULT_MAX_USD;
+    const workDir = yield* Effect.sync(() => fs.mkdtempSync(path.join(tmpdir(), 'nightly-probe-')));
+    const lmeOutPath = path.join(workDir, 'lme-output.jsonl');
+    const summaryPath = path.join(workDir, 'summary.json');
+
+    const execute = Effect.fn('runNightlyQualityProbe.execute')(function* () {
+      yield* deps.runLongMemEval({ fixturePath, outputPath: lmeOutPath });
+      const { exitCode, summary } = yield* deps.runCrossModalBatch({
+        batchPath: lmeOutPath,
+        summaryPath,
+        maxUsd,
+      });
+
+      const outcome: NightlyProbeResult['outcome'] = (() => {
+        if (summary) {
+          if (summary.verdict === 'pass') return 'pass';
+          if (summary.verdict === 'fail') return 'fail';
+          if (summary.verdict === 'inconclusive') return 'inconclusive';
+          if (summary.verdict === 'error') return 'error';
+        }
+        return exitCode === 1 ? 'budget_exceeded' : 'error';
+      })();
+
+      yield* logProbeEvent({
+        outcome,
+        exit_code: exitCode,
+        pass_count: summary?.pass_count ?? 0,
+        fail_count: summary?.fail_count ?? 0,
+        inconclusive_count: summary?.inconclusive_count ?? 0,
+        error_count: summary?.error_count ?? 0,
+        est_cost_usd: summary?.est_cost_usd ?? 0,
+        fixture_sha8: fixtureSha8,
+      });
+      return { outcome, exit_code: exitCode };
     });
-    return { outcome: 'rate_limited', exit_code: 0, detail: 'already ran within 24h' };
-  }
 
-  // Embedding key check (longmemeval embeds queries).
-  const hasEmbed = await deps.hasEmbeddingProvider();
-  if (!hasEmbed) {
-    process.stderr.write(
-      `[nightly-quality-probe] no embedding provider configured; skipping. ` +
-      `Configure OPENAI_API_KEY / VOYAGE_API_KEY / ZEROENTROPY_API_KEY and re-enable.\n`,
-    );
-    logQualityProbeEvent({
-      outcome: 'no_embedding_key',
-      exit_code: 0,
-      pass_count: 0,
-      fail_count: 0,
-      inconclusive_count: 0,
-      error_count: 0,
-      est_cost_usd: 0,
-      detail: 'no embedding provider configured',
-    });
-    return { outcome: 'no_embedding_key', exit_code: 0, detail: 'no embedding provider' };
-  }
+    return yield* execute().pipe(Effect.ensuring(Effect.sync(() => {
+      fs.rmSync(workDir, { recursive: true, force: true });
+    })));
+  })();
 
-  const repoRoot = await deps.resolveRepoRoot();
-  const fixturePath = path.join(repoRoot, NIGHTLY_FIXTURE_REL_PATH);
-  if (!fs.existsSync(fixturePath)) {
-    const detail = `nightly fixture not found at ${fixturePath}`;
-    process.stderr.write(`[nightly-quality-probe] ${detail}\n`);
-    logQualityProbeEvent({
-      outcome: 'error',
-      exit_code: 1,
-      pass_count: 0,
-      fail_count: 0,
-      inconclusive_count: 0,
-      error_count: 0,
-      est_cost_usd: 0,
-      detail,
-    });
-    return { outcome: 'error', exit_code: 1, detail };
-  }
-
-  const fixtureSha8 = sha8File(fixturePath);
-  const maxUsd = (await deps.resolveMaxUsd()) ?? DEFAULT_MAX_USD;
-
-  // Tempdir for the per-question hypothesis JSONL + batch summary.
-  const workDir = fs.mkdtempSync(path.join(tmpdir(), 'nightly-probe-'));
-  const lmeOutPath = path.join(workDir, 'lme-output.jsonl');
-  const summaryPath = path.join(workDir, 'summary.json');
-
-  try {
-    await deps.runLongMemEval({ fixturePath, outputPath: lmeOutPath });
-    const { exitCode, summary } = await deps.runCrossModalBatch({
-      batchPath: lmeOutPath,
-      summaryPath,
-      maxUsd,
-    });
-
-    const outcome: NightlyProbeResult['outcome'] = (() => {
-      if (summary) {
-        if (summary.verdict === 'pass') return 'pass';
-        if (summary.verdict === 'fail') return 'fail';
-        if (summary.verdict === 'inconclusive') return 'inconclusive';
-        if (summary.verdict === 'error') return 'error';
-      }
-      // If exit code is 1 with no summary, the batch refused (budget).
-      if (exitCode === 1) return 'budget_exceeded';
-      return 'error';
-    })();
-
-    logQualityProbeEvent({
-      outcome,
-      exit_code: exitCode,
-      pass_count: summary?.pass_count ?? 0,
-      fail_count: summary?.fail_count ?? 0,
-      inconclusive_count: summary?.inconclusive_count ?? 0,
-      error_count: summary?.error_count ?? 0,
-      est_cost_usd: summary?.est_cost_usd ?? 0,
-      fixture_sha8: fixtureSha8,
-    });
-
-    return { outcome, exit_code: exitCode };
-  } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err);
+  return program.pipe(Effect.catch((cause) => Effect.sync(() => {
+    const detail = cause instanceof Error ? cause.message : String(cause);
     process.stderr.write(`[nightly-quality-probe] runtime error: ${detail}\n`);
     logQualityProbeEvent({
       outcome: 'error',
@@ -211,10 +228,6 @@ export async function runNightlyQualityProbe(deps: NightlyProbeDeps): Promise<Ni
       fixture_sha8: fixtureSha8,
       detail,
     });
-    return { outcome: 'error', exit_code: 1, detail };
-  } finally {
-    try {
-      fs.rmSync(workDir, { recursive: true, force: true });
-    } catch { /* best-effort */ }
-  }
+    return { outcome: 'error' as const, exit_code: 1, detail };
+  })));
 }

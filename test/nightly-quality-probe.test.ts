@@ -6,6 +6,7 @@
  */
 
 import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
+import { Effect } from 'effect';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
@@ -93,12 +94,12 @@ describe('shouldRunNightly (pure function, rate-limit logic)', () => {
 
 function makeDeps(overrides: Partial<NightlyProbeDeps> = {}): NightlyProbeDeps {
   return {
-    isEnabled: async () => true,
-    hasEmbeddingProvider: async () => true,
-    resolveMaxUsd: async () => 5,
-    resolveRepoRoot: async () => process.cwd(),
-    runLongMemEval: async () => { /* stub */ },
-    runCrossModalBatch: async () => ({
+    isEnabled: () => Effect.succeed(true),
+    hasEmbeddingProvider: () => Effect.succeed(true),
+    resolveMaxUsd: () => Effect.succeed(5),
+    resolveRepoRoot: () => Effect.succeed(process.cwd()),
+    runLongMemEval: () => Effect.void,
+    runCrossModalBatch: () => Effect.succeed({
       exitCode: 0,
       summary: {
         pass_count: 5, fail_count: 0, inconclusive_count: 0, error_count: 0,
@@ -113,7 +114,7 @@ function makeDeps(overrides: Partial<NightlyProbeDeps> = {}): NightlyProbeDeps {
 describe('runNightlyQualityProbe (DI stub harness)', () => {
   test('disabled config → outcome: disabled, no audit row', async () => {
     await withEnv({ GBRAIN_AUDIT_DIR: auditTmp }, async () => {
-      const r = await runNightlyQualityProbe(makeDeps({ isEnabled: async () => false }));
+      const r = await Effect.runPromise(runNightlyQualityProbe(makeDeps({ isEnabled: () => Effect.succeed(false) })));
       expect(r.outcome).toBe('disabled');
       expect(r.exit_code).toBe(0);
       // No audit row written.
@@ -124,7 +125,7 @@ describe('runNightlyQualityProbe (DI stub harness)', () => {
 
   test('enabled + no embedding key → outcome: no_embedding_key with audit row', async () => {
     await withEnv({ GBRAIN_AUDIT_DIR: auditTmp }, async () => {
-      const r = await runNightlyQualityProbe(makeDeps({ hasEmbeddingProvider: async () => false }));
+      const r = await Effect.runPromise(runNightlyQualityProbe(makeDeps({ hasEmbeddingProvider: () => Effect.succeed(false) })));
       expect(r.outcome).toBe('no_embedding_key');
       const events = await readEvents();
       expect(events.length).toBe(1);
@@ -136,9 +137,9 @@ describe('runNightlyQualityProbe (DI stub harness)', () => {
     // Pre-seed a recent audit event by running the probe once first.
     await withEnv({ GBRAIN_AUDIT_DIR: auditTmp }, async () => {
       // First run succeeds.
-      await runNightlyQualityProbe(makeDeps());
+      await Effect.runPromise(runNightlyQualityProbe(makeDeps()));
       // Second run, same hour → rate_limited.
-      const r2 = await runNightlyQualityProbe(makeDeps());
+      const r2 = await Effect.runPromise(runNightlyQualityProbe(makeDeps()));
       expect(r2.outcome).toBe('rate_limited');
       const events = await readEvents();
       expect(events.length).toBe(2);
@@ -148,7 +149,7 @@ describe('runNightlyQualityProbe (DI stub harness)', () => {
 
   test('enabled + PASS summary → outcome: pass with audit row', async () => {
     await withEnv({ GBRAIN_AUDIT_DIR: auditTmp }, async () => {
-      const r = await runNightlyQualityProbe(makeDeps());
+      const r = await Effect.runPromise(runNightlyQualityProbe(makeDeps()));
       expect(r.outcome).toBe('pass');
       expect(r.exit_code).toBe(0);
       const events = await readEvents();
@@ -161,15 +162,15 @@ describe('runNightlyQualityProbe (DI stub harness)', () => {
 
   test('enabled + FAIL summary → outcome: fail', async () => {
     await withEnv({ GBRAIN_AUDIT_DIR: auditTmp }, async () => {
-      const r = await runNightlyQualityProbe(makeDeps({
-        runCrossModalBatch: async () => ({
+      const r = await Effect.runPromise(runNightlyQualityProbe(makeDeps({
+        runCrossModalBatch: () => Effect.succeed({
           exitCode: 1,
           summary: {
             pass_count: 7, fail_count: 3, inconclusive_count: 0, error_count: 0,
             est_cost_usd: 0.42, verdict: 'fail',
           },
         }),
-      }));
+      })));
       expect(r.outcome).toBe('fail');
       expect(r.exit_code).toBe(1);
       const events = await readEvents();
@@ -180,9 +181,9 @@ describe('runNightlyQualityProbe (DI stub harness)', () => {
 
   test('runLongMemEval throws → outcome: error with audit row', async () => {
     await withEnv({ GBRAIN_AUDIT_DIR: auditTmp }, async () => {
-      const r = await runNightlyQualityProbe(makeDeps({
-        runLongMemEval: async () => { throw new Error('longmemeval blew up'); },
-      }));
+      const r = await Effect.runPromise(runNightlyQualityProbe(makeDeps({
+        runLongMemEval: () => Effect.fail(new Error('longmemeval blew up')),
+      })));
       expect(r.outcome).toBe('error');
       expect(r.exit_code).toBe(1);
       const events = await readEvents();
@@ -193,9 +194,9 @@ describe('runNightlyQualityProbe (DI stub harness)', () => {
 
   test('missing fixture → outcome: error', async () => {
     await withEnv({ GBRAIN_AUDIT_DIR: auditTmp }, async () => {
-      const r = await runNightlyQualityProbe(makeDeps({
-        resolveRepoRoot: async () => '/this/repo/root/does/not/exist',
-      }));
+      const r = await Effect.runPromise(runNightlyQualityProbe(makeDeps({
+        resolveRepoRoot: () => Effect.succeed('/this/repo/root/does/not/exist'),
+      })));
       expect(r.outcome).toBe('error');
       const events = await readEvents();
       expect(events[0].outcome).toBe('error');
@@ -205,7 +206,7 @@ describe('runNightlyQualityProbe (DI stub harness)', () => {
 
   test('audit event records fixture_sha8 on successful runs', async () => {
     await withEnv({ GBRAIN_AUDIT_DIR: auditTmp }, async () => {
-      const r = await runNightlyQualityProbe(makeDeps());
+      const r = await Effect.runPromise(runNightlyQualityProbe(makeDeps()));
       expect(r.outcome).toBe('pass');
       const events = await readEvents();
       expect(events[0].fixture_sha8).toMatch(/^[0-9a-f]{8}$/);
