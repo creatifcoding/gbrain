@@ -9,6 +9,7 @@ import { describe, expect, test, beforeAll, afterAll, beforeEach } from 'bun:tes
 import { mkdtempSync, writeFileSync, copyFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { Effect } from 'effect';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { importImageFile, isImageFilePath, pLimit, SUPPORTED_IMAGE_EXTS } from '../src/core/import-file.ts';
 import { resetPgliteState } from './helpers/reset-pglite.ts';
@@ -88,7 +89,7 @@ describe('importImageFile happy path (noEmbed)', () => {
     const target = join(tmpDir, 'photo.png');
     copyFileSync('test/fixtures/images/tiny.avif', target);
 
-    const result = await importImageFile(engine, target, 'originals/photos/photo.png', { noEmbed: true });
+    const result = await Effect.runPromise(importImageFile(engine, target, 'originals/photos/photo.png', { noEmbed: true }));
     expect(result.status).toBe('imported');
     expect(result.chunks).toBe(1);
 
@@ -114,9 +115,9 @@ describe('importImageFile happy path (noEmbed)', () => {
     const target = join(tmpDir, 'photo2.png');
     writeFileSync(target, Buffer.from('fake-png-bytes-stable'));
 
-    const r1 = await importImageFile(engine, target, 'photos/photo2.png', { noEmbed: true });
+    const r1 = await Effect.runPromise(importImageFile(engine, target, 'photos/photo2.png', { noEmbed: true }));
     expect(r1.status).toBe('imported');
-    const r2 = await importImageFile(engine, target, 'photos/photo2.png', { noEmbed: true });
+    const r2 = await Effect.runPromise(importImageFile(engine, target, 'photos/photo2.png', { noEmbed: true }));
     expect(r2.status).toBe('skipped');
   });
 
@@ -124,7 +125,7 @@ describe('importImageFile happy path (noEmbed)', () => {
     const target = join(tmpDir, 'huge.png');
     // Write a 21MB file. Buffer.alloc is fast.
     writeFileSync(target, Buffer.alloc(21 * 1024 * 1024));
-    const result = await importImageFile(engine, target, 'photos/huge.png', { noEmbed: true });
+    const result = await Effect.runPromise(importImageFile(engine, target, 'photos/huge.png', { noEmbed: true }));
     expect(result.status).toBe('skipped');
     expect(result.error).toMatch(/Image too large/);
   });
