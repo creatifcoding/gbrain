@@ -1382,7 +1382,10 @@ async function handleCliOnly(command: string, args: string[]) {
   // runtime, so it works before a persistent brain is configured.
   if (command === 'eval' && args[0] === 'longmemeval') {
     const { runEvalLongMemEval } = await import('./commands/eval-longmemeval.ts');
-    await Effect.runPromise(runEvalLongMemEval(args.slice(1)));
+    await runWithAiGateway(
+      buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }),
+      runEvalLongMemEval(args.slice(1)),
+    );
     return;
   }
 
