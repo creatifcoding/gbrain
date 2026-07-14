@@ -129,6 +129,7 @@ export interface EnrichCoreOpts {
   minContextChars?: number;
   /** Skip pages enriched within this many ms. Default DEFAULT_REENRICH_DAYS. */
   reenrichAfterMs?: number;
+
   /** Preview only: count candidates + grounding decisions; no LLM, no write. */
   dryRun?: boolean;
   /** Clear this source's resume checkpoint before processing. */
