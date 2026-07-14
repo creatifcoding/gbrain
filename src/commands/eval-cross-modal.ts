@@ -443,7 +443,10 @@ export const runEvalCrossModal = Effect.fn('EvalCrossModal.run')(function*(
   args: string[],
   opts: RunCrossModalOpts = {},
 ) {
-  return yield* Effect.tryPromise(() => runEvalCrossModalImpl(args, opts));
+  return yield* Effect.tryPromise({
+    try: () => runEvalCrossModalImpl(args, opts),
+    catch: (cause) => cause instanceof Error ? cause : new Error(String(cause)),
+  });
 });
 
 // ---------------------------------------------------------------------------
