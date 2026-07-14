@@ -268,7 +268,7 @@ function configuredFor(config: AIGatewayConfig, touchpoint: TouchpointKind, mode
   if (!model) return false;
   const provider = model.split(':', 1)[0];
   const recipe = provider ? getRecipe(provider) : undefined;
-  if (!recipe) return false;
+  if (!recipe || !recipe.touchpoints[touchpoint]) return false;
   const credentialNames = recipe.auth_env?.required ?? [];
   const credentials = Redacted.value(config.credentials);
   return credentialNames.every((name) => Boolean(credentials[name])) || credentialNames.length === 0;
