@@ -16,7 +16,6 @@
  */
 
 import { describe, test, expect } from 'bun:test';
-import { Effect } from 'effect';
 import {
   computeJudgeMaxTokens,
   TOKEN_BUDGET_PER_IDEA,
@@ -26,9 +25,9 @@ import {
   ANTHROPIC_OUTPUT_CAPS,
   runJudge,
   BRAINSTORM_JUDGE_CONFIG,
-  type ChatFn,
 } from '../../src/core/brainstorm/judges.ts';
 import type { ChatOpts, ChatResult } from '../../src/core/ai/gateway-contract.ts';
+import { runGatewayTest } from '../helpers/ai-gateway.ts';
 
 describe('computeJudgeMaxTokens (pure formula)', () => {
   test('1 idea: formula yields 650 → floor binds at LEGACY_MIN_MAX_TOKENS (4000)', () => {
@@ -98,8 +97,8 @@ describe('computeJudgeMaxTokens (pure formula)', () => {
 });
 
 describe('runJudge wires computeJudgeMaxTokens into chat({maxTokens})', () => {
-  function makeCapturingChatFn(captured: ChatOpts[]): ChatFn {
-    return Effect.fn('Test.judgeChat')(function*(opts: ChatOpts) {
+  function makeCapturingChat(captured: ChatOpts[]) {
+    return async (_config: unknown, opts: ChatOpts): Promise<ChatResult> => {
       captured.push(opts);
       const firstMessage = opts.messages[0];
       const content = typeof firstMessage?.content === 'string' ? firstMessage.content : '';
@@ -117,7 +116,7 @@ describe('runJudge wires computeJudgeMaxTokens into chat({maxTokens})', () => {
         providerId: 'anthropic',
         usage: { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_creation_tokens: 0 },
       } satisfies ChatResult;
-    });
+    };
   }
 
   function makeIdeas(n: number) {
@@ -131,50 +130,45 @@ describe('runJudge wires computeJudgeMaxTokens into chat({maxTokens})', () => {
 
   test('1 idea → maxTokens = LEGACY_MIN_MAX_TOKENS (4000)', async () => {
     const captured: ChatOpts[] = [];
-    await Effect.runPromise(runJudge(BRAINSTORM_JUDGE_CONFIG, makeIdeas(1), {
-      chatFn: makeCapturingChatFn(captured),
+    await runGatewayTest(runJudge(BRAINSTORM_JUDGE_CONFIG, makeIdeas(1), {
       modelOverride: 'claude-sonnet-4-6',
-    }));
+    }), { provider: { chat: makeCapturingChat(captured) } });
     expect(captured).toHaveLength(1);
     expect(captured[0]?.maxTokens).toBe(LEGACY_MIN_MAX_TOKENS);
   });
 
   test('96 ideas on Opus 4.7 → maxTokens = formula (14_900)', async () => {
     const captured: ChatOpts[] = [];
-    await Effect.runPromise(runJudge(BRAINSTORM_JUDGE_CONFIG, makeIdeas(96), {
-      chatFn: makeCapturingChatFn(captured),
+    await runGatewayTest(runJudge(BRAINSTORM_JUDGE_CONFIG, makeIdeas(96), {
       modelOverride: 'anthropic:claude-opus-4-7',
-    }));
+    }), { provider: { chat: makeCapturingChat(captured) } });
     expect(captured).toHaveLength(1);
     expect(captured[0]?.maxTokens).toBe(96 * 150 + 500);
   });
 
   test('slash-form modelOverride routes through parseModelId for the cap lookup', async () => {
     const captured: ChatOpts[] = [];
-    await Effect.runPromise(runJudge(BRAINSTORM_JUDGE_CONFIG, makeIdeas(96), {
-      chatFn: makeCapturingChatFn(captured),
+    await runGatewayTest(runJudge(BRAINSTORM_JUDGE_CONFIG, makeIdeas(96), {
       modelOverride: 'anthropic/claude-3-5-haiku-20241022',
-    }));
+    }), { provider: { chat: makeCapturingChat(captured) } });
     expect(captured[0]?.maxTokens).toBe(8_192);
   });
 
   test('200-idea chunk size set via maxIdeasPerCall → maxTokens scales (single chunk)', async () => {
     const captured: ChatOpts[] = [];
-    await Effect.runPromise(runJudge(BRAINSTORM_JUDGE_CONFIG, makeIdeas(200), {
-      chatFn: makeCapturingChatFn(captured),
+    await runGatewayTest(runJudge(BRAINSTORM_JUDGE_CONFIG, makeIdeas(200), {
       modelOverride: 'claude-sonnet-4-6',
       maxIdeasPerCall: 200,
-    }));
+    }), { provider: { chat: makeCapturingChat(captured) } });
     expect(captured).toHaveLength(1);
     expect(captured[0]?.maxTokens).toBe(200 * 150 + 500);
   });
 
   test('chunking is independent of cap — multi-chunk each gets its own scaled budget', async () => {
     const captured: ChatOpts[] = [];
-    await Effect.runPromise(runJudge(BRAINSTORM_JUDGE_CONFIG, makeIdeas(250), {
-      chatFn: makeCapturingChatFn(captured),
+    await runGatewayTest(runJudge(BRAINSTORM_JUDGE_CONFIG, makeIdeas(250), {
       modelOverride: 'claude-sonnet-4-6',
-    }));
+    }), { provider: { chat: makeCapturingChat(captured) } });
     expect(captured).toHaveLength(3);
     expect(captured[0]?.maxTokens).toBe(100 * 150 + 500);
     expect(captured[1]?.maxTokens).toBe(100 * 150 + 500);

@@ -25,12 +25,12 @@
  */
 
 import { describe, test, expect, mock } from 'bun:test';
-import { Effect } from 'effect';
 import { mkdtempSync, writeFileSync, rmSync, mkdirSync } from 'fs';
 import { join } from 'path';
 import { execSync } from 'child_process';
 import { tmpdir } from 'os';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
+import { runCyclePhase } from '../helpers/cycle-effect-runtime.ts';
 
 // Mock must declare EVERY symbol src/core/embedding.ts exports — Bun's module
 // linker fails-fast if any consumer downstream imports a missing one. v0.36.1.0
@@ -146,7 +146,7 @@ describe('E2E full cycle phase order', () => {
     const rig = await setupRig();
     try {
       await withoutAnthropicKey(async () => {
-        const report = await Effect.runPromise(runCycle(rig.engine, {
+        const report = await runCyclePhase(runCycle(rig.engine, {
           brainDir: rig.brainDir,
           dryRun: true,
         }));
@@ -178,7 +178,7 @@ describe('E2E full cycle phase order', () => {
     const rig = await setupRig();
     try {
       await withoutAnthropicKey(async () => {
-        const report = await Effect.runPromise(runCycle(rig.engine, {
+        const report = await runCyclePhase(runCycle(rig.engine, {
           brainDir: rig.brainDir,
           dryRun: false,
           phases: ['synthesize'],
@@ -196,7 +196,7 @@ describe('E2E full cycle phase order', () => {
     const rig = await setupRig();
     try {
       await withoutAnthropicKey(async () => {
-        const report = await Effect.runPromise(runCycle(rig.engine, {
+        const report = await runCyclePhase(runCycle(rig.engine, {
           brainDir: rig.brainDir,
           dryRun: false,
           phases: ['patterns'],
@@ -218,7 +218,7 @@ describe('E2E full cycle phase order', () => {
       writeFileSync(transcript, 'sample conversation '.repeat(300));
       try {
         await withoutAnthropicKey(async () => {
-          const report = await Effect.runPromise(runCycle(rig.engine, {
+          const report = await runCyclePhase(runCycle(rig.engine, {
             brainDir: rig.brainDir,
             dryRun: false,
             phases: ['synthesize'],

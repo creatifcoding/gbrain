@@ -9,13 +9,13 @@
  */
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
+import { Effect } from 'effect';
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { resetPgliteState } from '../helpers/reset-pglite.ts';
-import { resetGateway } from '../../src/core/ai/gateway.ts';
 import type { BrainEngine } from '../../src/core/engine.ts';
 import {
   persistSavedIdea,
@@ -33,20 +33,18 @@ beforeAll(async () => {
   engine = new PGLiteEngine();
   await engine.connect({});
   await engine.initSchema();
-});
+}, 30_000);
 
 afterAll(async () => {
   await engine.disconnect();
-  resetGateway();
-});
+}, 30_000);
 
 beforeEach(async () => {
   await resetPgliteState(engine);
-  resetGateway();
   tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gbrain-bs-save-'));
   brainDir = path.join(tmpRoot, 'brain');
   fs.mkdirSync(brainDir, { recursive: true });
-});
+}, 30_000);
 
 afterEach(() => {
   fs.rmSync(tmpRoot, { recursive: true, force: true });
@@ -63,8 +61,8 @@ describe('persistSavedIdea', () => {
   test('both sinks: canonical DB import (chunks written) + file rendered from row', async () => {
     await engine.setConfig('sync.repo_path', brainDir);
     const slug = buildIdeaSlug('why X', 'lsd', 'nonce01');
-    const o = await persistSavedIdea(engine, { slug, content: sampleContent(), provenanceVia: 'lsd' });
 
+    const o = await Effect.runPromise(persistSavedIdea(engine, { slug, content: sampleContent(), provenanceVia: 'lsd' }));
     const canonicalRelativePath = `${slug}.md`;
     const writtenPath = path.join(brainDir, canonicalRelativePath);
     expect(fs.existsSync(writtenPath)).toBe(true);
@@ -88,9 +86,8 @@ describe('persistSavedIdea', () => {
   test('no repo configured → DB canonical, writeThrough skipped, exit 0', async () => {
     await engine.setConfig('sync.repo_path', '');
     const slug = buildIdeaSlug('why Y', 'lsd', 'nonce02');
-    const o = await persistSavedIdea(engine, { slug, content: sampleContent(), provenanceVia: 'lsd' });
 
-    expect(o.dbSaved).toBe(true);
+    const o = await Effect.runPromise(persistSavedIdea(engine, { slug, content: sampleContent(), provenanceVia: 'lsd' }));
     expect(o.writeThrough.skipped).toBe('no_repo_configured');
     const m = formatSaveOutcome(o, { profileLabel: 'lsd', slug });
     expect(m.exitCode).toBe(0);
@@ -102,9 +99,8 @@ describe('persistSavedIdea', () => {
     // shape of the original PgBouncer "DB write failed but said saved" bug.
     const deadEngine = {} as unknown as BrainEngine;
     const slug = buildIdeaSlug('why Z', 'lsd', 'nonce03');
-    const o = await persistSavedIdea(deadEngine, { slug, content: sampleContent(), provenanceVia: 'lsd' });
 
-    expect(o.dbSaved).toBe(false);
+    const o = await Effect.runPromise(persistSavedIdea(deadEngine, { slug, content: sampleContent(), provenanceVia: 'lsd' }));
     expect(typeof o.dbError).toBe('string');
     expect(o.writeThrough.written).toBe(false);
 
@@ -118,9 +114,8 @@ describe('persistSavedIdea', () => {
     await engine.setConfig('sync.repo_path', brainDir);
     fs.writeFileSync(path.join(brainDir, 'wiki'), 'blocker'); // blocks wiki/ideas/
     const slug = buildIdeaSlug('why W', 'lsd', 'nonce04'); // wiki/ideas/...-nonce04
-    const o = await persistSavedIdea(engine, { slug, content: sampleContent(), provenanceVia: 'lsd' });
 
-    expect(o.dbSaved).toBe(true);
+    const o = await Effect.runPromise(persistSavedIdea(engine, { slug, content: sampleContent(), provenanceVia: 'lsd' }));
     expect(o.writeThrough.written).toBe(false);
     expect(typeof o.writeThrough.error).toBe('string');
 

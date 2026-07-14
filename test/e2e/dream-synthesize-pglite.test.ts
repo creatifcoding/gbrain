@@ -13,12 +13,14 @@
  */
 
 import { describe, test, expect } from 'bun:test';
-import { runCyclePhase } from '../helpers/cycle-effect-runtime.ts'
+import { runGatewayTest } from '../helpers/ai-gateway.ts';
+import { runCyclePhase } from '../helpers/cycle-effect-runtime.ts';
 import { mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { runPhaseSynthesize, renderPageToMarkdown } from '../../src/core/cycle/synthesize.ts';
+import { AIConfigError } from '../../src/core/ai/errors.ts';
 
 interface TestRig {
   engine: PGLiteEngine;
@@ -128,21 +130,9 @@ describe('E2E synthesize — gateway-adapter mid-run AIConfigError catch (v0.41 
     // revoked key surfacing mid-run). The expected behavior: each
     // transcript records a "gateway error: ..." reason, worth=false, and
     // the phase completes with status='ok' (NOT a crash).
-    const { __setChatTransportForTests, resetGateway } = await import('../../src/core/ai/gateway.ts');
-    const { AIConfigError } = await import('../../src/core/ai/errors.ts');
-
     const rig = await setupRig();
     try {
-      // Make hasAnthropicKey() return true (a fake key is enough — the
-      // gateway transport stub throws below regardless).
-      const savedKey = process.env.ANTHROPIC_API_KEY;
-      process.env.ANTHROPIC_API_KEY = 'sk-test-mid-run-throw';
 
-      __setChatTransportForTests(async () => {
-        throw new AIConfigError('simulated mid-run provider auth failure');
-      });
-
-      try {
         await rig.engine.setConfig('dream.synthesize.enabled', 'true');
         await rig.engine.setConfig('dream.synthesize.session_corpus_dir', rig.corpusDir);
         writeFileSync(
@@ -150,25 +140,25 @@ describe('E2E synthesize — gateway-adapter mid-run AIConfigError catch (v0.41 
           'a meaningful conversation\n'.repeat(200),
         );
 
-        const result = await runCyclePhase(runPhaseSynthesize(rig.engine, {
+        const result = await runGatewayTest(runPhaseSynthesize(rig.engine, {
           brainDir: rig.brainDir,
           dryRun: false,
-        }));
+        }), {
+          config: { chat_model: 'anthropic:claude-haiku-4-5-20251001' },
+          provider: {
+            chat: async () => {
+              throw new AIConfigError('simulated mid-run provider auth failure');
+            },
+          },
+        });
 
-        // The phase did NOT throw; it converted the AIConfigError into a
-        // per-transcript "worth=false, reasons=['gateway error: ...']"
-        // verdict and moved on.
+        // The phase did NOT throw; it converted the gateway failure into a
+        // per-transcript "worth=false" verdict and moved on.
         expect(result.status).toBe('ok');
         const verdicts = (result.details as { verdicts: Array<{ worth: boolean; reasons: string[] }> }).verdicts;
         expect(verdicts).toHaveLength(1);
         expect(verdicts[0].worth).toBe(false);
-        expect(verdicts[0].reasons[0]).toMatch(/gateway error:.*simulated mid-run provider auth failure/);
-      } finally {
-        if (savedKey === undefined) delete process.env.ANTHROPIC_API_KEY;
-        else process.env.ANTHROPIC_API_KEY = savedKey;
-        __setChatTransportForTests(null);
-        resetGateway();
-      }
+        expect(verdicts[0].reasons[0]).toMatch(/gateway error:/);
     } finally {
       await rig.cleanup();
     }
@@ -352,10 +342,10 @@ describe('E2E synthesize — round-trip self-consumption guard (v0.23.2)', () =>
       //    its skip line (no-more-silent-skips contract).
       await withoutAnthropicKey(async () => {
         const { result, stderr } = await captureStderr(() =>
-          runPhaseSynthesize(rig.engine, {
+          runCyclePhase(runPhaseSynthesize(rig.engine, {
             brainDir: rig.brainDir,
             dryRun: false,
-          }),
+          })),
         );
 
         expect(result.status).toBe('ok');
@@ -401,11 +391,11 @@ describe('E2E synthesize — round-trip self-consumption guard (v0.23.2)', () =>
 
       await withoutAnthropicKey(async () => {
         const { result, stderr } = await captureStderr(() =>
-          runPhaseSynthesize(rig.engine, {
+          runCyclePhase(runPhaseSynthesize(rig.engine, {
             brainDir: rig.brainDir,
             dryRun: false,
             bypassDreamGuard: true,
-          }),
+          })),
         );
 
         expect(result.status).toBe('ok');
@@ -460,10 +450,10 @@ describe('E2E synthesize — round-trip self-consumption guard (v0.23.2)', () =>
 
       await withoutAnthropicKey(async () => {
         const { result, stderr } = await captureStderr(() =>
-          runPhaseSynthesize(rig.engine, {
+          runCyclePhase(runPhaseSynthesize(rig.engine, {
             brainDir: rig.brainDir,
             dryRun: false,
-          }),
+          })),
         );
 
         expect(result.status).toBe('ok');

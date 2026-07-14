@@ -21,6 +21,7 @@
  */
 
 import { describe, test, expect } from 'bun:test';
+import { Effect } from 'effect';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { runPhasePatterns } from '../../src/core/cycle/patterns.ts';
 
@@ -81,10 +82,10 @@ describe('E2E patterns — disabled', () => {
     const rig = await setupRig();
     try {
       await rig.engine.setConfig('dream.patterns.enabled', 'false');
-      const result = await runPhasePatterns(rig.engine, {
+      const result = await Effect.runPromise(runPhasePatterns(rig.engine, {
         brainDir: rig.brainDir,
         dryRun: false,
-      });
+      }));
       expect(result.status).toBe('skipped');
       expect((result.details as { reason?: string }).reason).toBe('disabled');
     } finally {
@@ -97,10 +98,10 @@ describe('E2E patterns — disabled', () => {
     try {
       // No reflections seeded → falls through to insufficient_evidence,
       // not disabled. Confirms the default-true semantics.
-      const result = await runPhasePatterns(rig.engine, {
+      const result = await Effect.runPromise(runPhasePatterns(rig.engine, {
         brainDir: rig.brainDir,
         dryRun: false,
-      });
+      }));
       expect(result.status).toBe('skipped');
       expect((result.details as { reason?: string }).reason).toBe('insufficient_evidence');
     } finally {
@@ -113,10 +114,10 @@ describe('E2E patterns — insufficient_evidence', () => {
   test('skipped with 0 reflections', async () => {
     const rig = await setupRig();
     try {
-      const result = await runPhasePatterns(rig.engine, {
+      const result = await Effect.runPromise(runPhasePatterns(rig.engine, {
         brainDir: rig.brainDir,
         dryRun: false,
-      });
+      }));
       expect(result.status).toBe('skipped');
       expect((result.details as { reason?: string }).reason).toBe('insufficient_evidence');
     } finally {
@@ -129,10 +130,10 @@ describe('E2E patterns — insufficient_evidence', () => {
     try {
       await rig.engine.setConfig('dream.patterns.min_evidence', '5');
       await seedReflections(rig.engine, 3); // below 5
-      const result = await runPhasePatterns(rig.engine, {
+      const result = await Effect.runPromise(runPhasePatterns(rig.engine, {
         brainDir: rig.brainDir,
         dryRun: false,
-      });
+      }));
       expect(result.status).toBe('skipped');
       expect((result.details as { reason?: string }).reason).toBe('insufficient_evidence');
     } finally {
@@ -147,10 +148,10 @@ describe('E2E patterns — no API key', () => {
     try {
       await seedReflections(rig.engine, 5); // above default min_evidence (3)
       await withoutAnthropicKey(async () => {
-        const result = await runPhasePatterns(rig.engine, {
+        const result = await Effect.runPromise(runPhasePatterns(rig.engine, {
           brainDir: rig.brainDir,
           dryRun: false,
-        });
+        }));
         expect(result.status).toBe('skipped');
         expect((result.details as { reason?: string }).reason).toBe('no_api_key');
       });
@@ -165,10 +166,10 @@ describe('E2E patterns — dry-run', () => {
     const rig = await setupRig();
     try {
       await seedReflections(rig.engine, 5);
-      const result = await runPhasePatterns(rig.engine, {
+      const result = await Effect.runPromise(runPhasePatterns(rig.engine, {
         brainDir: rig.brainDir,
         dryRun: true,
-      });
+      }));
       expect(result.status).toBe('ok');
       expect((result.details as { dryRun: boolean }).dryRun).toBe(true);
       expect((result.details as { reflections_considered: number }).reflections_considered).toBe(5);

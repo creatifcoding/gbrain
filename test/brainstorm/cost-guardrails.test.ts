@@ -15,9 +15,9 @@
  */
 
 import { describe, test, expect } from 'bun:test';
-import { Effect } from 'effect';
 import { parseBrainstormArgs } from '../../src/commands/brainstorm.ts';
 import { runJudge, BRAINSTORM_JUDGE_CONFIG, type JudgeIdea } from '../../src/core/brainstorm/judges.ts';
+import { runGatewayTest } from '../helpers/ai-gateway.ts';
 import type { ChatOpts, ChatResult } from '../../src/core/ai/gateway-contract.ts';
 
 describe('parseBrainstormArgs — new cost-guardrail flags', () => {
@@ -80,7 +80,7 @@ describe('runJudge — chunks large idea sets to avoid context overflow', () => 
   // know which ids it should score, so we can assert each chunk lands.
   function makeFakeChat() {
     const state = { calls: 0, lastIdeaCount: 0, allScoredIds: [] as string[] };
-    const chat = Effect.fn('Test.costGuardrailJudgeChat')(function*(opts: ChatOpts) {
+    const chat = async (_config: unknown, opts: ChatOpts): Promise<ChatResult> => {
       state.calls += 1;
       const rawContent = opts.messages[0]?.content;
       const user = typeof rawContent === 'string' ? rawContent : '';
@@ -101,7 +101,7 @@ describe('runJudge — chunks large idea sets to avoid context overflow', () => 
         providerId: 'mock',
         usage: { input_tokens: 100, output_tokens: 50, cache_read_tokens: 0, cache_creation_tokens: 0 },
       } satisfies ChatResult;
-    });
+    };
     return { chat, state };
   }
 
@@ -117,11 +117,10 @@ describe('runJudge — chunks large idea sets to avoid context overflow', () => 
   test('250 ideas with maxIdeasPerCall=100 → 3 chunks, all ideas scored', async () => {
     const fake = makeFakeChat();
     const ideas = makeIdeas(250);
-    const result = await Effect.runPromise(runJudge(BRAINSTORM_JUDGE_CONFIG, ideas, {
-      chatFn: fake.chat,
+    const result = await runGatewayTest(runJudge(BRAINSTORM_JUDGE_CONFIG, ideas, {
       maxIdeasPerCall: 100,
       stderrWrite: () => {},
-    }));
+    }), { provider: { chat: fake.chat } });
     expect(fake.state.calls).toBe(3); // 100 + 100 + 50
     expect(result.ideas.length).toBe(250);
     expect(fake.state.allScoredIds.sort()).toEqual(ideas.map((i) => i.id).sort());
@@ -130,11 +129,10 @@ describe('runJudge — chunks large idea sets to avoid context overflow', () => 
   test('single chunk path preserved for small idea sets', async () => {
     const fake = makeFakeChat();
     const ideas = makeIdeas(10);
-    const result = await Effect.runPromise(runJudge(BRAINSTORM_JUDGE_CONFIG, ideas, {
-      chatFn: fake.chat,
+    const result = await runGatewayTest(runJudge(BRAINSTORM_JUDGE_CONFIG, ideas, {
       maxIdeasPerCall: 100,
       stderrWrite: () => {},
-    }));
+    }), { provider: { chat: fake.chat } });
     expect(fake.state.calls).toBe(1);
     expect(result.ideas.length).toBe(10);
   });
@@ -142,11 +140,10 @@ describe('runJudge — chunks large idea sets to avoid context overflow', () => 
   test('usage tokens accumulate across chunks', async () => {
     const fake = makeFakeChat();
     const ideas = makeIdeas(250);
-    const result = await Effect.runPromise(runJudge(BRAINSTORM_JUDGE_CONFIG, ideas, {
-      chatFn: fake.chat,
+    const result = await runGatewayTest(runJudge(BRAINSTORM_JUDGE_CONFIG, ideas, {
       maxIdeasPerCall: 100,
       stderrWrite: () => {},
-    }));
+    }), { provider: { chat: fake.chat } });
     // Each mock call reports 100 in / 50 out; 3 calls → 300 / 150.
     expect(result.usage.input_tokens).toBe(300);
     expect(result.usage.output_tokens).toBe(150);
@@ -155,10 +152,9 @@ describe('runJudge — chunks large idea sets to avoid context overflow', () => 
   test('default chunk size is 100 (codex r2 follow-up)', async () => {
     const fake = makeFakeChat();
     const ideas = makeIdeas(101);
-    await Effect.runPromise(runJudge(BRAINSTORM_JUDGE_CONFIG, ideas, {
-      chatFn: fake.chat,
+    await runGatewayTest(runJudge(BRAINSTORM_JUDGE_CONFIG, ideas, {
       stderrWrite: () => {},
-    }));
+    }), { provider: { chat: fake.chat } });
     expect(fake.state.calls).toBe(2); // 100 + 1
   });
 });

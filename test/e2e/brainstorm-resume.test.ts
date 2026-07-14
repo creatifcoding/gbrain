@@ -27,20 +27,29 @@ import {
   runBrainstorm,
   BRAINSTORM_PROFILE,
   type BrainstormProfile,
+  type BrainstormOptions,
   BudgetExhausted,
 } from '../../src/core/brainstorm/orchestrator.ts';
 import {
   loadCheckpoint,
 } from '../../src/core/brainstorm/checkpoint.ts';
-import type { ChatOpts, ChatResult } from '../../src/core/ai/gateway.ts';
+import { runGatewayRuntimeTest } from '../helpers/ai-gateway.ts';
+import type { ChatOpts, ChatResult } from '../../src/core/ai/gateway-contract.ts';
 
 let engine: PGLiteEngine;
 let tmp: string;
 let homeBackup: string | undefined;
 
-function basisEmbedding(idx: number, dim = 1536): Float32Array {
+interface ChatTransport {
+  readonly chat: (config: unknown, options: ChatOpts) => Promise<ChatResult>;
+  readonly crossCalls: number;
+  readonly judgeCalls: number;
+}
+
+function basisEmbedding(idx: number, dim = 1280): Float32Array {
   const v = new Float32Array(dim);
   v[idx % dim] = 1.0;
+
   return v;
 }
 
@@ -117,10 +126,10 @@ afterEach(() => {
   rmSync(tmp, { recursive: true, force: true });
 });
 
-function makeChatFnMixed(failOnCrossCallN: number) {
+function makeChatTransport(): ChatTransport {
   let crossCalls = 0;
   let judgeCalls = 0;
-  const fn = async (opts: ChatOpts): Promise<ChatResult> => {
+  const chat = async (_config: unknown, opts: ChatOpts): Promise<ChatResult> => {
     const userMsg = opts.messages.find((m) => m.role === 'user');
     const content = typeof userMsg?.content === 'string' ? userMsg.content : '';
     // Judge prompts include "(close=... × far=...)" lines below each `## Idea`
@@ -148,12 +157,6 @@ function makeChatFnMixed(failOnCrossCallN: number) {
       };
     }
     crossCalls++;
-    if (crossCalls === failOnCrossCallN) {
-      throw new BudgetExhausted(
-        `synthetic mid-run crash on cross call ${crossCalls}`,
-        { reason: 'cost', spent: 1.5, cap: 1.0 },
-      );
-    }
     const closeMatch = content.match(/\[(wiki\/close-[ab])\]/);
     const farMatch = content.match(/\[((?:concepts|people)\/[\w-]+)\]/);
     const closeSlug = closeMatch?.[1] ?? 'unknown';
@@ -166,10 +169,12 @@ function makeChatFnMixed(failOnCrossCallN: number) {
       stopReason: 'end',
       model: 'claude-haiku-4-5-20251001',
       providerId: 'fake',
-      usage: { input_tokens: 100, output_tokens: 50, cache_read_tokens: 0, cache_creation_tokens: 0 },
+      // A priced, deterministic response lets the scoped BudgetTracker—not an
+      // injected exception—produce the fourth-cross exhaustion checkpoint.
+      usage: { input_tokens: 100, output_tokens: 100_000, cache_read_tokens: 0, cache_creation_tokens: 0 },
     };
   };
-  return { fn, get crossCalls() { return crossCalls; }, get judgeCalls() { return judgeCalls; } };
+  return { chat, get crossCalls() { return crossCalls; }, get judgeCalls() { return judgeCalls; } };
 }
 
 const tinyProfile: BrainstormProfile = {
@@ -179,20 +184,37 @@ const tinyProfile: BrainstormProfile = {
   ideas_per_cross: 1,
 };
 
+function runBrainstormAtTestEdge(
+  options: BrainstormOptions,
+  transport: ChatTransport,
+  budgetCap: number,
+) {
+  return runGatewayRuntimeTest(runBrainstorm(engine, {}, options), {
+    config: {
+      embedding_model: 'ollama:test-embedding',
+      embedding_dimensions: 1280,
+      chat_model: 'anthropic:claude-haiku-4-5-20251001',
+    },
+    provider: {
+      chat: transport.chat,
+      embed: async () => [basisEmbedding(0)],
+    },
+    budget: { maxCostUsd: budgetCap, auditPath: join(tmp, 'budget.jsonl') },
+  });
+}
+
 describe('brainstorm --resume (TX3 load-bearing)', () => {
   test('crash on cross 4 → first run aborts, checkpoint has crosses 1..N with full idea bodies', async () => {
-    const chat1 = makeChatFnMixed(4);
+    const chat1 = makeChatTransport();
     let err1: unknown = null;
     try {
-      await runBrainstorm(engine, {}, {
+      await runBrainstormAtTestEdge({
         question: 'test resume crash question',
         profile: tinyProfile,
         skipCostPreview: true,
         maxCostUsd: 100,
-        chatFn: chat1.fn,
-        embedQueryFn: async () => basisEmbedding(0),
         stderrWrite: () => {},
-      });
+      }, chat1, 1.75);
     } catch (e) {
       err1 = e;
     }
@@ -215,17 +237,15 @@ describe('brainstorm --resume (TX3 load-bearing)', () => {
 
   test('second run with resumeRunId merges pre-crash ideas with post-resume ideas (TX3 contract)', async () => {
     // First run: crash on cross 4 (mid-loop).
-    const chat1 = makeChatFnMixed(4);
+    const chat1 = makeChatTransport();
     try {
-      await runBrainstorm(engine, {}, {
+      await runBrainstormAtTestEdge({
         question: 'test resume merge question',
         profile: tinyProfile,
         skipCostPreview: true,
         maxCostUsd: 100,
-        chatFn: chat1.fn,
-        embedQueryFn: async () => basisEmbedding(0),
         stderrWrite: () => {},
-      });
+      }, chat1, 1.75);
     } catch {
       // expected
     }
@@ -238,17 +258,15 @@ describe('brainstorm --resume (TX3 load-bearing)', () => {
     expect(preCrashIdeaTexts.length).toBeGreaterThanOrEqual(1);
 
     // Second run: no crash, no failures.
-    const chat2 = makeChatFnMixed(99999);
-    const result = await runBrainstorm(engine, {}, {
+    const chat2 = makeChatTransport();
+    const result = await runBrainstormAtTestEdge({
       question: 'test resume merge question',
       profile: tinyProfile,
       skipCostPreview: true,
       maxCostUsd: 100,
-      chatFn: chat2.fn,
-      embedQueryFn: async () => basisEmbedding(0),
       stderrWrite: () => {},
       resumeRunId: runId,
-    });
+    }, chat2, 100);
 
     // TX3: every pre-crash idea text from disk MUST appear in the
     // merged result. Resume cannot drop them silently.
@@ -267,18 +285,16 @@ describe('brainstorm --resume (TX3 load-bearing)', () => {
   });
 
   test('resumeRunId with mismatched id refuses with paste-ready hint', async () => {
-    const chat = makeChatFnMixed(99999);
+    const chat = makeChatTransport();
     let caught: unknown = null;
     try {
-      await runBrainstorm(engine, {}, {
+      await runBrainstormAtTestEdge({
         question: 'mismatch test question',
         profile: tinyProfile,
         skipCostPreview: true,
-        chatFn: chat.fn,
-        embedQueryFn: async () => basisEmbedding(0),
         stderrWrite: () => {},
         resumeRunId: 'deadbeefcafe0000',
-      });
+      }, chat, 100);
     } catch (e) {
       caught = e;
     }
@@ -293,19 +309,17 @@ describe('brainstorm --resume (TX3 load-bearing)', () => {
 // content, and (d) that no chatFn calls happen during pre-flight.
 describe('brainstorm --max-cost pre-flight refusal (F2 smoke)', () => {
   test('estimate above cap → BudgetExhausted(reason="cost") before any chat call', async () => {
-    const chat = makeChatFnMixed(99999);
+    const chat = makeChatTransport();
     let caught: unknown = null;
     try {
-      await runBrainstorm(engine, {}, {
+      await runBrainstormAtTestEdge({
         question: 'pre-flight cap smoke question',
         profile: tinyProfile,
         skipCostPreview: true,
         // Pre-run estimate is at the cents level; $0.0001 forces a refusal.
         maxCostUsd: 0.0001,
-        chatFn: chat.fn,
-        embedQueryFn: async () => basisEmbedding(0),
         stderrWrite: () => {},
-      });
+      }, chat, 100);
     } catch (e) {
       caught = e;
     }
