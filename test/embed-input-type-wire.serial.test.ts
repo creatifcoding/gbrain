@@ -2,7 +2,8 @@ import { Effect } from 'effect';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 
 import { AiGateway } from '../src/core/ai/gateway.ts';
-import { makeGatewaySdkTestLayer, type GatewayTestConfig } from './helpers/ai-gateway.ts';
+import type { GatewayTestConfig } from './helpers/ai-gateway.ts';
+import { makeGatewaySdkTestLayer } from './helpers/ai-gateway.ts';
 
 type FetchHandler = (url: string, init: RequestInit) => Promise<Response>;
 let fetchHandler: FetchHandler | undefined;
