@@ -1,3 +1,4 @@
+import { Effect } from 'effect';
 // v0.42.x — Life Chronicle (#2390) `gbrain eval chronicle` (Phase A.9).
 // Deterministic, brings its own in-memory PGLite (no DB, no gateway), so the
 // CI fixture gate runs anywhere. Exit 0 only on a perfect score.
@@ -25,7 +26,7 @@ export async function runEvalChronicle(args: string[]): Promise<number> {
   await engine.connect({ database_url: '' });
   await engine.initSchema();
   try {
-    const result = await runChronicleEval(engine);
+    const result = await Effect.runPromise(runChronicleEval(engine));
     if (json) {
       process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
     } else {
