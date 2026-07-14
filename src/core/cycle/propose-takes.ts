@@ -37,16 +37,17 @@
  * phase can run hermetically in unit tests without touching the gateway.
  */
 
+import { Effect } from 'effect';
 import { randomUUID, createHash } from 'node:crypto';
 import { BaseCyclePhase, type ScopedReadOpts, type BasePhaseOpts } from './base-phase.ts';
-import { chat as gatewayChat } from '../ai/gateway.ts';
+import { AiGateway } from '../ai/gateway.ts';
+import type { BudgetTrackerServiceShape } from '../budget/budget-tracker.ts';
 import { writeReceipt } from '../extract/receipt-writer.ts';
 import { upsertExtractRollup } from '../extract/rollup-writer.ts';
 import { GBrainError } from '../types.ts';
 import type { Page, PageFilters } from '../types.ts';
 import type { OperationContext } from '../operations.ts';
-import type { BrainEngine } from '../engine.ts';
-import type { PhaseStatus, CyclePhase } from '../cycle.ts';
+import type { PhaseResult, PhaseStatus, CyclePhase } from '../cycle.ts';
 
 /**
  * Bump when the extractor prompt or the JSON output shape changes. Old
@@ -124,13 +125,13 @@ export interface ProposedTake {
   domain?: string;
 }
 
-/** Extractor function signature — injected for tests; production calls gateway. */
+/** Effect-native extractor seam; production requires AiGateway. */
 export type ProposeTakesExtractor = (input: {
   pagePath: string;
   pageBody: string;
   existingTakes: Array<{ claim: string; kind: string; holder: string; weight: number }>;
   modelHint?: string;
-}) => Promise<ProposedTake[]>;
+}) => Effect.Effect<ProposedTake[], unknown, AiGateway>;
 
 export interface ProposeTakesOpts extends BasePhaseOpts {
   /** Brain repo root for fs-source page walking. Optional — defaults to engine pages. */
@@ -220,21 +221,21 @@ export function extractExistingTakesForDedup(pageBody: string): Array<{
  * then, the production extractor returns whatever the stub LLM produces —
  * empirically often a sparse list or [].
  */
-export async function defaultExtractor(
+export function defaultExtractor(
   input: Parameters<ProposeTakesExtractor>[0],
-): Promise<ProposedTake[]> {
-  const prompt = EXTRACT_TAKES_PROMPT
-    .replace('{EXISTING_TAKES_JSON}', JSON.stringify(input.existingTakes, null, 2))
-    .replace('{PAGE_BODY}', input.pageBody);
-
-  const result = await gatewayChat({
-    messages: [{ role: 'user', content: prompt }],
-    ...(input.modelHint ? { model: input.modelHint } : {}),
-    maxTokens: 2048,
-  });
-
-  // ChatResult.text is already the concatenated text content.
-  return parseExtractorOutput(result.text);
+): Effect.Effect<ProposedTake[], unknown, AiGateway> {
+  return Effect.fn('defaultProposeTakesExtractor')(function* () {
+    const prompt = EXTRACT_TAKES_PROMPT
+      .replace('{EXISTING_TAKES_JSON}', JSON.stringify(input.existingTakes, null, 2))
+      .replace('{PAGE_BODY}', input.pageBody);
+    const gateway = yield* AiGateway;
+    const result = yield* gateway.chat({
+      messages: [{ role: 'user', content: prompt }],
+      ...(input.modelHint ? { model: input.modelHint } : {}),
+      maxTokens: 2048,
+    });
+    return parseExtractorOutput(result.text);
+  })();
 }
 
 /**
@@ -297,159 +298,154 @@ class ProposeTakesPhase extends BaseCyclePhase {
     return 'PROPOSE_TAKES_UNKNOWN';
   }
 
-  protected async process(
+  protected process(
     engine: BrainEngine,
     scope: ScopedReadOpts,
     _ctx: OperationContext,
     opts: ProposeTakesOpts,
-  ): Promise<{ summary: string; details: Record<string, unknown>; status?: PhaseStatus }> {
-    const extractor = opts.extractor ?? defaultExtractor;
-    const promptVersion = opts.promptVersion ?? PROPOSE_TAKES_PROMPT_VERSION;
-    const pageLimit = opts.pageLimit ?? 100;
-    const skipPagesWithFence = opts.skipPagesWithFence ?? false;
-    const proposalRunId = `propose-${new Date().toISOString().slice(0, 19).replace(/[-:T]/g, '')}-${randomUUID().slice(0, 8)}`;
-
-    const result: ProposeTakesResult = {
-      pages_scanned: 0,
-      cache_hits: 0,
-      cache_misses: 0,
-      proposals_inserted: 0,
-      budget_exhausted: false,
-      warnings: [],
-    };
-
-    // Load pages eligible for proposal. Source-scoped per BaseCyclePhase.
-    const pageFilters: PageFilters = {
-      ...scope,
-      limit: pageLimit,
-      sort: 'updated_desc',
-    };
-    const pages: Page[] = await engine.listPages(pageFilters);
-
-    if (opts.reporter) {
-      opts.reporter.start('propose_takes.pages' as never, pages.length);
-    }
-
-    for (const page of pages) {
-      result.pages_scanned += 1;
-      this.tick(opts);
-
-      // Skip pages that have NO prose body (e.g. metadata-only entity stubs).
-      const body = page.compiled_truth ?? '';
-      if (body.trim().length === 0) continue;
-      if (skipPagesWithFence && hasCompleteFence(body)) continue;
-
-      const ch = contentHash(body);
-      const existingTakes = extractExistingTakesForDedup(body);
-
-      // Idempotency check. If a row exists for (source_id, page_slug, content_hash,
-      // prompt_version), this page was already processed — skip and count as cache hit.
-      const sourceId = page.source_id ?? scope.sourceId ?? 'default';
-      const cached = await engine.executeRaw<{ id: number }>(
-        `SELECT id FROM take_proposals
-         WHERE source_id = $1 AND page_slug = $2 AND content_hash = $3 AND prompt_version = $4
-         LIMIT 1`,
-        [sourceId, page.slug, ch, promptVersion],
-      );
-      if (cached.length > 0) {
-        result.cache_hits += 1;
-        continue;
-      }
-      result.cache_misses += 1;
-
-      // Budget pre-check before the LLM call. Estimate: ~1500 input tokens + 500 output.
-      const budget = this.checkBudget({
-        modelId: opts.model ?? 'claude-sonnet-4-6',
-        estimatedInputTokens: 1500,
-        maxOutputTokens: 500,
+    tracker: BudgetTrackerServiceShape,
+  ): Effect.Effect<{ summary: string; details: Record<string, unknown>; status?: PhaseStatus }, unknown, AiGateway> {
+    const phase = this;
+    return Effect.fn('ProposeTakesPhase.process')(function* () {
+      const extractor = opts.extractor ?? defaultExtractor;
+      const promptVersion = opts.promptVersion ?? PROPOSE_TAKES_PROMPT_VERSION;
+      const pageLimit = opts.pageLimit ?? 100;
+      const skipPagesWithFence = opts.skipPagesWithFence ?? false;
+      const proposalRunId = `propose-${new Date().toISOString().slice(0, 19).replace(/[-:T]/g, '')}-${randomUUID().slice(0, 8)}`;
+      const result: ProposeTakesResult = {
+        pages_scanned: 0,
+        cache_hits: 0,
+        cache_misses: 0,
+        proposals_inserted: 0,
+        budget_exhausted: false,
+        warnings: [],
+      };
+      const pageFilters: PageFilters = { ...scope, limit: pageLimit, sort: 'updated_desc' };
+      const pages: Page[] = yield* Effect.tryPromise({
+        try: () => engine.listPages(pageFilters),
+        catch: (cause) => cause,
       });
-      if (!budget.allowed) {
-        result.budget_exhausted = true;
-        result.warnings.push(
-          `budget exhausted at page ${result.pages_scanned}/${pages.length} (cumulative $${budget.cumulativeCostUsd.toFixed(4)} / cap $${budget.budgetUsd.toFixed(2)})`,
-        );
-        break;
-      }
+      opts.reporter?.start('propose_takes.pages' as never, pages.length);
 
-      // Call the extractor. Errors on a single page log a warning but do not abort.
-      let proposals: ProposedTake[];
-      try {
-        proposals = await extractor({
+      for (const page of pages) {
+        result.pages_scanned += 1;
+        phase.tick(opts);
+        const body = page.compiled_truth ?? '';
+        if (body.trim().length === 0 || (skipPagesWithFence && hasCompleteFence(body))) continue;
+
+        const contentHashValue = contentHash(body);
+        const existingTakes = extractExistingTakesForDedup(body);
+        const sourceId = page.source_id ?? scope.sourceId ?? 'default';
+        const cached = yield* Effect.tryPromise({
+          try: () => engine.executeRaw<{ id: number }>(
+            `SELECT id FROM take_proposals
+             WHERE source_id = $1 AND page_slug = $2 AND content_hash = $3 AND prompt_version = $4
+             LIMIT 1`,
+            [sourceId, page.slug, contentHashValue, promptVersion],
+          ),
+          catch: (cause) => cause,
+        });
+        if (cached.length > 0) {
+          result.cache_hits += 1;
+          continue;
+        }
+        result.cache_misses += 1;
+
+        const budgetAttempt = yield* phase.checkBudget(tracker, {
+          modelId: opts.model ?? 'claude-sonnet-4-6',
+          estimatedInputTokens: 1500,
+          maxOutputTokens: 500,
+          kind: 'chat',
+          label: phase.name,
+        }).pipe(Effect.either);
+        if (budgetAttempt._tag === 'Left') {
+          const snapshot = yield* tracker.snapshot();
+          result.budget_exhausted = true;
+          result.warnings.push(
+            `budget exhausted at page ${result.pages_scanned}/${pages.length} (cumulative $${snapshot.cumulativeCostUsd.toFixed(4)} / cap $${budgetAttempt.left.cap.toFixed(2)})`,
+          );
+          break;
+        }
+
+        const proposalsResult = yield* extractor({
           pagePath: page.slug,
           pageBody: body,
           existingTakes,
           modelHint: opts.model,
-        });
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        result.warnings.push(`extractor failed on ${page.slug}: ${msg}`);
-        continue;
+        }).pipe(Effect.either);
+        if (proposalsResult._tag === 'Left') {
+          const message = proposalsResult.left instanceof Error
+            ? proposalsResult.left.message
+            : String(proposalsResult.left);
+          result.warnings.push(`extractor failed on ${page.slug}: ${message}`);
+          continue;
+        }
+
+        for (const proposal of proposalsResult.right) {
+          yield* Effect.tryPromise({
+            try: () => engine.executeRaw(
+              `INSERT INTO take_proposals
+                 (source_id, page_slug, content_hash, prompt_version, proposal_run_id,
+                  claim_text, kind, holder, weight, domain, dedup_against_fence_rows, model_id)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+               ON CONFLICT (source_id, page_slug, content_hash, prompt_version) DO NOTHING`,
+              [
+                sourceId,
+                page.slug,
+                contentHashValue,
+                promptVersion,
+                proposalRunId,
+                proposal.claim_text,
+                proposal.kind,
+                proposal.holder,
+                proposal.weight,
+                proposal.domain ?? null,
+                JSON.stringify(existingTakes),
+                opts.model ?? 'claude-sonnet-4-6',
+              ],
+            ),
+            catch: (cause) => cause,
+          });
+          result.proposals_inserted += 1;
+        }
       }
 
-      // Write proposals to take_proposals. Each row is a separate INSERT
-      // because the composite idempotency key is on the per-page tuple — a
-      // bulk UPSERT would collapse a same-page-multi-claim run into one row.
-      for (const p of proposals) {
-        await engine.executeRaw(
-          `INSERT INTO take_proposals
-             (source_id, page_slug, content_hash, prompt_version, proposal_run_id,
-              claim_text, kind, holder, weight, domain, dedup_against_fence_rows, model_id)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-           ON CONFLICT (source_id, page_slug, content_hash, prompt_version) DO NOTHING`,
-          [
-            sourceId,
-            page.slug,
-            ch,
-            promptVersion,
-            proposalRunId,
-            p.claim_text,
-            p.kind,
-            p.holder,
-            p.weight,
-            p.domain ?? null,
-            JSON.stringify(existingTakes),
-            opts.model ?? 'claude-sonnet-4-6',
-          ],
-        );
-        result.proposals_inserted += 1;
+      opts.reporter?.finish();
+      const sourceIdForReceipt = scope.sourceId ?? 'default';
+      if (result.proposals_inserted > 0) {
+        yield* Effect.tryPromise({
+          try: () => writeReceipt(engine, {
+            kind: 'takes.proposed',
+            source_id: sourceIdForReceipt,
+            run_id: proposalRunId,
+            round: 'single',
+            extracted_at: new Date().toISOString(),
+            total_rows: result.proposals_inserted,
+            cost_usd: 0,
+            summary:
+              `Proposed ${result.proposals_inserted} new takes from ${result.pages_scanned} pages ` +
+              `(${result.cache_hits} cached).`,
+          }),
+          catch: (cause) => cause,
+        }).pipe(Effect.catchAll((cause) => Effect.sync(() => {
+          console.error(`[propose_takes] receipt write failed: ${cause instanceof Error ? cause.message : String(cause)}`);
+        })));
       }
-    }
-
-    if (opts.reporter) opts.reporter.finish();
-
-    // v0.42 Wave B3: receipt + rollup for propose_takes. Source-scoped
-    // via the read scope. Receipt only when proposals actually written.
-    const sourceIdForReceipt = scope.sourceId ?? 'default';
-    if (result.proposals_inserted > 0) {
-      try {
-        await writeReceipt(engine, {
+      yield* Effect.tryPromise({
+        try: () => upsertExtractRollup(engine, {
           kind: 'takes.proposed',
           source_id: sourceIdForReceipt,
-          run_id: proposalRunId,
-          round: 'single',
-          extracted_at: new Date().toISOString(),
-          total_rows: result.proposals_inserted,
-          cost_usd: 0, // tracker isn't exposed at this layer; cost tracked centrally
-          summary:
-            `Proposed ${result.proposals_inserted} new takes from ${result.pages_scanned} pages ` +
-            `(${result.cache_hits} cached).`,
-        });
-      } catch (err) {
-        console.error(`[propose_takes] receipt write failed: ${(err as Error).message}`);
-      }
-    }
-    await upsertExtractRollup(engine, {
-      kind: 'takes.proposed',
-      source_id: sourceIdForReceipt,
-      round_completed_delta: result.budget_exhausted ? 0 : 1,
-      halt_delta: result.budget_exhausted ? 1 : 0,
-    });
-
-    return {
-      summary: `propose_takes: scanned ${result.pages_scanned} pages, ${result.cache_hits} cached, ${result.proposals_inserted} new proposals (run ${proposalRunId})`,
-      details: { ...result, proposal_run_id: proposalRunId, prompt_version: promptVersion },
-      status: result.budget_exhausted ? 'warn' : 'ok',
-    };
+          round_completed_delta: result.budget_exhausted ? 0 : 1,
+          halt_delta: result.budget_exhausted ? 1 : 0,
+        }),
+        catch: (cause) => cause,
+      });
+      return {
+        summary: `propose_takes: scanned ${result.pages_scanned} pages, ${result.cache_hits} cached, ${result.proposals_inserted} new proposals (run ${proposalRunId})`,
+        details: { ...result, proposal_run_id: proposalRunId, prompt_version: promptVersion },
+        status: result.budget_exhausted ? 'warn' : 'ok',
+      };
+    })();
   }
 }
 
@@ -457,10 +453,10 @@ class ProposeTakesPhase extends BaseCyclePhase {
  * Public entry point — mirrors the v0.23 `runPhaseSynthesize` shape so the
  * cycle orchestrator in cycle.ts can call it uniformly.
  */
-export async function runPhaseProposeTakes(
+export function runPhaseProposeTakes(
   ctx: OperationContext,
   opts: ProposeTakesOpts = {},
-) {
+): Effect.Effect<PhaseResult, never, AiGateway> {
   return new ProposeTakesPhase().run(ctx, opts);
 }
 

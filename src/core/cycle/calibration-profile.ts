@@ -25,18 +25,22 @@
  * profiles per source for the same holder.
  */
 
+import { Effect } from 'effect';
 import { BaseCyclePhase, type ScopedReadOpts, type BasePhaseOpts } from './base-phase.ts';
-import { chat as gatewayChat } from '../ai/gateway.ts';
+import { AiGateway } from '../ai/gateway.ts';
+import type { BudgetTrackerServiceShape } from '../budget/budget-tracker.ts';
 import { gateVoice, type VoiceGateGenerator, type VoiceGateJudge } from '../calibration/voice-gate.ts';
 import { patternStatementTemplate, type PatternStatementSlots } from '../calibration/templates.ts';
 // v0.41 T10 — domain widening. The aggregator module resolves the active
 // pack's calibration_domains declarations into per-domain Brier+accuracy+
 // extras scorecards stored in calibration_profiles.domain_scorecards JSONB.
 import { aggregateDomainScorecards, type DomainScorecards } from '../calibration/domain-aggregators.ts';
+import { loadActivePack } from '../schema-pack/load-active.ts';
+import { loadConfig } from '../config.ts';
 import { GBrainError } from '../types.ts';
 import type { OperationContext } from '../operations.ts';
 import type { BrainEngine, TakesScorecard } from '../engine.ts';
-import type { PhaseStatus, CyclePhase } from '../cycle.ts';
+import type { PhaseResult, PhaseStatus, CyclePhase } from '../cycle.ts';
 
 export const CALIBRATION_PROFILE_PROMPT_VERSION = 'v0.36.1.0-stub';
 
@@ -83,16 +87,15 @@ PATTERN STATEMENTS:
 {PATTERNS_BULLETS}
 `;
 
-/** Generator function for pattern statements (test seam). */
+/** Effect-native generator seams. */
 export type PatternStatementsGenerator = (input: {
   scorecard: TakesScorecard;
   holder: string;
   attempt: number;
   feedback?: string;
-}) => Promise<string[]>;
+}) => Effect.Effect<string[], unknown, AiGateway>;
 
-/** Generator function for bias tags (test seam). */
-export type BiasTagsGenerator = (patterns: string[]) => Promise<string[]>;
+export type BiasTagsGenerator = (patterns: string[]) => Effect.Effect<string[], unknown, AiGateway>;
 
 export interface CalibrationProfileOpts extends BasePhaseOpts {
   /** Holder to generate the profile for. Default 'garry'. */
@@ -123,40 +126,48 @@ export interface CalibrationProfileResult {
 }
 
 /** Production patterns generator — calls Sonnet with the SCORECARD_JSON prompt. */
-export async function defaultPatternsGenerator(input: {
+export function defaultPatternsGenerator(input: {
   scorecard: TakesScorecard;
   holder: string;
   attempt: number;
   feedback?: string;
   modelHint?: string;
-}): Promise<string[]> {
-  const prompt = PATTERN_STATEMENTS_PROMPT.replace(
-    '{SCORECARD_JSON}',
-    JSON.stringify({ holder: input.holder, ...input.scorecard }, null, 2),
-  );
-  const feedbackSuffix = input.feedback
-    ? `\n\nPrior attempt was rejected for: ${input.feedback}. Try again, more conversational.`
-    : '';
-  const result = await gatewayChat({
-    messages: [{ role: 'user', content: prompt + feedbackSuffix }],
-    ...(input.modelHint ? { model: input.modelHint } : {}),
-    maxTokens: 500,
-  });
-  return parsePatternStatementsOutput(result.text);
+}): Effect.Effect<string[], unknown, AiGateway> {
+  return Effect.fn('defaultCalibrationPatternsGenerator')(function* () {
+    const prompt = PATTERN_STATEMENTS_PROMPT.replace(
+      '{SCORECARD_JSON}',
+      JSON.stringify({ holder: input.holder, ...input.scorecard }, null, 2),
+    );
+    const feedbackSuffix = input.feedback
+      ? `\n\nPrior attempt was rejected for: ${input.feedback}. Try again, more conversational.`
+      : '';
+    const gateway = yield* AiGateway;
+    const result = yield* gateway.chat({
+      messages: [{ role: 'user', content: prompt + feedbackSuffix }],
+      ...(input.modelHint ? { model: input.modelHint } : {}),
+      maxTokens: 500,
+    });
+    return parsePatternStatementsOutput(result.text);
+  })();
 }
 
 /** Production bias-tags generator. */
-export async function defaultBiasTagsGenerator(patterns: string[]): Promise<string[]> {
-  if (patterns.length === 0) return [];
-  const prompt = BIAS_TAGS_PROMPT.replace(
-    '{PATTERNS_BULLETS}',
-    patterns.map(p => `- ${p}`).join('\n'),
-  );
-  const result = await gatewayChat({
-    messages: [{ role: 'user', content: prompt }],
-    maxTokens: 200,
-  });
-  return parseBiasTagsOutput(result.text);
+export function defaultBiasTagsGenerator(
+  patterns: string[],
+): Effect.Effect<string[], unknown, AiGateway> {
+  if (patterns.length === 0) return Effect.succeed([]);
+  return Effect.fn('defaultCalibrationBiasTagsGenerator')(function* () {
+    const prompt = BIAS_TAGS_PROMPT.replace(
+      '{PATTERNS_BULLETS}',
+      patterns.map((pattern) => `- ${pattern}`).join('\n'),
+    );
+    const gateway = yield* AiGateway;
+    const result = yield* gateway.chat({
+      messages: [{ role: 'user', content: prompt }],
+      maxTokens: 200,
+    });
+    return parseBiasTagsOutput(result.text);
+  })();
 }
 
 /** Parse a newline-separated pattern-statement block. */
@@ -220,181 +231,145 @@ class CalibrationProfilePhase extends BaseCyclePhase {
     return 'CALIBRATION_PROFILE_UNKNOWN';
   }
 
-  protected async process(
+  protected process(
     engine: BrainEngine,
     scope: ScopedReadOpts,
     _ctx: OperationContext,
     opts: CalibrationProfileOpts,
-  ): Promise<{ summary: string; details: Record<string, unknown>; status?: PhaseStatus }> {
-    const holder = opts.holder ?? 'garry';
-    const promptVersion = opts.promptVersion ?? CALIBRATION_PROFILE_PROMPT_VERSION;
-    const modelId = opts.model ?? 'claude-sonnet-4-6';
-    const gradeCompletion = opts.gradeCompletion ?? 1.0;
-    const patternsGenerator = opts.patternsGenerator ?? defaultPatternsGenerator;
-    const biasTagsGenerator = opts.biasTagsGenerator ?? defaultBiasTagsGenerator;
+    tracker: BudgetTrackerServiceShape,
+  ): Effect.Effect<{ summary: string; details: Record<string, unknown>; status?: PhaseStatus }, unknown, AiGateway> {
+    const phase = this;
+    return Effect.fn('CalibrationProfilePhase.process')(function* () {
+      const holder = opts.holder ?? 'garry';
+      const promptVersion = opts.promptVersion ?? CALIBRATION_PROFILE_PROMPT_VERSION;
+      const modelId = opts.model ?? 'claude-sonnet-4-6';
+      const gradeCompletion = opts.gradeCompletion ?? 1.0;
+      const patternsGenerator = opts.patternsGenerator ?? defaultPatternsGenerator;
+      const biasTagsGenerator = opts.biasTagsGenerator ?? defaultBiasTagsGenerator;
+      const result: CalibrationProfileResult = {
+        profile_written: false,
+        voice_gate_passed: false,
+        voice_gate_attempts: 0,
+        pattern_statements: [],
+        active_bias_tags: [],
+        total_resolved: 0,
+        brier: null,
+        warnings: [],
+      };
+      const scorecard = yield* Effect.tryPromise({
+        try: () => engine.getScorecard({ holder }, undefined),
+        catch: (cause) => cause,
+      });
+      result.total_resolved = scorecard.resolved;
+      result.brier = scorecard.brier;
+      if (scorecard.resolved < 5) {
+        return {
+          summary: `calibration_profile: holder=${holder} has only ${scorecard.resolved} resolved takes (need >=5 for a profile)`,
+          details: { ...result, skipped: 'insufficient_data' },
+          status: 'ok',
+        };
+      }
+      const budgetAttempt = yield* phase.checkBudget(tracker, {
+        modelId,
+        estimatedInputTokens: 800,
+        maxOutputTokens: 500,
+        kind: 'chat',
+        label: phase.name,
+      }).pipe(Effect.either);
+      if (budgetAttempt._tag === 'Left') {
+        result.warnings.push(`budget exhausted before profile generation (cap $${budgetAttempt.left.cap.toFixed(2)})`);
+        return {
+          summary: 'calibration_profile: skipped — budget exhausted',
+          details: { ...result, budget_exhausted: true },
+          status: 'warn',
+        };
+      }
+      const generate: VoiceGateGenerator = ({ attempt, feedback }) =>
+        patternsGenerator({
+          scorecard,
+          holder,
+          attempt,
+          ...(feedback !== undefined ? { feedback } : {}),
+        }).pipe(Effect.map((lines) => lines.join('\n')));
+      const gateInput: Parameters<typeof gateVoice<PatternStatementSlots>>[0] = {
+        mode: 'pattern_statement',
+        generate,
+        templateFallback: {
+          fn: patternStatementTemplate,
+          slots: pickFallbackSlots(scorecard),
+        },
+      };
+      if (opts.voiceGateJudge) gateInput.judge = opts.voiceGateJudge;
+      const gated = yield* gateVoice<PatternStatementSlots>(gateInput);
+      result.voice_gate_passed = gated.passed;
+      result.voice_gate_attempts = gated.attempts;
+      result.pattern_statements = gated.text.split('\n').map((line) => line.trim()).filter((line) => line.length > 0);
+      const biasTags = yield* biasTagsGenerator(result.pattern_statements).pipe(Effect.either);
+      if (biasTags._tag === 'Right') result.active_bias_tags = biasTags.right;
+      else result.warnings.push(`bias_tags_generator failed: ${biasTags.left instanceof Error ? biasTags.left.message : String(biasTags.left)}`);
 
-    const result: CalibrationProfileResult = {
-      profile_written: false,
-      voice_gate_passed: false,
-      voice_gate_attempts: 0,
-      pattern_statements: [],
-      active_bias_tags: [],
-      total_resolved: 0,
-      brier: null,
-      warnings: [],
-    };
-
-    // Load the holder's scorecard.
-    const scorecard = await engine.getScorecard({ holder }, undefined);
-    result.total_resolved = scorecard.resolved;
-    result.brier = scorecard.brier;
-
-    // Cold-brain branch: not enough resolved takes for a profile yet.
-    if (scorecard.resolved < 5) {
+      const sourceId = scope.sourceId ?? 'default';
+      const domainScorecards = yield* Effect.tryPromise({
+        try: async () => {
+          const resolved = await loadActivePack({ cfg: loadConfig(), remote: false });
+          const domains = resolved.manifest.calibration_domains ?? [];
+          return domains.length > 0
+            ? aggregateDomainScorecards(engine, holder, domains, sourceId)
+            : {};
+        },
+        catch: (cause) => cause,
+      }).pipe(Effect.catchAll((cause) => Effect.sync(() => {
+        result.warnings.push(`domain_scorecards_aggregation_failed: ${cause instanceof Error ? cause.message : String(cause)}`);
+        return {} as DomainScorecards;
+      })));
+      yield* Effect.tryPromise({
+        try: () => engine.executeRaw(
+          `INSERT INTO calibration_profiles (
+             source_id, holder, generated_at, published,
+             total_resolved, brier, accuracy, partial_rate, grade_completion,
+             domain_scorecards, pattern_statements,
+             voice_gate_passed, voice_gate_attempts,
+             active_bias_tags, model_id, cost_usd, judge_model_agreement
+           ) VALUES ($1, $2, now(), false,
+                     $3, $4, $5, $6, $7,
+                     $8::text::jsonb, $9::text[],
+                     $10, $11,
+                     $12::text[], $13, NULL, NULL)`,
+          [
+            sourceId,
+            holder,
+            scorecard.resolved,
+            scorecard.brier,
+            scorecard.accuracy,
+            scorecard.partial_rate,
+            gradeCompletion,
+            JSON.stringify(domainScorecards),
+            result.pattern_statements,
+            result.voice_gate_passed,
+            result.voice_gate_attempts,
+            result.active_bias_tags,
+            modelId,
+          ],
+        ),
+        catch: (cause) => cause,
+      });
+      result.profile_written = true;
       return {
-        summary: `calibration_profile: holder=${holder} has only ${scorecard.resolved} resolved takes (need >=5 for a profile)`,
-        details: { ...result, skipped: 'insufficient_data' },
+        summary:
+          `calibration_profile: holder=${holder} brier=${(scorecard.brier ?? 0).toFixed(2)} ` +
+          `(${scorecard.resolved} resolved, ${result.pattern_statements.length} patterns, ` +
+          `${result.active_bias_tags.length} bias tags, gate ${gated.passed ? 'passed' : 'fell back to template'})`,
+        details: { ...result, prompt_version: promptVersion },
         status: 'ok',
       };
-    }
-
-    // Generate pattern statements via the voice gate.
-    const generate: VoiceGateGenerator = async ({ attempt, feedback }) => {
-      const lines = await patternsGenerator({
-        scorecard,
-        holder,
-        attempt,
-        ...(feedback !== undefined ? { feedback } : {}),
-      });
-      return lines.join('\n');
-    };
-
-    // Budget gate before invoking the LLM-driven gate.
-    const budget = this.checkBudget({
-      modelId,
-      estimatedInputTokens: 800,
-      maxOutputTokens: 500,
-    });
-    if (!budget.allowed) {
-      result.warnings.push(`budget exhausted before profile generation (cap $${budget.budgetUsd.toFixed(2)})`);
-      return {
-        summary: `calibration_profile: skipped — budget exhausted`,
-        details: { ...result, budget_exhausted: true },
-        status: 'warn',
-      };
-    }
-
-    const gateInput: Parameters<typeof gateVoice<PatternStatementSlots>>[0] = {
-      mode: 'pattern_statement',
-      generate,
-      templateFallback: {
-        fn: patternStatementTemplate,
-        slots: pickFallbackSlots(scorecard),
-      },
-    };
-    if (opts.voiceGateJudge) gateInput.judge = opts.voiceGateJudge;
-    const gated = await gateVoice<PatternStatementSlots>(gateInput);
-
-    result.voice_gate_passed = gated.passed;
-    result.voice_gate_attempts = gated.attempts;
-
-    // Split the final text into lines (the LLM emits multiple patterns on
-    // separate lines; the template fallback is a single line).
-    result.pattern_statements = gated.text
-      .split('\n')
-      .map(l => l.trim())
-      .filter(l => l.length > 0);
-
-    // Bias tags from the patterns. Best-effort; failure is non-fatal.
-    try {
-      result.active_bias_tags = await biasTagsGenerator(result.pattern_statements);
-    } catch (err) {
-      result.warnings.push(`bias_tags_generator failed: ${err instanceof Error ? err.message : String(err)}`);
-    }
-
-    // Write the profile row.
-    const sourceId = scope.sourceId ?? 'default';
-
-    // v0.41 T10 — domain_scorecards widening (replaces v0.36.1.0 `{}`
-    // placeholder). Resolve the active pack's calibration_domains
-    // declarations and run each one's aggregator. Per-domain fail-soft:
-    // a malformed domain or missing page_type produces a {n:0, error}
-    // entry rather than crashing the whole phase. When no pack is
-    // active or the active pack declares no calibration_domains, the
-    // JSONB stays {} (byte-identical to v0.36.1.0 — R1 IRON RULE).
-    let domainScorecards: DomainScorecards = {};
-    try {
-      const { loadActivePack } = await import('../schema-pack/load-active.ts');
-      const { loadConfig } = await import('../config.ts');
-      const cfg = loadConfig();
-      const resolved = await loadActivePack({ cfg, remote: false });
-      const domains = resolved.manifest.calibration_domains ?? [];
-      if (domains.length > 0) {
-        domainScorecards = await aggregateDomainScorecards(
-          engine,
-          holder,
-          domains,
-          sourceId,
-        );
-      }
-    } catch (err) {
-      // Pack resolution failed (e.g. registry not initialized, manifest
-      // malformed). Don't crash calibration — log a warning and write the
-      // empty {} scorecard. Matches the v0.36.1.0 baseline behavior so
-      // R1 byte-identical regression survives the widening.
-      result.warnings.push(
-        `domain_scorecards_aggregation_failed: ${err instanceof Error ? err.message : String(err)}`,
-      );
-    }
-
-    await engine.executeRaw(
-      `INSERT INTO calibration_profiles (
-         source_id, holder, generated_at, published,
-         total_resolved, brier, accuracy, partial_rate, grade_completion,
-         domain_scorecards, pattern_statements,
-         voice_gate_passed, voice_gate_attempts,
-         active_bias_tags, model_id, cost_usd, judge_model_agreement
-       ) VALUES ($1, $2, now(), false,
-                 $3, $4, $5, $6, $7,
-                 $8::text::jsonb, $9::text[],
-                 $10, $11,
-                 $12::text[], $13, NULL, NULL)`,
-      [
-        sourceId,
-        holder,
-        scorecard.resolved,
-        scorecard.brier,
-        scorecard.accuracy,
-        scorecard.partial_rate,
-        gradeCompletion,
-        // v0.41 T10 — domain_scorecards JSONB populated by the
-        // domain-aggregators pass above. Empty {} when no active pack
-        // declares calibration_domains (R1 byte-identical regression).
-        JSON.stringify(domainScorecards),
-        result.pattern_statements,
-        result.voice_gate_passed,
-        result.voice_gate_attempts,
-        result.active_bias_tags,
-        modelId,
-      ],
-    );
-    result.profile_written = true;
-
-    return {
-      summary:
-        `calibration_profile: holder=${holder} brier=${(scorecard.brier ?? 0).toFixed(2)} ` +
-        `(${scorecard.resolved} resolved, ${result.pattern_statements.length} patterns, ` +
-        `${result.active_bias_tags.length} bias tags, gate ${gated.passed ? 'passed' : 'fell back to template'})`,
-      details: { ...result },
-      status: 'ok',
-    };
+    })();
   }
 }
 
-export async function runPhaseCalibrationProfile(
+export function runPhaseCalibrationProfile(
   ctx: OperationContext,
   opts: CalibrationProfileOpts = {},
-) {
+): Effect.Effect<PhaseResult, never, AiGateway> {
   return new CalibrationProfilePhase().run(ctx, opts);
 }
 

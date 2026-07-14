@@ -31,6 +31,8 @@
  * while legacy rows linger in the DB.
  */
 
+import { Effect } from 'effect';
+import { AiGateway } from '../ai/gateway.ts';
 import type { BrainEngine } from '../engine.ts';
 import { writeReceipt } from '../extract/receipt-writer.ts';
 import { upsertExtractRollup } from '../extract/rollup-writer.ts';
@@ -41,7 +43,6 @@ import {
   emptyPhantomPassResult,
   type PhantomPassResult,
 } from './phantom-redirect.ts';
-import { embed, isAvailable } from '../ai/gateway.ts';
 import { isAborted } from '../abort-check.ts';
 
 export interface ExtractFactsOpts {
@@ -91,221 +92,172 @@ export interface ExtractFactsResult {
  * an ExtractFactsResult envelope; status mapping (ok / warn / fail)
  * happens in the cycle.ts caller.
  */
-export async function runExtractFacts(
+export function runExtractFacts(
   engine: BrainEngine,
   opts: ExtractFactsOpts = {},
-): Promise<ExtractFactsResult> {
-  const sourceId = opts.sourceId ?? 'default';
-  const result: ExtractFactsResult = {
-    pagesScanned: 0,
-    pagesWithFacts: 0,
-    factsInserted: 0,
-    factsDeleted: 0,
-    legacyRowsPending: 0,
-    guardTriggered: false,
-    warnings: [],
-    phantomsScanned: 0,
-    phantomsRedirected: 0,
-    phantomsAmbiguous: 0,
-    phantomsSkippedDrift: 0,
-    phantomsLockBusy: false,
-    phantomsMorePending: false,
-  };
+): Effect.Effect<ExtractFactsResult, unknown, AiGateway> {
+  return Effect.fn('runExtractFacts')(function* () {
+    const sourceId = opts.sourceId ?? 'default';
+    const result: ExtractFactsResult = {
+      pagesScanned: 0,
+      pagesWithFacts: 0,
+      factsInserted: 0,
+      factsDeleted: 0,
+      legacyRowsPending: 0,
+      guardTriggered: false,
+      warnings: [],
+      phantomsScanned: 0,
+      phantomsRedirected: 0,
+      phantomsAmbiguous: 0,
+      phantomsSkippedDrift: 0,
+      phantomsLockBusy: false,
+      phantomsMorePending: false,
+    };
 
-  // ── Empty-fence guard (Codex R2-#7) ────────────────────────────
-  // Pre-check: if any legacy fact rows exist (row_num NULL but
-  // entity_slug NOT NULL), refuse to run the destructive
-  // reconciliation pass. The v0_32_2 orchestrator must complete
-  // first.
-  const legacy = await engine.executeRaw<{ n: string }>(
-    `SELECT COUNT(*) AS n FROM facts WHERE row_num IS NULL AND entity_slug IS NOT NULL`,
-  );
-  const legacyCount = parseInt(legacy[0]?.n ?? '0', 10);
-  result.legacyRowsPending = legacyCount;
-  if (legacyCount > 0) {
-    result.guardTriggered = true;
-    result.warnings.push(
-      `extract_facts: ${legacyCount} legacy v0.31 fact rows pending fence backfill. ` +
-      `Run \`gbrain apply-migrations --yes\` to complete v0_32_2 before this phase ` +
-      `can safely reconcile fence → DB.`,
-    );
-    return result;
-  }
-
-  // ── v0.35.5: phantom-redirect pre-pass ──────────────────────────
-  //
-  // Runs BEFORE the main reconcile loop so canonical pages are consistent
-  // (compiled_truth + DB facts + content_hash) by the time the loop visits
-  // them. Skipped when brainDir is undefined — the redirect handler needs
-  // disk access to write canonical fences and unlink phantom `.md` files.
-  // Idempotency-by-construction: phantom predicate filters out `deleted_at
-  // IS NOT NULL` so a half-redirected page (soft-deleted, .md still on
-  // disk) won't be re-redirected.
-  let phantomResult: PhantomPassResult = emptyPhantomPassResult();
-  if (opts.brainDir) {
-    try {
-      phantomResult = await runPhantomRedirectPass(
-        engine,
-        opts.brainDir,
-        sourceId,
-        opts.dryRun ?? false,
-        opts.signal,
-      );
-    } catch (e) {
-      // The pass owns its own per-phantom try/catch; reaching this catch
-      // means the lock acquisition or the over-arching SQL query failed.
-      // Surface as a warning, leave counters zero — main reconcile continues.
-      const msg = e instanceof Error ? e.message : String(e);
-      result.warnings.push(`phantom_redirect_pass_failed: ${msg.slice(0, 200)}`);
-    }
-  }
-  result.phantomsScanned = phantomResult.scanned;
-  result.phantomsRedirected = phantomResult.redirected;
-  result.phantomsAmbiguous = phantomResult.ambiguous;
-  result.phantomsSkippedDrift = phantomResult.skipped_drift;
-  result.phantomsLockBusy = phantomResult.lock_busy;
-  result.phantomsMorePending = phantomResult.more_pending;
-
-  // ── Resolve target slug set ───────────────────────────────────
-  // v0.36.x #1096: presence — not length — distinguishes the modes.
-  // `slugs: []` from an incremental sync no-op was previously treated
-  // identically to `slugs: undefined` (full-walk intent) because
-  // `opts.slugs && opts.slugs.length > 0` is falsy for both. On a
-  // multi-thousand-page brain the unintended full walk exceeds the
-  // autopilot-cycle timeout (~600s) and dead-letters the job.
-  let slugs: string[];
-  if (opts.slugs !== undefined) {
-    // Caller explicitly passed a list (possibly empty). Empty array is a
-    // real incremental no-op; don't escalate to full-brain walk.
-    slugs = opts.slugs;
-  } else {
-    // Full walk: every page in the brain. Bounded by engine.getAllSlugs
-    // which is already the precedent for full-extract paths.
-    const allSlugs = await engine.getAllSlugs();
-    slugs = Array.from(allSlugs);
-  }
-  // v0.35.5: union the canonicals touched by the phantom-redirect pass
-  // so their DB facts get reconciled from the just-merged disk fence.
-  // Without this, an incremental-mode cycle with phantom-but-not-canonical
-  // in opts.slugs would leave canonical's DB facts stale until next full
-  // walk (codex A1 — the round-14 risk specialized to scenario B).
-  if (phantomResult.touched_canonicals.length > 0) {
-    const slugSet = new Set(slugs);
-    for (const c of phantomResult.touched_canonicals) slugSet.add(c);
-    slugs = Array.from(slugSet);
-  }
-
-  // ── Reconcile each page ───────────────────────────────────────
-  for (const slug of slugs) {
-    // #1972: bail at the top of the per-page loop on abort. Each page is an
-    // independent delete-then-insert commit, so breaking leaves a consistent
-    // partial state; the receipt/rollup below still runs with partial counts.
-    if (isAborted(opts.signal)) break;
-    result.pagesScanned += 1;
-
-    const page = await engine.getPage(slug, { sourceId });
-    if (!page) {
-      // Slug listed but not in DB — skip silently. The next cycle
-      // will pick it up if it exists.
-      continue;
-    }
-
-    const body = page.compiled_truth ?? '';
-    const parsed = parseFactsFence(body);
-    if (parsed.warnings.length > 0) {
+    const legacy = yield* Effect.tryPromise({
+      try: () => engine.executeRaw<{ n: string }>(
+        `SELECT COUNT(*) AS n FROM facts WHERE row_num IS NULL AND entity_slug IS NOT NULL`,
+      ),
+      catch: (cause) => cause,
+    });
+    const legacyCount = parseInt(legacy[0]?.n ?? '0', 10);
+    result.legacyRowsPending = legacyCount;
+    if (legacyCount > 0) {
+      result.guardTriggered = true;
       result.warnings.push(
-        ...parsed.warnings.map(w => `${slug}: ${w}`),
+        `extract_facts: ${legacyCount} legacy v0.31 fact rows pending fence backfill. ` +
+        `Run \`gbrain apply-migrations --yes\` to complete v0_32_2 before this phase ` +
+        `can safely reconcile fence → DB.`,
       );
+      return result;
     }
 
-    if (parsed.facts.length > 0) result.pagesWithFacts += 1;
-
-    if (opts.dryRun) continue;
-
-    // Wipe-and-reinsert per page. The delete targets source_markdown_slug =
-    // slug only, so NULL-source_markdown_slug legacy rows survive (the
-    // partial-UNIQUE-index keyspace). #1928: `cli:`-origin facts (conversation
-    // facts from extract-conversation-facts) are NOT fence-owned — the page
-    // carries no `## Facts` fence to recreate them — so they MUST survive this
-    // reconcile. Exclude them from the wipe.
-    const deleted = await engine.deleteFactsForPage(slug, sourceId, {
-      excludeSourcePrefixes: ['cli:'],
-    });
-    result.factsDeleted += deleted.deleted;
-
-    if (parsed.facts.length === 0) continue;
-
-    // v0.35.4 (D-ENG-1) — thread page.effective_date as the fallback
-    // valid_from. Without this, fence rows without explicit `validFrom:`
-    // land with `valid_from = now()` (import timestamp) and every
-    // trajectory query against the page returns import dates instead of
-    // claim dates.
-    const pageEffectiveDate = page.effective_date ? new Date(page.effective_date) : null;
-    const extracted = extractFactsFromFenceText(parsed.facts, slug, sourceId, { pageEffectiveDate });
-
-    // v0.35.4 (D-CDX-3) — batch-embed before insert. Without this,
-    // cycle-inserted facts land with `embedding = NULL`, which breaks
-    // consolidate's cosine clustering AND the drift_score formula in
-    // find_trajectory. Falls open: if the embedding gateway is
-    // unavailable (no API key configured), facts still insert with
-    // NULL embeddings — drift_score gracefully returns null and
-    // clustering falls back to recency.
-    if (isAvailable('embedding') && extracted.length > 0) {
-      try {
-        const texts = extracted.map(e => e.fact);
-        // #1972: forward the abort signal so a cancelled cycle's in-flight
-        // batch embed (a network call) is itself abortable, not just the loop.
-        const embeddings = await embed(texts, { abortSignal: opts.signal });
-        // Defensive: embed should return one vector per input; if the
-        // gateway returns a partial array (provider partial-batch retry
-        // returning fewer than requested), only fill what we have.
-        for (let i = 0; i < extracted.length && i < embeddings.length; i++) {
-          extracted[i].embedding = embeddings[i];
-        }
-      } catch (err) {
-        // Embedding failure is non-fatal — facts still get inserted, just
-        // without embeddings. Cycle phase status stays 'ok'.
-        result.warnings.push(
-          `${slug}: extract_facts batch embed failed: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
+    let phantomResult: PhantomPassResult = emptyPhantomPassResult();
+    if (opts.brainDir) {
+      phantomResult = yield* Effect.tryPromise({
+        try: () => runPhantomRedirectPass(
+          engine,
+          opts.brainDir!,
+          sourceId,
+          opts.dryRun ?? false,
+          opts.signal,
+        ),
+        catch: (cause) => cause,
+      }).pipe(Effect.catchAll((cause) => Effect.sync(() => {
+        const msg = cause instanceof Error ? cause.message : String(cause);
+        result.warnings.push(`phantom_redirect_pass_failed: ${msg.slice(0, 200)}`);
+        return emptyPhantomPassResult();
+      })));
     }
+    result.phantomsScanned = phantomResult.scanned;
+    result.phantomsRedirected = phantomResult.redirected;
+    result.phantomsAmbiguous = phantomResult.ambiguous;
+    result.phantomsSkippedDrift = phantomResult.skipped_drift;
+    result.phantomsLockBusy = phantomResult.lock_busy;
+    result.phantomsMorePending = phantomResult.more_pending;
 
-    const inserted = await engine.insertFacts(extracted, { source_id: sourceId }); // gbrain-allow-direct-insert: extract_facts cycle phase reconciles fence → DB
-    result.factsInserted += inserted.inserted;
-  }
-
-  // v0.42 Wave B3: receipt + rollup. extract_facts is deterministic
-  // (fence reconcile, no LLM cost); receipt only when facts were
-  // actually inserted; rollup always fires.
-  if (!opts.dryRun && result.factsInserted > 0) {
-    const runId = `efacts-${Date.now().toString(36)}-${sourceId.slice(0, 4)}`;
-    try {
-      await writeReceipt(engine, {
-        kind: 'facts.fence',
-        source_id: sourceId,
-        run_id: runId,
-        round: 'single',
-        extracted_at: new Date().toISOString(),
-        total_rows: result.factsInserted,
-        cost_usd: 0,
-        summary:
-          `Reconciled ${result.factsInserted} facts (and deleted ${result.factsDeleted}) ` +
-          `across ${result.pagesScanned} scanned pages.`,
+    let slugs: string[];
+    if (opts.slugs !== undefined) {
+      slugs = opts.slugs;
+    } else {
+      const allSlugs = yield* Effect.tryPromise({
+        try: () => engine.getAllSlugs(),
+        catch: (cause) => cause,
       });
-    } catch (err) {
-      console.error(`[extract_facts] receipt write failed: ${(err as Error).message}`);
+      slugs = Array.from(allSlugs);
     }
-  }
-  if (!opts.dryRun) {
-    await upsertExtractRollup(engine, {
-      kind: 'facts.fence',
-      source_id: sourceId,
-      cost_delta: 0,
-      round_completed_delta: result.guardTriggered ? 0 : 1,
-      halt_delta: result.guardTriggered ? 1 : 0,
-    });
-  }
+    if (phantomResult.touched_canonicals.length > 0) {
+      const slugSet = new Set(slugs);
+      for (const canonical of phantomResult.touched_canonicals) slugSet.add(canonical);
+      slugs = Array.from(slugSet);
+    }
 
-  return result;
+    for (const slug of slugs) {
+      if (isAborted(opts.signal)) break;
+      result.pagesScanned += 1;
+
+      const page = yield* Effect.tryPromise({
+        try: () => engine.getPage(slug, { sourceId }),
+        catch: (cause) => cause,
+      });
+      if (!page) continue;
+
+      const parsed = parseFactsFence(page.compiled_truth ?? '');
+      if (parsed.warnings.length > 0) {
+        result.warnings.push(...parsed.warnings.map((warning) => `${slug}: ${warning}`));
+      }
+      if (parsed.facts.length > 0) result.pagesWithFacts += 1;
+      if (opts.dryRun) continue;
+
+      const deleted = yield* Effect.tryPromise({
+        try: () => engine.deleteFactsForPage(slug, sourceId, {
+          excludeSourcePrefixes: ['cli:'],
+        }),
+        catch: (cause) => cause,
+      });
+      result.factsDeleted += deleted.deleted;
+      if (parsed.facts.length === 0) continue;
+
+      const pageEffectiveDate = page.effective_date ? new Date(page.effective_date) : null;
+      const extracted = extractFactsFromFenceText(parsed.facts, slug, sourceId, { pageEffectiveDate });
+
+      if (extracted.length > 0) {
+        const embedded = yield* Effect.gen(function* () {
+          const gateway = yield* AiGateway;
+          const available = yield* gateway.isAvailable('embedding');
+          if (!available) return null;
+          return yield* gateway.embed(extracted.map((fact) => fact.fact));
+        }).pipe(Effect.catchAll((cause) => Effect.sync(() => {
+          const message = cause instanceof Error ? cause.message : String(cause);
+          result.warnings.push(`${slug}: extract_facts batch embed failed: ${message}`);
+          return null;
+        })));
+        if (embedded) {
+          for (let index = 0; index < extracted.length && index < embedded.length; index++) {
+            extracted[index]!.embedding = embedded[index]!;
+          }
+        }
+      }
+
+      const inserted = yield* Effect.tryPromise({
+        try: () => engine.insertFacts(extracted, { source_id: sourceId }),
+        catch: (cause) => cause,
+      });
+      result.factsInserted += inserted.inserted;
+    }
+
+    if (!opts.dryRun && result.factsInserted > 0) {
+      const runId = `efacts-${Date.now().toString(36)}-${sourceId.slice(0, 4)}`;
+      yield* Effect.tryPromise({
+        try: () => writeReceipt(engine, {
+          kind: 'facts.fence',
+          source_id: sourceId,
+          run_id: runId,
+          round: 'single',
+          extracted_at: new Date().toISOString(),
+          total_rows: result.factsInserted,
+          cost_usd: 0,
+          summary:
+            `Reconciled ${result.factsInserted} facts (and deleted ${result.factsDeleted}) ` +
+            `across ${result.pagesScanned} scanned pages.`,
+        }),
+        catch: (cause) => cause,
+      }).pipe(Effect.catchAll((cause) => Effect.sync(() => {
+        console.error(`[extract_facts] receipt write failed: ${cause instanceof Error ? cause.message : String(cause)}`);
+      })));
+    }
+    if (!opts.dryRun) {
+      yield* Effect.tryPromise({
+        try: () => upsertExtractRollup(engine, {
+          kind: 'facts.fence',
+          source_id: sourceId,
+          cost_delta: 0,
+          round_completed_delta: result.guardTriggered ? 0 : 1,
+          halt_delta: result.guardTriggered ? 1 : 0,
+        }),
+        catch: (cause) => cause,
+      });
+    }
+    return result;
+  })();
 }

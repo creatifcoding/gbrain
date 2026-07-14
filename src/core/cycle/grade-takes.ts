@@ -34,13 +34,16 @@
  * phase runs hermetically in unit tests.
  */
 
+import { Effect } from 'effect';
 import { createHash } from 'node:crypto';
 import { BaseCyclePhase, type ScopedReadOpts, type BasePhaseOpts } from './base-phase.ts';
-import { chat as gatewayChat } from '../ai/gateway.ts';
+import { AiGateway } from '../ai/gateway.ts';
+import type { BudgetTrackerServiceShape } from '../budget/budget-tracker.ts';
 import { GBrainError } from '../types.ts';
+import { writeIncorrectResolution } from '../calibration/gstack-coupling.ts';
 import type { OperationContext } from '../operations.ts';
 import type { BrainEngine, Take, TakeResolution } from '../engine.ts';
-import type { PhaseStatus, CyclePhase } from '../cycle.ts';
+import type { PhaseResult, PhaseStatus, CyclePhase } from '../cycle.ts';
 
 /**
  * Bump when the judge prompt or the JSON output shape changes. Old verdicts
@@ -83,12 +86,12 @@ export interface JudgeVerdict {
   reasoning: string;
 }
 
-/** Judge function signature — injected for tests. */
+/** Effect-native judge seam; production requires AiGateway. */
 export type JudgeFn = (input: {
   take: Take;
   evidence: string;
   modelHint?: string;
-}) => Promise<JudgeVerdict>;
+}) => Effect.Effect<JudgeVerdict, unknown, AiGateway>;
 
 /**
  * Multi-judge ensemble verdict aggregation (E2, T5).
@@ -172,8 +175,11 @@ export function aggregateEnsemble(
   return { verdict: winner, minConfidence, agreement: agreementCount, modelVerdicts };
 }
 
-/** Evidence retriever signature — injected for tests. */
-export type EvidenceRetrieverFn = (take: Take, scope: ScopedReadOpts) => Promise<string>;
+/** Effect-native evidence retrieval seam. */
+export type EvidenceRetrieverFn = (
+  take: Take,
+  scope: ScopedReadOpts,
+) => Effect.Effect<string, unknown>;
 
 export interface GradeTakesOpts extends BasePhaseOpts {
   /** Minimum age in months before a take is eligible for grading. Default 6. */
@@ -296,47 +302,45 @@ export function parseJudgeOutput(raw: string): JudgeVerdict | null {
  * retrieval lands in v0.37+ via hybrid search over pages newer than the
  * take's since_date. Documented limitation per CDX-8 + D17.
  */
-export async function defaultEvidenceRetriever(take: Take, _scope: ScopedReadOpts): Promise<string> {
-  return `[evidence retrieval not yet wired — v0.36.1.0 ship-state]
+export function defaultEvidenceRetriever(
+  take: Take,
+  _scope: ScopedReadOpts,
+): Effect.Effect<string> {
+  return Effect.succeed(`[evidence retrieval not yet wired — v0.36.1.0 ship-state]
 Take claim text (the only "evidence" available pre-T-retrieval-impl):
   ${take.claim}
 Made on: ${take.since_date ?? 'unknown'}
-`;
+`);
 }
 
 /**
  * Production judge — calls gateway.chat with the GRADE_TAKE_PROMPT.
  */
-export async function defaultJudge(input: {
+export function defaultJudge(input: {
   take: Take;
   evidence: string;
   modelHint?: string;
-}): Promise<JudgeVerdict> {
-  const prompt = GRADE_TAKE_PROMPT
-    .replace('{CLAIM}', input.take.claim)
-    .replace('{KIND}', input.take.kind)
-    .replace('{HOLDER}', input.take.holder)
-    .replace('{SINCE_DATE}', input.take.since_date ?? 'unknown')
-    .replace('{WEIGHT}', String(input.take.weight))
-    .replace('{EVIDENCE_BLOCK}', input.evidence);
-
-  const result = await gatewayChat({
-    messages: [{ role: 'user', content: prompt }],
-    ...(input.modelHint ? { model: input.modelHint } : {}),
-    maxTokens: 600,
-  });
-  const parsed = parseJudgeOutput(result.text);
-  if (!parsed) {
-    // Failed parse — treat as unresolvable at low confidence so the row
-    // still lands in the cache (operator sees the LLM's parse failure
-    // surfaced via warnings) rather than disappearing silently.
-    return {
+}): Effect.Effect<JudgeVerdict, unknown, AiGateway> {
+  return Effect.fn('defaultGradeTakesJudge')(function* () {
+    const prompt = GRADE_TAKE_PROMPT
+      .replace('{CLAIM}', input.take.claim)
+      .replace('{KIND}', input.take.kind)
+      .replace('{HOLDER}', input.take.holder)
+      .replace('{SINCE_DATE}', input.take.since_date ?? 'unknown')
+      .replace('{WEIGHT}', String(input.take.weight))
+      .replace('{EVIDENCE_BLOCK}', input.evidence);
+    const gateway = yield* AiGateway;
+    const result = yield* gateway.chat({
+      messages: [{ role: 'user', content: prompt }],
+      ...(input.modelHint ? { model: input.modelHint } : {}),
+      maxTokens: 600,
+    });
+    return parseJudgeOutput(result.text) ?? {
       verdict: 'unresolvable',
       confidence: 0.0,
       reasoning: 'judge_output_parse_failed',
     };
-  }
-  return parsed;
+  })();
 }
 
 /**
@@ -381,243 +385,217 @@ class GradeTakesPhase extends BaseCyclePhase {
     return 'GRADE_TAKES_UNKNOWN';
   }
 
-  protected async process(
+  protected process(
     engine: BrainEngine,
     scope: ScopedReadOpts,
     _ctx: OperationContext,
     opts: GradeTakesOpts,
-  ): Promise<{ summary: string; details: Record<string, unknown>; status?: PhaseStatus }> {
-    const judge = opts.judge ?? defaultJudge;
-    const evidenceRetriever = opts.evidenceRetriever ?? defaultEvidenceRetriever;
-    const promptVersion = opts.promptVersion ?? GRADE_TAKES_PROMPT_VERSION;
-    const minAgeMonths = opts.minAgeMonths ?? 6;
-    const takeLimit = opts.takeLimit ?? 50;
-    const autoResolve = opts.autoResolve ?? false; // D17 default OFF
-    const autoResolveThreshold = opts.autoResolveThreshold ?? 0.95; // D12 conservative
-    const resolvedByLabel = opts.resolvedByLabel ?? 'gbrain:grade_takes';
-    const judgeModelId = opts.model ?? 'claude-sonnet-4-6';
-
-    const useEnsemble = opts.useEnsemble ?? false;
-    const ensembleThreshold = opts.ensembleThreshold ?? 0.85;
-    const ensembleTriggerBand = opts.ensembleTriggerBand ?? [0.6, 0.95];
-
-    const result: GradeTakesResult = {
-      takes_scanned: 0,
-      cache_hits: 0,
-      verdicts_written: 0,
-      auto_applied: 0,
-      too_recent: 0,
-      budget_exhausted: false,
-      warnings: [],
-      ensemble_invoked: 0,
-      ensemble_unanimous: 0,
-    };
-
-    // Load unresolved active takes, oldest-first.
-    const takes = await engine.listTakes({
-      resolved: false,
-      active: true,
-      sortBy: 'since_date',
-      limit: takeLimit,
-    });
-
-    if (opts.reporter) {
-      opts.reporter.start('grade_takes.takes' as never, takes.length);
-    }
-
-    const now = new Date();
-    for (const take of takes) {
-      result.takes_scanned += 1;
-      this.tick(opts);
-
-      if (!takeIsOldEnough(take, minAgeMonths, now)) {
-        result.too_recent += 1;
-        continue;
-      }
-
-      // Retrieve evidence first — the signature depends on it.
-      const evidence = await evidenceRetriever(take, scope);
-      const sig = evidenceSignature(evidence, judgeModelId);
-
-      // Idempotency: skip when (take_id, prompt_version, judge_model_id, evidence_signature) exists.
-      const cached = await engine.executeRaw<{ verdict: string; confidence: number; applied: boolean }>(
-        `SELECT verdict, confidence, applied FROM take_grade_cache
-         WHERE take_id = $1 AND prompt_version = $2 AND judge_model_id = $3 AND evidence_signature = $4
-         LIMIT 1`,
-        [take.id, promptVersion, judgeModelId, sig],
-      );
-      if (cached.length > 0) {
-        result.cache_hits += 1;
-        continue;
-      }
-
-      // Budget pre-check.
-      const budget = this.checkBudget({
-        modelId: judgeModelId,
-        estimatedInputTokens: 1200,
-        maxOutputTokens: 400,
+    tracker: BudgetTrackerServiceShape,
+  ): Effect.Effect<{ summary: string; details: Record<string, unknown>; status?: PhaseStatus }, unknown, AiGateway> {
+    const phase = this;
+    return Effect.fn('GradeTakesPhase.process')(function* () {
+      const judge = opts.judge ?? defaultJudge;
+      const evidenceRetriever = opts.evidenceRetriever ?? defaultEvidenceRetriever;
+      const promptVersion = opts.promptVersion ?? GRADE_TAKES_PROMPT_VERSION;
+      const minAgeMonths = opts.minAgeMonths ?? 6;
+      const takeLimit = opts.takeLimit ?? 50;
+      const autoResolve = opts.autoResolve ?? false;
+      const autoResolveThreshold = opts.autoResolveThreshold ?? 0.95;
+      const resolvedByLabel = opts.resolvedByLabel ?? 'gbrain:grade_takes';
+      const judgeModelId = opts.model ?? 'claude-sonnet-4-6';
+      const ensembleThreshold = opts.ensembleThreshold ?? 0.85;
+      const ensembleTriggerBand = opts.ensembleTriggerBand ?? [0.6, 0.95];
+      const result: GradeTakesResult = {
+        takes_scanned: 0,
+        cache_hits: 0,
+        verdicts_written: 0,
+        auto_applied: 0,
+        too_recent: 0,
+        budget_exhausted: false,
+        warnings: [],
+        ensemble_invoked: 0,
+        ensemble_unanimous: 0,
+      };
+      const takes = yield* Effect.tryPromise({
+        try: () => engine.listTakes({
+          resolved: false,
+          active: true,
+          sortBy: 'since_date',
+          limit: takeLimit,
+        }),
+        catch: (cause) => cause,
       });
-      if (!budget.allowed) {
-        result.budget_exhausted = true;
-        result.warnings.push(
-          `budget exhausted at take ${result.takes_scanned}/${takes.length} (cumulative $${budget.cumulativeCostUsd.toFixed(4)} / cap $${budget.budgetUsd.toFixed(2)})`,
-        );
-        break;
-      }
+      opts.reporter?.start('grade_takes.takes' as never, takes.length);
 
-      // Call the single-model judge. Errors on a single take log warning + continue.
-      let verdict: JudgeVerdict;
-      try {
-        verdict = await judge({ take, evidence, modelHint: opts.model });
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        result.warnings.push(`judge failed on take ${take.id}: ${msg}`);
-        continue;
-      }
-
-      // T5 — ensemble tiebreaker for borderline single-model verdicts.
-      let recordedJudgeModelId = judgeModelId;
-      let recordedVerdict = verdict;
-      let ensembleApplyEligible = false;
-      const inBorderlineBand =
-        verdict.confidence >= ensembleTriggerBand[0] &&
-        verdict.confidence < ensembleTriggerBand[1] &&
-        verdict.verdict !== 'unresolvable';
-
-      if (useEnsemble && inBorderlineBand && opts.ensembleJudges && opts.ensembleJudges.length > 0) {
-        result.ensemble_invoked += 1;
-        const ensembleResults = await Promise.allSettled(
-          opts.ensembleJudges.map(j => j.fn({ take, evidence, modelHint: j.modelId })),
-        );
-        const collected: Array<{ modelId: string; verdict: JudgeVerdict | null }> = opts.ensembleJudges.map((j, i) => {
-          const res = ensembleResults[i];
-          if (res && res.status === 'fulfilled') return { modelId: j.modelId, verdict: res.value };
-          return { modelId: j.modelId, verdict: null };
-        });
-        const ensemble = aggregateEnsemble(collected);
-
-        // Record the ensemble verdict in the cache row instead of the single-model
-        // verdict. The judge_model_id becomes 'ensemble:<modelA>+<modelB>+<modelC>'
-        // so a future re-run with different ensemble membership doesn't collide.
-        recordedJudgeModelId = `ensemble:${opts.ensembleJudges.map(j => j.modelId).join('+')}`;
-        recordedVerdict = {
-          verdict: ensemble.verdict,
-          confidence: ensemble.minConfidence,
-          reasoning: `ensemble agreement ${ensemble.agreement}/3; per-model: ${
-            ensemble.modelVerdicts.map(m => `${m.modelId}=${m.verdict}@${m.confidence.toFixed(2)}${m.failed ? '(failed)' : ''}`).join(', ')
-          }`,
-        };
-        if (ensemble.agreement === 3) result.ensemble_unanimous += 1;
-
-        // Ensemble auto-apply eligibility: 3/3 unanimous AND min confidence
-        // >= ensembleThreshold AND verdict not 'unresolvable'.
-        ensembleApplyEligible =
-          ensemble.agreement === 3 &&
-          ensemble.minConfidence >= ensembleThreshold &&
-          ensemble.verdict !== 'unresolvable';
-      }
-
-      // Decide auto-resolve eligibility BEFORE writing to cache so the
-      // `applied` column reflects the decision. Two paths:
-      //   - Ensemble path: requires 3/3 unanimous + min conf >= ensembleThreshold
-      //   - Single-model path: requires confidence >= autoResolveThreshold
-      // 'unresolvable' verdict NEVER auto-applies either way.
-      const resolution = verdictToResolution(recordedVerdict, resolvedByLabel);
-      let shouldApply = false;
-      if (autoResolve && resolution !== null) {
-        if (recordedJudgeModelId.startsWith('ensemble:')) {
-          shouldApply = ensembleApplyEligible;
-        } else {
-          shouldApply = recordedVerdict.confidence >= autoResolveThreshold;
+      const now = new Date();
+      for (const take of takes) {
+        result.takes_scanned += 1;
+        phase.tick(opts);
+        if (!takeIsOldEnough(take, minAgeMonths, now)) {
+          result.too_recent += 1;
+          continue;
         }
-      }
 
-      // Compute a NEW evidence_signature when ensemble fires, since the
-      // cache composite key includes judge_model_id. (sig was computed
-      // against the single-model judge_model_id earlier.)
-      const recordedSig = recordedJudgeModelId === judgeModelId
-        ? sig
-        : evidenceSignature(evidence, recordedJudgeModelId);
+        const evidence = yield* evidenceRetriever(take, scope);
+        const signature = evidenceSignature(evidence, judgeModelId);
+        const cached = yield* Effect.tryPromise({
+          try: () => engine.executeRaw<{ verdict: string; confidence: number; applied: boolean }>(
+            `SELECT verdict, confidence, applied FROM take_grade_cache
+             WHERE take_id = $1 AND prompt_version = $2 AND judge_model_id = $3 AND evidence_signature = $4
+             LIMIT 1`,
+            [take.id, promptVersion, judgeModelId, signature],
+          ),
+          catch: (cause) => cause,
+        });
+        if (cached.length > 0) {
+          result.cache_hits += 1;
+          continue;
+        }
 
-      // Write the verdict to the cache. Idempotency conflict means another
-      // run beat us to it; either way the row exists with consistent state.
-      await engine.executeRaw(
-        `INSERT INTO take_grade_cache
-           (take_id, prompt_version, judge_model_id, evidence_signature, verdict, confidence, applied)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)
-         ON CONFLICT (take_id, prompt_version, judge_model_id, evidence_signature) DO NOTHING`,
-        [take.id, promptVersion, recordedJudgeModelId, recordedSig, recordedVerdict.verdict, recordedVerdict.confidence, shouldApply],
-      );
-      result.verdicts_written += 1;
+        const budgetAttempt = yield* phase.checkBudget(tracker, {
+          modelId: judgeModelId,
+          estimatedInputTokens: 1200,
+          maxOutputTokens: 400,
+          kind: 'chat',
+          label: phase.name,
+        }).pipe(Effect.either);
+        if (budgetAttempt._tag === 'Left') {
+          const snapshot = yield* tracker.snapshot();
+          result.budget_exhausted = true;
+          result.warnings.push(
+            `budget exhausted at take ${result.takes_scanned}/${takes.length} (cumulative $${snapshot.cumulativeCostUsd.toFixed(4)} / cap $${budgetAttempt.left.cap.toFixed(2)})`,
+          );
+          break;
+        }
 
-      // Apply to canonical takes if eligible.
-      if (shouldApply && resolution) {
-        try {
-          await engine.resolveTake(take.page_id, take.row_num, resolution);
+        const judged = yield* judge({ take, evidence, modelHint: opts.model }).pipe(Effect.either);
+        if (judged._tag === 'Left') {
+          const message = judged.left instanceof Error ? judged.left.message : String(judged.left);
+          result.warnings.push(`judge failed on take ${take.id}: ${message}`);
+          continue;
+        }
+        let recordedJudgeModelId = judgeModelId;
+        let recordedVerdict = judged.right;
+        let ensembleApplyEligible = false;
+        const inBorderlineBand =
+          recordedVerdict.confidence >= ensembleTriggerBand[0] &&
+          recordedVerdict.confidence < ensembleTriggerBand[1] &&
+          recordedVerdict.verdict !== 'unresolvable';
+
+        if (opts.useEnsemble && inBorderlineBand && opts.ensembleJudges?.length) {
+          result.ensemble_invoked += 1;
+          const outcomes = yield* Effect.all(
+            opts.ensembleJudges.map((ensembleJudge) =>
+              ensembleJudge.fn({ take, evidence, modelHint: ensembleJudge.modelId }).pipe(Effect.either)),
+          );
+          const ensemble = aggregateEnsemble(opts.ensembleJudges.map((ensembleJudge, index) => {
+            const outcome = outcomes[index]!;
+            return {
+              modelId: ensembleJudge.modelId,
+              verdict: outcome._tag === 'Right' ? outcome.right : null,
+            };
+          }));
+          recordedJudgeModelId = `ensemble:${opts.ensembleJudges.map((ensembleJudge) => ensembleJudge.modelId).join('+')}`;
+          recordedVerdict = {
+            verdict: ensemble.verdict,
+            confidence: ensemble.minConfidence,
+            reasoning: `ensemble agreement ${ensemble.agreement}/3; per-model: ${
+              ensemble.modelVerdicts.map((model) => `${model.modelId}=${model.verdict}@${model.confidence.toFixed(2)}${model.failed ? '(failed)' : ''}`).join(', ')
+            }`,
+          };
+          if (ensemble.agreement === 3) result.ensemble_unanimous += 1;
+          ensembleApplyEligible =
+            ensemble.agreement === 3 &&
+            ensemble.minConfidence >= ensembleThreshold &&
+            ensemble.verdict !== 'unresolvable';
+        }
+
+        const resolution = verdictToResolution(recordedVerdict, resolvedByLabel);
+        const shouldApply = autoResolve && resolution !== null &&
+          (recordedJudgeModelId.startsWith('ensemble:')
+            ? ensembleApplyEligible
+            : recordedVerdict.confidence >= autoResolveThreshold);
+        const recordedSignature = recordedJudgeModelId === judgeModelId
+          ? signature
+          : evidenceSignature(evidence, recordedJudgeModelId);
+        yield* Effect.tryPromise({
+          try: () => engine.executeRaw(
+            `INSERT INTO take_grade_cache
+               (take_id, prompt_version, judge_model_id, evidence_signature, verdict, confidence, applied)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             ON CONFLICT (take_id, prompt_version, judge_model_id, evidence_signature) DO NOTHING`,
+            [take.id, promptVersion, recordedJudgeModelId, recordedSignature, recordedVerdict.verdict, recordedVerdict.confidence, shouldApply],
+          ),
+          catch: (cause) => cause,
+        });
+        result.verdicts_written += 1;
+
+        if (shouldApply && resolution) {
+          const applied = yield* Effect.tryPromise({
+            try: () => engine.resolveTake(take.page_id, take.row_num, resolution),
+            catch: (cause) => cause,
+          }).pipe(Effect.either);
+          if (applied._tag === 'Left') {
+            const message = applied.left instanceof Error ? applied.left.message : String(applied.left);
+            result.warnings.push(`auto-apply failed on take ${take.id}: ${message}`);
+            continue;
+          }
           result.auto_applied += 1;
-
-          // T11 / E4 — gstack-learnings coupling on incorrect / partial
-          // auto-resolutions. Best-effort: failures log warning + continue.
           if (
             (recordedVerdict.verdict === 'incorrect' || recordedVerdict.verdict === 'partial') &&
             opts.writeGstackLearnings === true
           ) {
-            const { writeIncorrectResolution } = await import('../calibration/gstack-coupling.ts');
-            const coupling = await writeIncorrectResolution({
-              event: {
-                takeId: take.id,
-                pageSlug: take.page_slug,
-                rowNum: take.row_num,
-                holder: take.holder,
-                claim: take.claim,
-                quality: recordedVerdict.verdict,
-                weight: take.weight,
-                confidence: recordedVerdict.confidence,
-                reasoning: recordedVerdict.reasoning,
-              },
-              enabled: true,
-            });
-            if (!coupling.written && coupling.reason !== 'config_disabled') {
+            const coupling = yield* Effect.tryPromise({
+              try: () => writeIncorrectResolution({
+                event: {
+                  takeId: take.id,
+                  pageSlug: take.page_slug,
+                  rowNum: take.row_num,
+                  holder: take.holder,
+                  claim: take.claim,
+                  quality: recordedVerdict.verdict,
+                  weight: take.weight,
+                  confidence: recordedVerdict.confidence,
+                  reasoning: recordedVerdict.reasoning,
+                },
+                enabled: true,
+              }),
+              catch: (cause) => cause,
+            }).pipe(Effect.either);
+            if (coupling._tag === 'Right' && !coupling.right.written && coupling.right.reason !== 'config_disabled') {
               result.warnings.push(
-                `gstack coupling skipped (take ${take.id}): ${coupling.reason}${coupling.error ? ` — ${coupling.error}` : ''}`,
+                `gstack coupling skipped (take ${take.id}): ${coupling.right.reason}${coupling.right.error ? ` — ${coupling.right.error}` : ''}`,
               );
             }
           }
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          result.warnings.push(`auto-apply failed on take ${take.id}: ${msg}`);
         }
       }
 
-      // Tally is silent — the caller surfaces it via the GradeTakesResult.
-      void recordedVerdict;
-    }
-
-    if (opts.reporter) opts.reporter.finish();
-
-    const summary =
-      `grade_takes: scanned ${result.takes_scanned} takes ` +
-      `(${result.too_recent} too recent, ${result.cache_hits} cached, ` +
-      `${result.verdicts_written} new verdicts, ${result.auto_applied} auto-applied)`;
-    return {
-      summary,
-      details: {
-        ...result,
-        prompt_version: promptVersion,
-        auto_resolve: autoResolve,
-        auto_resolve_threshold: autoResolveThreshold,
-      },
-      status: result.budget_exhausted ? 'warn' : 'ok',
-    };
+      opts.reporter?.finish();
+      return {
+        summary:
+          `grade_takes: scanned ${result.takes_scanned} takes ` +
+          `(${result.too_recent} too recent, ${result.cache_hits} cached, ` +
+          `${result.verdicts_written} new verdicts, ${result.auto_applied} auto-applied)`,
+        details: {
+          ...result,
+          prompt_version: promptVersion,
+          auto_resolve: autoResolve,
+          auto_resolve_threshold: autoResolveThreshold,
+        },
+        status: result.budget_exhausted ? 'warn' : 'ok',
+      };
+    })();
   }
 }
 
-export async function runPhaseGradeTakes(
+export function runPhaseGradeTakes(
   ctx: OperationContext,
   opts: GradeTakesOpts = {},
-) {
+): Effect.Effect<PhaseResult, never, AiGateway> {
   return new GradeTakesPhase().run(ctx, opts);
 }
+
 
 export const __testing = {
   GradeTakesPhase,

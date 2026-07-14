@@ -27,12 +27,13 @@
  */
 
 import { Effect } from 'effect';
-import type Anthropic from '@anthropic-ai/sdk';
 import { readFileSync, existsSync, writeFileSync, mkdirSync } from 'node:fs';
-import { chat as gatewayChat, validateModelId, type ChatResult } from '../ai/gateway.ts';
-import { AIConfigError } from '../ai/errors.ts';
+import { AiGateway } from '../ai/gateway.ts';
+import type { ChatMessage } from '../ai/gateway-contract.ts';
+import { resolveRecipe } from '../ai/model-resolver.ts';
 import { normalizeModelId } from '../model-id.ts';
 import { hasAnthropicKey } from '../ai/anthropic-key.ts';
+import { resolveModel } from '../model-config.ts';
 import { join, dirname, isAbsolute, resolve } from 'node:path';
 import type { BrainEngine } from '../engine.ts';
 import type { PhaseResult, PhaseError } from '../cycle.ts';
@@ -40,7 +41,7 @@ import { makeMinionQueueService } from '../minions/effect-services.ts';
 import { waitForCompletion, MinionWaitError } from '../minions/wait-for-completion.ts';
 import type { MinionJobInput, SubagentHandlerData } from '../minions/types.ts';
 import { discoverTranscripts, type DiscoveredTranscript } from './transcript-discovery.ts';
-import { serializeMarkdown, serializePageToMarkdown } from '../markdown.ts';
+import { parseMarkdown, serializeMarkdown, serializePageToMarkdown } from '../markdown.ts';
 import type { Page, PageType } from '../types.ts';
 import { validateSourceId } from '../utils.ts';
 import { safeSplitIndex } from '../text-safe.ts';
@@ -227,7 +228,7 @@ export interface SynthesizePhaseOpts {
   brainDir: string;
   dryRun: boolean;
   /** Generic in-cycle keepalive for cycle-lock TTL renewal during long waits. */
-  yieldDuringPhase?: () => Promise<void>;
+  yieldDuringPhase?: () => Effect.Effect<void, unknown>;
   /**
    * Override the corpus directory and other tunables. Primarily for the
    * `gbrain dream --input <file>` ad-hoc path; bypasses config reads.
@@ -245,328 +246,212 @@ export interface SynthesizePhaseOpts {
   bypassDreamGuard?: boolean;
 }
 
-export async function runPhaseSynthesize(
+export function runPhaseSynthesize(
   engine: BrainEngine,
   opts: SynthesizePhaseOpts,
-): Promise<PhaseResult> {
-  const start = Date.now();
-  // Normalize brainDir to an absolute path BEFORE any reverse-write. Without
-  // this, a relative or empty brainDir flows down to writeReversePages →
-  // `join(brainDir, '${slug}.md')` → relative path → resolves against cwd at
-  // writeFileSync time, spilling synthesize output into whatever directory
-  // the cycle ran from (e.g., `companies/novamind.md` at the repo root).
-  // Surfaced by the warm-narwhal wave when E2E test cleanup found orphan
-  // synthesize pages at repo root from a `runCycle({brainDir: '.'})` call
-  // chain. Throw on empty (silent cwd-resolution is worse than a loud
-  // failure); resolve if relative (`.` / `./brain` / `../sibling` all valid
-  // inputs but must canonicalize before the write).
-  if (!opts.brainDir || opts.brainDir.trim() === '') {
-    return failed(makeError('InternalError', 'BRAINDIR_EMPTY',
-      'opts.brainDir is empty; refusing to run synthesize. Pass an absolute path.'));
-  }
-  if (!isAbsolute(opts.brainDir)) {
-    opts.brainDir = resolve(opts.brainDir);
-  }
-  try {
-    const config = await loadSynthConfig(engine);
-
-    // Allow ad-hoc --input to run even when config is disabled.
-    if (!opts.inputFile && !config.corpusDir) {
-      return skipped('not_configured',
-        'dream.synthesize.session_corpus_dir is unset');
+): Effect.Effect<PhaseResult, never, AiGateway> {
+  return Effect.fn('runPhaseSynthesize')(function* () {
+    const start = Date.now();
+    if (!opts.brainDir || opts.brainDir.trim() === '') {
+      return failed(makeError('InternalError', 'BRAINDIR_EMPTY',
+        'opts.brainDir is empty; refusing to run synthesize. Pass an absolute path.'));
     }
-    if (!opts.inputFile && !config.enabled) {
-      return skipped('not_configured',
-        'dream.synthesize.enabled is explicitly false');
-    }
-
-    // Cooldown check (skipped for explicit --input / --date / --from / --to runs).
-    const explicitTarget = opts.inputFile || opts.date || opts.from || opts.to;
-    if (!explicitTarget) {
-      const cooldown = await checkCooldown(engine, config.cooldownHours);
-      if (cooldown.active) {
-        return skipped('cooldown_active',
-          `synthesize cooled down until ${cooldown.expires_at} (${config.cooldownHours}h cooldown)`);
+    if (!isAbsolute(opts.brainDir)) opts.brainDir = resolve(opts.brainDir);
+    return yield* Effect.gen(function* () {
+      const config = yield* Effect.tryPromise({ try: () => loadSynthConfig(engine), catch: (cause) => cause });
+      if (!opts.inputFile && !config.corpusDir) return skipped('not_configured', 'dream.synthesize.session_corpus_dir is unset');
+      if (!opts.inputFile && !config.enabled) return skipped('not_configured', 'dream.synthesize.enabled is explicitly false');
+      if (!opts.inputFile && !opts.date && !opts.from && !opts.to) {
+        const cooldown = yield* Effect.tryPromise({ try: () => checkCooldown(engine, config.cooldownHours), catch: (cause) => cause });
+        if (cooldown.active) return skipped('cooldown_active', `synthesize cooled down until ${cooldown.expires_at} (${config.cooldownHours}h cooldown)`);
       }
-    }
-
-    if (opts.bypassDreamGuard) {
-      process.stderr.write(
-        '[dream] WARNING: --unsafe-bypass-dream-guard set; self-consumption guard disabled. ' +
-        'Re-ingestion of dream output will incur Sonnet costs forever.\n',
-      );
-    }
-
-    // v0.32.6 M2: pre-fetch prior contradictions from the most recent probe
-    // run (if any). Surfaced as an informational block to the synthesize
-    // subagent so it knows which slugs it should reconcile if it writes to
-    // them. Best-effort — a probe that's never run is a normal early state.
-    const priorContradictionsBlock = await loadPriorContradictionsBlock(engine);
-
-    // Discover.
-    const transcripts = opts.inputFile
-      ? loadAdHocTranscript(opts.inputFile, config.minChars, config.excludePatterns, opts.bypassDreamGuard)
-      : discoverTranscripts({
-          corpusDir: config.corpusDir!,
-          meetingTranscriptsDir: config.meetingTranscriptsDir ?? undefined,
-          minChars: config.minChars,
-          excludePatterns: config.excludePatterns,
-          date: opts.date,
-          from: opts.from,
-          to: opts.to,
-          bypassGuard: opts.bypassDreamGuard,
+      if (opts.bypassDreamGuard) {
+        process.stderr.write(
+          '[dream] WARNING: --unsafe-bypass-dream-guard set; self-consumption guard disabled. ' +
+          'Re-ingestion of dream output will incur Sonnet costs forever.\n',
+        );
+      }
+      const priorContradictionsBlock = yield* Effect.tryPromise({
+        try: () => loadPriorContradictionsBlock(engine),
+        catch: () => undefined,
+      }).pipe(Effect.catchAll(() => Effect.succeed('')));
+      const transcripts = opts.inputFile
+        ? loadAdHocTranscript(opts.inputFile, config.minChars, config.excludePatterns, opts.bypassDreamGuard)
+        : discoverTranscripts({
+            corpusDir: config.corpusDir!,
+            meetingTranscriptsDir: config.meetingTranscriptsDir ?? undefined,
+            minChars: config.minChars,
+            excludePatterns: config.excludePatterns,
+            date: opts.date,
+            from: opts.from,
+            to: opts.to,
+            bypassGuard: opts.bypassDreamGuard,
+          });
+      if (transcripts.length === 0) return ok('no transcripts to process', { transcripts_processed: 0, pages_written: 0 });
+      const worthProcessing: DiscoveredTranscript[] = [];
+      const verdicts: Array<{ filePath: string; worth: boolean; reasons: string[]; cached: boolean }> = [];
+      const judge = yield* makeJudgeClient(config.verdictModel);
+      for (const transcript of transcripts) {
+        const cached = yield* Effect.tryPromise({
+          try: () => engine.getDreamVerdict(transcript.filePath, transcript.contentHash),
+          catch: (cause) => cause,
         });
-
-    if (transcripts.length === 0) {
-      return ok('no transcripts to process', { transcripts_processed: 0, pages_written: 0 });
-    }
-
-    // Significance verdicts (cached in dream_verdicts; Haiku on miss).
-    const worthProcessing: DiscoveredTranscript[] = [];
-    const verdicts: Array<{ filePath: string; worth: boolean; reasons: string[]; cached: boolean }> = [];
-    // Provider-aware judge client routes through gateway.chat, so any
-    // configured provider works (Anthropic, DeepSeek, OpenRouter, Voyage,
-    // Ollama, llama-server, etc.). Returns null when the resolved verdict
-    // model has no reachable provider (legacy "no API key" branch preserved
-    // as the cheap pre-flight check).
-    const judge = makeJudgeClient(config.verdictModel);
-    for (const t of transcripts) {
-      const cached = await engine.getDreamVerdict(t.filePath, t.contentHash);
-      if (cached) {
-        verdicts.push({ filePath: t.filePath, worth: cached.worth_processing, reasons: cached.reasons, cached: true });
-        if (cached.worth_processing) worthProcessing.push(t);
-        continue;
-      }
-      if (!judge) {
-        // No configured provider for the verdict model — can't judge.
-        // Skip with explicit reason; don't crash phase.
-        verdicts.push({
-          filePath: t.filePath,
-          worth: false,
-          reasons: [`no configured provider for verdict model: ${config.verdictModel}`],
-          cached: false,
-        });
-        continue;
-      }
-      try {
-        const verdict = await judgeSignificance(judge, t, config.verdictModel);
-        await engine.putDreamVerdict(t.filePath, t.contentHash, verdict);
-        verdicts.push({ filePath: t.filePath, worth: verdict.worth_processing, reasons: verdict.reasons, cached: false });
-        if (verdict.worth_processing) worthProcessing.push(t);
-      } catch (e) {
-        // AIConfigError at chat time = provider auth/config went bad mid-run
-        // (revoked key, recipe misconfig surfacing at first real call). Skip
-        // this transcript with the gateway error message so the user sees the
-        // shape of the problem in `gbrain dream --phase synthesize --dry-run`.
-        if (e instanceof AIConfigError) {
+        if (cached) {
+          verdicts.push({ filePath: transcript.filePath, worth: cached.worth_processing, reasons: cached.reasons, cached: true });
+          if (cached.worth_processing) worthProcessing.push(transcript);
+          continue;
+        }
+        if (!judge) {
           verdicts.push({
-            filePath: t.filePath,
+            filePath: transcript.filePath,
             worth: false,
-            reasons: [`gateway error: ${e.message}`],
+            reasons: [`no configured provider for verdict model: ${config.verdictModel}`],
             cached: false,
           });
           continue;
         }
-        throw e;
-      }
-    }
-
-    // Dry-run stops here: significance filter ran (Haiku verdicts cached),
-    // but no Sonnet synthesis. Codex finding #8: --dry-run does NOT mean
-    // "zero LLM calls"; it means "skip Sonnet."
-    if (opts.dryRun) {
-      return ok(`dry-run: ${worthProcessing.length} of ${transcripts.length} transcripts would synthesize`, {
-        transcripts_discovered: transcripts.length,
-        transcripts_processed: 0,
-        pages_written: 0,
-        verdicts,
-        dryRun: true,
-      });
-    }
-
-    if (worthProcessing.length === 0) {
-      // Even with verdicts, the cooldown timestamp is updated only on a
-      // real successful run — not on "nothing worth processing." Lets a
-      // re-run pick up if a new transcript lands later.
-      return ok('all transcripts skipped by significance filter', {
-        transcripts_discovered: transcripts.length,
-        transcripts_processed: 0,
-        pages_written: 0,
-        verdicts,
-      });
-    }
-
-    // Fan-out: submit one subagent per worth-processing transcript (or one
-    // per chunk for transcripts that exceed the model's per-prompt budget).
-    const allowedSlugPrefixes = await loadAllowedSlugPrefixes();
-    if (allowedSlugPrefixes.length === 0) {
-      return failed(makeError('InternalError', 'NO_ALLOWLIST',
-        'skills/_brain-filing-rules.json missing dream_synthesize_paths.globs'));
-    }
-
-    const queue = makeMinionQueueService(engine);
-    const childIds: number[] = [];
-    /** Map child job_id → chunk metadata for D6 orchestrator-side slug rewrite. */
-    const chunkInfo = new Map<number, { idx: number; hash6: string }>();
-    /** Skip reasons for the cycle report (D5 cap hits, D8 legacy-key skips). */
-    const skipReports: Array<{ filePath: string; reason: string }> = [];
-
-    const maxCharsPerChunk = computeChunkCharBudget(config.model, config.maxPromptTokens);
-
-    for (const t of worthProcessing) {
-      const hash16 = t.contentHash.slice(0, 16);
-      const hash6 = t.contentHash.slice(0, 6);
-
-      // D8: single→multi-chunk migration safety. If a completed legacy
-      // single-chunk job exists for this content_hash, treat as already-
-      // synthesized and skip. Prevents duplicate writes when a transcript
-      // that was previously single-chunk now multi-chunks (because budget
-      // shrank or model changed).
-      if (await hasLegacySingleChunkCompletion(engine, t.filePath, hash16)) {
-        skipReports.push({
-          filePath: t.filePath,
-          reason: 'already_synthesized_legacy_single_chunk',
+        const verdict = yield* judgeSignificance(judge, transcript, config.verdictModel).pipe(Effect.either);
+        if (verdict._tag === 'Left') {
+          verdicts.push({
+            filePath: transcript.filePath,
+            worth: false,
+            reasons: [`gateway error: ${verdict.left instanceof Error ? verdict.left.message : String(verdict.left)}`],
+            cached: false,
+          });
+          continue;
+        }
+        yield* Effect.tryPromise({
+          try: () => engine.putDreamVerdict(transcript.filePath, transcript.contentHash, verdict.right),
+          catch: (cause) => cause,
         });
-        continue;
-      }
-
-      const chunks = splitTranscriptByBudget(t.content, t.contentHash, maxCharsPerChunk);
-
-      // D5 cap hit: log + skip; do NOT write to dream_verdicts. Closes the
-      // poison-pill class — next cycle re-attempts under whatever budget
-      // is then current.
-      if (chunks.length > config.maxChunksPerTranscript) {
-        process.stderr.write(
-          `[dream] transcript ${t.basename} produced ${chunks.length} chunks at ` +
-          `${maxCharsPerChunk}-char budget (cap=${config.maxChunksPerTranscript}); skipping. ` +
-          `Increase dream.synthesize.max_chunks_per_transcript or use a larger-context model.\n`,
-        );
-        skipReports.push({
-          filePath: t.filePath,
-          reason: `oversize_after_split: ${chunks.length}/${config.maxChunksPerTranscript}`,
+        verdicts.push({
+          filePath: transcript.filePath,
+          worth: verdict.right.worth_processing,
+          reasons: verdict.right.reasons,
+          cached: false,
         });
-        continue;
+        if (verdict.right.worth_processing) worthProcessing.push(transcript);
       }
-
-      const isChunked = chunks.length > 1;
-      // queue.add subagent validator (classifyCapabilities → resolveRecipe)
-      // requires `provider:model`. resolveModel can return a bare id when
-      // TIER_DEFAULTS / DEFAULT_ALIASES carry a bare value; ensure the
-      // anthropic: prefix is present for known claude-* ids before passing
-      // to the queue. Non-anthropic providers must already declare a colon.
-      const subagentModel = config.model.includes(':')
-        ? config.model
-        : config.model.toLowerCase().startsWith('claude-')
-          ? `anthropic:${config.model}`
-          : config.model;
-      for (let i = 0; i < chunks.length; i++) {
-        const childData: SubagentHandlerData = {
-          prompt: buildSynthesisPrompt(t, chunks[i], i, chunks.length, priorContradictionsBlock),
-          model: subagentModel,
-          max_turns: 30,
-          allowed_slug_prefixes: allowedSlugPrefixes,
-        };
-        // Idempotency key parity:
-        //   - single-chunk → legacy `dream:synth:<filePath>:<hash16>` (byte-
-        //     equivalent across versions; preserves dedup for unchanged
-        //     transcripts on upgrade).
-        //   - multi-chunk → `<legacy>:c<i>of<n>` per chunk; durable across
-        //     runs because D9 splitTranscriptByBudget is hash-deterministic.
-        const idempotency_key = isChunked
-          ? `dream:synth:${t.filePath}:${hash16}:c${i}of${chunks.length}`
-          : `dream:synth:${t.filePath}:${hash16}`;
-        const submitOpts: Partial<MinionJobInput> = {
-          max_stalled: 3,
-          on_child_fail: 'continue',
-          idempotency_key,
-          timeout_ms: 30 * 60 * 1000, // 30 min per chunk
-        };
-        const child = await Effect.runPromise(queue.add(
-          'subagent',
-          childData as unknown as Record<string, unknown>,
-          submitOpts,
-          { allowProtectedSubmit: true },
-        ));
-        childIds.push(child.id);
-        if (isChunked) {
-          chunkInfo.set(child.id, { idx: i, hash6 });
+      if (opts.dryRun) {
+        return ok(`dry-run: ${worthProcessing.length} of ${transcripts.length} transcripts would synthesize`, {
+          transcripts_discovered: transcripts.length,
+          transcripts_processed: 0,
+          pages_written: 0,
+          verdicts,
+          dryRun: true,
+        });
+      }
+      if (worthProcessing.length === 0) {
+        return ok('all transcripts skipped by significance filter', {
+          transcripts_discovered: transcripts.length,
+          transcripts_processed: 0,
+          pages_written: 0,
+          verdicts,
+        });
+      }
+      const allowedSlugPrefixes = yield* Effect.tryPromise({ try: () => loadAllowedSlugPrefixes(), catch: (cause) => cause });
+      if (allowedSlugPrefixes.length === 0) {
+        return failed(makeError('InternalError', 'NO_ALLOWLIST', 'skills/_brain-filing-rules.json missing dream_synthesize_paths.globs'));
+      }
+      const queue = makeMinionQueueService(engine);
+      const childIds: number[] = [];
+      const chunkInfo = new Map<number, { idx: number; hash6: string }>();
+      const skipReports: Array<{ filePath: string; reason: string }> = [];
+      const maxCharsPerChunk = computeChunkCharBudget(config.model, config.maxPromptTokens);
+      for (const transcript of worthProcessing) {
+        const hash16 = transcript.contentHash.slice(0, 16);
+        const hash6 = transcript.contentHash.slice(0, 6);
+        const legacyComplete = yield* Effect.tryPromise({
+          try: () => hasLegacySingleChunkCompletion(engine, transcript.filePath, hash16),
+          catch: (cause) => cause,
+        });
+        if (legacyComplete) {
+          skipReports.push({ filePath: transcript.filePath, reason: 'already_synthesized_legacy_single_chunk' });
+          continue;
+        }
+        const chunks = splitTranscriptByBudget(transcript.content, transcript.contentHash, maxCharsPerChunk);
+        if (chunks.length > config.maxChunksPerTranscript) {
+          process.stderr.write(`[dream] transcript ${transcript.basename} produced ${chunks.length} chunks at ${maxCharsPerChunk}-char budget (cap=${config.maxChunksPerTranscript}); skipping. Increase dream.synthesize.max_chunks_per_transcript or use a larger-context model.\n`);
+          skipReports.push({ filePath: transcript.filePath, reason: `oversize_after_split: ${chunks.length}/${config.maxChunksPerTranscript}` });
+          continue;
+        }
+        const isChunked = chunks.length > 1;
+        const subagentModel = config.model.includes(':')
+          ? config.model
+          : config.model.toLowerCase().startsWith('claude-')
+            ? `anthropic:${config.model}`
+            : config.model;
+        for (let index = 0; index < chunks.length; index++) {
+          const idempotencyKey = isChunked
+            ? `dream:synth:${transcript.filePath}:${hash16}:c${index}of${chunks.length}`
+            : `dream:synth:${transcript.filePath}:${hash16}`;
+          const child = yield* queue.add(
+            'subagent',
+            {
+              prompt: buildSynthesisPrompt(transcript, chunks[index]!, index, chunks.length, priorContradictionsBlock),
+              model: subagentModel,
+              max_turns: 30,
+              allowed_slug_prefixes: allowedSlugPrefixes,
+            } as unknown as Record<string, unknown>,
+            { max_stalled: 3, on_child_fail: 'continue', idempotency_key: idempotencyKey, timeout_ms: 30 * 60 * 1000 },
+            { allowProtectedSubmit: true },
+          );
+          childIds.push(child.id);
+          if (isChunked) chunkInfo.set(child.id, { idx: index, hash6 });
         }
       }
-    }
-
-    // Wait for every child to reach a terminal state. Tick yieldDuringPhase
-    // every 5 min so the cycle lock TTL refreshes.
-    const childOutcomes: Array<{ jobId: number; status: string }> = [];
-    for (const jobId of childIds) {
-      try {
-        const job = await Effect.runPromise(waitForCompletion(queue, jobId, {
+      const childOutcomes: Array<{ jobId: number; status: string }> = [];
+      for (const jobId of childIds) {
+        const outcome = yield* waitForCompletion(queue, jobId, {
           timeoutMs: 35 * 60 * 1000,
           pollMs: 5 * 1000,
-        }));
-        childOutcomes.push({ jobId, status: job.status });
-      } catch (e) {
-        if (e instanceof MinionWaitError && e.reason === 'timeout') {
-          childOutcomes.push({ jobId, status: 'timeout' });
-        } else {
-          throw e;
-        }
+        }).pipe(Effect.either);
+        if (outcome._tag === 'Right') childOutcomes.push({ jobId, status: outcome.right.status });
+        else if (outcome.left instanceof MinionWaitError && outcome.left.reason === 'timeout') childOutcomes.push({ jobId, status: 'timeout' });
+        else return yield* Effect.fail(outcome.left);
+        if (opts.yieldDuringPhase) yield* opts.yieldDuringPhase().pipe(Effect.catchAll(() => Effect.void));
       }
-      // After each child terminal, give the cycle lock + worker job lock a chance.
-      if (opts.yieldDuringPhase) {
-        try { await opts.yieldDuringPhase(); } catch { /* best-effort */ }
+      const writtenRefs = yield* Effect.tryPromise({
+        try: () => collectChildPutPageSlugs(engine, childIds, chunkInfo),
+        catch: (cause) => cause,
+      });
+      const reverseWriteCount = yield* Effect.tryPromise({
+        try: () => reverseWriteRefs(engine, opts.brainDir, writtenRefs),
+        catch: (cause) => cause,
+      });
+      const summaryDate = opts.date ?? today();
+      const summarySlug = `dream-cycle-summaries/${summaryDate}`;
+      const writtenSlugs = writtenRefs.map((reference) => reference.slug);
+      if (SUMMARY_SLUG_RE.test(summarySlug)) {
+        yield* Effect.tryPromise({
+          try: () => writeSummaryPage(engine, opts.brainDir, summarySlug, summaryDate, writtenSlugs, childOutcomes),
+          catch: (cause) => cause,
+        });
       }
-    }
-
-    // Collect slugs from put_page tool executions across the children
-    // (codex finding #2: deterministic provenance, NOT pages.updated_at).
-    // D6 orchestrator slug rewrite: chunkInfo drives post-hoc rewrite of
-    // bare-hash slugs to `<hash6>-c<idx>` so chunked siblings can't collide
-    // even if Sonnet drops the chunk suffix.
-    // v0.32.8: refs carry source_id so reverseWriteRefs picks the correct
-    // (source, slug) row (currently always 'default' from subagent put_page).
-    const writtenRefs = await collectChildPutPageSlugs(engine, childIds, chunkInfo);
-
-    // Dual-write: reverse-render each DB row → markdown file.
-    const reverseWriteCount = await reverseWriteRefs(engine, opts.brainDir, writtenRefs);
-
-    // Summary index page (deterministic; orchestrator-written via direct
-    // engine.putPage so no allow-list path needed).
-    const summaryDate = opts.date ?? today();
-    const summarySlug = `dream-cycle-summaries/${summaryDate}`;
-    // Back-compat: writeSummaryPage takes string[] for display; map refs back to slugs.
-    const writtenSlugs = writtenRefs.map(r => r.slug);
-    if (SUMMARY_SLUG_RE.test(summarySlug)) {
-      await writeSummaryPage(engine, opts.brainDir, summarySlug, summaryDate, writtenSlugs, childOutcomes);
-    }
-
-    // Write completion timestamp ON SUCCESS only.
-    await engine.setConfig('dream.synthesize.last_completion_ts', new Date().toISOString());
-
-    const ms = Date.now() - start;
-    const submittedTranscripts = worthProcessing.length - skipReports.length;
-    return ok(`${submittedTranscripts} transcript(s) synthesized in ${(ms / 1000).toFixed(1)}s`, {
-      transcripts_discovered: transcripts.length,
-      transcripts_processed: submittedTranscripts,
-      pages_written: writtenSlugs.length,
-      // v0.29: emit the slug list so the recompute_emotional_weight phase can
-      // union with sync's pagesAffected and recompute weights for every page
-      // synthesize wrote in this cycle.
-      written_slugs: writtenSlugs,
-      reverse_write_count: reverseWriteCount,
-      child_outcomes: childOutcomes,
-      // Children submitted (one per chunk for chunked transcripts; one per
-      // transcript for single-chunk). Differs from transcripts_processed
-      // when chunking is in play.
-      children_submitted: childIds.length,
-      // D5 cap hits + D8 legacy-key skips. Empty when nothing skipped.
-      skips: skipReports,
-      summary_slug: summarySlug,
-      verdicts,
-    });
-  } catch (e) {
-    return failed(makeError('InternalError', 'SYNTH_PHASE_FAIL',
-      e instanceof Error ? (e.message || 'synthesize phase threw') : String(e)));
-  }
+      yield* Effect.tryPromise({
+        try: () => engine.setConfig('dream.synthesize.last_completion_ts', new Date().toISOString()),
+        catch: (cause) => cause,
+      });
+      const milliseconds = Date.now() - start;
+      const submittedTranscripts = worthProcessing.length - skipReports.length;
+      return ok(`${submittedTranscripts} transcript(s) synthesized in ${(milliseconds / 1000).toFixed(1)}s`, {
+        transcripts_discovered: transcripts.length,
+        transcripts_processed: submittedTranscripts,
+        pages_written: writtenSlugs.length,
+        written_slugs: writtenSlugs,
+        reverse_write_count: reverseWriteCount,
+        child_outcomes: childOutcomes,
+        children_submitted: childIds.length,
+        skips: skipReports,
+        summary_slug: summarySlug,
+        verdicts,
+      });
+    }).pipe(Effect.catchAll((cause) => Effect.succeed(failed(makeError(
+      'InternalError',
+      'SYNTH_PHASE_FAIL',
+      cause instanceof Error ? (cause.message || 'synthesize phase threw') : String(cause),
+    )))));
+  })();
 }
 
 // ── Config ────────────────────────────────────────────────────────────
@@ -606,7 +491,6 @@ async function loadSynthConfig(engine: BrainEngine): Promise<SynthConfig> {
   const minCharsStr = await engine.getConfig('dream.synthesize.min_chars');
   const excludeStr = await engine.getConfig('dream.synthesize.exclude_patterns');
   // v0.28: resolveModel() unifies CLI flag > new key > deprecated key > models.default > env > fallback
-  const { resolveModel } = await import('../model-config.ts');
   const model = await resolveModel(engine, {
     configKey: 'models.dream.synthesize',
     deprecatedConfigKey: 'dream.synthesize.model',
@@ -715,90 +599,36 @@ async function loadAllowedSlugPrefixes(): Promise<string[]> {
 // for AIConfigError surfacing mid-run.
 
 export interface JudgeClient {
-  create: (params: Anthropic.MessageCreateParamsNonStreaming) => Promise<Anthropic.Message>;
+  readonly create: (params: {
+    readonly model: string;
+    readonly maxTokens: number;
+    readonly system: string;
+    readonly messages: ReadonlyArray<ChatMessage>;
+  }) => Effect.Effect<string, unknown>;
 }
 
-/**
- * Build a gateway-routed JudgeClient for the resolved verdict model.
- * Returns null when no chat provider is reachable for `verdictModel`:
- *   - Unknown provider id (resolveRecipe throws AIConfigError).
- *   - Anthropic provider with no key (env or config) — preserves the legacy
- *     "no ANTHROPIC_API_KEY" cheap-skip semantics.
- * On null, the verdict loop short-circuits each transcript with an explicit
- * "no configured provider" reason and continues the phase.
- *
- * For non-Anthropic providers (deepseek, openrouter, voyage, ollama,
- * llama-server, ...), we delegate auth probing to the gateway's own
- * recipe `auth_env.required` machinery — AIConfigError at gateway.chat()
- * time is caught by the verdict loop and surfaced per-transcript.
- */
-export function makeJudgeClient(verdictModel: string): JudgeClient | null {
-  // Normalize: ensure provider:model shape (and slash→colon — #1698). resolveModel
-  // returns bare anthropic ids (e.g. `claude-haiku-4-5`); gateway.chat needs `anthropic:...`.
-  const modelStr = normalizeModelId(verdictModel);
-
-  // #1698 (C1): id-validity via the shared `validateModelId` core (resolveRecipe +
-  // assertTouchpoint) — catches unknown provider AND typo'd native model. We do NOT
-  // use the full `probeChatModel` here: its `isAvailable` layer would reject
-  // non-Anthropic-no-key providers and an unconfigured gateway, breaking the
-  // deliberate per-transcript-degrade contract (and test A9). validateModelId reads
-  // the recipe registry, not gateway _config, so it works pre-configureGateway().
-  const v = validateModelId(modelStr);
-  if (!v.ok) return null;
-
-  // Anthropic key probe (legacy behavior preserved verbatim). Other providers' key
-  // checks happen lazily at chat call time and surface as AIConfigError, which the
-  // verdict loop catches per-transcript.
-  if (v.parsed.providerId === 'anthropic' && !hasAnthropicKey()) return null;
-
-  return {
-    create: async (params): Promise<Anthropic.Message> => {
-      // Map Anthropic.MessageCreateParamsNonStreaming → gateway.ChatOpts.
-      // `judgeSignificance` always sends string content + string system,
-      // and the adapter only TEXT-flattens the array-of-blocks shape —
-      // `tool_use`, `tool_result`, image, and other non-text blocks become
-      // empty strings. If a future caller wires tool-use or image content
-      // through this client, extend the mapping instead of relying on the
-      // current silent drop. Same pattern as think/index.ts:607-615.
-      const messages = params.messages.map(m => ({
-        role: m.role,
-        content: typeof m.content === 'string'
-          ? m.content
-          : (Array.isArray(m.content)
-              ? m.content.map(b => ('text' in b ? b.text : '')).join('')
-              : ''),
-      }));
-      const system = typeof params.system === 'string'
-        ? params.system
-        : (Array.isArray(params.system)
-            ? params.system.map(b => ('text' in b ? b.text : '')).join('')
-            : undefined);
-
-      const result: ChatResult = await gatewayChat({
-        model: modelStr,
-        system,
-        messages,
-        maxTokens: params.max_tokens,
-      });
-
-      // Map gateway.ChatResult → Anthropic.Message shape. judgeSignificance
-      // reads `.content[0].type === 'text'` and `.content[0].text`; other
-      // fields are best-effort for downstream telemetry parity.
-      return {
-        id: '',
-        type: 'message',
-        role: 'assistant',
-        model: modelStr,
-        content: [{ type: 'text', text: result.text }],
-        stop_reason: 'end_turn',
-        stop_sequence: null,
-        usage: {
-          input_tokens: result.usage.input_tokens,
-          output_tokens: result.usage.output_tokens,
-        },
-      } as unknown as Anthropic.Message;
-    },
-  };
+export function makeJudgeClient(
+  verdictModel: string,
+): Effect.Effect<JudgeClient | null, never, AiGateway> {
+  const model = normalizeModelId(verdictModel);
+  let providerId: string;
+  try {
+    providerId = resolveRecipe(model).parsed.providerId;
+  } catch {
+    return Effect.succeed(null);
+  }
+  if (providerId === 'anthropic' && !hasAnthropicKey()) return Effect.succeed(null);
+  return Effect.gen(function* () {
+    const gateway = yield* AiGateway;
+    return {
+      create: (params) => gateway.chat({
+        model,
+        system: params.system,
+        messages: params.messages,
+        maxTokens: params.maxTokens,
+      }).pipe(Effect.map((result) => result.text)),
+    };
+  });
 }
 
 interface VerdictResult {
@@ -806,36 +636,18 @@ interface VerdictResult {
   reasons: string[];
 }
 
-export async function judgeSignificance(
+export function judgeSignificance(
   client: JudgeClient,
   t: DiscoveredTranscript,
   verdictModel = 'claude-haiku-4-5-20251001',
-): Promise<VerdictResult> {
-  // Truncate the transcript at 8K chars for cost control. Haiku's verdict
-  // doesn't need the full body; the opening + closing sections are usually
-  // representative of significance.
-  //
-  // v0.41.13 surrogate-safety (supersedes PRs #1559+#1561's safeSliceEnd
-  // helper; see text-safe.ts:18-21 module docstring for why that helper
-  // re-introduces the case-3 bug the canonical safeSplitIndex was written
-  // to fix). Routes head + tail slicing through safeSplitIndex so an emoji
-  // at offset 4000 (or length-4000) never produces a lone surrogate that
-  // Anthropic's JSON parser rejects ("no low surrogate in string", caught
-  // 2026-05-24 on telegram).
-  //
-  // Contract: this branch only runs when content.length > 8000, so
-  // length - 4000 > 4000 > 0 — safeSplitIndex never sees an out-of-range
-  // maxChars here. (Codex C-10 documented contract.)
-  let trimmed: string;
-  if (t.content.length > 8000) {
-    const headEnd = safeSplitIndex(t.content, 4000);
-    const tailStart = safeSplitIndex(t.content, t.content.length - 4000);
-    trimmed = t.content.slice(0, headEnd) + '\n[...truncated...]\n' + t.content.slice(tailStart);
-  } else {
-    trimmed = t.content;
-  }
-
-  const sys = `You judge whether a conversation transcript is worth synthesizing into a personal knowledge brain.
+): Effect.Effect<VerdictResult, unknown> {
+  return Effect.fn('judgeSignificance')(function* () {
+    const trimmed = t.content.length > 8000
+      ? t.content.slice(0, safeSplitIndex(t.content, 4000)) +
+        '\n[...truncated...]\n' +
+        t.content.slice(safeSplitIndex(t.content, t.content.length - 4000))
+      : t.content;
+    const system = `You judge whether a conversation transcript is worth synthesizing into a personal knowledge brain.
 
 WORTH PROCESSING (return worth_processing=true):
 - The user articulates a new idea, frame, mental model, or thesis
@@ -851,31 +663,26 @@ NOT WORTH PROCESSING (return worth_processing=false):
 
 Respond as JSON: {"worth_processing": <bool>, "reasons": ["<short>", "<short>"]}.
 Two reasons max, one phrase each.`;
-
-  const msg = await client.create({
-    model: verdictModel,
-    max_tokens: 200,
-    system: sys,
-    messages: [{ role: 'user', content: `Transcript ${t.basename}:\n\n${trimmed}` }],
-  });
-
-  for (const block of msg.content) {
-    if (block.type === 'text') {
-      const text = block.text.trim();
-      const m = /\{[\s\S]*\}/.exec(text);
-      if (!m) continue;
-      try {
-        const parsed = JSON.parse(m[0]) as { worth_processing?: unknown; reasons?: unknown };
-        const worth = parsed.worth_processing === true;
-        const reasons = Array.isArray(parsed.reasons)
-          ? parsed.reasons.filter((r): r is string => typeof r === 'string').slice(0, 4)
-          : [];
-        return { worth_processing: worth, reasons };
-      } catch { /* fall through */ }
+    const text = yield* client.create({
+      model: verdictModel,
+      maxTokens: 200,
+      system,
+      messages: [{ role: 'user', content: `Transcript ${t.basename}:\n\n${trimmed}` }],
+    });
+    const match = /\{[\s\S]*\}/.exec(text.trim());
+    if (!match) return { worth_processing: false, reasons: ['judge response unparseable'] };
+    try {
+      const parsed = JSON.parse(match[0]) as { worth_processing?: unknown; reasons?: unknown };
+      return {
+        worth_processing: parsed.worth_processing === true,
+        reasons: Array.isArray(parsed.reasons)
+          ? parsed.reasons.filter((reason): reason is string => typeof reason === 'string').slice(0, 4)
+          : [],
+      };
+    } catch {
+      return { worth_processing: false, reasons: ['judge response unparseable'] };
     }
-  }
-  // Couldn't parse — default to NOT processing (cheap fallback).
-  return { worth_processing: false, reasons: ['judge response unparseable'] };
+  })();
 }
 
 // ── Subagent prompt ──────────────────────────────────────────────────
@@ -1170,7 +977,6 @@ async function writeSummaryPage(
   // pre-validated against SUMMARY_SLUG_RE in the caller.
   // Importing put_page via operations.ts would re-run namespace logic
   // unnecessarily; we go straight to the engine.
-  const { parseMarkdown } = await import('../markdown.ts');
   const parsed = parseMarkdown(fullMarkdown);
   await engine.putPage(summarySlug, {
     type: parsed.type,

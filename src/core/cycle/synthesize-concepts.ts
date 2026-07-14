@@ -18,12 +18,14 @@
 //      For T3/T4: deterministic stub narrative.
 //   5. Write concept-typed pages.
 
+import { Effect } from 'effect';
+import { AiGateway } from '../ai/gateway.ts';
+import type { ChatOpts, ChatResult } from '../ai/gateway-contract.ts';
 import type { BrainEngine } from '../engine.ts';
 import type { PhaseResult } from '../cycle.ts';
 import type { ProgressReporter } from '../progress.ts';
 import { writeReceipt } from '../extract/receipt-writer.ts';
 import { upsertExtractRollup } from '../extract/rollup-writer.ts';
-import { chat as gatewayChat } from '../ai/gateway.ts';
 
 const DEFAULT_BUDGET_USD = 1.5;
 const TIER_T1_MIN = 10;
@@ -33,17 +35,11 @@ const TIER_T3_MIN = 2;
 export interface SynthesizeConceptsOpts {
   brainDir?: string;
   dryRun?: boolean;
-  yieldDuringPhase?: (() => Promise<void>) | undefined;
+  yieldDuringPhase?: () => Effect.Effect<void, unknown>;
   /**
-   * v0.41.19.0 (T4): progress reporter for in-phase ticks. Cycle.ts
-   * passes the SAME reporter (not a child — see extract-atoms.ts for
-   * the path-collision bug codex caught). Phases only call `tick()` /
-   * `heartbeat()`; cycle.ts owns start/finish.
+   * Test seam: alternate Effect-native chat operation.
    */
-  progress?: ProgressReporter;
-  /** Test seam: alternative chat function. */
-  _chat?: typeof gatewayChat;
-  /** Test seam: skip DB query; cluster these atoms directly. */
+  chat?: (options: Omit<ChatOpts, 'abortSignal'>) => Effect.Effect<ChatResult, unknown>;
   _atoms?: Array<{ slug: string; concept_refs: string[]; body: string; title: string }>;
 }
 
@@ -61,239 +57,218 @@ Output ONLY the summary paragraph (3-5 sentences). No headers, no JSON,
 no preamble. Write in plain English, present-tense voice. Synthesize what
 the atoms collectively SAY about the concept; don't enumerate the atoms.`;
 
-export async function runPhaseSynthesizeConcepts(
+export function runPhaseSynthesizeConcepts(
   engine: BrainEngine,
   opts: SynthesizeConceptsOpts = {},
-): Promise<PhaseResult> {
-  const chat = opts._chat ?? gatewayChat;
-
-  // 1. Get atom pages (test seam OR DB query)
-  let atoms = opts._atoms ?? [];
-  if (atoms.length === 0 && opts._atoms === undefined) {
-    try {
-      const rows = await engine.executeRaw<{
-        slug: string;
-        title: string;
-        compiled_truth: string;
-        frontmatter: { concepts?: string[]; imported_from?: string };
-      }>(
-        `SELECT slug, title, compiled_truth, frontmatter
-           FROM pages
-          WHERE type = 'atom'
-            AND deleted_at IS NULL
-            AND (frontmatter->>'imported_from') IS NULL`,
+): Effect.Effect<PhaseResult, unknown, AiGateway> {
+  return Effect.fn('runPhaseSynthesizeConcepts')(function* () {
+    let atoms = opts._atoms ?? [];
+    if (atoms.length === 0 && opts._atoms === undefined) {
+      atoms = yield* Effect.tryPromise({
+        try: () => engine.executeRaw<{
+          slug: string;
+          title: string;
+          compiled_truth: string;
+          frontmatter: { concepts?: string[]; imported_from?: string };
+        }>(
+          `SELECT slug, title, compiled_truth, frontmatter
+             FROM pages
+            WHERE type = 'atom'
+              AND deleted_at IS NULL
+              AND (frontmatter->>'imported_from') IS NULL`,
+        ),
+        catch: () => undefined,
+      }).pipe(
+        Effect.map((rows) => rows
+          .filter((row) => Array.isArray(row.frontmatter?.concepts) && row.frontmatter.concepts.length > 0)
+          .map((row) => ({
+            slug: row.slug,
+            title: row.title,
+            body: row.compiled_truth,
+            concept_refs: row.frontmatter!.concepts!,
+          }))),
+        Effect.catchAll(() => Effect.succeed([])),
       );
-      atoms = rows
-        .filter((r) => Array.isArray(r.frontmatter?.concepts) && r.frontmatter.concepts.length > 0)
-        .map((r) => ({
-          slug: r.slug,
-          title: r.title,
-          body: r.compiled_truth,
-          concept_refs: r.frontmatter!.concepts!,
-        }));
-    } catch {
-      // No atoms table or query failed — phase no-ops cleanly.
     }
-  }
 
-  if (atoms.length === 0) {
-    return {
-      phase: 'synthesize_concepts',
-      status: 'skipped',
-      duration_ms: 0,
-      summary: 'synthesize_concepts: no atoms with concept refs',
-      details: { reason: 'no_atoms' },
-    };
-  }
-
-  // 2. Group atoms by concept slug
-  const groups = new Map<string, { titles: string[]; bodies: string[] }>();
-  for (const atom of atoms) {
-    for (const conceptSlug of atom.concept_refs) {
-      const existing = groups.get(conceptSlug) ?? { titles: [], bodies: [] };
-      existing.titles.push(atom.title);
-      existing.bodies.push(atom.body);
-      groups.set(conceptSlug, existing);
+    if (atoms.length === 0) {
+      return {
+        phase: 'synthesize_concepts',
+        status: 'skipped',
+        duration_ms: 0,
+        summary: 'synthesize_concepts: no atoms with concept refs',
+        details: { reason: 'no_atoms' },
+      };
     }
-  }
 
-  // 3. Filter to count ≥2, assign tier
-  const atomGroups: AtomGroup[] = [];
-  for (const [conceptSlug, data] of groups) {
-    const count = data.titles.length;
-    if (count < TIER_T3_MIN) continue;
-    const tier: AtomGroup['tier'] =
-      count >= TIER_T1_MIN ? 'T1' : count >= TIER_T2_MIN ? 'T2' : 'T3';
-    atomGroups.push({
-      conceptSlug,
-      atomTitles: data.titles,
-      atomBodies: data.bodies,
-      tier,
-    });
-  }
-
-  if (atomGroups.length === 0) {
-    return {
-      phase: 'synthesize_concepts',
-      status: 'skipped',
-      duration_ms: 0,
-      summary: `synthesize_concepts: no concept groups with ≥${TIER_T3_MIN} atoms`,
-      details: { reason: 'no_groups_above_threshold', atoms_seen: atoms.length },
-    };
-  }
-
-  // 4. Per group: synthesize narrative (LLM for T1/T2, deterministic for T3+)
-  let conceptsWritten = 0;
-  let estimatedSpendUsd = 0;
-  const budgetCap = DEFAULT_BUDGET_USD;
-  const failures: Array<{ concept: string; error: string }> = [];
-  const tierCounts = { T1: 0, T2: 0, T3: 0, T4: 0 };
-
-  // v0.41.19.0 (T3): throttled yield helper. Fires `opts.yieldDuringPhase`
-  // every 30s — cycle.ts threads `buildYieldDuringPhase(lock, outer)` so
-  // each fire refreshes the cycle DB lock + the existing external hook.
-  // Pre-v0.41.19 the bare `if (opts.yieldDuringPhase) await ...()` at
-  // every iteration fired hundreds of times per phase; the 30s throttle
-  // matches the actual lock-refresh budget.
-  let lastYieldMs = Date.now();
-  async function maybeYield(): Promise<void> {
-    if (!opts.yieldDuringPhase) return;
-    const now = Date.now();
-    if (now - lastYieldMs < 30_000) return;
-    lastYieldMs = now;
-    try {
-      await opts.yieldDuringPhase();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      console.error(`[synthesize_concepts] yieldDuringPhase failed (non-fatal): ${msg}`);
+    const groups = new Map<string, { titles: string[]; bodies: string[] }>();
+    for (const atom of atoms) {
+      for (const conceptSlug of atom.concept_refs) {
+        const existing = groups.get(conceptSlug) ?? { titles: [], bodies: [] };
+        existing.titles.push(atom.title);
+        existing.bodies.push(atom.body);
+        groups.set(conceptSlug, existing);
+      }
     }
-  }
 
-  for (const group of atomGroups) {
-    tierCounts[group.tier]++;
-    let narrative: string;
-    if (group.tier === 'T1' || group.tier === 'T2') {
-      if (estimatedSpendUsd >= budgetCap) {
-        narrative = deterministicNarrative(group);
-      } else {
-        try {
-          const result = await chat({
-            system: SYNTH_PROMPT,
-            messages: [
-              {
+    const atomGroups: AtomGroup[] = [];
+    for (const [conceptSlug, data] of groups) {
+      const count = data.titles.length;
+      if (count < TIER_T3_MIN) continue;
+      atomGroups.push({
+        conceptSlug,
+        atomTitles: data.titles,
+        atomBodies: data.bodies,
+        tier: count >= TIER_T1_MIN ? 'T1' : count >= TIER_T2_MIN ? 'T2' : 'T3',
+      });
+    }
+    if (atomGroups.length === 0) {
+      return {
+        phase: 'synthesize_concepts',
+        status: 'skipped',
+        duration_ms: 0,
+        summary: `synthesize_concepts: no concept groups with ≥${TIER_T3_MIN} atoms`,
+        details: { reason: 'no_groups_above_threshold', atoms_seen: atoms.length },
+      };
+    }
+
+    let conceptsWritten = 0;
+    let estimatedSpendUsd = 0;
+    const failures: Array<{ concept: string; error: string }> = [];
+    const tierCounts = { T1: 0, T2: 0, T3: 0, T4: 0 };
+    let lastYieldMs = Date.now();
+
+    for (const group of atomGroups) {
+      tierCounts[group.tier]++;
+      let narrative = deterministicNarrative(group);
+      if ((group.tier === 'T1' || group.tier === 'T2') && estimatedSpendUsd < DEFAULT_BUDGET_USD) {
+        const result = yield* Effect.gen(function* () {
+          if (opts.chat) {
+            return yield* opts.chat({
+              system: SYNTH_PROMPT,
+              messages: [{
                 role: 'user',
                 content:
                   `Concept slug: ${group.conceptSlug}\n` +
                   `${group.atomTitles.length} atoms reference this concept.\n\n` +
-                  `Sample atom titles:\n${group.atomTitles.slice(0, 10).map((t) => `  - ${t}`).join('\n')}\n\n` +
-                  `Sample atom bodies:\n${group.atomBodies
-                    .slice(0, 5)
-                    .map((b, i) => `${i + 1}. ${b.slice(0, 500)}`)
-                    .join('\n\n')}`,
-              },
-            ],
+                  `Sample atom titles:\n${group.atomTitles.slice(0, 10).map((title) => `  - ${title}`).join('\n')}\n\n` +
+                  `Sample atom bodies:\n${group.atomBodies.slice(0, 5).map((body, index) => `${index + 1}. ${body.slice(0, 500)}`).join('\n\n')}`,
+              }],
+              maxTokens: 500,
+            });
+          }
+          const gateway = yield* AiGateway;
+          return yield* gateway.chat({
+            system: SYNTH_PROMPT,
+            messages: [{
+              role: 'user',
+              content:
+                `Concept slug: ${group.conceptSlug}\n` +
+                `${group.atomTitles.length} atoms reference this concept.\n\n` +
+                `Sample atom titles:\n${group.atomTitles.slice(0, 10).map((title) => `  - ${title}`).join('\n')}\n\n` +
+                `Sample atom bodies:\n${group.atomBodies.slice(0, 5).map((body, index) => `${index + 1}. ${body.slice(0, 500)}`).join('\n\n')}`,
+            }],
             maxTokens: 500,
           });
-          // Post-await yield (T3): the LLM call is the main TTL hazard
-          // codex flagged. Throttle inside maybeYield bounds the actual
-          // refresh rate.
-          await maybeYield();
-          // Sonnet at ~$3/M input + $15/M output
+        }).pipe(Effect.either);
+        if (result._tag === 'Right') {
           estimatedSpendUsd +=
-            (result.usage.input_tokens * 3.0 + result.usage.output_tokens * 15.0) / 1_000_000;
-          narrative = result.text.trim() || deterministicNarrative(group);
-        } catch (err) {
+            (result.right.usage.input_tokens * 3.0 + result.right.usage.output_tokens * 15.0) / 1_000_000;
+          narrative = result.right.text.trim() || narrative;
+        } else {
           failures.push({
             concept: group.conceptSlug,
-            error: err instanceof Error ? err.message : String(err),
+            error: result.left instanceof Error ? result.left.message : String(result.left),
           });
-          narrative = deterministicNarrative(group);
         }
       }
-    } else {
-      narrative = deterministicNarrative(group);
+
+      if (!opts.dryRun) {
+        const title = group.conceptSlug.split('/').pop() ?? group.conceptSlug;
+        yield* Effect.tryPromise({
+          try: () => engine.putPage(`concepts/${title}`, {
+            title: title.replace(/-/g, ' '),
+            type: 'concept',
+            compiled_truth: narrative,
+            frontmatter: {
+              type: 'concept',
+              tier: group.tier,
+              mention_count: group.atomTitles.length,
+              composite_score: group.atomTitles.length,
+              synthesized_at: new Date().toISOString(),
+              synthesized_by: 'synthesize_concepts-v0.41',
+            },
+            timeline: '',
+          }),
+          catch: (cause) => cause,
+        });
+      }
+      conceptsWritten++;
+      opts.progress?.tick(1, `${conceptsWritten} concepts`);
+      if (opts.yieldDuringPhase && Date.now() - lastYieldMs >= 30_000) {
+        lastYieldMs = Date.now();
+        yield* opts.yieldDuringPhase().pipe(
+          Effect.catchAll((cause) => Effect.sync(() => {
+            console.error(`[synthesize_concepts] yieldDuringPhase failed (non-fatal): ${cause instanceof Error ? cause.message : String(cause)}`);
+          })),
+        );
+      }
     }
 
+    if (!opts.dryRun && conceptsWritten > 0) {
+      const runId = `concepts-${Date.now().toString(36)}`;
+      yield* Effect.tryPromise({
+        try: () => writeReceipt(engine, {
+          kind: 'concepts',
+          source_id: 'default',
+          run_id: runId,
+          round: 'single',
+          extracted_at: new Date().toISOString(),
+          total_rows: conceptsWritten,
+          cost_usd: estimatedSpendUsd,
+          summary:
+            `Synthesized ${conceptsWritten} concepts ` +
+            `(T1=${tierCounts.T1} T2=${tierCounts.T2} T3=${tierCounts.T3}) ` +
+            `from ${atomGroups.length} groups across ${atoms.length} atoms.`,
+        }),
+        catch: (cause) => cause,
+      }).pipe(Effect.catchAll((cause) => Effect.sync(() => {
+        console.error(`[synthesize_concepts] receipt write failed: ${cause instanceof Error ? cause.message : String(cause)}`);
+      })));
+    }
     if (!opts.dryRun) {
-      const title = group.conceptSlug.split('/').pop() ?? group.conceptSlug;
-      await engine.putPage(`concepts/${title}`, {
-        title: title.replace(/-/g, ' '),
-        type: 'concept',
-        compiled_truth: narrative,
-        frontmatter: {
-          type: 'concept',
-          tier: group.tier,
-          mention_count: group.atomTitles.length,
-          composite_score: group.atomTitles.length,
-          synthesized_at: new Date().toISOString(),
-          synthesized_by: 'synthesize_concepts-v0.41',
-        },
-        timeline: '',
+      yield* Effect.tryPromise({
+        try: () => upsertExtractRollup(engine, {
+          kind: 'concepts',
+          source_id: 'default',
+          cost_delta: estimatedSpendUsd,
+          round_completed_delta: failures.length === 0 ? 1 : 0,
+          halt_delta: failures.length > 0 ? 1 : 0,
+        }),
+        catch: (cause) => cause,
       });
     }
-    conceptsWritten++;
-    // v0.41.19.0 (T4): one tick per concept group with running count.
-    opts.progress?.tick(1, `${conceptsWritten} concepts`);
 
-    // v0.41.19.0 (T3): replaced bare per-iteration fire with throttled
-    // helper. Same hook, same cycle-lock refresh effect, just at the
-    // right cadence (30s instead of every-group).
-    await maybeYield();
-  }
-
-  // v0.42 Wave B3: receipt + rollup for synthesize_concepts. Brain-global
-  // phase — uses 'default' source_id because concepts span sources. Receipt
-  // only fires when concepts were actually written; rollup always fires so
-  // doctor sees the phase ran.
-  if (!opts.dryRun && conceptsWritten > 0) {
-    const runId = `concepts-${Date.now().toString(36)}`;
-    try {
-      await writeReceipt(engine, {
-        kind: 'concepts',
-        source_id: 'default',
-        run_id: runId,
-        round: 'single',
-        extracted_at: new Date().toISOString(),
-        total_rows: conceptsWritten,
-        cost_usd: estimatedSpendUsd,
-        summary:
-          `Synthesized ${conceptsWritten} concepts ` +
-          `(T1=${tierCounts.T1} T2=${tierCounts.T2} T3=${tierCounts.T3}) ` +
-          `from ${atomGroups.length} groups across ${atoms.length} atoms.`,
-      });
-    } catch (err) {
-      console.error(`[synthesize_concepts] receipt write failed: ${(err as Error).message}`);
-    }
-  }
-  if (!opts.dryRun) {
-    await upsertExtractRollup(engine, {
-      kind: 'concepts',
-      source_id: 'default',
-      cost_delta: estimatedSpendUsd,
-      round_completed_delta: failures.length === 0 ? 1 : 0,
-      halt_delta: failures.length > 0 ? 1 : 0,
-    });
-  }
-
-  return {
-    phase: 'synthesize_concepts',
-    status: failures.length > 0 ? 'warn' : 'ok',
-    duration_ms: 0,
-    summary:
-      `synthesize_concepts: ${conceptsWritten} concepts ` +
-      `(T1=${tierCounts.T1} T2=${tierCounts.T2} T3=${tierCounts.T3})` +
-      (failures.length > 0 ? ` (${failures.length} LLM-failed → template fallback)` : ''),
-    details: {
-      concepts_written: conceptsWritten,
-      tier_counts: tierCounts,
-      groups_found: atomGroups.length,
-      atoms_seen: atoms.length,
-      failures,
-      estimated_spend_usd: estimatedSpendUsd,
-      budget_usd: budgetCap,
-      dry_run: opts.dryRun ?? false,
-    },
-  };
+    return {
+      phase: 'synthesize_concepts',
+      status: failures.length > 0 ? 'warn' : 'ok',
+      duration_ms: 0,
+      summary:
+        `synthesize_concepts: ${conceptsWritten} concepts ` +
+        `(T1=${tierCounts.T1} T2=${tierCounts.T2} T3=${tierCounts.T3})` +
+        (failures.length > 0 ? ` (${failures.length} LLM-failed → template fallback)` : ''),
+      details: {
+        concepts_written: conceptsWritten,
+        tier_counts: tierCounts,
+        groups_found: atomGroups.length,
+        atoms_seen: atoms.length,
+        failures,
+        estimated_spend_usd: estimatedSpendUsd,
+        budget_usd: DEFAULT_BUDGET_USD,
+        dry_run: opts.dryRun ?? false,
+      },
+    };
+  })();
 }
 
 /**

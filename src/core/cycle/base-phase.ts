@@ -30,7 +30,14 @@
  * by default.
  */
 
-import { BudgetMeter, type SubmitEstimate, type BudgetCheckResult } from './budget-meter.ts';
+import { Effect } from 'effect';
+import { AiGateway } from '../ai/gateway.ts';
+import {
+  BudgetTrackerService,
+  type BudgetEstimate,
+  type BudgetExhausted,
+  type BudgetTrackerServiceShape,
+} from '../budget/budget-tracker.ts';
 import { sourceScopeOpts, type OperationContext } from '../operations.ts';
 import type { BrainEngine } from '../engine.ts';
 import type { CyclePhase, PhaseResult, PhaseStatus, PhaseError } from '../cycle.ts';
@@ -51,10 +58,6 @@ export interface BasePhaseOpts {
   reporter?: ProgressReporter;
   /** Dry-run mode propagated from cycle opts. Subclasses honor this in process(). */
   dryRun?: boolean;
-  /** Optional explicit budget override in USD. Otherwise base reads config. */
-  budgetUsd?: number;
-  /** Optional injected BudgetMeter (tests). When set, replaces the default constructed one. */
-  meter?: BudgetMeter;
 }
 
 export abstract class BaseCyclePhase {
@@ -77,11 +80,12 @@ export abstract class BaseCyclePhase {
     scope: ScopedReadOpts,
     ctx: OperationContext,
     opts: BasePhaseOpts,
-  ): Promise<{
+    budget: BudgetTrackerServiceShape,
+  ): Effect.Effect<{
     summary: string;
     details: Record<string, unknown>;
     status?: PhaseStatus;
-  }>;
+  }, unknown, AiGateway>;
 
   /**
    * Optional error-code mapper for thrown errors. Subclass can specialize:
@@ -109,92 +113,51 @@ export abstract class BaseCyclePhase {
     opts.reporter.tick(delta, message);
   }
 
-  /**
-   * Check the budget for a planned LLM submit. Subclass calls this before
-   * every gateway.chat() / gateway.embed() / etc. submission. When the result
-   * has allowed=false the subclass MUST abort the planned submit and continue
-   * with what it's already accumulated (clean partial-completion path).
-   */
-  protected checkBudget(estimate: SubmitEstimate): BudgetCheckResult {
-    if (!this.meter) {
-      // Tests that don't inject a meter get an unbounded fall-through. The
-      // real path always constructs one in run().
-      return {
-        allowed: true,
-        estimatedCostUsd: 0,
-        cumulativeCostUsd: 0,
-        budgetUsd: 0,
-      };
-    }
-    return this.meter.check(estimate);
-  }
-
-  /**
-   * BudgetMeter instance for this run. Set by run() (or injected via opts.meter
-   * for tests). Subclass accesses it via checkBudget() rather than directly.
-   */
-  protected meter?: BudgetMeter;
-
-  /**
-   * Resolve the budget cap from config (or default). Override is the explicit
-   * value passed via opts.budgetUsd. Otherwise: config[budgetUsdKey] → default.
-   */
-  private resolveBudgetUsd(ctx: OperationContext, opts: BasePhaseOpts): number {
-    if (typeof opts.budgetUsd === 'number') return opts.budgetUsd;
-    const raw = (ctx.config as unknown as Record<string, unknown>)[this.budgetUsdKey];
-    if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) return raw;
-    if (typeof raw === 'string') {
-      const parsed = Number.parseFloat(raw);
-      if (Number.isFinite(parsed) && parsed >= 0) return parsed;
-    }
-    return this.budgetUsdDefault;
+  protected checkBudget(
+    budget: BudgetTrackerServiceShape,
+    estimate: BudgetEstimate,
+  ): Effect.Effect<void, BudgetExhausted> {
+    return budget.reserve(estimate);
   }
 
   /**
    * Public entry point. Wraps the subclass's process() with all the cross-cutting
    * concerns. Returns a PhaseResult ready to slot into CycleReport.phases.
    */
-  async run(ctx: OperationContext, opts: BasePhaseOpts = {}): Promise<PhaseResult> {
-    const t0 = Date.now();
-
-    // Source-scope discipline — required by every base-phase subclass. Forgetting
-    // to thread this would have been the v0.34.1 leak class. Now structural.
-    const scope = sourceScopeOpts(ctx);
-
-    // Budget meter construction. The default path reads config; tests inject.
-    if (!opts.meter) {
-      const budgetUsd = this.resolveBudgetUsd(ctx, opts);
-      this.meter = new BudgetMeter({ budgetUsd, phase: this.name });
-    } else {
-      this.meter = opts.meter;
-    }
-
-    try {
-      const out = await this.process(ctx.engine, scope, ctx, opts);
-      return {
-        phase: this.name,
-        status: out.status ?? 'ok',
-        duration_ms: Date.now() - t0,
-        summary: out.summary,
-        details: out.details,
-      };
-    } catch (err) {
-      const code = this.mapErrorCode(err);
-      const errClass = this.mapErrorClass(err);
-      const message = err instanceof Error ? err.message : String(err);
-      const phaseError: PhaseError = {
-        class: errClass,
-        code,
-        message,
-      };
-      return {
-        phase: this.name,
-        status: 'fail',
-        duration_ms: Date.now() - t0,
-        summary: `${this.name} failed: ${message}`,
-        details: { error_code: code },
-        error: phaseError,
-      };
-    }
+  run(
+    ctx: OperationContext,
+    opts: BasePhaseOpts = {},
+  ): Effect.Effect<PhaseResult, never, AiGateway | BudgetTrackerService> {
+    const phase = this;
+    return Effect.fn(`${this.name}.run`)(function* () {
+      const startedAt = Date.now();
+      const scope = sourceScopeOpts(ctx);
+      const budget = yield* BudgetTrackerService;
+      return yield* phase.process(ctx.engine, scope, ctx, opts, budget).pipe(
+        Effect.map((out) => ({
+          phase: phase.name,
+          status: out.status ?? 'ok',
+          duration_ms: Date.now() - startedAt,
+          summary: out.summary,
+          details: out.details,
+        })),
+        Effect.catchAll((error) => Effect.sync(() => {
+          const code = phase.mapErrorCode(error);
+          const message = error instanceof Error ? error.message : String(error);
+          return {
+            phase: phase.name,
+            status: 'fail' as const,
+            duration_ms: Date.now() - startedAt,
+            summary: `${phase.name} failed: ${message}`,
+            details: { error_code: code },
+            error: {
+              class: phase.mapErrorClass(error),
+              code,
+              message,
+            } satisfies PhaseError,
+          };
+        })),
+      );
+    })();
   }
 }
