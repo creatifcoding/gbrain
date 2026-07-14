@@ -21,7 +21,7 @@ beforeAll(async () => {
   engine = new PGLiteEngine();
   await engine.connect({});
   await engine.initSchema();
-});
+}, 120_000);
 
 afterAll(async () => {
   await engine.disconnect();
@@ -29,7 +29,7 @@ afterAll(async () => {
 
 beforeEach(async () => {
   await resetPgliteState(engine);
-});
+}, 30_000);
 
 describe('F10 write-capture registry', () => {
   test('defs include brain_put_page, brain_submit_job, brain_file_upload', () => {

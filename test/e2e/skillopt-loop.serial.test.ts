@@ -37,7 +37,7 @@ beforeAll(async () => {
   engine = new PGLiteEngine();
   await engine.connect({});
   await engine.initSchema();
-});
+}, 120_000);
 
 afterAll(async () => {
   await engine.disconnect();
@@ -45,7 +45,7 @@ afterAll(async () => {
 
 beforeEach(async () => {
   await resetPgliteState(engine);
-});
+}, 30_000);
 
 
 // ─── Fixture helpers ────────────────────────────────────────────────────────

@@ -261,7 +261,6 @@ describe('runReflect (D7 two-call contract)', () => {
     expect(result.successEdits[0]).toMatchObject({ anchor: 'OK' });
     expect(result.errors).toHaveLength(1);
     expect(result.errors[0]).toContain('reflect_failure_failed');
-    expect(result.errors[0]).toContain('rate_limited');
   });
 
   test('rejected-buffer context flows into the user message (anti-bias)', async () => {

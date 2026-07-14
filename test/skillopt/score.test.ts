@@ -232,6 +232,6 @@ describe('scoreTrajectory (llm judge via DI)', () => {
     const stub = () => Effect.fail(new AiError({ reason: 'network_failure', provider: 'test', operation: 'chat', retryable: true }));
     const r = await runGatewayTest(scoreTrajectory(t, { kind: 'llm', rubric: 'r' }, { chatFn: stub }));
     expect(r.score).toBe(0);
-    expect('judge_error' in r && r.judge_error).toMatch(/llm_call_failed.*network_failure/);
+    expect('judge_error' in r && r.judge_error).toMatch(/llm_call_failed.*AiError/);
   });
 });

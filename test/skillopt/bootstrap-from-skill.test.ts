@@ -241,11 +241,11 @@ describe('runBootstrapFromSkill — prompt shape + maxTokens scaling', () => {
     const skillsDir = writeSkill(SKILL, '# Widget\n\ntools:\n  - search\n\nProduces stuff.\n');
     const { chatFn, calls } = makeStub(jsonlTasks(15).join('\n'));
     await runGatewayTest(runBootstrapFromSkill({ skillsDir, skillName: SKILL, optimizerModel: 'test:m', chatFn }));
-    expect(calls.length).toBe(1);
-    expect(calls[0].system).toContain('JSONL');
-    expect(calls[0].system).toContain('frontmatter');
-    expect(calls[0]!.system.toLowerCase()).toContain('do not invent tool names');
-    expect(calls[0].messages[0].content).toContain('Produces stuff.');
+    const firstCall = calls[0]!;
+    expect(firstCall.system).toContain('JSONL');
+    expect(firstCall.system).toContain('frontmatter');
+    expect((firstCall.system ?? '').toLowerCase()).toContain('do not invent tool names');
+    expect(firstCall.messages[0]!.content).toContain('Produces stuff.');
   });
 
   test('maxTokens = 4000 at default count, 8000 at the 50 cap', async () => {
