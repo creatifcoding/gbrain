@@ -18,7 +18,7 @@ import {
 import { legacyPromise } from './effect/legacy-async.ts';
 import { makeMinionQueueService, type MinionQueueEffectService } from './minions/effect-services.ts';
 import { AiGateway } from './ai/gateway.ts';
-import { makeBudgetTrackerLayer } from './budget/budget-tracker.ts';
+import { BudgetExhausted, type BudgetTrackerService } from './budget/budget-tracker.ts';
 import type { BrainEngine } from './engine.ts';
 import { clampSearchLimit } from './engine.ts';
 import type { GBrainConfig } from './config.ts';
@@ -119,7 +119,7 @@ export class OperationError extends Error {
   }
 }
 
-export type OperationFailure = OperationError | GbrainError;
+export type OperationFailure = OperationError | GbrainError | BudgetExhausted;
 
 export type OperationServices =
   | BrainEngineResource
@@ -634,7 +634,7 @@ export interface Operation {
   handler: (
     ctx: OperationContext,
     params: Record<string, unknown>,
-  ) => Effect.Effect<unknown, OperationFailure, OperationServices | AiGateway>;
+  ) => Effect.Effect<unknown, OperationFailure, OperationServices | AiGateway | BudgetTrackerService>;
   mutating?: boolean;
   /** The operation runtime supplies the scoped AI gateway layer only when needed. */
   requiresAiGateway?: boolean;
@@ -5153,11 +5153,12 @@ const run_onboard: Operation = {
       { targetScore, maxUsd },
       {},
     ).pipe(
-      Effect.provide(makeBudgetTrackerLayer({ label: 'remediation.run', maxCostUsd: maxUsd })),
-      Effect.mapError((cause) => new OperationError(
-        'database_error',
-        `Unable to run onboarding remediation: ${cause instanceof Error ? cause.message : String(cause)}`,
-      )),
+      Effect.mapError((cause) => cause instanceof BudgetExhausted
+        ? cause
+        : new OperationError(
+          'database_error',
+          `Unable to run onboarding remediation: ${cause instanceof Error ? cause.message : String(cause)}`,
+        )),
     );
 
     return {

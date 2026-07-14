@@ -9,20 +9,17 @@ import {
   type OperationFailure,
   type OperationServices,
 } from '../src/core/operations.ts';
+import { BudgetExhausted, BudgetTrackerService } from '../src/core/budget/budget-tracker.ts';
 import { expectExitFailure } from './helpers/effect.ts';
 
-/**
- * G4.2's temporary dual-mode boundary is intentionally asserted at the type
- * level. The declaration must accept an Effect handler now and remains ready
- * for the Effect-only contract at G4.8.
- */
+/** The operation contract is Effect-native; legacy Promise work crosses only through legacyPromise. */
 const finalReadyEffect = Effect.succeed('effect-result') as EffectType.Effect<
   unknown,
   OperationFailure,
   OperationServices
 >;
-const temporaryEffectHandler: Operation['handler'] = () => finalReadyEffect;
-void temporaryEffectHandler;
+const effectHandler: Operation['handler'] = () => finalReadyEffect;
+void effectHandler;
 
 const OPERATION_RUNTIME_MODULE_PATH = '../src/core/effect/operation-runtime.ts';
 const LEGACY_ASYNC_MODULE_PATH = '../src/core/effect/legacy-async.ts';
@@ -123,8 +120,7 @@ function expectDefect(exit: EffectExit.Exit<unknown, unknown>, expected: unknown
   expect(die.defect).toBe(expected);
   expect(cause.reasons.some(Cause.isFailReason)).toBe(false);
 }
-
-describe('Effect operation runtime — G4.2 temporary boundary', () => {
+describe('Effect operation runtime', () => {
   test('adds OperationError _tag while preserving constructor identity and the MCP toJSON envelope', () => {
     const error = new OperationError(
       'page_not_found',
@@ -179,7 +175,44 @@ describe('Effect operation runtime — G4.2 temporary boundary', () => {
     expect(result).toBe(true);
   });
 
-  test('passes through a legacy Promise handler and executes a temporary Effect handler against the operation service context', async () => {
+  test('provides one budget tracker with the scoped gateway layer and preserves BudgetExhausted', async () => {
+    const modules = await loadRuntimeModules();
+    const engine = {
+      kind: 'pglite' as const,
+      async getPage() {
+        return null;
+      },
+    };
+    const failure = await rejectedBy(modules.runtime.runHandler(
+      modules.runtime.operationServicesFor(engine),
+      {
+        name: 'budgeted_gateway_operation',
+        description: 'Verifies the operation runtime owns the invocation budget.',
+        params: {},
+        requiresAiGateway: true,
+        handler: () => Effect.gen(function*() {
+          const budget = yield* BudgetTrackerService;
+          return yield* budget.reserve({
+            modelId: 'unpriced-model',
+            estimatedInputTokens: 1,
+            maxOutputTokens: 1,
+            kind: 'chat',
+          });
+        }),
+      } as unknown as Operation,
+      contextFor(engine),
+      { max_usd: 0.5 },
+    ));
+
+    expect(failure).toBeInstanceOf(BudgetExhausted);
+    expect(failure).toMatchObject({
+      reason: 'no_pricing',
+      cap: 0.5,
+      modelId: 'unpriced-model',
+    });
+  });
+
+  test('executes an Effect handler against the operation service context', async () => {
     const modules = await loadRuntimeModules();
     const engine = {
       kind: 'postgres' as const,
@@ -189,16 +222,6 @@ describe('Effect operation runtime — G4.2 temporary boundary', () => {
     };
     const context = contextFor(engine);
     const services = modules.runtime.operationServicesFor(engine);
-
-    const promiseResult = await modules.runtime.runHandler(
-      services,
-      operation(async (receivedContext, params) => ({
-        sameContext: receivedContext === context,
-        parameter: params.parameter,
-      })),
-      context,
-      { parameter: 'promise' },
-    );
     const effectResult = await modules.runtime.runHandler(
       services,
       operation(() => Effect.gen(function*() {
@@ -209,7 +232,6 @@ describe('Effect operation runtime — G4.2 temporary boundary', () => {
       {},
     );
 
-    expect(promiseResult).toEqual({ sameContext: true, parameter: 'promise' });
     expect(effectResult).toBe('effect');
   });
 
