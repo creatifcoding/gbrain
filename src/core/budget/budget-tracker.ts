@@ -1,14 +1,10 @@
 /**
- * v0.37.x — unified BudgetTracker for every gateway-routed LLM call.
+ * Scoped Effect budget accounting for gateway-routed LLM calls.
  *
- * Replaces the per-command budget code (brainstorm orchestrator inline
- * BudgetExhausted, cycle/budget-meter, eval-contradictions cost-prompt +
- * cost-tracker). One class, one error type, one audit JSONL schema.
- *
- * Compose via `withBudgetTracker(tracker, fn)` from `src/core/ai/gateway.ts`
- * (Phase 2 / TX5). Once inside the scope, every `gateway.chat / embed /
- * rerank` call auto-records cost via AsyncLocalStorage — no per-call
- * injection seam needed.
+ * `makeBudgetTrackerLayer(opts)` owns the mutable accounting state, warn-once
+ * memo, and scoped exhaustion observers. Programs obtain the tag with
+ * `yield* BudgetTrackerService`; no gateway ambient state or Promise wrapper
+ * participates in budget propagation.
  *
  * Contracts (locked by /plan-eng-review):
  *   - TX1: `record()` THROWS BudgetExhausted(reason:'cost') when cumulative
@@ -27,6 +23,8 @@
  * `schema_version: 1` so consumers can detect future renames. Writes are
  * best-effort: a disk-full audit never gates the run.
  */
+
+import { Context, Effect, Layer, Ref, Scope } from 'effect';
 
 import { mkdirSync, appendFileSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -96,14 +94,6 @@ export class BudgetExhausted extends Error {
     this.cap = opts.cap;
     this.modelId = opts.modelId;
   }
-}
-
-/** One-process memo: warn-once on missing pricing per (modelId, kind). */
-const _unpricedWarnings = new Set<string>();
-
-/** Test seam: reset warn-once memo so unit tests can re-trigger the path. */
-export function _resetBudgetTrackerWarningsForTest(): void {
-  _unpricedWarnings.clear();
 }
 
 /**
@@ -210,13 +200,12 @@ function costForUsage(modelId: string, inputTokens: number, outputTokens: number
   return (inputTokens / 1_000_000) * p.input + (outputTokens / 1_000_000) * p.output;
 }
 
-export class BudgetTracker {
+class InternalBudgetTracker {
   private cumulativeUsd = 0;
   private callsRecorded = 0;
   private readonly startedAt: number;
   private readonly auditPath: string;
-  private readonly onExhaustedCbs: Array<() => void> = [];
-  private exhaustedFired = false;
+  private readonly unpricedWarnings = new Set<string>();
 
   constructor(private readonly opts: BudgetTrackerOpts) {
     this.startedAt = Date.now();
@@ -245,9 +234,7 @@ export class BudgetTracker {
    * MUST be synchronous; async work (fs writes are fine via writeFileSync)
    * goes inside the callback body.
    */
-  onExhausted(cb: () => void): void {
-    this.onExhaustedCbs.push(cb);
-  }
+
 
   /**
    * Project a planned LLM call against the cap. Throws BudgetExhausted
@@ -276,8 +263,7 @@ export class BudgetTracker {
         // void the contract.
         const msg = `${this.opts.label}: no pricing entry for model "${estimate.modelId}" (kind=${estimate.kind}). ` +
           `Add it to src/core/${estimate.kind === 'embed' ? 'embedding-pricing.ts' : 'anthropic-pricing.ts'} or drop --max-cost.`;
-        this.fireExhausted();
-        throw new BudgetExhausted(msg, {
+                throw new BudgetExhausted(msg, {
           reason: 'no_pricing',
           spent: this.cumulativeUsd,
           cap: this.opts.maxCostUsd,
@@ -286,8 +272,8 @@ export class BudgetTracker {
       }
       // Legacy warn-once path — cap unset.
       const memoKey = `${estimate.modelId}:${estimate.kind}`;
-      if (!_unpricedWarnings.has(memoKey)) {
-        _unpricedWarnings.add(memoKey);
+      if (!this.unpricedWarnings.has(memoKey)) {
+        this.unpricedWarnings.add(memoKey);
         process.stderr.write(
           `[budget] BUDGET_TRACKER_NO_PRICING: model "${estimate.modelId}" (kind=${estimate.kind}) not in pricing maps. ` +
             `Cost gate disabled for this call.\n`,
@@ -322,8 +308,7 @@ export class BudgetTracker {
           cumulative_cost_usd: this.cumulativeUsd,
           max_cost_usd: this.opts.maxCostUsd,
         });
-        this.fireExhausted();
-        throw new BudgetExhausted(
+                throw new BudgetExhausted(
           `${this.opts.label}: projected cost $${after.toFixed(4)} exceeds --max-cost $${this.opts.maxCostUsd.toFixed(2)} ` +
             `(cumulative $${this.cumulativeUsd.toFixed(4)} + this call $${projected.toFixed(4)})`,
           { reason: 'cost', spent: this.cumulativeUsd, cap: this.opts.maxCostUsd, modelId: estimate.modelId },
@@ -397,8 +382,7 @@ export class BudgetTracker {
 
     if (this.opts.maxCostUsd !== undefined && this.cumulativeUsd > this.opts.maxCostUsd) {
       // TX1: hard-throw — a single under-estimated call exceeded the cap.
-      this.fireExhausted();
-      throw new BudgetExhausted(
+            throw new BudgetExhausted(
         `${this.opts.label}: cumulative cost $${this.cumulativeUsd.toFixed(4)} exceeded --max-cost $${this.opts.maxCostUsd.toFixed(2)} after recording ${kind} call to ${actual.modelId}`,
         { reason: 'cost', spent: this.cumulativeUsd, cap: this.opts.maxCostUsd, modelId: actual.modelId },
       );
@@ -417,7 +401,7 @@ export class BudgetTracker {
   }
 
   /** Internal helper: throw BudgetExhausted(reason:'runtime') when the wall-clock cap fires. */
-  private assertRuntime(modelId: string): void {
+  assertRuntime(modelId: string): void {
     if (this.opts.maxRuntimeMs === undefined) return;
     const elapsed = Date.now() - this.startedAt;
     if (elapsed > this.opts.maxRuntimeMs) {
@@ -430,25 +414,81 @@ export class BudgetTracker {
         max_runtime_ms: this.opts.maxRuntimeMs,
         model: modelId,
       });
-      this.fireExhausted();
-      throw new BudgetExhausted(
+            throw new BudgetExhausted(
         `${this.opts.label}: wall-clock ${(elapsed / 1000).toFixed(1)}s exceeded --max-runtime ${(this.opts.maxRuntimeMs / 1000).toFixed(1)}s`,
         { reason: 'runtime', spent: elapsed, cap: this.opts.maxRuntimeMs, modelId },
       );
     }
   }
 
-  private fireExhausted(): void {
-    if (this.exhaustedFired) return;
-    this.exhaustedFired = true;
-    for (const cb of this.onExhaustedCbs) {
-      try {
-        cb();
-      } catch (err) {
-        process.stderr.write(`[budget] onExhausted callback threw: ${String(err)}\n`);
-      }
-    }
-  }
+
+}
+
+/**
+ * Scoped Effect service for enforcing and auditing a single operation budget.
+ * Mutable accounting and warning state are private to this Layer instance.
+ */
+export interface BudgetTrackerServiceShape {
+  readonly reserve: (estimate: BudgetEstimate) => Effect.Effect<void, BudgetExhausted, never>;
+  readonly record: (actual: BudgetActualUsage & { readonly kind?: BudgetKind }) => Effect.Effect<void, BudgetExhausted, never>;
+  readonly snapshot: () => Effect.Effect<BudgetSnapshot, never, never>;
+  readonly checkRuntime: (modelId: string) => Effect.Effect<void, BudgetExhausted, never>;
+  /** Registers a one-shot exhaustion observer for the surrounding Effect scope. */
+  readonly onExhausted: (listener: Effect.Effect<void, never, never>) => Effect.Effect<void, never, Scope.Scope>;
+}
+
+export class BudgetTrackerService extends Context.Service<BudgetTrackerService, BudgetTrackerServiceShape>()(
+  '@gbrain/core/budget/BudgetTrackerService',
+) {}
+
+export function makeBudgetTrackerLayer(opts: BudgetTrackerOpts): Layer.Layer<BudgetTrackerService> {
+  return Layer.effect(
+    BudgetTrackerService,
+    Effect.gen(function*() {
+      const tracker = yield* Ref.make(new InternalBudgetTracker(opts));
+      const listeners = new Set<Effect.Effect<void, never, never>>();
+      let exhausted = false;
+
+      const notifyExhausted = (error: BudgetExhausted): Effect.Effect<void, never, never> =>
+        Effect.suspend(() => {
+          if (exhausted) return Effect.void;
+          exhausted = true;
+          return Effect.forEach(
+            listeners,
+            (listener) => listener.pipe(Effect.catchCause(() => Effect.void)),
+            { discard: true },
+          );
+        });
+
+      const run = <A>(operation: (state: InternalBudgetTracker) => A): Effect.Effect<A, BudgetExhausted, never> =>
+        Ref.get(tracker).pipe(
+          Effect.flatMap((state) =>
+            Effect.try({
+              try: () => operation(state),
+              catch: (error) => error instanceof BudgetExhausted
+                ? error
+                : new BudgetExhausted(opts.label + ': budget accounting failed', {
+                  reason: 'runtime',
+                  spent: 0,
+                  cap: opts.maxRuntimeMs ?? 0,
+                }),
+            }),
+          ),
+          Effect.catch((error) => notifyExhausted(error).pipe(Effect.andThen(Effect.fail(error)))),
+        );
+
+      return BudgetTrackerService.of({
+        reserve: (estimate) => run((state) => state.reserve(estimate)),
+        record: (actual) => run((state) => state.record(actual)),
+        snapshot: () => Ref.get(tracker).pipe(Effect.map((state) => state.snapshot())),
+        checkRuntime: (modelId) => run((state) => state.assertRuntime(modelId)),
+        onExhausted: (listener) => Effect.acquireRelease(
+          Effect.sync(() => { listeners.add(listener); }),
+          () => Effect.sync(() => { listeners.delete(listener); }),
+        ).pipe(Effect.asVoid),
+      });
+    }),
+  );
 }
 
 /**
