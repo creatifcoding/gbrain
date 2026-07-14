@@ -11,9 +11,9 @@
  *  - rerankerFn test seam used over gateway.rerank
  */
 
-import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
+import { describe, test, expect } from 'bun:test';
+import { Effect } from 'effect';
 import { applyReranker, type RerankerOpts } from '../../src/core/search/rerank.ts';
-import { RerankError, type RerankResult } from '../../src/core/ai/gateway.ts';
 import type { SearchResult } from '../../src/core/types.ts';
 
 function makeResult(slug: string, score: number, chunk: string): SearchResult {
@@ -31,26 +31,6 @@ function makeResult(slug: string, score: number, chunk: string): SearchResult {
   };
 }
 
-// Setup: gateway must be configured so the rerank-audit logger doesn't
-// trip on missing env. We can call configureGateway with a minimal stub.
-// NOTE: this stub omits embedding_model, so the gateway falls back to the
-// v0.37 default (zeroentropyai:zembed-1 / 1280-d). Without the afterAll
-// reset below it would LEAK that default to the next file in the shard
-// process — a sibling that runs initSchema in beforeAll would build a
-// vector(1280) column and then mismatch on 1536-d fixtures. resetGateway
-// in afterAll restores the empty slot so the legacy-embedding preload
-// re-pins OpenAI/1536 for the next file.
-beforeAll(async () => {
-  const { configureGateway } = await import('../../src/core/ai/gateway.ts');
-  configureGateway({
-    env: { ZEROENTROPY_API_KEY: 'test-key' },
-  });
-});
-
-afterAll(async () => {
-  const { resetGateway } = await import('../../src/core/ai/gateway.ts');
-  resetGateway();
-});
 
 describe('applyReranker — happy path', () => {
   test('reorders top-N by reranker relevance score', async () => {
@@ -63,13 +43,13 @@ describe('applyReranker — happy path', () => {
       enabled: true,
       topNIn: 3,
       topNOut: null,
-      rerankerFn: async () => [
+      rerankerFn: () => Effect.succeed([
         { index: 2, relevanceScore: 0.99 }, // c wins
         { index: 0, relevanceScore: 0.5 },  // a second
         { index: 1, relevanceScore: 0.1 },  // b last
-      ],
+      ]),
     };
-    const out = await applyReranker('q', results, opts);
+    const out = await Effect.runPromise(applyReranker('q', results, opts));
     expect(out.map(r => r.slug)).toEqual(['c', 'a', 'b']);
   });
 
@@ -84,12 +64,12 @@ describe('applyReranker — happy path', () => {
       enabled: true,
       topNIn: 2,
       topNOut: null,
-      rerankerFn: async () => [
+      rerankerFn: () => Effect.succeed([
         { index: 1, relevanceScore: 0.99 },
         { index: 0, relevanceScore: 0.5 },
-      ],
+      ]),
     };
-    const out = await applyReranker('q', results, opts);
+    const out = await Effect.runPromise(applyReranker('q', results, opts));
     // Head reordered: head2 first, head1 second. Tail unchanged: tail1, tail2.
     expect(out.map(r => r.slug)).toEqual(['head2', 'head1', 'tail1', 'tail2']);
   });
@@ -100,9 +80,9 @@ describe('applyReranker — happy path', () => {
       enabled: true,
       topNIn: 1,
       topNOut: null,
-      rerankerFn: async () => [{ index: 0, relevanceScore: 0.42 }],
+      rerankerFn: () => Effect.succeed([{ index: 0, relevanceScore: 0.42 }]),
     };
-    const out = await applyReranker('q', results, opts);
+    const out = await Effect.runPromise(applyReranker('q', results, opts));
     expect((out[0] as any).rerank_score).toBe(0.42);
   });
 });
@@ -114,9 +94,9 @@ describe('applyReranker — CDX2-F16 null vs undefined semantics', () => {
       enabled: true,
       topNIn: 30,
       topNOut: null,
-      rerankerFn: async (input) => input.documents.map((_, i) => ({ index: i, relevanceScore: 1 - i * 0.01 })),
+      rerankerFn: (input) => Effect.succeed(input.documents.map((_, i) => ({ index: i, relevanceScore: 1 - i * 0.01 }))),
     };
-    const out = await applyReranker('q', results, opts);
+    const out = await Effect.runPromise(applyReranker('q', results, opts));
     // tokenmax mode has searchLimit=50 — null must preserve all 50.
     expect(out.length).toBe(50);
   });
@@ -127,9 +107,9 @@ describe('applyReranker — CDX2-F16 null vs undefined semantics', () => {
       enabled: true,
       topNIn: 30,
       topNOut: 10,
-      rerankerFn: async (input) => input.documents.map((_, i) => ({ index: i, relevanceScore: 1 - i * 0.01 })),
+      rerankerFn: (input) => Effect.succeed(input.documents.map((_, i) => ({ index: i, relevanceScore: 1 - i * 0.01 }))),
     };
-    const out = await applyReranker('q', results, opts);
+    const out = await Effect.runPromise(applyReranker('q', results, opts));
     expect(out.length).toBe(10);
   });
 });
@@ -151,12 +131,10 @@ describe('applyReranker — fail-open on every RerankError reason', () => {
       enabled: true,
       topNIn: 2,
       topNOut: null,
-      rerankerFn: async () => {
-        throw new RerankError('forced', reason);
-      },
+      rerankerFn: () => Effect.fail({ reason }),
     };
     // Must not throw; must return input unchanged.
-    const out = await applyReranker('q', results, opts);
+    const out = await Effect.runPromise(applyReranker('q', results, opts));
     expect(out).toEqual(results);
   });
 
@@ -166,11 +144,9 @@ describe('applyReranker — fail-open on every RerankError reason', () => {
       enabled: true,
       topNIn: 1,
       topNOut: null,
-      rerankerFn: async () => {
-        throw new Error('arbitrary');
-      },
+      rerankerFn: () => Effect.fail(new Error('arbitrary')),
     };
-    const out = await applyReranker('q', results, opts);
+    const out = await Effect.runPromise(applyReranker('q', results, opts));
     expect(out).toEqual(results);
   });
 
@@ -180,9 +156,9 @@ describe('applyReranker — fail-open on every RerankError reason', () => {
       enabled: true,
       topNIn: 1,
       topNOut: null,
-      rerankerFn: async () => [],
+      rerankerFn: () => Effect.succeed([]),
     };
-    const out = await applyReranker('q', results, opts);
+    const out = await Effect.runPromise(applyReranker('q', results, opts));
     expect(out).toEqual(results);
   });
 });
@@ -195,9 +171,12 @@ describe('applyReranker — pass-through cases', () => {
       enabled: false,
       topNIn: 30,
       topNOut: null,
-      rerankerFn: async () => { called = true; return []; },
+      rerankerFn: () => Effect.sync(() => {
+        called = true;
+        return [];
+      }),
     };
-    const out = await applyReranker('q', results, opts);
+    const out = await Effect.runPromise(applyReranker('q', results, opts));
     expect(out).toEqual(results);
     expect(called).toBe(false);
   });
@@ -208,9 +187,12 @@ describe('applyReranker — pass-through cases', () => {
       enabled: true,
       topNIn: 30,
       topNOut: null,
-      rerankerFn: async () => { called = true; return []; },
+      rerankerFn: () => Effect.sync(() => {
+        called = true;
+        return [];
+      }),
     };
-    const out = await applyReranker('q', [], opts);
+    const out = await Effect.runPromise(applyReranker('q', [], opts));
     expect(out).toEqual([]);
     expect(called).toBe(false);
   });

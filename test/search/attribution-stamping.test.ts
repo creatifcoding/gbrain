@@ -18,6 +18,7 @@
  */
 
 import { describe, test, expect } from 'bun:test';
+import { Effect } from 'effect';
 import type { SearchResult } from '../../src/core/types.ts';
 import {
   applyBacklinkBoost,
@@ -185,19 +186,19 @@ describe('applyReranker — attribution', () => {
       r('c', 8, 3),
     ];
     // Reranker says: c is the best (index 2 → position 0), then a (0 → 1), then b (1 → 2).
-    const fakeRerank = async () => [
+    const fakeRerank = () => Effect.succeed([
       { index: 2, relevanceScore: 0.95 },
       { index: 0, relevanceScore: 0.85 },
       { index: 1, relevanceScore: 0.75 },
-    ];
-    const reordered = await applyReranker('query', results, {
+    ]);
+    const reordered = await Effect.runPromise(applyReranker('query', results, {
       enabled: true,
       topNIn: 30,
       topNOut: null,
       model: 'test',
       timeoutMs: 1000,
-      rerankerFn: fakeRerank as any,
-    });
+      rerankerFn: fakeRerank,
+    }));
     // c moved from index 2 → 0 → delta = 2.
     const c = reordered.find(r => r.slug === 'c')!;
     expect(c.reranker_delta).toBe(2);

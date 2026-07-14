@@ -295,34 +295,14 @@ export function getEmbeddingColumnRegistry(
 
   // Builtin: 'embedding' — derived from primary config keys.
   //
-  // v0.37 fix wave (Lane A.5 + CDX2-3): resolution chain is
-  // `cfg.embedding_model > gateway resolved model > DEFAULT_EMBEDDING_MODEL`.
-  // The middle tier matters because callers that configure the gateway
-  // (init paths, tests, programmatic SDK consumers) expect the registry
-  // to reflect the gateway state — they didn't write the field into
-  // `~/.gbrain/config.json`. Falling straight from `cfg.embedding_model`
-  // to the static DEFAULT loses that information.
-  //
-  // try/catch covers the gateway-unconfigured case (rare but exists in
-  // unit tests that exercise the registry without booting the gateway).
-  let gwModel: string | undefined;
-  let gwDims: number | undefined;
-  try {
-    // Dynamic import avoids a static cycle (gateway can transitively
-    // depend on this module via search/hybrid.ts → search/embedding-column.ts).
-    // require() is synchronous here because we're already on a hot path.
-    const gw = require('../ai/gateway.ts') as typeof import('../ai/gateway.ts');
-    gwModel = gw.getEmbeddingModel();
-    gwDims = gw.getEmbeddingDimensions();
-  } catch {
-    // Gateway unconfigured or import cycle — fall through to the
-    // canonical default in `ai/defaults.ts`.
-  }
-  const embedModel = cfg.embedding_model ?? gwModel ?? DEFAULT_EMBEDDING_MODEL;
+  // Resolution is deliberately config-only. The gateway is a scoped Effect
+  // service, so synchronous registry construction cannot read process-global
+  // gateway state. Callers that need runtime configuration must pass it here.
+  const embedModel = cfg.embedding_model ?? DEFAULT_EMBEDDING_MODEL;
   const embedDims =
     typeof cfg.embedding_dimensions === 'number' && cfg.embedding_dimensions > 0
       ? cfg.embedding_dimensions
-      : (typeof gwDims === 'number' && gwDims > 0 ? gwDims : DEFAULT_EMBEDDING_DIMENSIONS);
+      : DEFAULT_EMBEDDING_DIMENSIONS;
   out['embedding'] = {
     provider: embedModel,
     dimensions: embedDims,
@@ -479,19 +459,12 @@ export function isDefaultColumn(resolved: ResolvedColumn): boolean {
  */
 export function isCacheSafe(resolved: ResolvedColumn, cfg: GBrainConfig): boolean {
   if (resolved.name !== DEFAULT_COLUMN_NAME) return false;
-  // v0.37 fix wave: same resolution chain as the registry — cfg > gateway > default.
-  let gwModel: string | undefined;
-  let gwDims: number | undefined;
-  try {
-    const gw = require('../ai/gateway.ts') as typeof import('../ai/gateway.ts');
-    gwModel = gw.getEmbeddingModel();
-    gwDims = gw.getEmbeddingDimensions();
-  } catch { /* gateway unconfigured — fall through to constants */ }
+  // This pure helper must remain independent of the scoped gateway service.
   const cfgDims = (typeof cfg.embedding_dimensions === 'number' && cfg.embedding_dimensions > 0)
     ? cfg.embedding_dimensions
-    : (typeof gwDims === 'number' && gwDims > 0 ? gwDims : DEFAULT_EMBEDDING_DIMENSIONS);
+    : DEFAULT_EMBEDDING_DIMENSIONS;
   if (resolved.dimensions !== cfgDims) return false;
-  const cfgModel = cfg.embedding_model ?? gwModel ?? DEFAULT_EMBEDDING_MODEL;
+  const cfgModel = cfg.embedding_model ?? DEFAULT_EMBEDDING_MODEL;
   if (resolved.embeddingModel !== cfgModel) return false;
   return true;
 }

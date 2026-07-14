@@ -13,6 +13,8 @@
  * the input fallback ('text') so a misbehaving LLM can never break search.
  */
 
+import { Effect } from 'effect';
+import { AiGateway } from '../ai/gateway.ts';
 import type { ModalityMode } from './query-intent.ts';
 
 /** Default model tier for the tie-break call. Haiku 4.5 via utility tier. */
@@ -34,38 +36,25 @@ const SYSTEM_PROMPT =
  * `isAmbiguousModalityQuery(query) === true` so the LLM call only fires
  * for the narrow band where it actually adds signal.
  */
-export async function classifyModalityWithLLM(
+export const classifyModalityWithLLM = Effect.fn('Search.classifyModalityWithLLM')(function*(
   query: string,
   fallback: ModalityMode = 'text',
-): Promise<ModalityMode> {
-  let chat: typeof import('../ai/gateway.ts').chat;
-  let isAvailable: typeof import('../ai/gateway.ts').isAvailable;
-  try {
-    ({ chat, isAvailable } = await import('../ai/gateway.ts'));
-  } catch {
-    return fallback;
-  }
-  if (!isAvailable('chat')) {
+) {
+  const gateway = yield* AiGateway;
+  if (!(yield* gateway.isAvailable('chat'))) {
     // Quiet bail — caller decides whether to warn.
     return fallback;
   }
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), TIE_BREAK_TIMEOUT_MS);
-  try {
-    const result = await chat({
-      system: SYSTEM_PROMPT,
-      messages: [{ role: 'user', content: query.slice(0, 500) }],
-      maxTokens: 16,
-      abortSignal: controller.signal,
-    });
-    return parseModality(result.text, fallback);
-  } catch {
-    // Timeout, network error, AI SDK throw — fail-open.
-    return fallback;
-  } finally {
-    clearTimeout(timer);
-  }
-}
+  const result = yield* gateway.chat({
+    system: SYSTEM_PROMPT,
+    messages: [{ role: 'user', content: query.slice(0, 500) }],
+    maxTokens: 16,
+  }).pipe(
+    Effect.timeout(TIE_BREAK_TIMEOUT_MS),
+    Effect.catch(() => Effect.succeed(null)),
+  );
+  return result === null ? fallback : parseModality(result.text, fallback);
+});
 
 /**
  * Parse the LLM's single-word output to a ModalityMode. Tolerates

@@ -10,7 +10,8 @@
  *   - console.warn never logs the query text itself (privacy)
  */
 
-import { expand as gatewayExpand, isAvailable as gatewayIsAvailable } from '../ai/gateway.ts';
+import { Effect } from 'effect';
+import { AiGateway } from '../ai/gateway.ts';
 import { countCJKAwareWords } from '../cjk.ts';
 
 const MAX_QUERIES = 3;
@@ -54,32 +55,31 @@ export function sanitizeExpansionOutput(alternatives: unknown[]): string[] {
   return out;
 }
 
-export async function expandQuery(query: string): Promise<string[]> {
+export const expandQuery = Effect.fn('Search.expandQuery')(function*(query: string) {
   if (countCJKAwareWords(query) < MIN_WORDS) return [query];
 
+  const gateway = yield* AiGateway;
   // Skip LLM call entirely if gateway has no expansion provider configured.
-  if (!gatewayIsAvailable('expansion')) return [query];
+  if (!(yield* gateway.isAvailable('expansion'))) return [query];
 
-  try {
-    const sanitized = sanitizeQueryForPrompt(query);
-    if (sanitized.length === 0) return [query];
+  const sanitized = sanitizeQueryForPrompt(query);
+  if (sanitized.length === 0) return [query];
 
-    // gateway.expand() returns [original + expansions]. We feed it the sanitized
-    // copy so the LLM channel is safe; the ORIGINAL query remains the first entry
-    // for downstream search (gateway.expand includes the query it was called with).
-    const gatewayResults = await gatewayExpand(sanitized);
+  // gateway.expand() returns [original + expansions]. We feed it the sanitized
+  // copy so the LLM channel is safe; the ORIGINAL query remains the first entry
+  // for downstream search (gateway.expand includes the query it was called with).
+  const gatewayResults = yield* gateway.expand(sanitized).pipe(
+    Effect.catch(() => Effect.succeed([query])),
+  );
 
-    // Validate LLM-produced alternatives (everything after the first entry).
-    const alternatives = gatewayResults.slice(1);
-    const sanitizedAlts = sanitizeExpansionOutput(alternatives);
+  // Validate LLM-produced alternatives (everything after the first entry).
+  const alternatives = gatewayResults.slice(1);
+  const sanitizedAlts = sanitizeExpansionOutput(alternatives);
 
-    // Original query + sanitized alternatives, deduped, capped at MAX_QUERIES.
-    const all = [query, ...sanitizedAlts];
-    const unique = [...new Set(all.map(q => q.toLowerCase().trim()))];
-    return unique.slice(0, MAX_QUERIES).map(q =>
-      all.find(orig => orig.toLowerCase().trim() === q) || q,
-    );
-  } catch {
-    return [query];
-  }
-}
+  // Original query + sanitized alternatives, deduped, capped at MAX_QUERIES.
+  const all = [query, ...sanitizedAlts];
+  const unique = [...new Set(all.map(q => q.toLowerCase().trim()))];
+  return unique.slice(0, MAX_QUERIES).map(q =>
+    all.find(orig => orig.toLowerCase().trim() === q) || q,
+  );
+});

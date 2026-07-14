@@ -18,8 +18,10 @@
  */
 
 import { createHash } from 'crypto';
+import { Effect } from 'effect';
+import { AiGateway } from '../ai/gateway.ts';
+import type { RerankInput, RerankResult } from '../ai/gateway-contract.ts';
 import type { SearchResult } from '../types.ts';
-import { rerank as gatewayRerank, RerankError, type RerankInput, type RerankResult } from '../ai/gateway.ts';
 import { logRerankFailure, type RerankFailureReason } from '../rerank-audit.ts';
 
 export interface RerankerOpts {
@@ -36,7 +38,7 @@ export interface RerankerOpts {
    * Test seam — when set, applyReranker calls this instead of gateway.rerank.
    * Production must NEVER set this.
    */
-  rerankerFn?: (input: RerankInput) => Promise<RerankResult[]>;
+  rerankerFn?: (input: Omit<RerankInput, 'signal'>) => Effect.Effect<ReadonlyArray<RerankResult>, unknown>;
 }
 
 /** SHA-256 prefix (8 chars) of the query text for privacy-preserving audit. */
@@ -55,11 +57,11 @@ function hashQuery(query: string): string {
  *
  * Empty input passes through immediately (no upstream call).
  */
-export async function applyReranker(
+export const applyReranker = Effect.fn('Search.applyReranker')(function*(
   query: string,
   results: SearchResult[],
   opts: RerankerOpts,
-): Promise<SearchResult[]> {
+) {
   if (!opts.enabled || results.length === 0) return results;
   // No documents to rerank when topNIn=0 — pass through (defensive; mode
   // bundles never set 0 in practice).
@@ -69,36 +71,41 @@ export async function applyReranker(
   const tail = results.slice(opts.topNIn);
 
   // Document text — chunk_text is the matched span. Fall back to title if
-  // empty (shouldn't happen in practice; defensive). Empty docs would
+  // empty (shouldn't happen in practice, defensive). Empty docs would
   // confuse the reranker, but we still send them — the upstream model decides.
   const documents = head.map(r => r.chunk_text || r.title || '');
-
-  let reranked: RerankResult[];
-  try {
-    const rerankerFn = opts.rerankerFn ?? gatewayRerank;
-    reranked = await rerankerFn({
-      query,
-      documents,
-      timeoutMs: opts.timeoutMs,
-      ...(opts.model ? { model: opts.model } : {}),
+  const input = {
+    query,
+    documents,
+    timeoutMs: opts.timeoutMs,
+    ...(opts.model ? { model: opts.model } : {}),
+  };
+  const rerank = opts.rerankerFn
+    ? opts.rerankerFn(input)
+    : Effect.gen(function*() {
+      const gateway = yield* AiGateway;
+      return yield* gateway.rerank(input);
     });
-  } catch (err) {
-    const reason: RerankFailureReason =
-      err instanceof RerankError ? err.reason : 'unknown';
-    const errorSummary = err instanceof Error ? err.message : String(err);
-    try {
-      logRerankFailure({
-        model: opts.model ?? 'unknown',
-        reason,
-        query_hash: hashQuery(query),
-        doc_count: documents.length,
-        error_summary: errorSummary,
-      });
-    } catch {
-      // Audit logging must never break search.
-    }
-    return results;
-  }
+  const reranked = yield* rerank.pipe(
+    Effect.catch((err) => {
+      const candidate = err as { readonly reason?: unknown };
+      const reason: RerankFailureReason =
+        typeof candidate.reason === 'string' ? candidate.reason as RerankFailureReason : 'unknown';
+      const errorSummary = err instanceof Error ? err.message : String(err);
+      try {
+        logRerankFailure({
+          model: opts.model ?? 'unknown',
+          reason,
+          query_hash: hashQuery(query),
+          doc_count: documents.length,
+          error_summary: errorSummary,
+        });
+      } catch {
+        // Audit logging must never break search.
+      }
+      return Effect.succeed<ReadonlyArray<RerankResult> | null>(null);
+    }),
+  );
 
   // Defensive: if the reranker returned a malformed shape, pass through.
   if (!Array.isArray(reranked) || reranked.length === 0) return results;
@@ -135,4 +142,4 @@ export async function applyReranker(
   return opts.topNOut !== null && opts.topNOut > 0
     ? combined.slice(0, opts.topNOut)
     : combined;
-}
+});

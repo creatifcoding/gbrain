@@ -26,12 +26,13 @@
  * test/e2e/source-isolation-image.test.ts (4 cases).
  */
 
+import { Effect } from 'effect';
 import type { BrainEngine } from '../engine.ts';
+import { embedQueryMultimodal, embedQueryMultimodalImage } from '../embedding.ts';
 import type { SearchOpts, SearchResult } from '../types.ts';
 import { effectiveRrfK } from './intent-weights.ts';
 import { rrfFusionWeighted, RRF_K } from './hybrid.ts';
 import { dedupResults } from './dedup.ts';
-import { embedQueryMultimodal, embedQueryMultimodalImage } from '../ai/gateway.ts';
 import { loadSearchModeConfig, resolveSearchMode } from './mode.ts';
 
 export interface SearchByImageOpts extends SearchOpts {
@@ -46,15 +47,15 @@ export interface SearchByImageOpts extends SearchOpts {
  * @param input loaded image (from `loadImageInput`): { base64, mime }
  * @param opts SearchOpts + optional `query` for D13 text refinement
  */
-export async function searchByImage(
+export const searchByImage = Effect.fn('Search.searchByImage')(function*(
   engine: BrainEngine,
   input: { base64: string; mime: string },
   opts: SearchByImageOpts = {},
-): Promise<SearchResult[]> {
+) {
   // Resolve mode bundle once at entry — picks up cross-modal RRF weights
   // (D13 image_query_text_refinement_weight / image_query_image_refinement_weight)
   // and the Phase 3 unified-multimodal flag.
-  const modeInput = await loadSearchModeConfig(engine);
+  const modeInput = yield* Effect.tryPromise(() => loadSearchModeConfig(engine));
   const resolvedMode = resolveSearchMode({
     mode: modeInput.mode,
     overrides: modeInput.overrides,
@@ -77,12 +78,12 @@ export async function searchByImage(
   };
 
   // Image branch — always runs.
-  const imageEmbedding = await embedQueryMultimodalImage({
+  const imageEmbedding = yield* embedQueryMultimodalImage({
     data: input.base64,
     mime: input.mime,
   });
   const imageOpts: SearchOpts = { ...baseSearchOpts, embeddingColumn: imageColumn };
-  const imageList = await engine.searchVector(imageEmbedding, imageOpts);
+  const imageList = yield* Effect.tryPromise(() => engine.searchVector(imageEmbedding, imageOpts));
   // Tag rows with modality so downstream consumers can distinguish in 'both' results.
   for (const r of imageList) {
     r.modality = r.modality ?? 'image';
@@ -91,7 +92,7 @@ export async function searchByImage(
   // D13: if caller provided a text refinement query, run the text branch too
   // and merge via weighted RRF.
   if (opts.query && opts.query.trim().length > 0) {
-    const textEmbedding = await embedQueryMultimodal(opts.query);
+    const textEmbedding = yield* embedQueryMultimodal(opts.query);
     const textOpts: SearchOpts = {
       ...baseSearchOpts,
       embeddingColumn: imageColumn,
@@ -101,7 +102,7 @@ export async function searchByImage(
     // in the SAME multimodal embedding space as the image vector
     // (embedQueryMultimodal returns a 1024d vector), so it's the right
     // space to query.
-    const textList = await engine.searchVector(textEmbedding, textOpts);
+    const textList = yield* Effect.tryPromise(() => engine.searchVector(textEmbedding, textOpts));
     for (const r of textList) {
       r.modality = r.modality ?? 'image';
     }
@@ -125,4 +126,4 @@ export async function searchByImage(
 
   // Image-only: return the deduped image branch directly.
   return dedupResults(imageList).slice(offset, offset + limit);
-}
+});
