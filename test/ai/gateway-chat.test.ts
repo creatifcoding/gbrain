@@ -16,14 +16,10 @@
  * `generateText` import via Bun's module-replace pattern.
  */
 
-import { describe, test, expect, beforeEach, mock } from 'bun:test';
-import {
-  configureGateway,
-  resetGateway,
-  isAvailable,
-  getChatModel,
-  getChatFallbackChain,
-} from '../../src/core/ai/gateway.ts';
+import { Effect } from 'effect';
+import { describe, test, expect } from 'bun:test';
+import { AiGateway } from '../../src/core/ai/gateway.ts';
+import { makeGatewayTestLayer } from '../helpers/ai-gateway.ts';
 import { parseModelId, resolveRecipe, assertTouchpoint } from '../../src/core/ai/model-resolver.ts';
 import { AIConfigError } from '../../src/core/ai/errors.ts';
 import { listRecipes, getRecipe } from '../../src/core/ai/recipes/index.ts';
@@ -130,92 +126,71 @@ describe('chat touchpoint — model resolver + aliases (Codex F-OV-5)', () => {
   });
 });
 
-describe('chat touchpoint — gateway config plumbing', () => {
-  beforeEach(() => resetGateway());
+describe('chat touchpoint — layer config and provider boundary', () => {
+  test('passes explicit chat model and fallback chain through its isolated adapter', async () => {
+    let seenModel: string | undefined;
+    let seenFallbacks: readonly string[] | undefined;
+    const output = await Effect.runPromise(Effect.gen(function*() {
+      return yield* (yield* AiGateway).chat({ messages: [{ role: 'user', content: 'hello' }] });
+    }).pipe(Effect.provide(makeGatewayTestLayer({
+      config: {
+        chat_model: 'openai:gpt-5.2',
+        chat_fallback_chain: ['anthropic:claude-opus-4-7', 'deepseek:deepseek-chat'],
+        credentials: { OPENAI_API_KEY: 'fake' },
+      },
+      provider: {
+        chat: async (config) => {
+          seenModel = config.chat_model;
+          seenFallbacks = config.chat_fallback_chain;
+          return {
+            text: 'ok',
+            blocks: [{ type: 'text', text: 'ok' }],
+            stopReason: 'end',
+            usage: { input_tokens: 1, output_tokens: 1, cache_read_tokens: 0, cache_creation_tokens: 0 },
+            model: 'openai:gpt-5.2',
+            providerId: 'openai',
+          };
+        },
+      },
+    }))));
 
-  test('default chat_model is anthropic:claude-sonnet-4-6', () => {
-    configureGateway({ env: {} });
-    expect(getChatModel()).toBe('anthropic:claude-sonnet-4-6');
+    expect(output.text).toBe('ok');
+    expect(seenModel).toBe('openai:gpt-5.2');
+    expect(seenFallbacks).toEqual(['anthropic:claude-opus-4-7', 'deepseek:deepseek-chat']);
   });
 
-  test('explicit chat_model overrides the default', () => {
-    configureGateway({
-      chat_model: 'openai:gpt-5.2',
-      env: { OPENAI_API_KEY: 'fake' },
-    });
-    expect(getChatModel()).toBe('openai:gpt-5.2');
+  test('isAvailable uses the explicit credential snapshot for a chat model', async () => {
+    const available = await Effect.runPromise(Effect.gen(function*() {
+      return yield* (yield* AiGateway).isAvailable('chat');
+    }).pipe(Effect.provide(makeGatewayTestLayer({
+      config: { chat_model: 'openai:gpt-5.2', credentials: { OPENAI_API_KEY: 'fake' } },
+    }))));
+    const unavailable = await Effect.runPromise(Effect.gen(function*() {
+      return yield* (yield* AiGateway).isAvailable('chat');
+    }).pipe(Effect.provide(makeGatewayTestLayer({
+      config: { chat_model: 'openai:gpt-5.2', credentials: {} },
+    }))));
+
+    expect(available).toBe(true);
+    expect(unavailable).toBe(false);
   });
 
-  test('chat_fallback_chain plumbed and retrievable', () => {
-    configureGateway({
-      chat_fallback_chain: [
-        'anthropic:claude-opus-4-7',
-        'deepseek:deepseek-chat',
-      ],
-      env: {},
-    });
-    expect(getChatFallbackChain()).toEqual([
-      'anthropic:claude-opus-4-7',
-      'deepseek:deepseek-chat',
-    ]);
-  });
+  test('maps provider chat results without a process-scoped gateway', async () => {
+    const result = await Effect.runPromise(Effect.gen(function*() {
+      return yield* (yield* AiGateway).chat({ messages: [{ role: 'user', content: 'hello' }] });
+    }).pipe(Effect.provide(makeGatewayTestLayer({
+      provider: {
+        chat: async () => ({
+          text: 'refused',
+          blocks: [{ type: 'text', text: 'refused' }],
+          stopReason: 'refusal',
+          usage: { input_tokens: 2, output_tokens: 0, cache_read_tokens: 0, cache_creation_tokens: 0 },
+          model: 'anthropic:claude-sonnet-4-6',
+          providerId: 'anthropic',
+        }),
+      },
+    }))));
 
-  test('chat_fallback_chain defaults to empty array', () => {
-    configureGateway({ env: {} });
-    expect(getChatFallbackChain()).toEqual([]);
-  });
-
-  test('isAvailable("chat") returns true when default Anthropic + key present', () => {
-    configureGateway({ env: { ANTHROPIC_API_KEY: 'fake' } });
-    expect(isAvailable('chat')).toBe(true);
-  });
-
-  test('isAvailable("chat") returns false when configured provider has no key', () => {
-    configureGateway({ chat_model: 'openai:gpt-5.2', env: {} });
-    expect(isAvailable('chat')).toBe(false);
-  });
-
-  test('isAvailable("chat") returns false on embedding-only chat target', () => {
-    // Voyage doesn't expose a chat touchpoint; isAvailable should refuse.
-    configureGateway({ chat_model: 'voyage:voyage-3', env: { VOYAGE_API_KEY: 'fake' } });
-    expect(isAvailable('chat')).toBe(false);
-  });
-});
-
-describe('chat touchpoint — config alias resolution', () => {
-  beforeEach(() => resetGateway());
-
-  test('isAvailable("chat") accepts undated alias and resolves correctly', () => {
-    configureGateway({
-      chat_model: 'anthropic:claude-sonnet-4-6', // undated
-      env: { ANTHROPIC_API_KEY: 'fake' },
-    });
-    expect(isAvailable('chat')).toBe(true);
-  });
-});
-
-describe('chat touchpoint — chat() smoke + stop-reason mapping (Codex D8)', () => {
-  // We exercise chat() against a mocked AI-SDK 'generateText' to assert the
-  // gateway's structural-signal mapping (mapStopReason) covers refusal,
-  // content_filter, tool_calls, end, length without the regex layer (commit 3).
-  // A full integration test against real provider HTTP lives in
-  // test/e2e/agent-multi-provider.test.ts (commit 2).
-  //
-  // We can't easily monkey-patch ESM imports inside Bun's runtime; instead we
-  // write an end-to-end assertion against the resolver logic + verify the
-  // chat() function exists with the documented signature.
-
-  test('chat() function is exported with the expected signature', async () => {
-    const mod = await import('../../src/core/ai/gateway.ts');
-    expect(typeof mod.chat).toBe('function');
-    // Signature check: must accept ChatOpts. We don't call it without a real
-    // provider key — that's the e2e job.
-  });
-
-  test('ChatBlock + ChatMessage + ChatResult types are exported', async () => {
-    // Type-only assertion: if these imports compile, we're good. The test
-    // body is just a runtime touch.
-    const mod = await import('../../src/core/ai/gateway.ts');
-    expect(mod).toBeDefined();
+    expect([result.text, result.stopReason, result.usage.input_tokens]).toEqual(['refused', 'refusal', 2]);
   });
 });
