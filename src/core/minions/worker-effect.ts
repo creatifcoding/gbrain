@@ -96,8 +96,9 @@ export const makeMinionWorkerService = (
     const rssWatchdogTriggered = yield* Ref.make(false);
     // These diagnostic refs deliberately track job *kinds* rather than job
     // ids: a watchdog line must identify the likely memory hog without
-    // leaking payloads or unbounded per-job state.
-    const activeJobNames = yield* Ref.make(new Set<string>());
+    // leaking payloads or unbounded per-job state. Counts preserve a kind
+    // until its final concurrent instance completes.
+    const activeJobNames = yield* Ref.make(new Map<string, number>());
     const peakRssMb = yield* Ref.make(0);
     const rssSoftWarnFired = yield* Ref.make(false);
     const completed = yield* Ref.make(0);
@@ -196,8 +197,10 @@ export const makeMinionWorkerService = (
         ),
       ).pipe(
         Effect.ensuring(Ref.update(activeJobNames, (names) => {
-          const next = new Set(names);
-          next.delete(job.name);
+          const next = new Map(names);
+          const count = next.get(job.name) ?? 0;
+          if (count <= 1) next.delete(job.name);
+          else next.set(job.name, count - 1);
           return next;
         })),
         Effect.ensuring(Ref.update(running, (count) => Math.max(0, count - 1))),
@@ -256,7 +259,7 @@ export const makeMinionWorkerService = (
         const next = Math.max(current, rssMb);
         return [next, next] as const;
       });
-      const inFlightKinds = [...(yield* Ref.get(activeJobNames))];
+      const inFlightKinds = [...(yield* Ref.get(activeJobNames)).keys()];
 
       // Re-arm only after memory recedes below the soft line, so a sustained
       // high-water mark produces one actionable warning rather than log spam.
@@ -312,7 +315,11 @@ export const makeMinionWorkerService = (
         return yield* semaphore.release(1);
       }
       yield* Ref.update(running, (count) => count + 1);
-      yield* Ref.update(activeJobNames, (names) => new Set(names).add(job.name));
+      yield* Ref.update(activeJobNames, (names) => {
+        const next = new Map(names);
+        next.set(job.name, (next.get(job.name) ?? 0) + 1);
+        return next;
+      });
       yield* Effect.forkScoped(execute(job, lockToken, handler));
     });
 
