@@ -1,7 +1,12 @@
 import { Context, Effect, Layer, Redacted, Schedule } from 'effect';
 
 import { AiError } from '../effect/errors.ts';
-import { BudgetTrackerService } from '../budget/budget-tracker.ts';
+import {
+  BudgetExhausted,
+  BudgetTrackerService,
+  type BudgetActualUsage,
+  type BudgetEstimate,
+} from '../budget/budget-tracker.ts';
 import { getRecipe } from './recipes/index.ts';
 import { parseModelId, resolveRecipe } from './model-resolver.ts';
 import type {
@@ -79,20 +84,20 @@ export interface AiGatewayService {
   readonly embed: (
     texts: ReadonlyArray<string>,
     options?: Omit<EmbedOpts, 'abortSignal'>,
-  ) => Effect.Effect<ReadonlyArray<Float32Array>, AiError>;
+  ) => Effect.Effect<ReadonlyArray<Float32Array>, AiError | BudgetExhausted>;
   readonly embedMultimodal: (
     inputs: ReadonlyArray<MultimodalInput>,
     options?: Omit<EmbedMultimodalOpts, 'abortSignal'>,
-  ) => Effect.Effect<ReadonlyArray<Float32Array>, AiError>;
-  readonly embedOne: (text: string) => Effect.Effect<Float32Array, AiError>;
+  ) => Effect.Effect<ReadonlyArray<Float32Array>, AiError | BudgetExhausted>;
+  readonly embedOne: (text: string) => Effect.Effect<Float32Array, AiError | BudgetExhausted>;
   readonly embedQuery: (
     text: string,
     options?: Omit<EmbedOpts, 'abortSignal'>,
-  ) => Effect.Effect<Float32Array, AiError>;
-  readonly chat: (options: Omit<ChatOpts, 'abortSignal'>) => Effect.Effect<ChatResult, AiError>;
-  readonly expand: (query: string) => Effect.Effect<ReadonlyArray<string>, AiError>;
-  readonly toolLoop: <E>(options: ToolLoopOpts<E>) => Effect.Effect<ToolLoopResult, AiError | E>;
-  readonly rerank: (input: Omit<RerankInput, 'signal'>) => Effect.Effect<ReadonlyArray<RerankResult>, AiError>;
+  ) => Effect.Effect<Float32Array, AiError | BudgetExhausted>;
+  readonly chat: (options: Omit<ChatOpts, 'abortSignal'>) => Effect.Effect<ChatResult, AiError | BudgetExhausted>;
+  readonly expand: (query: string) => Effect.Effect<ReadonlyArray<string>, AiError | BudgetExhausted>;
+  readonly toolLoop: <E>(options: ToolLoopOpts<E>) => Effect.Effect<ToolLoopResult, AiError | BudgetExhausted | E>;
+  readonly rerank: (input: Omit<RerankInput, 'signal'>) => Effect.Effect<ReadonlyArray<RerankResult>, AiError | BudgetExhausted>;
   readonly isAvailable: (touchpoint: TouchpointKind, modelOverride?: string) => Effect.Effect<boolean>;
   readonly getEmbeddingModel: () => Effect.Effect<string>;
   readonly getEmbeddingDimensions: () => Effect.Effect<number>;
@@ -278,9 +283,42 @@ function configuredFor(config: AIGatewayConfig, touchpoint: TouchpointKind, mode
   const provider = model.split(':', 1)[0];
   const recipe = provider ? getRecipe(provider) : undefined;
   if (!recipe || !isProviderTouchpoint(touchpoint) || !recipe.touchpoints[touchpoint]) return false;
+
   const credentialNames = recipe.auth_env?.required ?? [];
   const credentials = Redacted.value(config.credentials);
   return credentialNames.every((name) => Boolean(credentials[name])) || credentialNames.length === 0;
+}
+
+function estimateTextTokens(texts: ReadonlyArray<string>, charsPerToken = 4): number {
+  const chars = texts.reduce((total, text) => total + text.length, 0);
+  return Math.ceil(chars / Math.max(charsPerToken, 1));
+}
+
+function estimateChatInputTokens(input: {
+  readonly system?: string;
+  readonly messages: ReadonlyArray<{ readonly content: string | ReadonlyArray<{ readonly type: string; readonly text?: string }> }>;
+}): number {
+  let chars = input.system?.length ?? 0;
+  for (const message of input.messages) {
+    if (typeof message.content === 'string') {
+      chars += message.content.length;
+      continue;
+    }
+    for (const block of message.content) {
+      if (block.type === 'text') chars += block.text?.length ?? 0;
+    }
+  }
+  return Math.ceil(chars / 4);
+}
+
+function actualUsage(
+  modelId: string,
+  inputTokens: number,
+  outputTokens: number,
+  kind: BudgetEstimate['kind'],
+  label: string,
+): BudgetActualUsage & { readonly kind: BudgetEstimate['kind'] } {
+  return { modelId, inputTokens, outputTokens, kind, label };
 }
 
 /**
@@ -291,8 +329,32 @@ export function makeAiGatewayLayer(config: AIGatewayConfig): Layer.Layer<AiGatew
   return Layer.effect(
     AiGateway,
     Effect.gen(function*() {
+      const budget = yield* BudgetTrackerService;
+      const withBudget = <A, E>(
+        estimate: BudgetEstimate,
+        operation: Effect.Effect<A, E>,
+        onSuccess: (value: A) => BudgetActualUsage & { readonly kind: BudgetEstimate['kind'] },
+      ): Effect.Effect<A, E | BudgetExhausted> =>
+        Effect.gen(function*() {
+          yield* budget.reserve(estimate);
+          return yield* operation.pipe(
+            Effect.tap((value) => budget.record(onSuccess(value))),
+            // A failed provider call still consumes its pessimistic reservation.
+            // Preserve the provider's typed failure if accounting is already exhausted.
+            Effect.tapError((error) =>
+              error instanceof BudgetExhausted
+                ? Effect.void
+                : budget.record(actualUsage(
+                  estimate.modelId,
+                  estimate.estimatedInputTokens,
+                  estimate.maxOutputTokens,
+                  estimate.kind,
+                  `${estimate.label ?? 'gateway'}.failed`,
+                )).pipe(Effect.catch(() => Effect.void)),
+            ),
+          );
+        });
       const adapter = yield* AiProviderAdapter;
-      yield* BudgetTrackerService;
       const embeddingModel = config.embedding_model ?? DEFAULT_EMBEDDING_MODEL;
       const embeddingDimensions = config.embedding_dimensions ?? DEFAULT_EMBEDDING_DIMENSIONS;
 
@@ -322,7 +384,21 @@ export function makeAiGatewayLayer(config: AIGatewayConfig): Layer.Layer<AiGatew
         options?: Omit<EmbedOpts, 'abortSignal'>,
       ) {
         if (texts.length === 0) return [];
-        return yield* embedAdaptive(texts, options);
+        const modelId = options?.embeddingModel ?? embeddingModel;
+        const provider = providerId(config, modelId);
+        const charsPerToken = getRecipe(provider)?.touchpoints.embedding?.chars_per_token ?? 4;
+        const estimate: BudgetEstimate = {
+          modelId,
+          estimatedInputTokens: estimateTextTokens(texts, charsPerToken),
+          maxOutputTokens: 0,
+          kind: 'embed',
+          label: 'gateway.embed',
+        };
+        return yield* withBudget(
+          estimate,
+          embedAdaptive(texts, options),
+          () => actualUsage(modelId, estimate.estimatedInputTokens, 0, 'embed', 'gateway.embed'),
+        );
       });
 
       const embedOne = Effect.fn('AiGateway.embedOne')(function*(text: string) {
@@ -344,9 +420,25 @@ export function makeAiGatewayLayer(config: AIGatewayConfig): Layer.Layer<AiGatew
         options?: Omit<EmbedMultimodalOpts, 'abortSignal'>,
       ) {
         if (inputs.length === 0) return [];
-        const provider = providerId(config, config.embedding_multimodal_model ?? embeddingModel);
-        return yield* callProvider(provider, 'embed', EMBED_TIMEOUT_MS, (signal) =>
-          adapter.embedMultimodal(config, inputs, options, signal),
+        const modelId = config.embedding_multimodal_model ?? embeddingModel;
+        const provider = providerId(config, modelId);
+        const charsPerToken = getRecipe(provider)?.touchpoints.embedding?.chars_per_token ?? 4;
+        const estimate: BudgetEstimate = {
+          modelId,
+          estimatedInputTokens: estimateTextTokens(
+            inputs.map((input) => input.kind === 'text' ? input.text : input.data),
+            charsPerToken,
+          ),
+          maxOutputTokens: 0,
+          kind: 'embed',
+          label: 'gateway.embedMultimodal',
+        };
+        return yield* withBudget(
+          estimate,
+          callProvider(provider, 'embed', EMBED_TIMEOUT_MS, (signal) =>
+            adapter.embedMultimodal(config, inputs, options, signal),
+          ),
+          () => actualUsage(modelId, estimate.estimatedInputTokens, 0, 'embed', 'gateway.embedMultimodal'),
         );
       });
 
@@ -368,8 +460,26 @@ export function makeAiGatewayLayer(config: AIGatewayConfig): Layer.Layer<AiGatew
       });
 
       const chat = Effect.fn('AiGateway.chat')(function*(options: Omit<ChatOpts, 'abortSignal'>) {
-        const provider = providerId(config, options.model);
-        return yield* callProvider(provider, 'chat', CHAT_TIMEOUT_MS, (signal) => adapter.chat(config, options, signal));
+        const modelId = options.model ?? config.chat_model ?? 'unconfigured';
+        const provider = providerId(config, modelId);
+        const estimate: BudgetEstimate = {
+          modelId,
+          estimatedInputTokens: estimateChatInputTokens(options),
+          maxOutputTokens: options.maxTokens ?? 4096,
+          kind: 'chat',
+          label: 'gateway.chat',
+        };
+        return yield* withBudget(
+          estimate,
+          callProvider(provider, 'chat', CHAT_TIMEOUT_MS, (signal) => adapter.chat(config, options, signal)),
+          (result) => actualUsage(
+            result.model,
+            result.usage.input_tokens,
+            result.usage.output_tokens,
+            'chat',
+            'gateway.chat',
+          ),
+        );
       });
 
       const expand = Effect.fn('AiGateway.expand')(function*(query: string) {
@@ -378,27 +488,60 @@ export function makeAiGatewayLayer(config: AIGatewayConfig): Layer.Layer<AiGatew
         return yield* callProvider(provider, 'expand', CHAT_TIMEOUT_MS, (signal) => adapter.expand(config, query, signal));
       });
 
-      const toolLoop = <E>(options: ToolLoopOpts<E>): Effect.Effect<ToolLoopResult, AiError | E> => {
-        const provider = providerId(config, options.model);
-        return Effect.tryPromise({
-          try: (signal) => adapter.toolLoop(config, options, signal),
-          catch: (error) => error instanceof AiGatewayCallbackError ? error : toAiError(error, provider, 'tool_loop'),
-        }).pipe(
-          Effect.timeout(CHAT_TIMEOUT_MS),
-          Effect.catchTag('TimeoutError', () =>
-            Effect.fail(new AiError({ reason: 'timeout', provider, operation: 'tool_loop', retryable: true })),
+      const toolLoop = <E>(options: ToolLoopOpts<E>): Effect.Effect<ToolLoopResult, AiError | BudgetExhausted | E> => {
+        const modelId = options.model ?? config.chat_model ?? 'unconfigured';
+        const provider = providerId(config, modelId);
+        const estimate: BudgetEstimate = {
+          modelId,
+          estimatedInputTokens: estimateChatInputTokens({
+            system: options.system,
+            messages: options.initialMessages,
+          }),
+          maxOutputTokens: options.maxTokens ?? 4096,
+          kind: 'chat',
+          label: 'gateway.toolLoop',
+        };
+        return withBudget(
+          estimate,
+          Effect.tryPromise({
+            try: (signal) => adapter.toolLoop(config, options, signal),
+            catch: (error) => error instanceof AiGatewayCallbackError ? error : toAiError(error, provider, 'tool_loop'),
+          }).pipe(
+            Effect.timeout(CHAT_TIMEOUT_MS),
+            Effect.catchTag('TimeoutError', () =>
+              Effect.fail(new AiError({ reason: 'timeout', provider, operation: 'tool_loop', retryable: true })),
+            ),
+            Effect.catchIf(
+              (error): error is AiGatewayCallbackError => error instanceof AiGatewayCallbackError,
+              (error) => Effect.fail(error.callbackError as E),
+            ),
           ),
-          Effect.catchIf(
-            (error): error is AiGatewayCallbackError => error instanceof AiGatewayCallbackError,
-            (error) => Effect.fail(error.callbackError as E),
+          (result) => actualUsage(
+            modelId,
+            result.totalUsage.input_tokens,
+            result.totalUsage.output_tokens,
+            'chat',
+            'gateway.toolLoop',
           ),
         );
       };
 
       const rerank = Effect.fn('AiGateway.rerank')(function*(input: Omit<RerankInput, 'signal'>) {
-        const provider = providerId(config, input.model ?? config.reranker_model);
-        return yield* callProvider(provider, 'rerank', input.timeoutMs ?? RERANK_TIMEOUT_MS, (signal) =>
-          adapter.rerank(config, input, signal),
+        const modelId = input.model ?? config.reranker_model ?? 'unconfigured';
+        const provider = providerId(config, modelId);
+        const estimate: BudgetEstimate = {
+          modelId,
+          estimatedInputTokens: estimateTextTokens([input.query, ...input.documents]),
+          maxOutputTokens: 0,
+          kind: 'rerank',
+          label: 'gateway.rerank',
+        };
+        return yield* withBudget(
+          estimate,
+          callProvider(provider, 'rerank', input.timeoutMs ?? RERANK_TIMEOUT_MS, (signal) =>
+            adapter.rerank(config, input, signal),
+          ),
+          () => actualUsage(modelId, estimate.estimatedInputTokens, 0, 'rerank', 'gateway.rerank'),
         );
       });
 
