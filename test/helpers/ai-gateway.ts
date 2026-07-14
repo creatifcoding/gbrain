@@ -92,6 +92,7 @@ export function makeGatewayTestLayer(
 }
 
 /**
+
  * Builds the production provider adapter inside an isolated layer. Use only
  * for explicit wire-boundary tests that install their own deterministic fetch
  * boundary; ordinary tests should use `makeGatewayTestLayer`.
