@@ -36,8 +36,10 @@ import type { EnrichCandidate, PageType } from '../core/types.ts';
 import { operations } from '../core/operations.ts';
 import type { OperationContext } from '../core/operations.ts';
 import { operationServicesFor, runHandler } from '../core/effect/operation-runtime.ts';
-import { isAvailable, chat, getChatModel, withBudgetTracker } from '../core/ai/gateway.ts';
-import { BudgetTracker, BudgetExhausted } from '../core/budget/budget-tracker.ts';
+import { AiGateway } from '../core/ai/gateway.ts';
+import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
+import { runWithAiGateway } from './ai-gateway-runtime.ts';
+import { BudgetExhausted } from '../core/budget/budget-tracker.ts';
 import { hybridSearch } from '../core/search/hybrid.ts';
 import { serializeMarkdown } from '../core/markdown.ts';
 import { listSources } from '../core/sources-ops.ts';
@@ -125,10 +127,7 @@ export interface EnrichCoreOpts {
   minContextChars?: number;
   /** Skip pages enriched within this many ms. Default DEFAULT_REENRICH_DAYS. */
   reenrichAfterMs?: number;
-  /** Cost cap (USD) when budgetTracker is NOT passed. Default DEFAULT_MAX_COST_USD. */
-  maxCostUsd?: number;
-  /** Externally-managed tracker. If present, used as-is (no withBudgetTracker wrap). */
-  budgetTracker?: BudgetTracker;
+  /** Cost cap (USD). The command's scoped budget layer enforces it. */
   /** Preview only: count candidates + grounding decisions; no LLM, no write. */
   dryRun?: boolean;
   /** Clear this source's resume checkpoint before processing. */
@@ -189,15 +188,21 @@ function completedKey(sourceId: string, slug: string): string {
 // Default synthesis via the gateway.
 // ---------------------------------------------------------------------------
 
-const defaultSynthesize: SynthesizeFn = async ({ system, user, model, abortSignal }) => {
-  const res = await chat({
-    model,
-    system,
-    messages: [{ role: 'user', content: user }],
-    maxTokens: 2048,
-    abortSignal,
-    cacheSystem: true,
-  });
+const defaultSynthesize: SynthesizeFn = async ({ system, user, model }) => {
+  const config = loadConfig();
+  const res = await runWithAiGateway(
+    buildGatewayConfig(config ?? ({} as Parameters<typeof buildGatewayConfig>[0])),
+    Effect.gen(function*() {
+      const gateway = yield* AiGateway;
+      return yield* gateway.chat({
+        model,
+        system,
+        messages: [{ role: 'user', content: user }],
+        maxTokens: 2048,
+        cacheSystem: true,
+      });
+    }),
+  );
   return res.text;
 };
 
@@ -424,8 +429,7 @@ export async function runEnrichCore(
   const limit = opts.limit && opts.limit > 0 ? opts.limit : DEFAULT_LIMIT;
   const thinThreshold = opts.thinThreshold ?? DEFAULT_THIN_THRESHOLD;
   const minContextChars = opts.minContextChars ?? MIN_CONTEXT_CHARS;
-  const reenrichAfterMs = opts.reenrichAfterMs ?? DEFAULT_REENRICH_DAYS * 86_400_000;
-  const model = opts.model || getChatModel();
+  const model = opts.model || loadConfig()?.chat_model || 'anthropic:claude-sonnet-4-6';
   const dryRun = !!opts.dryRun;
   const synthesizeFn = opts.synthesizeFn ?? defaultSynthesize;
   const config = loadConfig();
@@ -508,41 +512,14 @@ export async function runEnrichCore(
     }
   };
 
-  // One tracker reference for both the run and the post-hoc overage check.
-  // External tracker (cycle phase): used as-is, no withBudgetTracker wrap (that
-  // would REPLACE not stack). Internal: capped at maxCostUsd ?? DEFAULT.
-  // v0.42.42.0 (#2139): Infinity = explicit "uncapped" (off / tokenmax) → pass
-  // `undefined` so BudgetTracker runs without a ceiling (NOT raw Infinity, which
-  // would serialize to null in audit rows). undefined-when-unset still → DEFAULT.
-  const resolvedCap =
-    opts.maxCostUsd === Infinity ? undefined : (opts.maxCostUsd ?? DEFAULT_MAX_COST_USD);
-  const tracker = opts.budgetTracker ?? new BudgetTracker({
-    maxCostUsd: resolvedCap,
-    label: `enrich:${sourceId}`,
-  });
   try {
-    if (opts.budgetTracker) {
-      await body();
-    } else {
-      await withBudgetTracker(tracker, body);
-    }
+    await body();
   } catch (err) {
     if (err instanceof BudgetExhausted) {
       result.budget_exhausted = true;
-      return result; // partial run; caller surfaces it (NOT a thrown failure)
+      return result;
     }
     throw err;
-  } finally {
-    result.spent_usd = tracker.totalSpent;
-  }
-
-  // P1#3 (codex): gateway.chat swallows a BudgetExhausted thrown by the FINAL
-  // call's tracker.record() ("surfaced via next reserve") — but there is no next
-  // reserve, so body() returns normally with budget_exhausted unset despite the
-  // overage. Detect it post-hoc so the result is honest. Enrich-local: reads the
-  // tracker's read-only cap; no shared gateway.ts change.
-  if (tracker.cap !== undefined && tracker.totalSpent > tracker.cap) {
-    result.budget_exhausted = true;
   }
 
   return result;
@@ -810,11 +787,20 @@ export async function runEnrich(engine: BrainEngine, args: string[]): Promise<vo
   }
 
   // Chat gateway required for non-dry-run.
-  if (!parsed.dryRun && !isAvailable('chat')) {
-    console.error('Chat gateway unavailable. Configure a chat model (e.g. `gbrain config set chat_model anthropic:claude-haiku-4-5`), or pass --dry-run to preview candidates.');
-    process.exit(1);
+  // Chat is checked through the command-scoped gateway, never global state.
+  if (!parsed.dryRun) {
+    const available = await runWithAiGateway(
+      buildGatewayConfig(loadConfig() ?? ({} as Parameters<typeof buildGatewayConfig>[0])),
+      Effect.gen(function*() {
+        const gateway = yield* AiGateway;
+        return yield* gateway.isAvailable('chat');
+      }),
+    );
+    if (!available) {
+      console.error('Chat gateway unavailable. Configure a chat model (e.g. `gbrain config set chat_model anthropic:claude-haiku-4-5`), or pass --dry-run to preview candidates.');
+      process.exit(1);
+    }
   }
-
   // v0.42.42.0 (#2139, D15A): enrich runs UNCAPPED when the operator says cost
   // isn't the constraint — either explicit `--max-usd off` (parsed to Infinity)
   // or `spend.posture=tokenmax` with no per-call cap. Uncapped → the missing-cap
