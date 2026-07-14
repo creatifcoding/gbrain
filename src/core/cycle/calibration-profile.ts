@@ -28,7 +28,7 @@
 import { Effect } from 'effect';
 import { BaseCyclePhase, type ScopedReadOpts, type BasePhaseOpts } from './base-phase.ts';
 import { AiGateway } from '../ai/gateway.ts';
-import type { BudgetTrackerServiceShape } from '../budget/budget-tracker.ts';
+import { type BudgetTrackerService, type BudgetTrackerServiceShape } from '../budget/budget-tracker.ts';
 import { gateVoice, type VoiceGateGenerator, type VoiceGateJudge } from '../calibration/voice-gate.ts';
 import { patternStatementTemplate, type PatternStatementSlots } from '../calibration/templates.ts';
 // v0.41 T10 — domain widening. The aggregator module resolves the active
@@ -237,7 +237,7 @@ class CalibrationProfilePhase extends BaseCyclePhase {
     _ctx: OperationContext,
     opts: CalibrationProfileOpts,
     tracker: BudgetTrackerServiceShape,
-  ): Effect.Effect<{ summary: string; details: Record<string, unknown>; status?: PhaseStatus }, unknown, AiGateway | BudgetTrackerServiceShape> {
+  ): Effect.Effect<{ summary: string; details: Record<string, unknown>; status?: PhaseStatus }, unknown, AiGateway> {
     const phase = this;
     return Effect.fn('CalibrationProfilePhase.process')(function* () {
       const holder = opts.holder ?? 'garry';
@@ -284,7 +284,7 @@ class CalibrationProfilePhase extends BaseCyclePhase {
           status: 'warn' as const,
         };
       }
-      const generate: VoiceGateGenerator = ({ attempt, feedback }) =>
+      const generate: VoiceGateGenerator<unknown, AiGateway> = ({ attempt, feedback }) =>
         patternsGenerator({
           scorecard,
           holder,
@@ -368,7 +368,7 @@ class CalibrationProfilePhase extends BaseCyclePhase {
 export function runPhaseCalibrationProfile(
   ctx: OperationContext,
   opts: CalibrationProfileOpts = {},
-): Effect.Effect<PhaseResult, never, AiGateway | BudgetTrackerServiceShape> {
+): Effect.Effect<PhaseResult, never, AiGateway | BudgetTrackerService> {
   return new CalibrationProfilePhase().run(ctx, opts);
 }
 

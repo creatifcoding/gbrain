@@ -32,30 +32,27 @@ import type { Page, PageType } from '../types.ts';
 export interface PatternsPhaseOpts {
   brainDir: string;
   dryRun: boolean;
-  yieldDuringPhase?: () => Promise<void>;
+  yieldDuringPhase?: () => Effect.Effect<void, unknown>;
 }
 
-export async function runPhasePatterns(
-  engine: BrainEngine,
-  opts: PatternsPhaseOpts,
-): Promise<PhaseResult> {
-  const start = Date.now();
-  try {
-    const config = await loadPatternsConfig(engine);
+export const runPhasePatterns = Effect.fn('Cycle.runPhasePatterns')(
+  function* (engine: BrainEngine, opts: PatternsPhaseOpts) {
+    const config = yield* Effect.tryPromise({
+      try: () => loadPatternsConfig(engine),
+      catch: (cause) => cause,
+    });
+    if (!config.enabled) return skipped('disabled', 'dream.patterns.enabled is false');
 
-    if (!config.enabled) {
-      return skipped('disabled', 'dream.patterns.enabled is false');
-    }
-
-    // Gather reflections within lookback window.
-    const reflections = await gatherReflections(engine, config.lookbackDays);
+    const reflections = yield* Effect.tryPromise({
+      try: () => gatherReflections(engine, config.lookbackDays),
+      catch: (cause) => cause,
+    });
     if (reflections.length < config.minEvidence) {
       return skipped(
         'insufficient_evidence',
         `${reflections.length} reflections in last ${config.lookbackDays}d (need ≥${config.minEvidence})`,
       );
     }
-
     if (opts.dryRun) {
       return ok(`dry-run: would detect patterns over ${reflections.length} reflections`, {
         reflections_considered: reflections.length,
@@ -63,13 +60,14 @@ export async function runPhasePatterns(
         dryRun: true,
       });
     }
-
-    // Submit one subagent for pattern detection.
     if (!process.env.ANTHROPIC_API_KEY) {
       return skipped('no_api_key', 'ANTHROPIC_API_KEY unset; pattern detection skipped');
     }
 
-    const allowedSlugPrefixes = await loadAllowedSlugPrefixes();
+    const allowedSlugPrefixes = yield* Effect.tryPromise({
+      try: () => loadAllowedSlugPrefixes(),
+      catch: (cause) => cause,
+    });
     if (allowedSlugPrefixes.length === 0) {
       return failed(makeError('InternalError', 'NO_ALLOWLIST',
         'skills/_brain-filing-rules.json missing dream_synthesize_paths.globs'));
@@ -82,41 +80,27 @@ export async function runPhasePatterns(
       max_turns: 30,
       allowed_slug_prefixes: allowedSlugPrefixes,
     };
-    const submitOpts: Partial<MinionJobInput> = {
+    const job = yield* queue.add('subagent', data as unknown as Record<string, unknown>, {
       max_stalled: 3,
       timeout_ms: 30 * 60 * 1000,
-    };
-    const job = await Effect.runPromise(queue.add(
-      'subagent',
-      data as unknown as Record<string, unknown>,
-      submitOpts,
-      { allowProtectedSubmit: true },
-    ));
+    }, { allowProtectedSubmit: true });
+    const outcome = yield* waitForCompletion(queue, job.id, {
+      timeoutMs: 35 * 60 * 1000,
+      pollMs: 5 * 1000,
+    }).pipe(Effect.match({
+      onFailure: (error) => error instanceof MinionWaitError && error.reason === 'timeout' ? 'timeout' : 'failed',
+      onSuccess: (final) => final.status,
+    }));
+    if (opts.yieldDuringPhase) yield* opts.yieldDuringPhase().pipe(Effect.catch(() => Effect.void));
 
-    let outcome: string;
-    try {
-      const final = await Effect.runPromise(waitForCompletion(queue, job.id, {
-        timeoutMs: 35 * 60 * 1000,
-        pollMs: 5 * 1000,
-      }));
-      outcome = final.status;
-    } catch (e) {
-      if (e instanceof MinionWaitError && e.reason === 'timeout') outcome = 'timeout';
-      else throw e;
-    }
-
-    if (opts.yieldDuringPhase) {
-      try { await opts.yieldDuringPhase(); } catch { /* best-effort */ }
-    }
-
-    // Collect refs the subagent wrote (codex finding #2 — query tool exec rows).
-    // v0.32.8: refs carry source_id so reverseWriteRefs targets the right
-    // (source, slug) row instead of the first DB match.
-    const writtenRefs = await collectChildPutPageSlugs(engine, [job.id]);
-
-    // Reverse-write to fs.
-    const reverseWriteCount = await reverseWriteRefs(engine, opts.brainDir, writtenRefs);
-
+    const writtenRefs = yield* Effect.tryPromise({
+      try: () => collectChildPutPageSlugs(engine, [job.id]),
+      catch: (cause) => cause,
+    });
+    const reverseWriteCount = yield* Effect.tryPromise({
+      try: () => reverseWriteRefs(engine, opts.brainDir, writtenRefs),
+      catch: (cause) => cause,
+    });
     return ok(`${writtenRefs.length} pattern page(s) written/updated (${outcome})`, {
       reflections_considered: reflections.length,
       patterns_written: writtenRefs.length,
@@ -124,13 +108,12 @@ export async function runPhasePatterns(
       child_outcome: outcome,
       job_id: job.id,
     });
-  } catch (e) {
-    return failed(makeError('InternalError', 'PATTERNS_PHASE_FAIL',
-      e instanceof Error ? (e.message || 'patterns phase threw') : String(e)));
-  } finally {
-    void start;
-  }
-}
+  },
+).pipe(Effect.catch((e) => Effect.succeed(failed(makeError(
+  'InternalError',
+  'PATTERNS_PHASE_FAIL',
+  e instanceof Error ? (e.message || 'patterns phase threw') : String(e),
+)))));
 
 // ── Config ────────────────────────────────────────────────────────────
 

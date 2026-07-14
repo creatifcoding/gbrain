@@ -429,7 +429,7 @@ export interface CycleOpts {
    * Minions handlers pass a function that yields + renews the job lock
    * + refreshes the cycle-lock-table TTL.
    */
-  yieldBetweenPhases?: () => Promise<void>;
+  yieldBetweenPhases?: () => Effect.Effect<void, unknown>;
   /**
    * Generic in-phase keepalive (v0.23). Long-running phases (synthesize
    * waiting on a fan-out aggregator, patterns rolling up reflections)
@@ -437,7 +437,7 @@ export interface CycleOpts {
    * the Minions worker job lock. Mirrors `yieldBetweenPhases` shape;
    * passing the same function for both is the common case.
    */
-  yieldDuringPhase?: () => Promise<void>;
+  yieldDuringPhase?: () => Effect.Effect<void, unknown>;
   /**
    * Synthesize phase scope overrides (v0.23). Forwarded to runPhaseSynthesize.
    * - `synthInputFile`: ad-hoc transcript path (`gbrain dream --input <file>`).
@@ -663,26 +663,23 @@ function acquireFileLock(lockPath = getLockFilePathDefault()): LockHandle | null
  */
 export function buildYieldDuringPhase(
   lock: LockHandle | null,
-  outer?: () => Promise<void>,
-): (() => Promise<void>) | undefined {
+  outer?: () => Effect.Effect<void, unknown>,
+): (() => Effect.Effect<void, never>) | undefined {
   if (!lock && !outer) return undefined;
-  return async () => {
-    if (lock) {
-      try {
-        await lock.refresh();
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        // Non-fatal: a refresh error doesn't crash the phase. If the
-        // lock truly expired and was stolen, the next acquire by another
-        // worker has already happened — let this run wind down rather
-        // than throw mid-phase.
+  return () => Effect.all([
+    lock
+      ? Effect.tryPromise({
+        try: () => lock.refresh(),
+        catch: (cause) => cause,
+      }).pipe(Effect.catch((cause) => Effect.sync(() => {
+        const msg = cause instanceof Error ? cause.message : String(cause);
         console.error(`[cycle] lock refresh failed (non-fatal): ${msg}`);
-      }
-    }
-    if (outer) {
-      try { await outer(); } catch { /* outer hook errors are not fatal */ }
-    }
-  };
+      })))
+      : Effect.void,
+    outer
+      ? outer().pipe(Effect.catch(() => Effect.void))
+      : Effect.void,
+  ], { discard: true });
 }
 
 // ─── Helpers ───────────────────────────────────────────────────────
@@ -709,13 +706,21 @@ async function timePhase<T>(fn: () => Promise<T>): Promise<{ result: T; duration
   return { result, duration_ms: Math.round(performance.now() - start) };
 }
 
-async function safeYield(hook?: () => Promise<void>) {
-  if (!hook) return;
-  try {
-    await hook();
-  } catch (e) {
-    console.warn(`[cycle] yieldBetweenPhases hook error (non-fatal): ${e instanceof Error ? e.message : String(e)}`);
-  }
+function timePhaseEffect<A, E, R>(
+  fn: () => Effect.Effect<A, E, R>,
+): Effect.Effect<{ result: A; duration_ms: number }, E, R> {
+  return Effect.fn('cycle.timePhaseEffect')(function* () {
+    const start = performance.now();
+    const result = yield* fn();
+    return { result, duration_ms: Math.round(performance.now() - start) };
+  })();
+}
+
+function safeYield(hook?: () => Effect.Effect<void, unknown>): Effect.Effect<void> {
+  if (!hook) return Effect.void;
+  return hook().pipe(Effect.catch((cause) => Effect.sync(() => {
+    console.warn(`[cycle] yieldBetweenPhases hook error (non-fatal): ${cause instanceof Error ? cause.message : String(cause)}`);
+  })));
 }
 
 /**
@@ -1597,10 +1602,7 @@ async function runPhaseOrphans(engine: BrainEngine): Promise<PhaseResult> {
                 phaseResults.push(result);
                 progress.finish();
             }
-            yield* Effect.tryPromise({
-                try: () => safeYield(opts.yieldBetweenPhases),
-                catch: cause => cause
-            });
+            yield* safeYield(opts.yieldBetweenPhases);
         }
         // ── Phase 2: backlinks ──────────────────────────────────────
         if (phases.includes('backlinks')) {
@@ -1618,10 +1620,7 @@ async function runPhaseOrphans(engine: BrainEngine): Promise<PhaseResult> {
                 phaseResults.push(result);
                 progress.finish();
             }
-            yield* Effect.tryPromise({
-                try: () => safeYield(opts.yieldBetweenPhases),
-                catch: cause => cause
-            });
+            yield* safeYield(opts.yieldBetweenPhases);
         }
         // ── Phase 3: sync ───────────────────────────────────────────
         // Track which slugs sync touched so extract can run incrementally,
@@ -1657,13 +1656,10 @@ async function runPhaseOrphans(engine: BrainEngine): Promise<PhaseResult> {
                 result.duration_ms = duration_ms;
                 // Capture changed slugs for incremental extract.
                 syncPagesAffected = (result as SyncPhaseResult).pagesAffected;
-                phaseResults.push(result);
+                phaseResults.push(result as PhaseResult);
                 progress.finish();
             }
-            yield* Effect.tryPromise({
-                try: () => safeYield(opts.yieldBetweenPhases),
-                catch: cause => cause
-            });
+            yield* safeYield(opts.yieldBetweenPhases);
         }
         // ── Phase 4: synthesize (v0.23) ─────────────────────────────
         if (phases.includes('synthesize')) {
@@ -1706,10 +1702,7 @@ async function runPhaseOrphans(engine: BrainEngine): Promise<PhaseResult> {
                 }
                 progress.finish();
             }
-            yield* Effect.tryPromise({
-                try: () => safeYield(opts.yieldBetweenPhases),
-                catch: cause => cause
-            });
+            yield* safeYield(opts.yieldBetweenPhases);
         }
         // ── Phase 5: extract (now picks up synthesize output) ───────
         if (phases.includes('extract')) {
@@ -1739,10 +1732,7 @@ async function runPhaseOrphans(engine: BrainEngine): Promise<PhaseResult> {
                 phaseResults.push(result);
                 progress.finish();
             }
-            yield* Effect.tryPromise({
-                try: () => safeYield(opts.yieldBetweenPhases),
-                catch: cause => cause
-            });
+            yield* safeYield(opts.yieldBetweenPhases);
         }
         // ── Phase 5b: extract_facts (v0.32.2) ───────────────────────
         // Reconcile DB facts index from the `## Facts` fence on every
@@ -1789,13 +1779,10 @@ async function runPhaseOrphans(engine: BrainEngine): Promise<PhaseResult> {
                 const result = yield* runPhaseExtractFacts(engine, brainDir, xfSourceId, dryRun, xfSlugs, opts.signal);
                 const duration_ms = (yield* Clock.currentTimeMillis) - startedAt;
                 result.duration_ms = duration_ms;
-                phaseResults.push(result);
+                phaseResults.push(result as PhaseResult);
                 progress.finish();
             }
-            yield* Effect.tryPromise({
-                try: () => safeYield(opts.yieldBetweenPhases),
-                catch: cause => cause
-            });
+            yield* safeYield(opts.yieldBetweenPhases);
         }
         // ── v0.41 T9: extract_atoms (per-source, pack-gated) ──────────
         // Orchestrator-level pack gate: consults the active pack's `phases:`
@@ -1853,28 +1840,19 @@ async function runPhaseOrphans(engine: BrainEngine): Promise<PhaseResult> {
                         ...(synthesizeWrittenSlugs ?? []),
                     ]
                     : undefined;
-                const { result, duration_ms } = yield* Effect.tryPromise({
-                    try: () => timePhase(() => runPhaseExtractAtoms(engine, {
-                        brainDir: brainDir ?? undefined,
-                        sourceId: xaSourceId,
-                        dryRun,
-                        affectedSlugs: xaAffectedSlugs,
-                        // v0.41.19.0 (T3): closure refreshes cycle lock + fires outer hook.
-                        yieldDuringPhase: buildYieldDuringPhase(lock, opts.yieldDuringPhase),
-                        // v0.41.19.0 (T4): pass same reporter (not a child — cycle.ts
-                        // owns start/finish; phase only ticks).
-                        progress,
-                    })),
-                    catch: cause => cause
-                });
+                const { result, duration_ms } = yield* timePhaseEffect(() => runPhaseExtractAtoms(engine, {
+                    brainDir: brainDir ?? undefined,
+                    sourceId: xaSourceId,
+                    dryRun,
+                    affectedSlugs: xaAffectedSlugs,
+                    yieldDuringPhase: buildYieldDuringPhase(lock, opts.yieldDuringPhase),
+                    progress,
+                }));
                 result.duration_ms = duration_ms;
                 phaseResults.push(result);
                 progress.finish();
             }
-            yield* Effect.tryPromise({
-                try: () => safeYield(opts.yieldBetweenPhases),
-                catch: cause => cause
-            });
+            yield* safeYield(opts.yieldBetweenPhases);
         }
         // ── v0.33.3 W0c: resolve_symbol_edges (between extract_facts + patterns) ──
         // Walks chunks whose edges_backfilled_at is null/stale. Resumable
@@ -1902,10 +1880,7 @@ async function runPhaseOrphans(engine: BrainEngine): Promise<PhaseResult> {
                 phaseResults.push(result);
                 progress.finish();
             }
-            yield* Effect.tryPromise({
-                try: () => safeYield(opts.yieldBetweenPhases),
-                catch: cause => cause
-            });
+            yield* safeYield(opts.yieldBetweenPhases);
         }
         // ── Phase 6: patterns (v0.23) ───────────────────────────────
         // MUST run after extract so the graph state reads fresh — subagent
@@ -1943,10 +1918,7 @@ async function runPhaseOrphans(engine: BrainEngine): Promise<PhaseResult> {
                 phaseResults.push(result);
                 progress.finish();
             }
-            yield* Effect.tryPromise({
-                try: () => safeYield(opts.yieldBetweenPhases),
-                catch: cause => cause
-            });
+            yield* safeYield(opts.yieldBetweenPhases);
         }
         // ── v0.41 T9: synthesize_concepts (global, pack-gated) ───────
         // Same pack-gate model as extract_atoms. Reads `phases:` from the
@@ -1997,10 +1969,7 @@ async function runPhaseOrphans(engine: BrainEngine): Promise<PhaseResult> {
                 phaseResults.push(result);
                 progress.finish();
             }
-            yield* Effect.tryPromise({
-                try: () => safeYield(opts.yieldBetweenPhases),
-                catch: cause => cause
-            });
+            yield* safeYield(opts.yieldBetweenPhases);
         }
         // ── Phase 7: recompute_emotional_weight (v0.29) ─────────────
         // Runs AFTER extract + synthesize so it sees fresh tags + takes for
@@ -2043,10 +2012,7 @@ async function runPhaseOrphans(engine: BrainEngine): Promise<PhaseResult> {
                 phaseResults.push(result);
                 progress.finish();
             }
-            yield* Effect.tryPromise({
-                try: () => safeYield(opts.yieldBetweenPhases),
-                catch: cause => cause
-            });
+            yield* safeYield(opts.yieldBetweenPhases);
         }
         // ── Phase 8 (v0.31): consolidate facts → takes ──────────────
         // Cluster unconsolidated facts per entity, Sonnet-synthesize one take
@@ -2081,10 +2047,7 @@ async function runPhaseOrphans(engine: BrainEngine): Promise<PhaseResult> {
                 phaseResults.push(result);
                 progress.finish();
             }
-            yield* Effect.tryPromise({
-                try: () => safeYield(opts.yieldBetweenPhases),
-                catch: cause => cause
-            });
+            yield* safeYield(opts.yieldBetweenPhases);
         }
         // ── v0.36.1.0 calibration phases (propose_takes → grade_takes →
         //    calibration_profile). These run AFTER consolidate so the proposal
@@ -2127,10 +2090,7 @@ async function runPhaseOrphans(engine: BrainEngine): Promise<PhaseResult> {
                     result.duration_ms = duration_ms;
                     phaseResults.push(result);
                     progress.finish();
-                    yield* Effect.tryPromise({
-                        try: () => safeYield(opts.yieldBetweenPhases),
-                        catch: cause => cause
-                    });
+                    yield* safeYield(opts.yieldBetweenPhases);
                 }
                 if (phases.includes('grade_takes')) {
                     checkAborted(opts.signal);
@@ -2145,10 +2105,7 @@ async function runPhaseOrphans(engine: BrainEngine): Promise<PhaseResult> {
                     result.duration_ms = duration_ms;
                     phaseResults.push(result);
                     progress.finish();
-                    yield* Effect.tryPromise({
-                        try: () => safeYield(opts.yieldBetweenPhases),
-                        catch: cause => cause
-                    });
+                    yield* safeYield(opts.yieldBetweenPhases);
                 }
                 if (phases.includes('calibration_profile')) {
                     checkAborted(opts.signal);
@@ -2163,10 +2120,7 @@ async function runPhaseOrphans(engine: BrainEngine): Promise<PhaseResult> {
                     result.duration_ms = duration_ms;
                     phaseResults.push(result);
                     progress.finish();
-                    yield* Effect.tryPromise({
-                        try: () => safeYield(opts.yieldBetweenPhases),
-                        catch: cause => cause
-                    });
+                    yield* safeYield(opts.yieldBetweenPhases);
                 }
             }
             else {
@@ -2207,18 +2161,12 @@ async function runPhaseOrphans(engine: BrainEngine): Promise<PhaseResult> {
                     try: () => import('./cycle/conversation-facts-backfill.ts'),
                     catch: cause => cause
                 });
-                const { result, duration_ms } = yield* Effect.tryPromise({
-                    try: () => timePhase(() => runPhaseConversationFactsBackfill(engine, { dryRun, signal: opts.signal })),
-                    catch: cause => cause
-                });
+                const { result, duration_ms } = yield* timePhaseEffect(() => runPhaseConversationFactsBackfill(engine, { dryRun, signal: opts.signal }));
                 result.duration_ms = duration_ms;
                 phaseResults.push(result);
                 progress.finish();
             }
-            yield* Effect.tryPromise({
-                try: () => safeYield(opts.yieldBetweenPhases),
-                catch: cause => cause
-            });
+            yield* safeYield(opts.yieldBetweenPhases);
         }
         // ── v0.41.39 (#1700): enrich_thin ───────────────────────────
         // Opt-in (default OFF). Develops a few thin (stub) pages per source per
@@ -2242,18 +2190,12 @@ async function runPhaseOrphans(engine: BrainEngine): Promise<PhaseResult> {
                     try: () => import('./cycle/enrich-thin.ts'),
                     catch: cause => cause
                 });
-                const { result, duration_ms } = yield* Effect.tryPromise({
-                    try: () => timePhase(() => runPhaseEnrichThin(engine, { dryRun, signal: opts.signal })),
-                    catch: cause => cause
-                });
+                const { result, duration_ms } = yield* timePhaseEffect(() => runPhaseEnrichThin(engine, { dryRun, signal: opts.signal }));
                 result.duration_ms = duration_ms;
                 phaseResults.push(result);
                 progress.finish();
             }
-            yield* Effect.tryPromise({
-                try: () => safeYield(opts.yieldBetweenPhases),
-                catch: cause => cause
-            });
+            yield* safeYield(opts.yieldBetweenPhases);
         }
         // ── v0.41.20.0: SkillOpt phase (default OFF, opt-in). ──────────
         // Walks skills with skillopt-benchmark.jsonl AND stale last_run_at
@@ -2277,22 +2219,16 @@ async function runPhaseOrphans(engine: BrainEngine): Promise<PhaseResult> {
                     try: () => import('./skillopt/cycle-phase.ts'),
                     catch: cause => cause
                 });
-                const { result, duration_ms } = yield* Effect.tryPromise({
-                    try: () => timePhase(() => runPhaseSkillopt({
-                        engine,
-                        dryRun,
-                        ...(opts.signal ? { signal: opts.signal } : {}),
-                    })),
-                    catch: cause => cause
-                });
+                const { result, duration_ms } = yield* timePhaseEffect(() => runPhaseSkillopt({
+                    engine,
+                    dryRun,
+                    ...(opts.signal ? { signal: opts.signal } : {}),
+                }));
                 result.duration_ms = duration_ms;
                 phaseResults.push(result as never);
                 progress.finish();
             }
-            yield* Effect.tryPromise({
-                try: () => safeYield(opts.yieldBetweenPhases),
-                catch: cause => cause
-            });
+            yield* safeYield(opts.yieldBetweenPhases);
         }
         // ── Phase 8: embed ──────────────────────────────────────────
         if (phases.includes('embed')) {
@@ -2316,10 +2252,7 @@ async function runPhaseOrphans(engine: BrainEngine): Promise<PhaseResult> {
                 phaseResults.push(result);
                 progress.finish();
             }
-            yield* Effect.tryPromise({
-                try: () => safeYield(opts.yieldBetweenPhases),
-                catch: cause => cause
-            });
+            yield* safeYield(opts.yieldBetweenPhases);
         }
         // ── Phase 9: orphans ────────────────────────────────────────
         if (phases.includes('orphans')) {
@@ -2343,10 +2276,7 @@ async function runPhaseOrphans(engine: BrainEngine): Promise<PhaseResult> {
                 phaseResults.push(result);
                 progress.finish();
             }
-            yield* Effect.tryPromise({
-                try: () => safeYield(opts.yieldBetweenPhases),
-                catch: cause => cause
-            });
+            yield* safeYield(opts.yieldBetweenPhases);
         }
         // ── v0.39 T12: schema-suggest ───────────────────────────────
         // Passive trigger of the runSuggest() library (D3 + D4 plan-eng-review).
@@ -2396,10 +2326,7 @@ async function runPhaseOrphans(engine: BrainEngine): Promise<PhaseResult> {
                 }
                 progress.finish();
             }
-            yield* Effect.tryPromise({
-                try: () => safeYield(opts.yieldBetweenPhases),
-                catch: cause => cause
-            });
+            yield* safeYield(opts.yieldBetweenPhases);
         }
         // ── Phase 9: purge (v0.26.5) ────────────────────────────────
         // Hard-delete soft-deleted pages and expired archived sources past the
@@ -2426,10 +2353,7 @@ async function runPhaseOrphans(engine: BrainEngine): Promise<PhaseResult> {
                 phaseResults.push(result);
                 progress.finish();
             }
-            yield* Effect.tryPromise({
-                try: () => safeYield(opts.yieldBetweenPhases),
-                catch: cause => cause
-            });
+            yield* safeYield(opts.yieldBetweenPhases);
         }
     }
     finally {

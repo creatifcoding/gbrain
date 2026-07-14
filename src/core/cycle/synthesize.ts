@@ -618,7 +618,7 @@ export function makeJudgeClient(
   }
   return Effect.gen(function* () {
     const gateway = yield* AiGateway;
-    if (providerId === 'anthropic' && !(yield* gateway.isAvailable())) return null;
+    if (providerId === 'anthropic' && !(yield* gateway.isAvailable('chat', model))) return null;
     return {
       create: (params) => gateway.chat({
         model,

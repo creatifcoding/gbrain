@@ -38,7 +38,7 @@ import { Effect } from 'effect';
 import { createHash } from 'node:crypto';
 import { BaseCyclePhase, type ScopedReadOpts, type BasePhaseOpts } from './base-phase.ts';
 import { AiGateway } from '../ai/gateway.ts';
-import type { BudgetTrackerServiceShape } from '../budget/budget-tracker.ts';
+import { type BudgetTrackerService, type BudgetTrackerServiceShape } from '../budget/budget-tracker.ts';
 import { GBrainError } from '../types.ts';
 import { writeIncorrectResolution } from '../calibration/gstack-coupling.ts';
 import type { OperationContext } from '../operations.ts';
@@ -391,7 +391,7 @@ class GradeTakesPhase extends BaseCyclePhase {
     _ctx: OperationContext,
     opts: GradeTakesOpts,
     tracker: BudgetTrackerServiceShape,
-  ): Effect.Effect<{ summary: string; details: Record<string, unknown>; status?: PhaseStatus }, unknown, AiGateway | BudgetTrackerServiceShape> {
+  ): Effect.Effect<{ summary: string; details: Record<string, unknown>; status?: PhaseStatus }, unknown, AiGateway> {
     const phase = this;
     return Effect.fn('GradeTakesPhase.process')(function* () {
       const judge = opts.judge ?? defaultJudge;
@@ -592,7 +592,7 @@ class GradeTakesPhase extends BaseCyclePhase {
 export function runPhaseGradeTakes(
   ctx: OperationContext,
   opts: GradeTakesOpts = {},
-): Effect.Effect<PhaseResult, never, AiGateway | BudgetTrackerServiceShape> {
+): Effect.Effect<PhaseResult, never, AiGateway | BudgetTrackerService> {
   return new GradeTakesPhase().run(ctx, opts);
 }
 

@@ -41,7 +41,7 @@ import { Effect } from 'effect';
 import { randomUUID, createHash } from 'node:crypto';
 import { BaseCyclePhase, type ScopedReadOpts, type BasePhaseOpts } from './base-phase.ts';
 import { AiGateway } from '../ai/gateway.ts';
-import type { BudgetTrackerServiceShape } from '../budget/budget-tracker.ts';
+import { type BudgetTrackerService, type BudgetTrackerServiceShape } from '../budget/budget-tracker.ts';
 import { writeReceipt } from '../extract/receipt-writer.ts';
 import { upsertExtractRollup } from '../extract/rollup-writer.ts';
 import { GBrainError } from '../types.ts';
@@ -305,7 +305,7 @@ class ProposeTakesPhase extends BaseCyclePhase {
     _ctx: OperationContext,
     opts: ProposeTakesOpts,
     tracker: BudgetTrackerServiceShape,
-  ): Effect.Effect<{ summary: string; details: Record<string, unknown>; status?: PhaseStatus }, unknown, AiGateway | BudgetTrackerServiceShape> {
+  ): Effect.Effect<{ summary: string; details: Record<string, unknown>; status?: PhaseStatus }, unknown, AiGateway> {
     const phase = this;
     return Effect.fn('ProposeTakesPhase.process')(function* () {
       const extractor = opts.extractor ?? defaultExtractor;
@@ -457,7 +457,7 @@ class ProposeTakesPhase extends BaseCyclePhase {
 export function runPhaseProposeTakes(
   ctx: OperationContext,
   opts: ProposeTakesOpts = {},
-): Effect.Effect<PhaseResult, never, AiGateway | BudgetTrackerServiceShape> {
+): Effect.Effect<PhaseResult, never, AiGateway | BudgetTrackerService> {
   return new ProposeTakesPhase().run(ctx, opts);
 }
 
