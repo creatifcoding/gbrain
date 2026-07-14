@@ -1,3 +1,4 @@
+import { Effect } from 'effect';
 /**
  * v0.42.x (#1794) — resumable incremental sync: pinned-target path-set
  * checkpoint, last_commit advances only at full import completion.

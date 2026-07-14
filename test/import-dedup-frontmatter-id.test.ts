@@ -28,6 +28,7 @@ import { join } from 'path';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { importFromFile } from '../src/core/import-file.ts';
 import { resetPgliteState } from './helpers/reset-pglite.ts';
+import { runGatewayTest } from './helpers/ai-gateway.ts';
 
 let engine: PGLiteEngine;
 let tmpRoot: string;
@@ -70,7 +71,7 @@ describe('#1309 — overlapping-ingest-roots dedup', () => {
     const b = makeFile('note.md', granolaFrontmatter('granola-uuid-1'));
 
     // First ingest under a deeper slug shape.
-    const first = await importFromFile(engine, a.path, 'subdir/note.md', { noEmbed: true });
+    const first = await runGatewayTest(importFromFile(engine, a.path, 'subdir/note.md', { noEmbed: true }));
     expect(first.status).toBe('imported');
 
     // Capture stderr to verify the skip log.
@@ -85,7 +86,7 @@ describe('#1309 — overlapping-ingest-roots dedup', () => {
       return origWrite(chunk as Parameters<typeof origWrite>[0], ...(rest as []));
     };
     try {
-      const second = await importFromFile(engine, b.path, 'note.md', { noEmbed: true });
+      const second = await runGatewayTest(importFromFile(engine, b.path, 'note.md', { noEmbed: true }));
       // Skipped — second slug matches the existing 'subdir/note' page.
       expect(second.status).toBe('skipped');
       expect(second.slug).toBe('subdir/note');
@@ -111,9 +112,9 @@ describe('#1309 — overlapping-ingest-roots dedup', () => {
     // body-only hash that would have spuriously deduped these.
     const a = makeFile('templates/daily-1.md', granolaFrontmatter('granola-uuid-A', 'Daily Template'));
     const b = makeFile('templates/daily-2.md', granolaFrontmatter('granola-uuid-B', 'Daily Template'));
-    const first = await importFromFile(engine, a.path, 'templates/daily-1.md', { noEmbed: true });
+    const first = await runGatewayTest(importFromFile(engine, a.path, 'templates/daily-1.md', { noEmbed: true }));
     expect(first.status).toBe('imported');
-    const second = await importFromFile(engine, b.path, 'templates/daily-2.md', { noEmbed: true });
+    const second = await runGatewayTest(importFromFile(engine, b.path, 'templates/daily-2.md', { noEmbed: true }));
     expect(second.status).toBe('imported');
     const rows = await engine.executeRaw<{ n: number }>(`SELECT COUNT(*)::int AS n FROM pages WHERE deleted_at IS NULL`);
     expect(rows[0].n).toBe(2);
@@ -121,7 +122,7 @@ describe('#1309 — overlapping-ingest-roots dedup', () => {
 
   test('soft-deleted duplicate does NOT block re-import under new slug', async () => {
     const a = makeFile('old/note.md', granolaFrontmatter('granola-uuid-X'));
-    const first = await importFromFile(engine, a.path, 'old/note.md', { noEmbed: true });
+    const first = await runGatewayTest(importFromFile(engine, a.path, 'old/note.md', { noEmbed: true }));
     expect(first.status).toBe('imported');
 
     // Soft-delete the page; a future re-import under a new slug should
@@ -129,7 +130,7 @@ describe('#1309 — overlapping-ingest-roots dedup', () => {
     await engine.softDeletePage('old/note');
 
     const b = makeFile('new/note.md', granolaFrontmatter('granola-uuid-X'));
-    const second = await importFromFile(engine, b.path, 'new/note.md', { noEmbed: true });
+    const second = await runGatewayTest(importFromFile(engine, b.path, 'new/note.md', { noEmbed: true }));
     expect(second.status).toBe('imported');
 
     // Both rows exist: one tombstoned, one live.
@@ -145,7 +146,7 @@ describe('#1309 — overlapping-ingest-roots dedup', () => {
     const body = '---\ntype: concept\ntitle: Plain\n---\n\nBare markdown body.';
     const a = makeFile('plain-a.md', body);
     const b = makeFile('plain-b.md', body);
-    const first = await importFromFile(engine, a.path, 'plain-a.md', { noEmbed: true });
+    const first = await runGatewayTest(importFromFile(engine, a.path, 'plain-a.md', { noEmbed: true }));
     expect(first.status).toBe('imported');
 
     const origWrite = process.stderr.write.bind(process.stderr);
@@ -156,7 +157,7 @@ describe('#1309 — overlapping-ingest-roots dedup', () => {
       return origWrite(chunk as Parameters<typeof origWrite>[0], ...(rest as []));
     };
     try {
-      const second = await importFromFile(engine, b.path, 'plain-b.md', { noEmbed: true });
+      const second = await runGatewayTest(importFromFile(engine, b.path, 'plain-b.md', { noEmbed: true }));
       expect(second.status).toBe('imported');
     } finally {
       (process.stderr as unknown as { write: typeof origWrite }).write = origWrite;
@@ -172,18 +173,18 @@ describe('#1309 — overlapping-ingest-roots dedup', () => {
 
   test('first ingest of a unique file: no dedup fire, status=imported', async () => {
     const a = makeFile('alpha/note.md', granolaFrontmatter('granola-uuid-1'));
-    const result = await importFromFile(engine, a.path, 'alpha/note.md', { noEmbed: true });
+    const result = await runGatewayTest(importFromFile(engine, a.path, 'alpha/note.md', { noEmbed: true }));
     expect(result.status).toBe('imported');
   });
 
   test('--force-rechunk bypasses dedup pre-check', async () => {
     const a = makeFile('subdir/note.md', granolaFrontmatter('granola-uuid-1'));
     const b = makeFile('note.md', granolaFrontmatter('granola-uuid-1'));
-    await importFromFile(engine, a.path, 'subdir/note.md', { noEmbed: true });
+    await runGatewayTest(importFromFile(engine, a.path, 'subdir/note.md', { noEmbed: true }));
 
     // forceRechunk=true → dedup check is skipped → second insert proceeds
     // even though the same external ID is already present at another slug.
-    const second = await importFromFile(engine, b.path, 'note.md', { noEmbed: true, forceRechunk: true });
+    const second = await runGatewayTest(importFromFile(engine, b.path, 'note.md', { noEmbed: true, forceRechunk: true }));
     expect(['imported', 'replaced']).toContain(second.status as string);
   });
 });

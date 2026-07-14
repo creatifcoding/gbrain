@@ -1,3 +1,4 @@
+import { Effect } from 'effect';
 /**
  * E2E Sync Tests — Tier 1 (no API keys required)
  *
