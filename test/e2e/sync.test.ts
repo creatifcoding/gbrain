@@ -92,7 +92,7 @@ describeE2E('E2E: Git-to-DB Sync Pipeline', () => {
       repoPath,
       noPull: true,
       noEmbed: true,
-    });
+    }));
 
     expect(result.status).toBe('first_sync');
     // performFullSync delegates to runImport which doesn't populate pagesAffected
@@ -114,7 +114,7 @@ describeE2E('E2E: Git-to-DB Sync Pipeline', () => {
       repoPath,
       noPull: true,
       noEmbed: true,
-    });
+    }));
 
     expect(result.status).toBe('up_to_date');
     expect(result.added).toBe(0);
@@ -142,7 +142,7 @@ describeE2E('E2E: Git-to-DB Sync Pipeline', () => {
       repoPath,
       noPull: true,
       noEmbed: true,
-    });
+    }));
 
     expect(result.status).toBe('synced');
     expect(result.added).toBe(1);
@@ -179,7 +179,7 @@ describeE2E('E2E: Git-to-DB Sync Pipeline', () => {
       repoPath,
       noPull: true,
       noEmbed: true,
-    });
+    }));
 
     expect(result.status).toBe('synced');
     expect(result.modified).toBe(1);
@@ -216,7 +216,7 @@ describeE2E('E2E: Git-to-DB Sync Pipeline', () => {
       repoPath,
       noPull: true,
       noEmbed: true,
-    });
+    }));
 
     expect(result.status).toBe('synced');
     expect(result.deleted).toBe(1);
@@ -241,7 +241,7 @@ describeE2E('E2E: Git-to-DB Sync Pipeline', () => {
       repoPath,
       noPull: true,
       noEmbed: true,
-    });
+    }));
 
     // These should not create pages
     const readme = await engine.getPage('README');
@@ -286,7 +286,7 @@ describeE2E('E2E: Git-to-DB Sync Pipeline', () => {
       noPull: true,
       noEmbed: true,
       full: true,
-    });
+    }));
 
     expect(result.status).toBe('first_sync');
     // performFullSync delegates to runImport — verify pages exist instead
@@ -316,7 +316,7 @@ describeE2E('E2E: Git-to-DB Sync Pipeline', () => {
       noPull: true,
       noEmbed: true,
       dryRun: true,
-    });
+    }));
 
     expect(result.status).toBe('dry_run');
     expect(result.added).toBe(1);
@@ -330,7 +330,7 @@ describeE2E('E2E: Git-to-DB Sync Pipeline', () => {
       repoPath,
       noPull: true,
       noEmbed: true,
-    });
+    }));
   });
 
   test('files with spaces in names get slugified slugs', async () => {
@@ -352,7 +352,7 @@ describeE2E('E2E: Git-to-DB Sync Pipeline', () => {
       repoPath,
       noPull: true,
       noEmbed: true,
-    });
+    }));
 
     expect(result.status).toBe('synced');
     expect(result.added).toBe(1);
@@ -385,7 +385,7 @@ describeE2E('E2E: Git-to-DB Sync Pipeline', () => {
       repoPath,
       noPull: true,
       noEmbed: true,
-    });
+    }));
 
     expect(result.status).toBe('synced');
 

@@ -69,7 +69,7 @@ describe('sync-parallel: PGLite + concurrency=4 (T4)', () => {
       noPull: true,
       noEmbed: true,
       concurrency: 4,
-    });
+    }));
     // First sync routes through performFullSync, returning 'first_sync'.
     expect(result.status).toBe('first_sync');
     // PGLite stayed single-connection; if the parallel branch had tried to
@@ -87,7 +87,7 @@ describe('sync-parallel: PGLite + concurrency=4 (T4)', () => {
       noPull: true,
       noEmbed: true,
       concurrency: 4,
-    });
+    }));
     expect(result.status).toBe('first_sync');
   });
 });
@@ -116,7 +116,7 @@ describe('sync-parallel: bookmark gate under concurrency request (T1)', () => {
       noPull: true,
       noEmbed: true,
       concurrency: 4,
-    });
+    }));
     const lastCommit = await engine.getConfig('sync.last_commit');
     expect(lastCommit).toBe(initialHead);
   });
@@ -127,7 +127,7 @@ describe('sync-parallel: bookmark gate under concurrency request (T1)', () => {
     const { performSync } = await import('../src/commands/sync.ts');
     await runGatewayTest(performSync(engine, {
       repoPath, noPull: true, noEmbed: true,
-    });
+    }));
     const lastAfterFirst = await engine.getConfig('sync.last_commit');
     expect(lastAfterFirst).toBe(firstHead);
 
@@ -146,7 +146,7 @@ describe('sync-parallel: bookmark gate under concurrency request (T1)', () => {
     // Second sync: should record failure and NOT advance the bookmark.
     const result = await runGatewayTest(performSync(engine, {
       repoPath, noPull: true, noEmbed: true, concurrency: 4,
-    });
+    }));
 
     // Only fail the test when the parser actually rejected the broken file.
     // Some YAML parsers are permissive; if so this test exercises the
@@ -202,7 +202,7 @@ describe('sync-parallel: head-drift gate (CODEX-3)', () => {
 
     const result = await runGatewayTest(performSync(engine, {
       repoPath, noPull: true, noEmbed: true,
-    });
+    }));
     // v0.42.x (#1794, Codex #3) SUPERSEDES the v0.22.13 CODEX-3 behavior: under
     // the pinned-target resumable sync, importFile reads the live working tree,
     // so a file added in lastCommit..pin but deleted from disk by a commit AFTER

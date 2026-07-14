@@ -331,7 +331,7 @@ describe('performSync dry-run never writes', () => {
       dryRun: true,
       noPull: true,
       noEmbed: true,
-    });
+    }));
 
     // Status + counts reflect what WOULD be imported.
     expect(result.status).toBe('dry_run');
@@ -357,7 +357,7 @@ describe('performSync dry-run never writes', () => {
       const result = await runGatewayTest(performSync(engine, {
         repoPath,
         noEmbed: true,
-      });
+      }));
       expect(result.status).toBe('first_sync');
     } finally {
       console.error = originalError;
@@ -375,7 +375,7 @@ describe('performSync dry-run never writes', () => {
       repoPath,
       noPull: true,
       noEmbed: true,
-    });
+    }));
     expect(real.status).toBe('first_sync');
     const bookmarkAfterReal = await engine.getConfig('sync.last_commit');
     expect(bookmarkAfterReal).not.toBeNull();
@@ -397,7 +397,7 @@ describe('performSync dry-run never writes', () => {
       dryRun: true,
       noPull: true,
       noEmbed: true,
-    });
+    }));
 
     expect(result.status).toBe('dry_run');
     expect(result.added).toBe(1); // carol only
@@ -430,7 +430,7 @@ describe('performSync dry-run never writes', () => {
       dryRun: true,
       noPull: true,
       noEmbed: true,
-    });
+    }));
 
     expect(result.status).toBe('dry_run');
     expect(result.added).toBe(2); // alice + bob would be imported
@@ -452,7 +452,7 @@ describe('performSync dry-run never writes', () => {
       dryRun: true,
       noPull: true,
       noEmbed: true,
-    });
+    }));
     // Structural assertion: the contract includes `embedded: number`.
     expect(typeof result.embedded).toBe('number');
   });
@@ -464,7 +464,7 @@ describe('performSync dry-run never writes', () => {
       noPull: true,
       noEmbed: true,
       noExtract: true,
-    });
+    }));
     expect(seeded.status).toBe('first_sync');
 
     execSync('git checkout --detach HEAD', { cwd: repoPath, stdio: 'pipe' });
@@ -488,7 +488,7 @@ describe('performSync dry-run never writes', () => {
         repoPath,
         noEmbed: true,
         noExtract: true,
-      });
+      }));
 
       expect(result.status).toBe('synced');
       expect(result.added).toBe(1);
@@ -512,7 +512,7 @@ describe('performSync dry-run never writes', () => {
       noPull: true,
       noEmbed: true,
       noExtract: true,
-    });
+    }));
     expect(seeded.status).toBe('first_sync');
 
     execSync('git checkout --detach HEAD', { cwd: repoPath, stdio: 'pipe' });
@@ -530,7 +530,7 @@ describe('performSync dry-run never writes', () => {
       noPull: true,
       noEmbed: true,
       noExtract: true,
-    });
+    }));
 
     expect(result.status).toBe('synced');
     expect(result.added).toBe(1);

@@ -84,7 +84,7 @@ describeE2E('E2E sync-parallel: T2 happy path + leak probe', () => {
       noPull: true,
       noEmbed: true,
       concurrency: 4,
-    });
+    }));
 
     // First sync routes through performFullSync (delegates to runImport which
     // also accepts --workers); status is 'first_sync'.
@@ -140,7 +140,7 @@ describeE2E('E2E sync-parallel: P4 benchmark serial vs concurrency=4', () => {
       noPull: true,
       noEmbed: true,
       concurrency: 1,
-    });
+    }));
     const serialMs = Date.now() - t1;
 
     // Wipe pages before second run so neither one is "incremental".
@@ -153,7 +153,7 @@ describeE2E('E2E sync-parallel: P4 benchmark serial vs concurrency=4', () => {
       noPull: true,
       noEmbed: true,
       concurrency: 4,
-    });
+    }));
     const parallelMs = Date.now() - t2;
 
     const speedup = (serialMs / parallelMs).toFixed(2);
@@ -215,7 +215,7 @@ describeE2E('E2E sync-parallel: T18 --timeout returns partial; last_commit uncha
       noExtract: true,
       concurrency: 1,
       signal: controller.signal,
-    });
+    }));
 
     expect(result.status).toBe('partial');
     expect(result.reason).toBeDefined();
@@ -262,7 +262,7 @@ describeE2E('E2E sync-parallel: T18 --timeout returns partial; last_commit uncha
         noExtract: true,
         concurrency: 1,
         signal: controller.signal,
-      });
+      }));
 
       if (result.status === 'partial') {
         expect(result.filesImported).toBeGreaterThanOrEqual(0);
