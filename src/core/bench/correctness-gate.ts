@@ -17,6 +17,7 @@
  * aggregate — would silently inflate scores by hiding hard queries.
  */
 
+import { Effect } from 'effect';
 import type { BrainEngine } from '../engine.ts';
 import { hybridSearch } from '../search/hybrid.ts';
 import {
@@ -37,7 +38,7 @@ export interface CorrectnessGateOpts {
    * Tests inject a stub to drive deterministic per-query behavior without
    * a real brain.
    */
-  searchFn?: (engine: BrainEngine, query: string, opts: { limit: number }) => Promise<Array<{ source_id?: string; slug: string }>>;
+  searchFn?: (engine: BrainEngine, query: string, opts: { limit: number }) => Effect.Effect<Array<{ source_id?: string; slug: string }>, unknown>;
 }
 
 export interface PerQueryResult {
@@ -74,17 +75,17 @@ function toRefKeySet(results: Array<{ source_id?: string; slug: string }>): stri
   return results.map(r => `${r.source_id ?? 'default'}::${r.slug}`);
 }
 
-async function runOneQuery(
+const runOneQuery = Effect.fn('Bench.runCorrectnessGateQuery')(function*(
   engine: BrainEngine,
   entry: QrelsEntry,
   k: number,
   searchFn: NonNullable<CorrectnessGateOpts['searchFn']>,
-): Promise<PerQueryResult> {
-  let retrieved: string[];
-  try {
-    const raw = await searchFn(engine, entry.query, { limit: k });
-    retrieved = toRefKeySet(raw);
-  } catch (err) {
+) {
+  const search = yield* searchFn(engine, entry.query, { limit: k }).pipe(
+    Effect.map((right) => ({ _tag: 'Right' as const, right })),
+    Effect.catch((left) => Effect.succeed({ _tag: 'Left' as const, left })),
+  );
+  if (search._tag === 'Left') {
     return {
       query_id: entry.query_id,
       query: entry.query,
@@ -92,14 +93,14 @@ async function runOneQuery(
       first_relevant_hit: 0,
       retrieved_count: 0,
       errored: true,
-      error_message: (err as Error).message,
-    };
+      error_message: search.left instanceof Error ? search.left.message : String(search.left),
+    } satisfies PerQueryResult;
   }
 
+  const retrieved = toRefKeySet(search.right);
   const relevant = entry.relevant.map(refKey);
   const recall = computeRecallAtK(retrieved, relevant, k);
   const firstRelevant = computeFirstRelevantHit(retrieved, relevant);
-
   const out: PerQueryResult = {
     query_id: entry.query_id,
     query: entry.query,
@@ -111,9 +112,8 @@ async function runOneQuery(
   if (entry.expected_top1) {
     out.expected_top1_hit = computeExpectedTop1Hit(retrieved, refKey(entry.expected_top1));
   }
-
   return out;
-}
+});
 
 /**
  * Run the correctness gate against a brain. Returns per-query results +
@@ -122,40 +122,41 @@ async function runOneQuery(
  * `queries_errored` in the summary). DOES throw if the entire qrels file
  * is empty (caller bug; parseQrelsFile already rejects this shape).
  */
-export async function runCorrectnessGate(
+export const runCorrectnessGate = Effect.fn('Bench.runCorrectnessGate')(function*(
   engine: BrainEngine,
   qrels: QrelsFile,
   opts: CorrectnessGateOpts = {},
-): Promise<CorrectnessResult> {
+) {
   if (qrels.queries.length === 0) {
-    throw new Error('runCorrectnessGate: qrels file has no queries');
+    return yield* Effect.fail(new Error('runCorrectnessGate: qrels file has no queries'));
   }
   const k = opts.k ?? DEFAULT_QRELS_THRESHOLDS.k;
-  const searchFn = opts.searchFn ?? (async (e, q, o) => {
-    const results = await hybridSearch(e, q, { limit: o.limit });
-    return results.map(r => ({ source_id: r.source_id, slug: r.slug }));
-  });
+  const searchFn = opts.searchFn ?? ((candidateEngine, query, searchOpts) =>
+    hybridSearch(candidateEngine, query, { limit: searchOpts.limit }).pipe(
+      Effect.map((results) => results.map((result) => ({
+        source_id: result.source_id,
+        slug: result.slug,
+      }))),
+    ));
 
   const perQuery: PerQueryResult[] = [];
   for (const entry of qrels.queries) {
-    perQuery.push(await runOneQuery(engine, entry, k, searchFn));
+    perQuery.push(yield* runOneQuery(engine, entry, k, searchFn));
   }
 
-  const errored = perQuery.filter(p => p.errored).length;
+  const errored = perQuery.filter((entry) => entry.errored).length;
   const run = perQuery.length - errored;
-  const nonErrored = perQuery.filter(p => !p.errored);
-
+  const nonErrored = perQuery.filter((entry) => !entry.errored);
   const meanRecall = nonErrored.length === 0
     ? 0
-    : nonErrored.reduce((s, p) => s + p.recall_at_k, 0) / nonErrored.length;
+    : nonErrored.reduce((sum, entry) => sum + entry.recall_at_k, 0) / nonErrored.length;
   const firstRelevantRate = nonErrored.length === 0
     ? 0
-    : nonErrored.reduce((s, p) => s + p.first_relevant_hit, 0) / nonErrored.length;
-
-  const withExpectedTop1 = nonErrored.filter(p => p.expected_top1_hit !== undefined);
+    : nonErrored.reduce((sum, entry) => sum + entry.first_relevant_hit, 0) / nonErrored.length;
+  const withExpectedTop1 = nonErrored.filter((entry) => entry.expected_top1_hit !== undefined);
   const expectedTop1Rate = withExpectedTop1.length === 0
     ? 0
-    : withExpectedTop1.reduce((s, p) => s + (p.expected_top1_hit ?? 0), 0) / withExpectedTop1.length;
+    : withExpectedTop1.reduce((sum, entry) => sum + (entry.expected_top1_hit ?? 0), 0) / withExpectedTop1.length;
 
   return {
     summary: {
@@ -169,5 +170,5 @@ export async function runCorrectnessGate(
       expected_top1_denominator: withExpectedTop1.length,
     },
     per_query: perQuery,
-  };
-}
+  } satisfies CorrectnessResult;
+});
