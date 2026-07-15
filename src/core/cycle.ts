@@ -1168,14 +1168,21 @@ async function runPhaseResolveSymbolEdges(
   }
 }
 
-async function runPhaseEmbed(engine: BrainEngine, dryRun: boolean, signal?: AbortSignal): Promise<PhaseResult> {
-  try {
-    const { runEmbedCore } = await import('../commands/embed.ts');
+const runPhaseEmbed = Effect.fn('Cycle.runPhaseEmbed')(function* (
+  engine: BrainEngine,
+  dryRun: boolean,
+  signal?: AbortSignal,
+): Effect.fn.Return<PhaseResult, never, AiGateway> {
+  return yield* Effect.gen(function* () {
+    const { runEmbedCore } = yield* Effect.tryPromise({
+      try: () => import('../commands/embed.ts'),
+      catch: cause => cause,
+    });
     // #1737: thread the cycle's abort signal so the embed phase (the long,
     // 10-15 min one) bails within a batch instead of running to completion
     // after the job was killed — which left gbrain_cycle_locks held and
     // wedged every subsequent autopilot cycle.
-    const result = await runEmbedCore(engine, { stale: true, dryRun, signal });
+    const result = yield* runEmbedCore(engine, { stale: true, dryRun, signal });
     const embeddedCount = dryRun ? result.would_embed : result.embedded;
     return {
       phase: 'embed',
@@ -1196,18 +1203,18 @@ async function runPhaseEmbed(engine: BrainEngine, dryRun: boolean, signal?: Abor
         // have been processed (same semantic as a real run).
         pages_embedded_count: dryRun ? result.pages_processed : embeddedCount > 0 ? result.pages_processed : 0,
       },
-    };
-  } catch (e) {
-    return {
+    } satisfies PhaseResult;
+  }).pipe(
+    Effect.catch(cause => Effect.succeed({
       phase: 'embed',
       status: 'fail',
       duration_ms: 0,
       summary: 'embed phase failed',
       details: {},
-      error: makeErrorFromException(e),
-    };
-  }
-}
+      error: makeErrorFromException(cause),
+    } satisfies PhaseResult)),
+  );
+});
 
 /**
  * v0.26.5 — purge phase. Hard-deletes:
@@ -2238,10 +2245,9 @@ async function runPhaseOrphans(engine: BrainEngine): Promise<PhaseResult> {
             }
             else {
                 progress.start('cycle.embed');
-                const { result, duration_ms } = yield* Effect.tryPromise({
-                    try: () => timePhase(() => runPhaseEmbed(engine, dryRun, opts.signal)),
-                    catch: cause => cause
-                });
+                const { result, duration_ms } = yield* timePhaseEffect(
+                    () => runPhaseEmbed(engine, dryRun, opts.signal),
+                );
                 result.duration_ms = duration_ms;
                 phaseResults.push(result);
                 progress.finish();

@@ -390,7 +390,7 @@ async function runEmbedCoreImpl<R>(
   throw new Error('No embed target specified. Pass { slug }, { slugs }, { all }, or { stale }.');
 }
 
-export function runEmbedCore<R>(
+export function runEmbedCore<R = never>(
   engine: BrainEngine,
   opts: EmbedOpts<R>,
 ): Effect.Effect<EmbedResult, unknown, AiGateway | R> {
