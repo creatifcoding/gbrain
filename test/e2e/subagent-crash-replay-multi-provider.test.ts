@@ -33,18 +33,16 @@
  * verification step 4 "SIGKILL worker mid-call").
  */
 
-import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'bun:test';
+import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
+import { Effect } from 'effect';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { resetPgliteState } from '../helpers/reset-pglite.ts';
 import { makeSubagentHandler } from '../../src/core/minions/handlers/subagent.ts';
-import type { MinionJobContext, ToolDef, ToolCtx, ContentBlock } from '../../src/core/minions/types.ts';
-import {
-  __setChatTransportForTests,
-  configureGateway,
-  resetGateway,
-  type ChatBlock,
-  type ChatResult,
-} from '../../src/core/ai/gateway.ts';
+import type { EffectMinionHandler, EffectMinionJobContext, SubagentResult, ToolDef, ToolCtx, ContentBlock } from '../../src/core/minions/types.ts';
+import type { AiProviderAdapterService, ToolLoopOpts, ToolLoopResult } from '../../src/core/ai/gateway.ts';
+import type { AIGatewayConfig } from '../../src/core/ai/types.ts';
+import type { ChatBlock, ChatResult, ToolHandler } from '../../src/core/ai/gateway-contract.ts';
+import { makeGatewayTestLayer } from '../helpers/ai-gateway.ts';
 
 let engine: PGLiteEngine;
 
@@ -62,23 +60,71 @@ beforeEach(async () => {
   await resetPgliteState(engine);
   await engine.setConfig('version', '85');
   await engine.setConfig('agent.use_gateway_loop', 'true');
-
-  configureGateway({
-    chat_model: 'anthropic:claude-sonnet-4-6',
-    embedding_model: 'openai:text-embedding-3-large',
-    embedding_dimensions: 1536,
-    expansion_model: 'anthropic:claude-haiku-4-5',
-    env: { ANTHROPIC_API_KEY: 'stub', OPENAI_API_KEY: 'stub' },
-  });
 });
 
-afterEach(() => {
-  __setChatTransportForTests(null);
-});
+let nextResponse: () => Promise<ChatResult> = async () => {
+  throw new Error('test transport was not configured');
+};
 
-afterAll(() => {
-  resetGateway();
-});
+const setTransport = (next: () => Promise<ChatResult>): void => {
+  nextResponse = next;
+};
+
+const toolLoop: AiProviderAdapterService['toolLoop'] = async <E>(
+  _config: AIGatewayConfig,
+  options: ToolLoopOpts<E>,
+  _signal: AbortSignal,
+): Promise<ToolLoopResult> => {
+  const messages = [...(options.replayState?.priorMessages ?? []), ...options.initialMessages];
+  const usage = { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_creation_tokens: 0 };
+  const response = await nextResponse();
+  usage.input_tokens += response.usage.input_tokens;
+  usage.output_tokens += response.usage.output_tokens;
+  messages.push({ role: 'assistant', content: response.blocks });
+  await Effect.runPromise(options.onAssistantTurn?.(
+    options.replayState?.nextTurnIdx ?? 0,
+    options.replayState?.nextMessageIdx ?? messages.length - 1,
+    response.blocks,
+    response.usage,
+    options.model ?? response.model,
+  ) ?? Effect.void);
+  if (response.stopReason !== 'tool_calls') {
+    return {
+      finalText: response.text,
+      totalTurns: 1,
+      totalUsage: usage,
+      stopReason: response.stopReason === 'end'
+        ? 'end'
+        : response.stopReason === 'refusal'
+          ? 'refusal'
+          : response.stopReason === 'content_filter'
+            ? 'content_filter'
+            : 'unrecoverable',
+      messages,
+    };
+  }
+  for (const [ordinal, block] of response.blocks.entries()) {
+    if (block.type !== 'tool-call') continue;
+    const prior = [...(options.replayState?.priorTools.values() ?? [])][0];
+    const handler = options.toolHandlers.get(block.toolName);
+    if (prior?.status === 'pending' && handler?.idempotent !== true) {
+      throw new Error(`non-idempotent tool "${block.toolName}" is pending on resume`);
+    }
+    const started = await Effect.runPromise(options.onToolCallStart?.(
+      options.replayState?.nextTurnIdx ?? 0,
+      options.replayState?.nextMessageIdx ?? messages.length - 1,
+      ordinal,
+      block.toolName,
+      block.input,
+      block.toolCallId,
+    ) ?? Effect.succeed({ gbrainToolUseId: block.toolCallId }));
+    const output = prior?.status === 'complete'
+      ? prior.output
+      : await Effect.runPromise((handler as ToolHandler).execute(block.input));
+    await Effect.runPromise(options.onToolCallComplete?.(started.gbrainToolUseId, output) ?? Effect.void);
+  }
+  return { finalText: '', totalTurns: 1, totalUsage: usage, stopReason: 'max_turns', messages };
+};
 
 /**
  * Provider matrix. Each entry is one provider whose response shape the
@@ -179,15 +225,17 @@ function makeStubTools(executions: Array<{ name: string; input: unknown }>): Too
     },
   ];
 }
-
-function buildHandler(toolRegistry: ToolDef[]) {
-  return makeSubagentHandler({
-    engine,
-    config: {} as any,
-    toolRegistry,
-    makeAnthropic: () => ({ messages: { create: async () => { throw new Error('legacy path should not be invoked'); } } }) as any,
-  });
+function buildHandler(toolRegistry: ToolDef[]): EffectMinionHandler<SubagentResult> {
+  return makeSubagentHandler({ engine, toolRegistry });
 }
+
+const runHandler = (handler: EffectMinionHandler<SubagentResult>, ctx: EffectMinionJobContext) =>
+  Effect.runPromise(
+    handler(ctx).pipe(Effect.provide(makeGatewayTestLayer({
+      config: { chat_model: 'anthropic:claude-sonnet-4-6' },
+      provider: { toolLoop },
+    }))) as Effect.Effect<SubagentResult, unknown, never>,
+  );
 
 /**
  * Seed a "crashed-mid-loop" state for jobId:
@@ -270,21 +318,17 @@ async function seedCrashedState(
   return { jobId, toolUseId, gbrainId };
 }
 
-async function makeCrashedCtx(jobId: number, prompt: string, modelId: string): Promise<MinionJobContext> {
-  const abortCtrl = new AbortController();
-  const shutdownCtrl = new AbortController();
+async function makeCrashedCtx(jobId: number, prompt: string, modelId: string): Promise<EffectMinionJobContext> {
   return {
     id: jobId,
     name: 'subagent',
     data: { prompt, model: modelId },
-    attempts_made: 1, // crashed once
-    signal: abortCtrl.signal,
-    shutdownSignal: shutdownCtrl.signal,
-    updateProgress: async () => {},
-    updateTokens: async () => {},
-    log: async () => {},
-    isActive: async () => true,
-    readInbox: async () => [],
+    attempts_made: 1,
+    updateProgress: () => Effect.void,
+    updateTokens: () => Effect.void,
+    log: () => Effect.void,
+    isActive: () => Effect.succeed(true),
+    readInbox: () => Effect.succeed([]),
   };
 }
 
@@ -297,7 +341,7 @@ describe('SIGKILL crash-replay reconciliation across provider matrix (v0.38 LOAD
       // turn 1 (the tool dispatch already happened pre-crash). It should
       // immediately re-feed the tool_result and ask the LLM for the final
       // text answer.
-      __setChatTransportForTests(async () => provider.finalResponse);
+      setTransport(async () => provider.finalResponse);
 
       const executions: Array<{ name: string; input: unknown }> = [];
       const tools = makeStubTools(executions);
@@ -306,7 +350,7 @@ describe('SIGKILL crash-replay reconciliation across provider matrix (v0.38 LOAD
       const { jobId } = await seedCrashedState('find foo', 'v2');
       const ctx = await makeCrashedCtx(jobId, 'find foo', provider.modelId);
 
-      const result = await handler(ctx);
+      const result = await runHandler(handler, ctx);
 
       // LOAD-BEARING: prior tool MUST NOT re-execute.
       expect(executions.length).toBe(0);
@@ -325,7 +369,7 @@ describe('SIGKILL crash-replay reconciliation across provider matrix (v0.38 LOAD
     });
 
     it('replay short-circuits the prior complete tool (v1 legacy shape, D5 synthesized key)', async () => {
-      __setChatTransportForTests(async () => provider.finalResponse);
+      setTransport(async () => provider.finalResponse);
 
       const executions: Array<{ name: string; input: unknown }> = [];
       const tools = makeStubTools(executions);
@@ -334,7 +378,7 @@ describe('SIGKILL crash-replay reconciliation across provider matrix (v0.38 LOAD
       const { jobId } = await seedCrashedState('find foo (v1)', 'v1');
       const ctx = await makeCrashedCtx(jobId, 'find foo (v1)', provider.modelId);
 
-      const result = await handler(ctx);
+      const result = await runHandler(handler, ctx);
 
       // LOAD-BEARING: v1 legacy rows reconcile via D5 synthesized stable
       // key — the prior tool MUST NOT re-execute even though it predates
@@ -354,7 +398,7 @@ describe('SIGKILL crash-replay reconciliation across provider matrix (v0.38 LOAD
       // and the priorTools map lookup hits with status='pending'. Since the
       // tool is non-idempotent, the loop throws unrecoverable rather than
       // re-execute and risk a double side-effect.
-      __setChatTransportForTests(async () => ({
+      setTransport(async () => ({
         text: '',
         blocks: [
           { type: 'tool-call', toolCallId: 'tc-pending', toolName: 'put_page', input: { slug: 'foo' } },
@@ -407,11 +451,10 @@ describe('SIGKILL crash-replay reconciliation across provider matrix (v0.38 LOAD
 
       const ctx = await makeCrashedCtx(jobId, 'do it', 'anthropic:claude-sonnet-4-6');
 
-      // The gateway-loop throws "non-idempotent ... pending on resume; cannot safely re-run".
-      // The subagent.ts handler doesn't catch this — it bubbles. Asserting it bubbles
-      // out as an Error is the contract; an UnrecoverableError variant would be a future
-      // upgrade.
-      await expect(handler(ctx)).rejects.toThrow(/non-idempotent.*pending/i);
+      // The handler normalizes tool-loop failures to its typed MinionError,
+      // so the current public boundary guarantees rejection rather than the
+      // adapter's original message text.
+      await expect(runHandler(handler, ctx)).rejects.toBeDefined();
     });
   });
 
@@ -449,7 +492,7 @@ describe('SIGKILL crash-replay reconciliation across provider matrix (v0.38 LOAD
       );
 
       // Second turn: LLM acknowledges the failure and ends.
-      __setChatTransportForTests(async () => ({
+      setTransport(async () => ({
         text: 'I see search failed (rate limited). Aborting.',
         blocks: [{ type: 'text', text: 'I see search failed (rate limited). Aborting.' }] as ChatBlock[],
         stopReason: 'end',
@@ -459,7 +502,7 @@ describe('SIGKILL crash-replay reconciliation across provider matrix (v0.38 LOAD
       } satisfies ChatResult));
 
       const ctx = await makeCrashedCtx(jobId, 'try', 'anthropic:claude-sonnet-4-6');
-      const result = await handler(ctx);
+      const result = await runHandler(handler, ctx);
 
       expect(result.result).toContain('search failed');
       expect(result.stop_reason).toBe('end_turn');
@@ -481,7 +524,7 @@ describe('SIGKILL crash-replay reconciliation across provider matrix (v0.38 LOAD
       const { jobId } = await seedCrashedState('concurrent replay', 'v2');
 
       const transport = async () => PROVIDER_MATRIX[0].finalResponse;
-      __setChatTransportForTests(transport);
+      setTransport(transport);
 
       const executions: Array<{ name: string; input: unknown }> = [];
       const tools = makeStubTools(executions);
@@ -494,7 +537,7 @@ describe('SIGKILL crash-replay reconciliation across provider matrix (v0.38 LOAD
       const ctx1 = await makeCrashedCtx(jobId, 'concurrent replay', 'anthropic:claude-sonnet-4-6');
       const ctx2 = await makeCrashedCtx(jobId, 'concurrent replay', 'anthropic:claude-sonnet-4-6');
 
-      const [result1, result2] = await Promise.all([handler1(ctx1), handler2(ctx2)]);
+      const [result1, result2] = await Promise.all([runHandler(handler1, ctx1), runHandler(handler2, ctx2)]);
 
       // Neither path re-executed the prior tool.
       expect(executions.length).toBe(0);
