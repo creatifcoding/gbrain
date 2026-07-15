@@ -19,11 +19,29 @@
  */
 
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
+import { Effect } from 'effect';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { hybridSearch } from '../../src/core/search/hybrid.ts';
 import { importFromContent } from '../../src/core/import-file.ts';
+import { makeGatewayTestLayer } from '../helpers/ai-gateway.ts';
 
 let engine: PGLiteEngine;
+
+function runSearch(query: string, options: Parameters<typeof hybridSearch>[2]) {
+  return Effect.runPromise(
+    hybridSearch(engine, query, options).pipe(
+      Effect.provide(makeGatewayTestLayer()),
+    ),
+  );
+}
+
+function importFixture(slug: string, content: string) {
+  return Effect.runPromise(
+    importFromContent(engine, slug, content, { noEmbed: true }).pipe(
+      Effect.provide(makeGatewayTestLayer()),
+    ),
+  );
+}
 
 beforeAll(async () => {
   engine = new PGLiteEngine();
@@ -34,10 +52,10 @@ beforeAll(async () => {
   //   alice, bob, charlie all link to acme.
   //   In the top-K of a search for "acme", acme is the in-set hub.
   // importFromContent populates content_chunks so keyword search works.
-  await importFromContent(engine, 'people/alice', 'alice mentions acme acme acme in their notes about acme', { noEmbed: true });
-  await importFromContent(engine, 'people/bob', 'bob is friends with acme and writes about acme acme', { noEmbed: true });
-  await importFromContent(engine, 'people/charlie', 'charlie collaborates with acme and references acme acme', { noEmbed: true });
-  await importFromContent(engine, 'companies/acme', 'acme is a household-brand SaaS that everyone references — acme acme acme', { noEmbed: true });
+  await importFixture('people/alice', 'alice mentions acme acme acme in their notes about acme');
+  await importFixture('people/bob', 'bob is friends with acme and writes about acme acme');
+  await importFixture('people/charlie', 'charlie collaborates with acme and references acme acme');
+  await importFixture('companies/acme', 'acme is a household-brand SaaS that everyone references — acme acme acme');
 
   await engine.addLinksBatch([
     { from_slug: 'people/alice', to_slug: 'companies/acme', link_type: 'works_at' },
@@ -53,7 +71,7 @@ afterAll(async () => {
 describe('v0.40.4 — graph_signals wire integration (regression for missing postFusionOpts thread)', () => {
   test('balanced mode (graph_signals=true) → adjacency boost stamps fields on top-K result', async () => {
     // mode defaults to balanced; graph_signals=true in that bundle.
-    const results = await hybridSearch(engine, 'acme', {
+    const results = await runSearch('acme', {
       limit: 10,
     });
     expect(results.length).toBeGreaterThan(0);
@@ -77,7 +95,7 @@ describe('v0.40.4 — graph_signals wire integration (regression for missing pos
   test('explicit search.graph_signals=false config override → no graph stamps', async () => {
     await engine.setConfig('search.graph_signals', 'false');
     try {
-      const results = await hybridSearch(engine, 'acme', { limit: 10 });
+      const results = await runSearch('acme', { limit: 10 });
       const acme = results.find(r => r.slug === 'companies/acme');
       expect(acme).toBeDefined();
       // Even with graph_signals=false, base_score is still stamped
