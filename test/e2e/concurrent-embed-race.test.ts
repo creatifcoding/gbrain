@@ -18,22 +18,12 @@
 
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
-import { configureGateway, resetGateway } from '../../src/core/ai/gateway.ts';
 
 let engine: PGLiteEngine;
-let DIMS: number;
+const DIMS = 1280;
 
 beforeAll(async () => {
-  // Configure gateway with a known dimension BEFORE initSchema so the
-  // PGLite vector column gets sized predictably regardless of what other
-  // tests in this shard process have configured first.
-  resetGateway();
-  configureGateway({
-    embedding_model: 'openai:text-embedding-3-large',
-    embedding_dimensions: 1536,
-    env: { OPENAI_API_KEY: 'sk-test-fake-key-for-stub' },
-  });
-  DIMS = 1536;
+  // The canonical schema owns the default embedding column width.
   engine = new PGLiteEngine();
   await engine.connect({});
   await engine.initSchema();
