@@ -17,6 +17,7 @@ import { calculateBackoff } from './backoff.ts';
 import { evaluateQuietHours, type QuietHoursConfig } from './quiet-hours.ts';
 import { lockRenewalAudit } from '../audit/lock-renewal-audit.ts';
 import { resolveLockRenewalKnobs } from './lock-renewal-tick.ts';
+import { RateLeaseUnavailableError } from './handlers/subagent.ts';
 
 type WorkerRequirements = AiGateway | BudgetTrackerService;
 
@@ -154,10 +155,27 @@ export const makeMinionWorkerService = (
     });
 
     const fail = (job: MinionJob, lockToken: string, error: unknown) => {
-      const isUnrecoverable = error instanceof Error && error.name === 'UnrecoverableError';
+      if (error instanceof RateLeaseUnavailableError) {
+        const backoffMs = 1000 + Math.floor(Math.random() * 2000);
+        return queue.releaseLeaseFullJob(job.id, lockToken, message(error), backoffMs, {
+          job_id: job.id,
+          lease_key: error.key,
+          active_at_bounce: error.active,
+          max_concurrent: Number.isFinite(error.max) ? error.max : -1,
+          queue_name: job.queue,
+          job_name: job.name,
+          model: null,
+          provider: null,
+          root_owner_id: job.parent_job_id ?? null,
+        }).pipe(Effect.asVoid);
+      }
+
+      const isUnrecoverable =
+        (error instanceof Error && error.name === 'UnrecoverableError') ||
+        (error instanceof MinionError && !error.retryable);
       const exhausted = job.attempts_made + 1 >= job.max_attempts;
-      const status: 'failed' | 'dead' = isUnrecoverable || exhausted ? 'dead' : 'failed';
-      const backoffMs = status === 'failed'
+      const status: 'delayed' | 'dead' = isUnrecoverable || exhausted ? 'dead' : 'delayed';
+      const backoffMs = status === 'delayed'
         ? calculateBackoff({
           backoff_type: job.backoff_type,
           backoff_delay: job.backoff_delay,

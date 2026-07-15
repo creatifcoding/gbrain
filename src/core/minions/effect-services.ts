@@ -11,6 +11,7 @@ import {
   renewLeaseWithBackoffEffect,
 } from './rate-leases-effect.ts';
 import { MinionQueue } from './queue.ts';
+import { logLeasePressure, type LeasePressureRecord } from './lease-pressure-audit.ts';
 import type {
   Attachment,
   AttachmentInput,
@@ -72,8 +73,14 @@ export interface MinionQueueEffectService {
   ) => Effect.Effect<MinionJob | null, MinionError>;
   readonly renewLock: (id: number, lockToken: string, lockDurationMs: number) => Effect.Effect<boolean, MinionError>;
   readonly completeJob: (id: number, lockToken: string, result?: Record<string, unknown>) => Effect.Effect<MinionJob | null, MinionError>;
-  readonly failJob: (id: number, lockToken: string, error: string, status: 'failed' | 'dead', backoffMs?: number) => Effect.Effect<MinionJob | null, MinionError>;
-  readonly releaseLeaseFullJob: (id: number, lockToken: string, error: string, backoffMs: number) => Effect.Effect<MinionJob | null, MinionError>;
+  readonly failJob: (id: number, lockToken: string, error: string, status: 'delayed' | 'failed' | 'dead', backoffMs?: number) => Effect.Effect<MinionJob | null, MinionError>;
+  readonly releaseLeaseFullJob: (
+    id: number,
+    lockToken: string,
+    error: string,
+    backoffMs: number,
+    audit?: LeasePressureRecord,
+  ) => Effect.Effect<MinionJob | null, MinionError>;
   readonly promoteDelayed: () => Effect.Effect<Array<MinionJob>, MinionError>;
   readonly handleStalled: () => Effect.Effect<{ readonly requeued: Array<MinionJob>; readonly dead: Array<MinionJob> }, MinionError>;
   readonly handleTimeouts: () => Effect.Effect<Array<MinionJob>, MinionError>;
@@ -111,7 +118,13 @@ export const makeMinionQueueService = (engine: BrainEngine): MinionQueueEffectSe
     renewLock: (id, token, duration) => queueAdapter('renew_lock', () => queue.renewLock(id, token, duration)),
     completeJob: (id, token, result) => queueAdapter('complete_job', () => queue.completeJob(id, token, result)),
     failJob: (id, token, error, status, backoffMs) => queueAdapter('fail_job', () => queue.failJob(id, token, error, status, backoffMs)),
-    releaseLeaseFullJob: (id, token, error, backoffMs) => queueAdapter('release_lease_full_job', () => queue.releaseLeaseFullJob(id, token, error, backoffMs)),
+    releaseLeaseFullJob: (id, token, error, backoffMs, audit) =>
+      queueAdapter('release_lease_full_job', () => queue.releaseLeaseFullJob(id, token, error, backoffMs)).pipe(
+        Effect.tap((released) =>
+          released !== null && audit !== undefined
+            ? Effect.promise(() => logLeasePressure(engine, audit))
+            : Effect.void),
+      ),
     promoteDelayed: () => queueAdapter('promote_delayed', () => queue.promoteDelayed()),
     handleStalled: () => queueAdapter('handle_stalled', () => queue.handleStalled()),
     handleTimeouts: () => queueAdapter('handle_timeouts', () => queue.handleTimeouts()),
