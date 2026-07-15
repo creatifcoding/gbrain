@@ -24,19 +24,15 @@ import {
   buildVectorCastFragment,
   EmbeddingColumnNotRegisteredError,
 } from '../../src/core/search/embedding-column.ts';
-import {
-  configureGateway,
-  resetGateway,
-  __setEmbedTransportForTests,
-} from '../../src/core/ai/gateway.ts';
+import { runGatewayTest } from '../helpers/ai-gateway.ts';
 import type { ResolvedColumn } from '../../src/core/types.ts';
 
 let engine: PGLiteEngine;
 let chunkIdA: number;
 let chunkIdB: number;
 
-const VEC1536_A = new Array(1536).fill(0).map((_, i) => 0.001 * (i % 10));
-const VEC1536_B = new Array(1536).fill(0).map((_, i) => 0.002 * (i % 10));
+const VEC1280_A = new Array(1280).fill(0).map((_, i) => 0.001 * (i % 10));
+const VEC1280_B = new Array(1280).fill(0).map((_, i) => 0.002 * (i % 10));
 const VEC1024_A = new Array(1024).fill(0).map((_, i) => 0.5 - 0.001 * (i % 10));
 const VEC1024_B = new Array(1024).fill(0).map((_, i) => 0.4 + 0.001 * (i % 10));
 
@@ -85,11 +81,11 @@ beforeAll(async () => {
   const vecLit = (arr: number[]) => `[${arr.join(',')}]`;
   await (engine as any).db.query(
     `UPDATE content_chunks SET embedding = $1::vector WHERE id = $2`,
-    [vecLit(VEC1536_A), chunkIdA],
+    [vecLit(VEC1280_A), chunkIdA],
   );
   await (engine as any).db.query(
     `UPDATE content_chunks SET embedding = $1::vector WHERE id = $2`,
-    [vecLit(VEC1536_B), chunkIdB],
+    [vecLit(VEC1280_B), chunkIdB],
   );
   await (engine as any).db.query(
     `UPDATE content_chunks SET embedding_voyage = $1::vector WHERE id = $2`,
@@ -103,8 +99,6 @@ beforeAll(async () => {
 
 afterAll(async () => {
   if (engine) await engine.disconnect();
-  __setEmbedTransportForTests(null);
-  resetGateway();
 });
 
 describe('PGLite engine: searchVector accepts ResolvedColumn descriptor (D11)', () => {
@@ -171,7 +165,7 @@ describe('PGLite engine: searchVector accepts ResolvedColumn descriptor (D11)', 
 describe('PGLite engine: getEmbeddingsByChunkIds column param (D9)', () => {
   test('default fetches from embedding (back-compat)', async () => {
     const map = await engine.getEmbeddingsByChunkIds([chunkIdA, chunkIdB]);
-    expect(map.get(chunkIdA)!.length).toBe(1536);
+    expect(map.get(chunkIdA)!.length).toBe(1280);
   });
 
   test('column="embedding_voyage" fetches from voyage column', async () => {
@@ -192,23 +186,14 @@ describe('PGLite engine: getEmbeddingsByChunkIds column param (D9)', () => {
 
 describe('hybridSearch + resolver — unknown column at entry (D11)', () => {
   test('unknown name in opts.embeddingColumn throws via resolver', async () => {
-    // configureGateway with a transport stub so we don't hit a real API.
-    configureGateway({
-      embedding_model: 'openai:text-embedding-3-large',
-      embedding_dimensions: 1536,
-      env: { OPENAI_API_KEY: 'sk-test' },
-    });
-    __setEmbedTransportForTests(async () => ({
-      embeddings: [new Array(1536).fill(0)],
-      usage: { tokens: 0 },
-    } as any));
+    // The unknown column fails before any provider transport is needed.
 
     let threw: Error | null = null;
     try {
-      await hybridSearch(engine, 'cats', {
+      await runGatewayTest(hybridSearch(engine, 'cats', {
         embeddingColumn: 'nonexistent_column',
         limit: 5,
-      });
+      }));
     } catch (e) {
       threw = e as Error;
     }
@@ -221,7 +206,7 @@ describe('buildVectorCastFragment — engine SQL composer (D3)', () => {
     const r: ResolvedColumn = {
       name: 'embedding',
       type: 'vector',
-      dimensions: 1536,
+      dimensions: 1280,
       embeddingModel: '',
     };
     const { col, castSql } = buildVectorCastFragment(r);
