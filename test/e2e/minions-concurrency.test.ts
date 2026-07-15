@@ -15,8 +15,10 @@
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
 import { hasDatabase, setupDB, teardownDB, getConn, getEngine } from './helpers.ts';
 import { PostgresEngine } from '../../src/core/postgres-engine.ts';
-import { MinionQueue } from '../../src/core/minions/queue.ts';
-import { MinionWorker } from '../../src/core/minions/worker.ts';
+import { makeMinionQueueService } from '../../src/core/minions/effect-services.ts';
+import { makeMinionWorkerService } from '../../src/core/minions/worker-effect.ts';
+import { Effect } from 'effect';
+import { runGatewayRuntimeTest } from '../helpers/ai-gateway.ts';
 import { runMigrations } from '../../src/core/migrate.ts';
 
 const skip = !hasDatabase();
@@ -55,10 +57,10 @@ describeE2E('E2E: Minions concurrent claim (FOR UPDATE SKIP LOCKED)', () => {
 
     try {
       // Submit 20 jobs through whichever engine; the queue table is shared
-      const submitQueue = new MinionQueue(engineA);
+      const submitQueue = makeMinionQueueService(engineA);
       const submitted: number[] = [];
       for (let i = 0; i < 20; i++) {
-        const job = await submitQueue.add('echo', { i });
+        const job = await Effect.runPromise(submitQueue.add('echo', { i }));
         submitted.push(job.id);
       }
       expect(submitted.length).toBe(20);
@@ -68,36 +70,44 @@ describeE2E('E2E: Minions concurrent claim (FOR UPDATE SKIP LOCKED)', () => {
       const claimedByA: number[] = [];
       const claimedByB: number[] = [];
 
-      const handlerA = async (ctx: any) => {
-        claimedByA.push(ctx.id);
-        await new Promise(r => setTimeout(r, 20));
-        return { i: ctx.data.i, by: 'A' };
-      };
-      const handlerB = async (ctx: any) => {
-        claimedByB.push(ctx.id);
-        await new Promise(r => setTimeout(r, 20));
-        return { i: ctx.data.i, by: 'B' };
-      };
+      const handlerA = (ctx: { readonly id: number; readonly data: Record<string, unknown> }) =>
+        Effect.sync(() => claimedByA.push(ctx.id)).pipe(
+          Effect.andThen(Effect.sleep(20)),
+          Effect.as({ i: ctx.data.i, by: 'A' }),
+        );
+      const handlerB = (ctx: { readonly id: number; readonly data: Record<string, unknown> }) =>
+        Effect.sync(() => claimedByB.push(ctx.id)).pipe(
+          Effect.andThen(Effect.sleep(20)),
+          Effect.as({ i: ctx.data.i, by: 'B' }),
+        );
 
-      const workerA = new MinionWorker(engineA, {
-        concurrency: 4,
-        pollInterval: 50,
-        lockDuration: 10_000,
-        stalledInterval: 60_000,
-      });
-      const workerB = new MinionWorker(engineB, {
-        concurrency: 4,
-        pollInterval: 50,
-        lockDuration: 10_000,
-        stalledInterval: 60_000,
-      });
+      const workerA = await Effect.runPromise(makeMinionWorkerService(
+        makeMinionQueueService(engineA),
+        {
+          concurrency: 4,
+          pollInterval: 50,
+          lockDuration: 10_000,
+          stalledInterval: 60_000,
+        },
+      ));
+      const workerB = await Effect.runPromise(makeMinionWorkerService(
+        makeMinionQueueService(engineB),
+        {
+          concurrency: 4,
+          pollInterval: 50,
+          lockDuration: 10_000,
+          stalledInterval: 60_000,
+        },
+      ));
 
-      workerA.register('echo', handlerA);
-      workerB.register('echo', handlerB);
+      await Effect.runPromise(Effect.all([
+        workerA.register('echo', handlerA),
+        workerB.register('echo', handlerB),
+      ]));
 
       // Start both workers; they race to drain the 20 jobs
-      const startA = workerA.start();
-      const startB = workerB.start();
+      const startA = runGatewayRuntimeTest(Effect.scoped(workerA.run));
+      const startB = runGatewayRuntimeTest(Effect.scoped(workerB.run));
 
       // Poll until all 20 jobs are completed (or timeout safety)
       const deadline = Date.now() + 30_000;
@@ -108,11 +118,10 @@ describeE2E('E2E: Minions concurrent claim (FOR UPDATE SKIP LOCKED)', () => {
           `SELECT count(*)::int AS n FROM minion_jobs WHERE status = 'completed'`
         );
         if (rows[0].n === 20) { done = true; break; }
-        await new Promise(r => setTimeout(r, 50));
+        await Effect.runPromise(Effect.sleep(50));
       }
 
-      workerA.stop();
-      workerB.stop();
+      await Effect.runPromise(Effect.all([workerA.stop, workerB.stop]));
       await Promise.all([startA, startB]);
 
       expect(done).toBe(true);
