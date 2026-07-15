@@ -16,18 +16,26 @@
  */
 
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
+import { Effect, Fiber, Layer } from 'effect';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
-import { MinionQueue } from '../../src/core/minions/queue.ts';
-import { MinionWorker } from '../../src/core/minions/worker.ts';
+import {
+  makeMinionQueueService,
+  type MinionQueueEffectService,
+} from '../../src/core/minions/effect-services.ts';
+import {
+  MinionWorkerService,
+  makeMinionWorkerLayer,
+} from '../../src/core/minions/worker-effect.ts';
 import { RateLeaseUnavailableError } from '../../src/core/minions/handlers/subagent.ts';
+import { makeGatewayTestRuntimeLayer } from '../helpers/ai-gateway.ts';
 let engine: PGLiteEngine;
-let queue: MinionQueue;
+let queue: MinionQueueEffectService;
 
 beforeAll(async () => {
   engine = new PGLiteEngine();
   await engine.connect({});
   await engine.initSchema();
-  queue = new MinionQueue(engine);
+  queue = makeMinionQueueService(engine);
 }, 60_000);
 
 afterAll(async () => {
@@ -44,58 +52,64 @@ beforeEach(async () => {
 
 describe('v0.41 field-report repro (Bug 2 IRON-RULE regression)', () => {
   test('subagent batch under lease pressure completes; zero dead-from-lease-pressure', async () => {
-    // Submit 12 jobs (small enough to run in <30s test time; large enough
-    // to thrash the lease cap). Each handler simulates the real subagent's
-    // RateLeaseUnavailableError when lease is full.
     const jobCount = 12;
-    const ids: number[] = [];
-    for (let i = 0; i < jobCount; i++) {
-      const j = await queue.add(
-        'subagent-repro',
-        { prompt: `job ${i}` },
-        { max_attempts: 3 }, // matches the original field-report bug class
-      );
-      ids.push(j.id);
-    }
+    const ids = await Effect.runPromise(
+      Effect.forEach(
+        Array.from({ length: jobCount }, (_, index) => index),
+        (index) => queue.add(
+          'subagent-repro',
+          { prompt: `job ${index}` },
+          { max_attempts: 3 },
+        ).pipe(Effect.map((job) => job.id)),
+      ),
+    );
 
-    // Each job bounces twice then succeeds — pre-v0.41 this dead-lettered
-    // on the 3rd bounce; post-v0.41 bypass keeps attempts_made at 0.
     const claimCount = new Map<number, number>();
-    const worker = new MinionWorker(engine, { pollInterval: 30 });
-    worker.register('subagent-repro', async (ctx) => {
-      const n = (claimCount.get(ctx.id) ?? 0) + 1;
-      claimCount.set(ctx.id, n);
-      if (n <= 2) {
-        throw new RateLeaseUnavailableError('anthropic:messages', 8, 8);
-      }
-      return { result: `done after ${n} attempts` };
-    });
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function*() {
+          const worker = yield* MinionWorkerService;
+          yield* worker.register('subagent-repro', (ctx) =>
+            Effect.sync(() => {
+              const count = (claimCount.get(ctx.id) ?? 0) + 1;
+              claimCount.set(ctx.id, count);
+              return count;
+            }).pipe(
+              Effect.flatMap((count) => count <= 2
+                ? Effect.fail(new RateLeaseUnavailableError('anthropic:messages', 8, 8))
+                : Effect.succeed({ result: `done after ${count} attempts` })),
+            ),
+          );
 
-    const workerPromise = worker.start();
-    // Give the worker enough wall-clock for 12 jobs × 2 bounces × ~2s
-    // jitter avg + 1 success per job. Pad generously.
-    await new Promise(r => setTimeout(r, 25_000));
-    worker.stop();
-    await workerPromise;
+          const workerFiber = yield* Effect.forkScoped(worker.run);
+          yield* Effect.sleep(25_000);
+          yield* worker.stop;
+          yield* Fiber.join(workerFiber);
+        }),
+      ).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            makeGatewayTestRuntimeLayer(),
+            makeMinionWorkerLayer(queue, { pollInterval: 30 }),
+          ),
+        ),
+      ),
+    );
 
-    // Every job should be completed.
-    const final = await Promise.all(ids.map(id => queue.getJob(id)));
-    const completed = final.filter(j => j!.status === 'completed').length;
-    const dead = final.filter(j => j!.status === 'dead').length;
+    const final = await Effect.runPromise(Effect.forEach(ids, (id) => queue.getJob(id)));
+    const completed = final.filter((job) => job?.status === 'completed').length;
+    const dead = final.filter((job) => job?.status === 'dead').length;
     expect(completed).toBe(jobCount);
     expect(dead).toBe(0);
 
-    // attempts_made stayed at 0 for every job (lease bounces don't burn).
-    for (const j of final) {
-      expect(j!.attempts_made).toBe(0);
+    for (const job of final) {
+      expect(job?.attempts_made).toBe(0);
     }
 
-    // Audit rows written for every bounce.
     const auditRows = await engine.executeRaw<{ count: string }>(
       `SELECT count(*)::text AS count FROM minion_lease_pressure_log`,
     );
     const auditCount = parseInt(auditRows[0]!.count, 10);
-    // jobCount × 2 bounces = 24 audit rows expected.
     expect(auditCount).toBe(jobCount * 2);
   }, 35_000);
 });

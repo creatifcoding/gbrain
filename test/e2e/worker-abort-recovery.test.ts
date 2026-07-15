@@ -13,18 +13,26 @@
  */
 
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
+import { Effect, Fiber, Layer } from 'effect';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
-import { MinionQueue } from '../../src/core/minions/queue.ts';
-import { MinionWorker } from '../../src/core/minions/worker.ts';
+import {
+  makeMinionQueueService,
+  type MinionQueueEffectService,
+} from '../../src/core/minions/effect-services.ts';
+import {
+  MinionWorkerService,
+  makeMinionWorkerLayer,
+} from '../../src/core/minions/worker-effect.ts';
+import { makeGatewayTestRuntimeLayer } from '../helpers/ai-gateway.ts';
 
 let engine: PGLiteEngine;
-let queue: MinionQueue;
+let queue: MinionQueueEffectService;
 
 beforeAll(async () => {
   engine = new PGLiteEngine();
   await engine.connect({ database_url: '' });
   await engine.initSchema();
-  queue = new MinionQueue(engine);
+  queue = makeMinionQueueService(engine);
 });
 
 afterAll(async () => {
@@ -35,144 +43,128 @@ beforeEach(async () => {
   await engine.executeRaw('DELETE FROM minion_jobs');
 });
 
+const workerTestLayer = (options: { readonly concurrency?: number }) =>
+  Layer.mergeAll(
+    makeGatewayTestRuntimeLayer(),
+    makeMinionWorkerLayer(queue, {
+      pollInterval: 50,
+      concurrency: options.concurrency,
+    }),
+  );
+
 describe('E2E: worker abort recovery (2026-04-24 regression)', () => {
   test('worker recovers from timed-out handler and processes next job', async () => {
-    // Step 1: Submit a slow job with a short timeout
-    const slowJob = await queue.add('slow-handler', { type: 'slow' }, {
+    const slowJob = await Effect.runPromise(queue.add('slow-handler', { type: 'slow' }, {
       timeout_ms: 200,
       max_attempts: 1,
-    });
-
-    // Step 2: Submit a fast job that should run AFTER the slow one times out
-    const fastJob = await queue.add('fast-handler', { type: 'fast' }, {
+    }));
+    const fastJob = await Effect.runPromise(queue.add('fast-handler', { type: 'fast' }, {
       max_attempts: 1,
-    });
+    }));
 
     let slowHandlerAborted = false;
     let fastHandlerExecuted = false;
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function*() {
+          const worker = yield* MinionWorkerService;
+          yield* worker.register(
+            'slow-handler',
+            () => Effect.never.pipe(Effect.onInterrupt(() => Effect.sync(() => {
+              slowHandlerAborted = true;
+            }))),
+          );
+          yield* worker.register('fast-handler', () =>
+            Effect.sync(() => {
+              fastHandlerExecuted = true;
+            }).pipe(Effect.as({ done: true })));
+          const workerFiber = yield* Effect.forkScoped(worker.run);
+          yield* Effect.sleep(1_000);
+          yield* worker.stop;
+          yield* Fiber.join(workerFiber);
+        }),
+      ).pipe(Effect.provide(workerTestLayer({ concurrency: 1 }))),
+    );
 
-    const worker = new MinionWorker(engine, {
-      pollInterval: 50,
-      concurrency: 1, // Single slot — forces sequential execution
-    });
-
-    // Slow handler: respects AbortSignal (the fix path)
-    worker.register('slow-handler', async (ctx) => {
-      // Simulate expensive work (like extract scanning 54K pages)
-      while (!ctx.signal.aborted) {
-        await new Promise(r => setTimeout(r, 20));
-      }
-      slowHandlerAborted = true;
-      throw ctx.signal.reason || new Error('aborted');
-    });
-
-    // Fast handler: just completes
-    worker.register('fast-handler', async () => {
-      fastHandlerExecuted = true;
-      return { done: true };
-    });
-
-    // Step 3: Start worker
-    const workerPromise = worker.start();
-
-    // Step 4: Wait for slow job timeout (200ms) + handler abort + fast job execution
-    await new Promise(r => setTimeout(r, 1000));
-
-    // Step 5: Stop worker
-    worker.stop();
-    await workerPromise;
-
-    // Step 6: Verify
     expect(slowHandlerAborted).toBe(true);
     expect(fastHandlerExecuted).toBe(true);
-
-    const slowResult = await queue.getJob(slowJob.id);
-    expect(slowResult!.status).toBe('dead');
-
-    const fastResult = await queue.getJob(fastJob.id);
-    expect(fastResult!.status).toBe('completed');
-    expect(fastResult!.result).toEqual({ done: true });
+    const slowResult = await Effect.runPromise(queue.getJob(slowJob.id));
+    expect(slowResult?.status).toBe('dead');
+    const fastResult = await Effect.runPromise(queue.getJob(fastJob.id));
+    expect(fastResult?.status).toBe('completed');
+    expect(fastResult?.result).toEqual({ done: true });
   });
 
   test('concurrency=2 worker still processes jobs while one slot is timing out', async () => {
-    const slowJob = await queue.add('slow-c2', {}, {
+    const slowJob = await Effect.runPromise(queue.add('slow-c2', {}, {
       timeout_ms: 200,
       max_attempts: 1,
-    });
-    const fastJob = await queue.add('fast-c2', {}, { max_attempts: 1 });
+    }));
+    const fastJob = await Effect.runPromise(queue.add('fast-c2', {}, { max_attempts: 1 }));
 
     let slowAborted = false;
     let fastDone = false;
-
-    const worker = new MinionWorker(engine, {
-      pollInterval: 50,
-      concurrency: 2, // Two slots — fast job can run in parallel
-    });
-
-    worker.register('slow-c2', async (ctx) => {
-      while (!ctx.signal.aborted) {
-        await new Promise(r => setTimeout(r, 10));
-      }
-      slowAborted = true;
-      throw new Error('aborted');
-    });
-
-    worker.register('fast-c2', async () => {
-      fastDone = true;
-      return { fast: true };
-    });
-
-    const workerPromise = worker.start();
-    await new Promise(r => setTimeout(r, 600));
-    worker.stop();
-    await workerPromise;
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function*() {
+          const worker = yield* MinionWorkerService;
+          yield* worker.register(
+            'slow-c2',
+            () => Effect.never.pipe(Effect.onInterrupt(() => Effect.sync(() => {
+              slowAborted = true;
+            }))),
+          );
+          yield* worker.register('fast-c2', () =>
+            Effect.sync(() => {
+              fastDone = true;
+            }).pipe(Effect.as({ fast: true })));
+          const workerFiber = yield* Effect.forkScoped(worker.run);
+          yield* Effect.sleep(600);
+          yield* worker.stop;
+          yield* Fiber.join(workerFiber);
+        }),
+      ).pipe(Effect.provide(workerTestLayer({ concurrency: 2 }))),
+    );
 
     expect(slowAborted).toBe(true);
     expect(fastDone).toBe(true);
-
-    const slowResult = await queue.getJob(slowJob.id);
-    expect(slowResult!.status).toBe('dead');
-
-    const fastResult = await queue.getJob(fastJob.id);
-    expect(fastResult!.status).toBe('completed');
+    expect((await Effect.runPromise(queue.getJob(slowJob.id)))?.status).toBe('dead');
+    expect((await Effect.runPromise(queue.getJob(fastJob.id)))?.status).toBe('completed');
   });
 
   test('multiple timeouts in sequence dont permanently wedge worker', async () => {
-    // Submit 3 slow jobs that all timeout + 1 fast job
-    // The fast job MUST execute
-    const slow1 = await queue.add('multi-slow', {}, { timeout_ms: 100, max_attempts: 1 });
-    const slow2 = await queue.add('multi-slow', {}, { timeout_ms: 100, max_attempts: 1 });
-    const slow3 = await queue.add('multi-slow', {}, { timeout_ms: 100, max_attempts: 1 });
-    const fast = await queue.add('multi-fast', {}, { max_attempts: 1 });
+    await Effect.runPromise(Effect.forEach(
+      Array.from({ length: 3 }),
+      () => queue.add('multi-slow', {}, { timeout_ms: 100, max_attempts: 1 }),
+    ));
+    const fast = await Effect.runPromise(queue.add('multi-fast', {}, { max_attempts: 1 }));
 
     let timeoutsHit = 0;
     let fastDone = false;
-
-    const worker = new MinionWorker(engine, { pollInterval: 50, concurrency: 1 });
-
-    worker.register('multi-slow', async (ctx) => {
-      while (!ctx.signal.aborted) {
-        await new Promise(r => setTimeout(r, 10));
-      }
-      timeoutsHit++;
-      throw new Error('aborted');
-    });
-
-    worker.register('multi-fast', async () => {
-      fastDone = true;
-      return { ok: true };
-    });
-
-    const workerPromise = worker.start();
-    // 3 slow jobs × (100ms timeout + overhead) + fast job + margin
-    await new Promise(r => setTimeout(r, 2000));
-    worker.stop();
-    await workerPromise;
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function*() {
+          const worker = yield* MinionWorkerService;
+          yield* worker.register(
+            'multi-slow',
+            () => Effect.never.pipe(Effect.onInterrupt(() => Effect.sync(() => {
+              timeoutsHit++;
+            }))),
+          );
+          yield* worker.register('multi-fast', () =>
+            Effect.sync(() => {
+              fastDone = true;
+            }).pipe(Effect.as({ ok: true })));
+          const workerFiber = yield* Effect.forkScoped(worker.run);
+          yield* Effect.sleep(2_000);
+          yield* worker.stop;
+          yield* Fiber.join(workerFiber);
+        }),
+      ).pipe(Effect.provide(workerTestLayer({ concurrency: 1 }))),
+    );
 
     expect(timeoutsHit).toBe(3);
     expect(fastDone).toBe(true);
-
-    const fastResult = await queue.getJob(fast.id);
-    expect(fastResult!.status).toBe('completed');
+    expect((await Effect.runPromise(queue.getJob(fast.id)))?.status).toBe('completed');
   });
 });

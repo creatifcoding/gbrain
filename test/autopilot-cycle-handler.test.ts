@@ -6,13 +6,18 @@
  * Also covers codex r2 P1-B (source_id validation at primitive layer).
  */
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
+import { Effect, Ref } from 'effect';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
-import { MinionWorker } from '../src/core/minions/worker.ts';
+import { MinionError } from '../src/core/effect/errors.ts';
+import type { AiGateway } from '../src/core/ai/gateway.ts';
+import type { BudgetTrackerService } from '../src/core/budget/budget-tracker.ts';
+import type { MinionWorkerEffectService } from '../src/core/minions/worker-effect.ts';
+import type { EffectMinionHandler, EffectMinionJobContext } from '../src/core/minions/types.ts';
 import { registerBuiltinHandlers } from '../src/commands/jobs.ts';
+import { makeGatewayTestRuntimeLayer } from './helpers/ai-gateway.ts';
 import { mkdtempSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-
 let engine: PGLiteEngine;
 let brainDir: string;
 
@@ -46,22 +51,79 @@ async function seedSource(id: string, opts: { archived?: boolean } = {}): Promis
 }
 
 /**
- * Invoke the autopilot-cycle handler directly by reaching into the worker's
- * handler registry. Bypasses the queue lifecycle entirely — we're testing
- * the handler's logic (source_id validation + archive recheck + pull
- * threading), not queue mechanics.
+ * Captures the registered handler through a complete, deterministic worker
+ * service adapter. This remains a handler-level test: the production worker
+ * lifecycle is intentionally exercised by the dedicated worker E2Es.
  */
-async function runHandlerOnce(jobData: Record<string, unknown>): Promise<{ partial: boolean; status: string; report: any }> {
-  const worker = new MinionWorker(engine, { concurrency: 1 });
-  await registerBuiltinHandlers(worker, engine);
-  const handler = (worker as unknown as { handlers: Map<string, (j: any) => Promise<any>> }).handlers.get('autopilot-cycle');
-  if (!handler) throw new Error('autopilot-cycle handler not registered');
-  return handler({
-    id: 1,
-    name: 'autopilot-cycle',
-    data: jobData,
-    signal: new AbortController().signal,
-  }) as Promise<{ partial: boolean; status: string; report: any }>;
+const autopilotHandler = (): Effect.Effect<EffectMinionHandler, MinionError> =>
+  Effect.gen(function*() {
+    const registered = yield* Ref.make<EffectMinionHandler | null>(null);
+    const worker: MinionWorkerEffectService = {
+      register: (name, handler) => name === 'autopilot-cycle'
+        ? Ref.set(registered, handler)
+        : Effect.void,
+      registeredNames: Effect.succeed([]),
+      health: Effect.succeed({
+        registered: 0,
+        running: 0,
+        stopping: false,
+        rssWatchdogTriggered: false,
+        unhealthy: null,
+      }),
+      stop: Effect.void,
+      run: Effect.never,
+    };
+    yield* registerBuiltinHandlers(worker, engine, { quiet: true });
+    const handler = yield* Ref.get(registered);
+    if (handler === null) {
+      return yield* Effect.fail(new MinionError({
+        reason: 'job_not_found',
+        operation: 'autopilot-cycle handler registration',
+        retryable: false,
+      }));
+    }
+    return handler;
+  });
+
+const handlerContext = (data: Record<string, unknown>): EffectMinionJobContext => ({
+  id: 1,
+  name: 'autopilot-cycle',
+  data,
+  attempts_made: 0,
+  updateProgress: () => Effect.void,
+  updateTokens: () => Effect.void,
+  log: () => Effect.void,
+  isActive: () => Effect.succeed(true),
+  readInbox: () => Effect.succeed([]),
+});
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null;
+
+const asHandlerResult = (value: unknown): { partial: boolean; status: string; report: Record<string, unknown> } => {
+  if (
+    !isRecord(value) ||
+    typeof value.partial !== 'boolean' ||
+    typeof value.status !== 'string' ||
+    !isRecord(value.report)
+  ) {
+    throw new TypeError('autopilot-cycle handler returned an invalid result');
+  }
+  return { partial: value.partial, status: value.status, report: value.report };
+};
+
+function runHandlerOnce(jobData: Record<string, unknown>): Promise<{ partial: boolean; status: string; report: Record<string, unknown> }> {
+  return Effect.runPromise(
+    Effect.gen(function*() {
+      // registerBuiltinHandlers accepts the broad public handler signature.
+      // This test narrows it at the deterministic gateway runtime boundary.
+      const handler: EffectMinionHandler<unknown, AiGateway | BudgetTrackerService> = yield* autopilotHandler();
+      return yield* handler(handlerContext(jobData));
+    }).pipe(
+      Effect.map(asHandlerResult),
+      Effect.provide(makeGatewayTestRuntimeLayer()),
+    ),
+  );
 }
 
 describe('autopilot-cycle handler source_id validation + archive recheck', () => {
@@ -93,13 +155,21 @@ describe('autopilot-cycle handler source_id validation + archive recheck', () =>
   test('malformed source_id (regex fail) throws (codex P1-B)', async () => {
     await expect(
       runHandlerOnce({ repoPath: brainDir, source_id: 'BAD ID', phases: ['lint'] }),
-    ).rejects.toThrow(/invalid source_id/);
+    ).rejects.toMatchObject({
+      reason: 'job_not_found',
+      operation: 'autopilot-cycle.source_id',
+      retryable: false,
+    });
   });
 
   test('non-string source_id throws', async () => {
     await expect(
       runHandlerOnce({ repoPath: brainDir, source_id: 42, phases: ['lint'] }),
-    ).rejects.toThrow(/not a string/);
+    ).rejects.toMatchObject({
+      reason: 'job_not_found',
+      operation: 'autopilot-cycle.source_id',
+      retryable: false,
+    });
   });
 
   test('explicit pull: false overrides default pull: true', async () => {
