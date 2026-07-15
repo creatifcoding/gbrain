@@ -17,7 +17,7 @@
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
 import { setupDB, teardownDB, hasDatabase } from './helpers.ts';
 import { PostgresEngine } from '../../src/core/postgres-engine.ts';
-import { MinionQueue } from '../../src/core/minions/queue.ts';
+import { makeMinionQueueService } from '../../src/core/minions/effect-services.ts';
 import {
   dispatchPerSource,
   selectSourcesForDispatch,
@@ -69,7 +69,7 @@ describeIfDB('autopilot fan-out — Postgres E2E', () => {
     // Default source has no local_path by default — filtered by localPathOnly
     await engine.executeRaw(`UPDATE sources SET local_path = NULL WHERE id = 'default'`);
 
-    const queue = new MinionQueue(engine);
+    const queue = makeMinionQueueService(engine);
     const slot = '2026-05-22T12:00:00.000Z';
     const result = await dispatchPerSource(engine, queue, {
       repoPath: '/tmp',
@@ -106,7 +106,7 @@ describeIfDB('autopilot fan-out — Postgres E2E', () => {
   test('re-dispatch within same slot dedupes via idempotency key', async () => {
     await seedSource('alpha');
     await engine.executeRaw(`UPDATE sources SET local_path = NULL WHERE id = 'default'`);
-    const queue = new MinionQueue(engine);
+    const queue = makeMinionQueueService(engine);
     const slot = '2026-05-22T13:00:00.000Z';
     const opts = {
       repoPath: '/tmp',
@@ -171,7 +171,7 @@ describeIfDB('autopilot fan-out — Postgres E2E', () => {
     for (const id of ['a', 'b', 'c', 'd', 'e']) await seedSource(id);
     await engine.executeRaw(`UPDATE sources SET local_path = NULL WHERE id = 'default'`);
 
-    const queue = new MinionQueue(engine);
+    const queue = makeMinionQueueService(engine);
     const result = await dispatchPerSource(engine, queue, {
       repoPath: '/tmp',
       slot: 'cap-test',
@@ -188,7 +188,7 @@ describeIfDB('autopilot fan-out — Postgres E2E', () => {
   test('empty federated brain (no local_path sources) falls back to legacy single-job dispatch', async () => {
     // Only default source, with no local_path
     await engine.executeRaw(`UPDATE sources SET local_path = NULL WHERE id = 'default'`);
-    const queue = new MinionQueue(engine);
+    const queue = makeMinionQueueService(engine);
     const result = await dispatchPerSource(engine, queue, {
       repoPath: '/tmp/legacy',
       slot: 'legacy-test',

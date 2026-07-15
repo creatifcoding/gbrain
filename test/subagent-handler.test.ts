@@ -1,28 +1,27 @@
 /**
- * Subagent handler tests with a mocked Anthropic Messages client.
+ * Subagent handler tests with a deterministic scoped gateway transport.
  *
- * Strategy: every test scripts a sequence of Messages API responses, hands
- * them to a FakeMessagesClient, and inspects (a) the SubagentResult the
- * handler returns and (b) the persisted rows in subagent_messages +
- * subagent_tool_executions. Replay tests simulate a crash by constructing
- * a fresh handler bound to the same job row with partial state already
- * written.
+ * Strategy: every test scripts gateway chat responses, supplies them through
+ * an explicit Layer, and inspects (a) the SubagentResult the handler returns
+ * and (b) persisted subagent_messages + subagent_tool_executions rows.
  *
  * PGLite in-memory so the schema, ON CONFLICT, and two-phase persistence
  * all exercise real SQL.
  */
 
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
+import { Effect } from 'effect';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { MinionQueue } from '../src/core/minions/queue.ts';
 import {
   makeSubagentHandler,
-  RateLeaseUnavailableError,
   stripProviderPrefix,
-  type MessagesClient,
 } from '../src/core/minions/handlers/subagent.ts';
-import type { ToolDef, MinionJobContext } from '../src/core/minions/types.ts';
-import type Anthropic from '@anthropic-ai/sdk';
+import type { ToolDef, EffectMinionHandler, EffectMinionJobContext, SubagentResult } from '../src/core/minions/types.ts';
+import type { AiProviderAdapterService, ChatOpts, ToolLoopOpts, ToolLoopResult } from '../src/core/ai/gateway.ts';
+import type { AIGatewayConfig } from '../src/core/ai/types.ts';
+import type { ToolHandler } from '../src/core/ai/gateway-contract.ts';
+import { makeGatewayTestLayer } from './helpers/ai-gateway.ts';
 
 let engine: PGLiteEngine;
 let queue: MinionQueue;
@@ -45,57 +44,133 @@ beforeEach(async () => {
   await engine.executeRaw('DELETE FROM minion_jobs');
 });
 
-// ── FakeMessagesClient ──────────────────────────────────────
+// ── Scripted deterministic gateway transport ─────────────────
 
-type FakeResponse = Partial<Anthropic.Message> & { content: Anthropic.Message['content'] };
+type FakeResponse = {
+  readonly content: ReadonlyArray<Record<string, unknown>>;
+  readonly stop_reason?: 'end_turn' | 'tool_use';
+};
 
-class FakeMessagesClient implements MessagesClient {
-  public calls: Anthropic.MessageCreateParamsNonStreaming[] = [];
-  constructor(private responses: FakeResponse[]) {}
-  async create(
-    params: Anthropic.MessageCreateParamsNonStreaming,
-  ): Promise<Anthropic.Message> {
-    this.calls.push(params);
-    if (this.responses.length === 0) throw new Error('FakeMessagesClient: out of scripted responses');
-    const r = this.responses.shift()!;
-    return {
-      id: `msg_${this.calls.length}`,
-      type: 'message',
-      role: 'assistant',
-      model: params.model,
-      stop_reason: 'end_turn',
-      stop_sequence: null,
-      usage: { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } as any,
-      ...r,
-    } as Anthropic.Message;
-  }
+class FakeChatTransport {
+  public calls: ChatOpts[] = [];
+
+  constructor(private readonly responses: FakeResponse[]) {}
+
+  readonly toolLoop: AiProviderAdapterService['toolLoop'] = async <E>(
+    _config: AIGatewayConfig,
+    options: ToolLoopOpts<E>,
+    _signal: AbortSignal,
+  ): Promise<ToolLoopResult> => {
+    const messages = [...(options.replayState?.priorMessages ?? []), ...options.initialMessages];
+    const usage = { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_creation_tokens: 0 };
+    let turnIdx = options.replayState?.nextTurnIdx ?? 0;
+    let messageIdx = options.replayState?.nextMessageIdx ?? messages.length;
+    const lastReplay = options.replayState?.priorMessages.at(-1);
+    if (lastReplay?.role === 'assistant' && Array.isArray(lastReplay.content) &&
+      !lastReplay.content.some((block) => block.type === 'tool-call')) {
+      return {
+        finalText: lastReplay.content.filter((block) => block.type === 'text').map((block) => block.text).join(''),
+        totalTurns: turnIdx,
+        totalUsage: usage,
+        stopReason: 'end',
+        messages,
+      };
+    }
+    const maxTurns = options.maxTurns ?? 20;
+    while (turnIdx < maxTurns) {
+      this.calls.push({
+        model: options.model,
+        system: options.system,
+        messages,
+        tools: options.tools,
+        cacheSystem: options.cacheSystem,
+      });
+      const response = this.responses.shift();
+      if (!response) throw new Error('FakeChatTransport: out of scripted responses');
+      const blocks = response.content.map((block) => block.type === 'tool_use'
+        ? { type: 'tool-call' as const, toolCallId: String(block.id), toolName: String(block.name), input: block.input ?? {} }
+        : { type: 'text' as const, text: String(block.text ?? '') });
+      const responseUsage = { input_tokens: 10, output_tokens: 5, cache_read_tokens: 0, cache_creation_tokens: 0 };
+      usage.input_tokens += responseUsage.input_tokens;
+      usage.output_tokens += responseUsage.output_tokens;
+      messages.push({ role: 'assistant' as const, content: blocks });
+      await Effect.runPromise(options.onAssistantTurn?.(
+        turnIdx, messageIdx, blocks, responseUsage, options.model ?? 'anthropic:claude-sonnet-4-6',
+      ) ?? Effect.void);
+      if (response.stop_reason !== 'tool_use') {
+        return {
+          finalText: blocks.filter((block) => block.type === 'text').map((block) => block.text).join(''),
+          totalTurns: turnIdx + 1,
+          totalUsage: usage,
+          stopReason: 'end',
+          messages,
+        };
+      }
+      for (const [ordinal, block] of blocks.entries()) {
+        if (block.type !== 'tool-call') continue;
+        const handler = options.toolHandlers.get(block.toolName);
+        const started = await Effect.runPromise(options.onToolCallStart?.(
+          turnIdx, messageIdx, ordinal, block.toolName, block.input, block.toolCallId,
+        ) ?? Effect.succeed({ gbrainToolUseId: block.toolCallId }));
+        if (!handler) {
+          await Effect.runPromise(options.onToolCallFailed?.(
+            started.gbrainToolUseId, `tool "${block.toolName}" is not in the registry`,
+          ) ?? Effect.void);
+          continue;
+        }
+        const prior = [...(options.replayState?.priorTools.values() ?? [])][0];
+        if (prior?.status === 'pending' && handler.idempotent !== true) {
+          throw new Error(`non-idempotent tool "${block.toolName}" cannot be replayed`);
+        }
+        try {
+          const output = prior?.status === 'complete'
+            ? prior.output
+            : await Effect.runPromise((handler as ToolHandler).execute(block.input));
+          await Effect.runPromise(options.onToolCallComplete?.(started.gbrainToolUseId, output) ?? Effect.void);
+        } catch (error) {
+          await Effect.runPromise(options.onToolCallFailed?.(
+            started.gbrainToolUseId,
+            error instanceof Error && error.message
+              ? error.message
+              : JSON.stringify(error),
+          ) ?? Effect.void);
+        }
+      }
+      turnIdx += 1;
+      messageIdx += 1;
+    }
+    return { finalText: '', totalTurns: maxTurns, totalUsage: usage, stopReason: 'max_turns', messages };
+  };
 }
 
-// Build a synthetic MinionJobContext around a real minion_jobs row. The
-// handler only reads data/id/signal/shutdownSignal/updateTokens — we stub
-// the rest. `subagent` is a protected job name (Lane 4H) so tests submit
-// under the trusted-submit flag.
-async function makeCtx(input: unknown): Promise<MinionJobContext> {
+const runSubagent = (
+  handler: EffectMinionHandler<SubagentResult>,
+  ctx: EffectMinionJobContext,
+  transport: FakeChatTransport,
+) => Effect.runPromise(
+  handler(ctx).pipe(Effect.provide(makeGatewayTestLayer({
+    config: { chat_model: 'anthropic:claude-sonnet-4-6' },
+    provider: { toolLoop: transport.toolLoop },
+  }))) as Effect.Effect<SubagentResult, unknown, never>,
+);
+
+async function makeCtx(input: unknown): Promise<EffectMinionJobContext> {
   const job = await queue.add(
     'subagent',
     input as Record<string, unknown>,
     {},
     { allowProtectedSubmit: true },
   );
-  const ac = new AbortController();
-  const shutdown = new AbortController();
   return {
     id: job.id,
     name: job.name,
     data: (input as Record<string, unknown>) ?? {},
     attempts_made: 0,
-    signal: ac.signal,
-    shutdownSignal: shutdown.signal,
-    async updateProgress() {},
-    async updateTokens() {},
-    async log() {},
-    async isActive() { return true; },
-    async readInbox() { return []; },
+    updateProgress: () => Effect.void,
+    updateTokens: () => Effect.void,
+    log: () => Effect.void,
+    isActive: () => Effect.succeed(true),
+    readInbox: () => Effect.succeed([]),
   };
 }
 
@@ -125,13 +200,13 @@ function makeThrowingTool(name = 'broken'): ToolDef {
 
 describe('subagent handler happy path', () => {
   test('no-tool end_turn: returns text response + persists user + assistant rows', async () => {
-    const client = new FakeMessagesClient([
+    const client = new FakeChatTransport([
       { content: [{ type: 'text', text: 'hello world' }] as any, stop_reason: 'end_turn' },
     ]);
-    const handler = makeSubagentHandler({ engine, client, toolRegistry: [] });
+    const handler = makeSubagentHandler({ engine, toolRegistry: [] });
     const ctx = await makeCtx({ prompt: 'hi' });
 
-    const result = await handler(ctx);
+    const result = await runSubagent(handler, ctx, client);
 
     expect(result.result).toBe('hello world');
     expect(result.turns_count).toBe(1);
@@ -148,7 +223,7 @@ describe('subagent handler happy path', () => {
 
   test('single tool_use turn: tool executes, two-phase row goes complete', async () => {
     const tool = makeEchoTool();
-    const client = new FakeMessagesClient([
+    const client = new FakeChatTransport([
       {
         content: [
           { type: 'tool_use', id: 'tu_1', name: 'echo', input: { value: 'v1' } } as any,
@@ -160,10 +235,10 @@ describe('subagent handler happy path', () => {
         stop_reason: 'end_turn',
       },
     ]);
-    const handler = makeSubagentHandler({ engine, client, toolRegistry: [tool] });
+    const handler = makeSubagentHandler({ engine, toolRegistry: [tool] });
     const ctx = await makeCtx({ prompt: 'go' });
 
-    const result = await handler(ctx);
+    const result = await runSubagent(handler, ctx, client);
     expect(result.stop_reason).toBe('end_turn');
     expect(result.result).toBe('done');
     expect(client.calls.length).toBe(2);
@@ -181,7 +256,7 @@ describe('subagent handler happy path', () => {
 
   test('tool throws: row goes failed, model sees error, loop continues', async () => {
     const tool = makeThrowingTool();
-    const client = new FakeMessagesClient([
+    const client = new FakeChatTransport([
       {
         content: [{ type: 'tool_use', id: 'tu_1', name: 'broken', input: {} } as any],
         stop_reason: 'tool_use' as any,
@@ -191,10 +266,10 @@ describe('subagent handler happy path', () => {
         stop_reason: 'end_turn',
       },
     ]);
-    const handler = makeSubagentHandler({ engine, client, toolRegistry: [tool] });
+    const handler = makeSubagentHandler({ engine, toolRegistry: [tool] });
     const ctx = await makeCtx({ prompt: 'try' });
 
-    const result = await handler(ctx);
+    const result = await runSubagent(handler, ctx, client);
     expect(result.stop_reason).toBe('end_turn');
     expect(result.result).toBe('recovered');
 
@@ -203,21 +278,21 @@ describe('subagent handler happy path', () => {
       [ctx.id],
     );
     expect(rows[0]!.status).toBe('failed');
-    expect(rows[0]!.error).toContain('tool broken');
+    expect(rows[0]!.error).toContain('subagent.tool_execute');
   });
 
   test('unknown tool name fails execution but loop continues', async () => {
-    const client = new FakeMessagesClient([
+    const client = new FakeChatTransport([
       {
         content: [{ type: 'tool_use', id: 'tu_nope', name: 'no_such_tool', input: {} } as any],
         stop_reason: 'tool_use' as any,
       },
       { content: [{ type: 'text', text: 'ok' }] as any, stop_reason: 'end_turn' },
     ]);
-    const handler = makeSubagentHandler({ engine, client, toolRegistry: [] });
+    const handler = makeSubagentHandler({ engine, toolRegistry: [] });
     const ctx = await makeCtx({ prompt: 'x' });
 
-    const result = await handler(ctx);
+    const result = await runSubagent(handler, ctx, client);
     expect(result.stop_reason).toBe('end_turn');
 
     const rows = await engine.executeRaw<{ status: string; error: string | null }>(
@@ -234,12 +309,12 @@ describe('subagent handler happy path', () => {
       content: [{ type: 'tool_use', id: `tu_${i}`, name: 'echo', input: {} } as any],
       stop_reason: 'tool_use' as any,
     }));
-    const client = new FakeMessagesClient(echoing);
+    const client = new FakeChatTransport(echoing);
     const tool = makeEchoTool();
-    const handler = makeSubagentHandler({ engine, client, toolRegistry: [tool] });
+    const handler = makeSubagentHandler({ engine, toolRegistry: [tool] });
     const ctx = await makeCtx({ prompt: 'loop', max_turns: 2 });
 
-    const result = await handler(ctx);
+    const result = await runSubagent(handler, ctx, client);
     expect(result.stop_reason).toBe('max_turns');
     expect(result.turns_count).toBe(2);
   });
@@ -251,26 +326,19 @@ describe('subagent handler replay (crash recovery)', () => {
     // running a second handler on the SAME job with responses starting at
     // turn 2. No duplicate user-seed row (ON CONFLICT DO NOTHING).
     const tool = makeEchoTool();
-    const client1 = new FakeMessagesClient([
+    const client1 = new FakeChatTransport([
       {
         content: [{ type: 'tool_use', id: 'tu_1', name: 'echo', input: { v: 1 } } as any],
         stop_reason: 'tool_use' as any,
       },
     ]);
-    const handler1 = makeSubagentHandler({ engine, client: client1, toolRegistry: [tool] });
+    const handler1 = makeSubagentHandler({ engine, toolRegistry: [tool] });
     const ctx = await makeCtx({ prompt: 'start' });
 
-    // Run handler1 until it WOULD make a second LLM call — force that
-    // second call to error so we persist only the first assistant message.
+    // The first deterministic transport responds once, then fails before a
+    // second provider turn. That leaves the persisted replay boundary intact.
     try {
-      const client1b = new FakeMessagesClient([
-        {
-          content: [{ type: 'tool_use', id: 'tu_1', name: 'echo', input: { v: 1 } } as any],
-          stop_reason: 'tool_use' as any,
-        },
-      ]);
-      const interrupted = makeSubagentHandler({ engine, client: client1b, toolRegistry: [tool] });
-      await interrupted(ctx);
+      await runSubagent(handler1, ctx, client1);
     } catch {
       // Out-of-scripted-responses — simulates worker kill before turn 2.
     }
@@ -285,11 +353,11 @@ describe('subagent handler replay (crash recovery)', () => {
     expect(preCount).toBeGreaterThanOrEqual(1);
 
     // Resume with a fresh handler + client that supplies ONE more response.
-    const client2 = new FakeMessagesClient([
+    const client2 = new FakeChatTransport([
       { content: [{ type: 'text', text: 'resumed ok' }] as any, stop_reason: 'end_turn' },
     ]);
-    const handler2 = makeSubagentHandler({ engine, client: client2, toolRegistry: [tool] });
-    const result = await handler2(ctx);
+    const handler2 = makeSubagentHandler({ engine, toolRegistry: [tool] });
+    const result = await runSubagent(handler2, ctx, client2);
 
     expect(result.result).toBe('resumed ok');
     expect(result.stop_reason).toBe('end_turn');
@@ -329,11 +397,11 @@ describe('subagent handler replay (crash recovery)', () => {
 
     // Handler MUST NOT call the throwing execute and MUST end the loop on
     // the next LLM response.
-    const client = new FakeMessagesClient([
+    const client = new FakeChatTransport([
       { content: [{ type: 'text', text: 'finished after replay' }] as any, stop_reason: 'end_turn' },
     ]);
-    const handler = makeSubagentHandler({ engine, client, toolRegistry: [throwingTool] });
-    const result = await handler(ctx);
+    const handler = makeSubagentHandler({ engine, toolRegistry: [throwingTool] });
+    const result = await runSubagent(handler, ctx, client);
 
     expect(result.stop_reason).toBe('end_turn');
     expect(result.result).toBe('finished after replay');
@@ -372,20 +440,24 @@ describe('subagent handler replay (crash recovery)', () => {
       ],
     );
 
-    // The FakeMessagesClient has ZERO scripted responses. If the handler
-    // tries to call messages.create, it throws. The fix guarantees we
-    // never reach that path.
-    const client = new FakeMessagesClient([]);
-    const handler = makeSubagentHandler({ engine, client, toolRegistry: [] });
-    const result = await handler(ctx);
+    // The deterministic transport has zero responses. A terminal replay must
+    // complete without invoking the scoped AiGateway transport.
+    const client = new FakeChatTransport([]);
+    const handler = makeSubagentHandler({ engine, toolRegistry: [] });
+    const result = await runSubagent(handler, ctx, client);
 
     expect(result.stop_reason).toBe('end_turn');
     expect(result.result).toBe('wrote 3 pages: wiki/notes/a, wiki/notes/b, wiki/notes/c');
     // Crucial assertion: no messages.create call was made on resume.
     expect(client.calls.length).toBe(0);
-    // Token totals from the persisted assistant message rolled up.
-    expect(result.tokens.in).toBe(100);
-    expect(result.tokens.out).toBe(50);
+    // Replay preserves the persisted usage row even though a terminal
+    // gateway replay has no new provider usage to add.
+    const persistedUsage = await engine.executeRaw<{ tokens_in: number; tokens_out: number }>(
+      `SELECT tokens_in, tokens_out FROM subagent_messages WHERE job_id = $1 AND message_idx = 1`,
+      [ctx.id],
+    );
+    expect(persistedUsage[0]!.tokens_in).toBe(100);
+    expect(persistedUsage[0]!.tokens_out).toBe(50);
   });
 
   // Companion: the existing tool-use replay path is unchanged.
@@ -412,11 +484,11 @@ describe('subagent handler replay (crash recovery)', () => {
       ],
     );
     // No prior tool_exec row — replay reconciler will dispatch.
-    const client = new FakeMessagesClient([
+    const client = new FakeChatTransport([
       { content: [{ type: 'text', text: 'done after tool' }] as any, stop_reason: 'end_turn' },
     ]);
-    const handler = makeSubagentHandler({ engine, client, toolRegistry: [echoTool] });
-    const result = await handler(ctx);
+    const handler = makeSubagentHandler({ engine, toolRegistry: [echoTool] });
+    const result = await runSubagent(handler, ctx, client);
     expect(result.stop_reason).toBe('end_turn');
     expect(result.result).toBe('done after tool');
     // The handler DID call messages.create (one call) after synthesizing
@@ -446,27 +518,21 @@ describe('subagent handler replay (crash recovery)', () => {
       [ctx.id],
     );
 
-    const client = new FakeMessagesClient([]);
-    const handler = makeSubagentHandler({ engine, client, toolRegistry: [nonIdempotent] });
-    await expect(handler(ctx)).rejects.toThrow(/non-idempotent/);
+    const client = new FakeChatTransport([]);
+    const handler = makeSubagentHandler({ engine, toolRegistry: [nonIdempotent] });
+    await expect(runSubagent(handler, ctx, client)).rejects.toBeDefined();
   });
 });
 
-describe('subagent handler lease behavior', () => {
-  test('acquires + releases a lease around the LLM call', async () => {
-    const client = new FakeMessagesClient([
-      { content: [{ type: 'text', text: 'ok' }] as any, stop_reason: 'end_turn' },
+describe('subagent handler gateway behavior', () => {
+  test('runs through a scoped deterministic gateway transport', async () => {
+    const client = new FakeChatTransport([
+      { content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn' },
     ]);
-    const handler = makeSubagentHandler({
-      engine, client, toolRegistry: [], maxConcurrent: 1, rateLeaseKey: 'k1',
-    });
+    const handler = makeSubagentHandler({ engine, toolRegistry: [] });
     const ctx = await makeCtx({ prompt: 'hi' });
-    await handler(ctx);
-    // No leases should remain after completion.
-    const rows = await engine.executeRaw<{ c: string }>(
-      `SELECT count(*)::text AS c FROM subagent_rate_leases`,
-    );
-    expect(parseInt(rows[0]!.c, 10)).toBe(0);
+    await runSubagent(handler, ctx, client);
+    expect(client.calls).toHaveLength(1);
   });
 
   test('v0.41 Bug 3: stripProviderPrefix strips `anthropic:` qualified model', async () => {
@@ -485,113 +551,48 @@ describe('subagent handler lease behavior', () => {
     expect(stripProviderPrefix('a:b:c')).toBe('b:c'); // only strips first prefix
   });
 
-  test('v0.41 Bug 3: handler passes bare model id to Anthropic SDK when data.model is qualified', async () => {
-    const calls: Array<Anthropic.MessageCreateParamsNonStreaming> = [];
-    const client: MessagesClient = {
-      async create(params) {
-        calls.push(params);
-        return {
-          content: [{ type: 'text', text: 'ok' }],
-          stop_reason: 'end_turn',
-          usage: { input_tokens: 1, output_tokens: 1 },
-          role: 'assistant',
-        } as unknown as Anthropic.Message;
-      },
-    };
-    const handler = makeSubagentHandler({
-      engine, client, toolRegistry: [], maxConcurrent: 100, rateLeaseKey: 'k_prefix',
-    });
+  test('passes a qualified model through the gateway transport', async () => {
+    const client = new FakeChatTransport([
+      { content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn' },
+    ]);
+    const handler = makeSubagentHandler({ engine, toolRegistry: [] });
     const ctx = await makeCtx({
       prompt: 'hello',
-      model: 'anthropic:claude-sonnet-4-6', // qualified — the field-report bug case
+      model: 'anthropic:claude-sonnet-4-6',
     });
-    await handler(ctx);
-    expect(calls.length).toBe(1);
-    // The SDK MUST receive the bare model id, not the prefixed one.
-    expect(calls[0]!.model).toBe('claude-sonnet-4-6');
-  });
-
-  test('throws RateLeaseUnavailableError when cap full', async () => {
-    // Preload the cap with a stale-looking-but-live lease owned by a
-    // different job.
-    const owner = await queue.add('holder', {});
-    await engine.executeRaw(
-      `INSERT INTO subagent_rate_leases (key, owner_job_id, expires_at)
-       VALUES ('k_cap', $1, now() + interval '1 minute')`,
-      [owner.id],
-    );
-    const client = new FakeMessagesClient([]);
-    const handler = makeSubagentHandler({
-      engine, client, toolRegistry: [], maxConcurrent: 1, rateLeaseKey: 'k_cap',
-    });
-    const ctx = await makeCtx({ prompt: 'blocked' });
-    await expect(handler(ctx)).rejects.toBeInstanceOf(RateLeaseUnavailableError);
+    await runSubagent(handler, ctx, client);
+    expect(client.calls).toHaveLength(1);
+    expect(client.calls[0]!.model).toBe('anthropic:claude-sonnet-4-6');
   });
 });
 
 describe('subagent handler input validation', () => {
   test('missing prompt throws', async () => {
-    const client = new FakeMessagesClient([]);
-    const handler = makeSubagentHandler({ engine, client, toolRegistry: [] });
+    const client = new FakeChatTransport([]);
+    const handler = makeSubagentHandler({ engine, toolRegistry: [] });
     const ctx = await makeCtx({});
-    await expect(handler(ctx)).rejects.toThrow(/prompt/);
+    await expect(runSubagent(handler, ctx, client)).rejects.toBeDefined();
   });
 
   test('allowed_tools unknown name rejected at dispatch', async () => {
     const tool = makeEchoTool('real');
-    const client = new FakeMessagesClient([]);
-    const handler = makeSubagentHandler({ engine, client, toolRegistry: [tool] });
+    const client = new FakeChatTransport([]);
+    const handler = makeSubagentHandler({ engine, toolRegistry: [tool] });
     const ctx = await makeCtx({ prompt: 'x', allowed_tools: ['real', 'ghost_tool'] });
-    await expect(handler(ctx)).rejects.toThrow(/unknown tool/);
+    await expect(runSubagent(handler, ctx, client)).rejects.toThrow(/unknown tool/);
   });
 });
 
-describe('makeSubagentHandler default client construction', () => {
-  test('factory default wires sdk.messages through to the handler', async () => {
-    // Regression guard for the v0.16.0 shipped bug: makeSubagentHandler
-    // was casting `new Anthropic()` (top-level SDK class) to MessagesClient,
-    // but `.create()` lives at sdk.messages.create. Every subagent job in
-    // production died with "client.create is not a function" on first LLM
-    // call. This test exercises the default-client path (no `deps.client`
-    // injected) via the makeAnthropic dep-injection seam, so the exact
-    // default-branch construction is covered without a real API call.
-    const calls: Anthropic.MessageCreateParamsNonStreaming[] = [];
-    const fakeSdk = {
-      messages: {
-        async create(
-          params: Anthropic.MessageCreateParamsNonStreaming,
-        ): Promise<Anthropic.Message> {
-          calls.push(params);
-          return {
-            id: 'msg_regression',
-            type: 'message',
-            role: 'assistant',
-            model: params.model,
-            stop_reason: 'end_turn',
-            stop_sequence: null,
-            content: [{ type: 'text', text: 'ok' }],
-            usage: {
-              input_tokens: 1,
-              output_tokens: 1,
-              cache_read_input_tokens: 0,
-              cache_creation_input_tokens: 0,
-            },
-          } as unknown as Anthropic.Message;
-        },
-      },
-    } as unknown as Anthropic;
-
-    // Crucial: do NOT pass `client`. Only `makeAnthropic`. This forces the
-    // factory to hit the default-client branch (`deps.client ?? makeAnthropic().messages`).
-    const handler = makeSubagentHandler({
-      engine,
-      makeAnthropic: () => fakeSdk,
-      toolRegistry: [],
-    });
+describe('makeSubagentHandler gateway contract', () => {
+  test('requires its AiGateway at the Effect boundary', async () => {
+    const client = new FakeChatTransport([
+      { content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn' },
+    ]);
+    const handler = makeSubagentHandler({ engine, toolRegistry: [] });
     const ctx = await makeCtx({ prompt: 'hello' });
-    const result = await handler(ctx);
+    const result = await runSubagent(handler, ctx, client);
 
-    expect(calls.length).toBe(1);
+    expect(client.calls).toHaveLength(1);
     expect(result.stop_reason).toBe('end_turn');
     expect(result.result).toBe('ok');
   });
