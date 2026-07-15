@@ -20,23 +20,29 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { hybridSearch } from '../../src/core/search/hybrid.ts';
-import {
-  configureGateway,
-  resetGateway,
-  __setEmbedTransportForTests,
-} from '../../src/core/ai/gateway.ts';
 import type { PageInput, SearchOpts } from '../../src/core/types.ts';
 import type { RerankInput, RerankResult } from '../../src/core/ai/gateway.ts';
+import { runGatewayTest } from '../helpers/ai-gateway.ts';
 
 let engine: PGLiteEngine;
 
 const DIMS = 1536; // gateway default embedding dim
 const FAKE_EMB = Array.from({ length: DIMS }, (_, j) => (j === 0 ? 1 : 0.01));
 
-function stubEmbeddings(): void {
-  __setEmbedTransportForTests(async (args: any) => ({
-    embeddings: args.values.map(() => FAKE_EMB),
-  }) as any);
+function runHybrid(query: string, opts?: SearchOpts) {
+  return runGatewayTest(hybridSearch(engine, query, opts), {
+    config: {
+      embedding_model: 'openai:text-embedding-3-large',
+      embedding_dimensions: DIMS,
+    },
+    provider: {
+      embed: async (_config, texts) => texts.map(() => Float32Array.from(FAKE_EMB)),
+      rerank: async (_config, input) => {
+        if (opts?.reranker?.rerankerFn) return opts.reranker.rerankerFn(input);
+        return [];
+      },
+    },
+  });
 }
 
 beforeAll(async () => {
@@ -63,27 +69,12 @@ beforeAll(async () => {
     ]);
   }
 
-  // Configure with sk-test + stubbed embed transport. We DO need the
-  // gateway available (env set + transport stubbed) so hybridSearch
-  // takes the main RRF path — the keyword-only fallback at ~hybrid.ts:409
-  // early-returns BEFORE applyReranker, so a setup that lacks embedding
-  // would never exercise the reranker integration.
-  //
-  // searchVector returns empty lists because chunks have NULL embeddings;
-  // that's fine — vectorLists is `[[]]` (length 1, not 0), so the
-  // keyword-only branch is skipped and the main path runs RRF + dedup +
-  // reranker + budget.
-  configureGateway({
-    embedding_model: 'openai:text-embedding-3-large',
-    embedding_dimensions: DIMS,
-    env: { OPENAI_API_KEY: 'sk-test' },
-  });
-  stubEmbeddings();
+  // The explicit provider layer yields deterministic embeddings. Chunks retain
+  // NULL vectors, so the RRF path still reaches reranking through keyword
+  // candidates without performing any network I/O.
 });
 
 afterAll(async () => {
-  __setEmbedTransportForTests(null);
-  resetGateway();
   await engine.disconnect();
 });
 
@@ -99,7 +90,7 @@ describe('hybridSearch — reranker disabled (pass-through)', () => {
         rerankerFn: async () => { called++; return []; },
       },
     };
-    const out = await hybridSearch(engine, 'alpha', opts);
+    const out = await runHybrid('alpha', opts);
     expect(out.length).toBeGreaterThan(0);
     expect(called).toBe(0);
   });
@@ -120,7 +111,7 @@ describe('hybridSearch — reranker enabled (reorder)', () => {
         },
       },
     };
-    const out = await hybridSearch(engine, 'alpha keyword', opts);
+    const out = await runHybrid('alpha keyword', opts);
     expect(out.length).toBeGreaterThan(0);
     expect(receivedDocs.length).toBeGreaterThan(0);
     expect(receivedDocs.length).toBe(out.length); // when topNIn >= pool, all sent
@@ -144,14 +135,14 @@ describe('hybridSearch — reranker enabled (reorder)', () => {
       },
     };
     // First run: collect the original RRF order (rerankerFn off).
-    const baseline = await hybridSearch(engine, 'alpha keyword', {
+    const baseline = await runHybrid('alpha keyword', {
       ...opts,
       reranker: { ...opts.reranker!, enabled: false },
     });
     originalOrder = baseline.map(r => r.slug);
 
     // Second run: reranker reverses.
-    const reranked = await hybridSearch(engine, 'alpha keyword', opts);
+    const reranked = await runHybrid('alpha keyword', opts);
     const rerankedOrder = reranked.map(r => r.slug);
 
     expect(rerankedOrder).toEqual([...originalOrder].reverse());
@@ -161,7 +152,7 @@ describe('hybridSearch — reranker enabled (reorder)', () => {
     // First baseline. PGLite's hybrid path + dedup may collapse some
     // chunks; we need at least 3 candidates (2 reranked head + 1
     // preserved tail) for this assertion to be meaningful.
-    const baseline = await hybridSearch(engine, 'alpha keyword', { limit: 10 });
+    const baseline = await runHybrid('alpha keyword', { limit: 10 });
     const baselineOrder = baseline.map(r => r.slug);
     expect(baselineOrder.length).toBeGreaterThanOrEqual(3);
 
@@ -172,7 +163,7 @@ describe('hybridSearch — reranker enabled (reorder)', () => {
     // dropping the un-scored tail. This test isolates RERANKER tail mechanics,
     // so disable autocut here — in real balanced mode top_n_in = searchLimit
     // (D4), so topNIn < pool with an un-scored tail never happens by default.
-    const reranked = await hybridSearch(engine, 'alpha keyword', {
+    const reranked = await runHybrid('alpha keyword', {
       limit: 10,
       autocut: false,
       reranker: {
@@ -205,7 +196,7 @@ describe('hybridSearch — reranker enabled (reorder)', () => {
           input.documents.map((_, i) => ({ index: i, relevanceScore: 0.5 - i * 0.05 })),
       },
     };
-    const out = await hybridSearch(engine, 'alpha keyword', opts);
+    const out = await runHybrid('alpha keyword', opts);
     expect(out.length).toBeGreaterThan(0);
     // First result has the highest reranker score (0.5).
     expect((out[0] as any).rerank_score).toBe(0.5);
@@ -214,8 +205,8 @@ describe('hybridSearch — reranker enabled (reorder)', () => {
 
 describe('hybridSearch — fail-open contract end-to-end', () => {
   test('rerankerFn throws → results still come back (RRF order preserved)', async () => {
-    const baseline = await hybridSearch(engine, 'alpha keyword', { limit: 10 });
-    const reranked = await hybridSearch(engine, 'alpha keyword', {
+    const baseline = await runHybrid('alpha keyword', { limit: 10 });
+    const reranked = await runHybrid('alpha keyword', {
       limit: 10,
       reranker: {
         enabled: true,
