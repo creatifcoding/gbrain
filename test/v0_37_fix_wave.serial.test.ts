@@ -12,6 +12,7 @@ import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:tes
 import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import { Redacted } from 'effect';
 
 // Lane A — defaults sweep
 describe('v0.37 Lane A — defaults sweep', () => {
@@ -52,47 +53,33 @@ describe('v0.37 Lane A — defaults sweep', () => {
     expect(sql).toContain('voyage:voyage-4-large');
   });
 
-  test('A.5: embedding-column registry builtin defaults to ZE/1280 on empty config + gateway', async () => {
-    // The registry's resolution chain is cfg > gateway > DEFAULT. With
-    // no cfg AND no gateway, it should fall through to the canonical
-    // default (ZE/1280). Reset gateway first to exercise that path.
-    const { resetGateway } = await import('../src/core/ai/gateway.ts');
+  test('A.5: embedding-column registry builtin defaults to ZE/1280 on empty config', async () => {
     const { getEmbeddingColumnRegistry } = await import('../src/core/search/embedding-column.ts');
-    resetGateway();
-    try {
-      const reg = getEmbeddingColumnRegistry({ engine: 'pglite' } as any);
-      expect(reg['embedding']).toBeDefined();
-      expect(reg['embedding'].provider).toBe('zeroentropyai:zembed-1');
-      expect(reg['embedding'].dimensions).toBe(1280);
-    } finally {
-      // Re-apply legacy preload defaults so the rest of the file's tests
-      // (and subsequent files in this shard) see a configured gateway.
-      const { configureGateway } = await import('../src/core/ai/gateway.ts');
-      configureGateway({
-        embedding_model: 'openai:text-embedding-3-large',
-        embedding_dimensions: 1536,
-        env: { ...process.env },
-      });
-    }
+    const reg = getEmbeddingColumnRegistry({ engine: 'pglite' } as never);
+    expect(reg['embedding']).toBeDefined();
+    expect(reg['embedding'].provider).toBe('zeroentropyai:zembed-1');
+    expect(reg['embedding'].dimensions).toBe(1280);
   });
 
-  test('A.5: registry tracks gateway when cfg is empty (gateway as fallback)', async () => {
-    // The new "gateway tier" of the resolution chain. Tests configure
-    // the gateway to OpenAI/1536 (via preload); registry reflects that
-    // even with empty cfg. Lets test fixtures avoid duplicating the
-    // model config in two places.
+  test('A.5: registry follows the explicit embedding config', async () => {
     const { getEmbeddingColumnRegistry } = await import('../src/core/search/embedding-column.ts');
-    const reg = getEmbeddingColumnRegistry({ engine: 'pglite' } as any);
+    const reg = getEmbeddingColumnRegistry({
+      engine: 'pglite',
+      embedding_model: 'openai:text-embedding-3-large',
+      embedding_dimensions: 1536,
+    } as never);
     expect(reg['embedding']).toBeDefined();
     expect(reg['embedding'].provider).toBe('openai:text-embedding-3-large');
     expect(reg['embedding'].dimensions).toBe(1536);
   });
 
-  test('A.6: isCacheSafe baselines against gateway state (not stale constants)', async () => {
-    // With the preload setting gateway to OpenAI/1536, isCacheSafe
-    // considers a 1536/OpenAI resolved column safe even when cfg has
-    // no embedding_model.
+  test('A.6: isCacheSafe baselines against the explicit config', async () => {
     const { isCacheSafe } = await import('../src/core/search/embedding-column.ts');
+    const config = {
+      engine: 'pglite',
+      embedding_model: 'openai:text-embedding-3-large',
+      embedding_dimensions: 1536,
+    } as never;
     const resolved1536 = {
       name: 'embedding',
       dimensions: 1536,
@@ -100,15 +87,9 @@ describe('v0.37 Lane A — defaults sweep', () => {
       type: 'vector' as const,
       provider: 'openai:text-embedding-3-large',
     };
-    expect(isCacheSafe(resolved1536 as any, { engine: 'pglite' } as any)).toBe(true);
-
-    // Wrong dim → unsafe.
-    const wrongDim = { ...resolved1536, dimensions: 1280 };
-    expect(isCacheSafe(wrongDim as any, { engine: 'pglite' } as any)).toBe(false);
-
-    // Wrong model → unsafe.
-    const wrongModel = { ...resolved1536, embeddingModel: 'voyage:voyage-3-large' };
-    expect(isCacheSafe(wrongModel as any, { engine: 'pglite' } as any)).toBe(false);
+    expect(isCacheSafe(resolved1536 as never, config)).toBe(true);
+    expect(isCacheSafe({ ...resolved1536, dimensions: 1280 } as never, config)).toBe(false);
+    expect(isCacheSafe({ ...resolved1536, embeddingModel: 'voyage:voyage-3-large' } as never, config)).toBe(false);
   });
 });
 
@@ -215,10 +196,10 @@ describe('v0.37 Lane C.3 — ZE key reaches buildGatewayConfig', () => {
         anthropic_api_key: 'test-anth',
       };
       const gwCfg = buildGatewayConfig(cfg as any);
-      expect(gwCfg.env?.ZEROENTROPY_API_KEY).toBe('test-ze-key');
-      // Regression on the existing two keys.
-      expect(gwCfg.env?.OPENAI_API_KEY).toBe('test-oai');
-      expect(gwCfg.env?.ANTHROPIC_API_KEY).toBe('test-anth');
+      const credentials = Redacted.value(gwCfg.credentials);
+      expect(credentials.ZEROENTROPY_API_KEY).toBe('test-ze-key');
+      expect(credentials.OPENAI_API_KEY).toBe('test-oai');
+      expect(credentials.ANTHROPIC_API_KEY).toBe('test-anth');
     } finally {
       if (savedZe !== undefined) process.env.ZEROENTROPY_API_KEY = savedZe;
       if (savedOai !== undefined) process.env.OPENAI_API_KEY = savedOai;
@@ -233,7 +214,7 @@ describe('v0.37 Lane C.3 — ZE key reaches buildGatewayConfig', () => {
       const { buildGatewayConfig } = await import('../src/cli.ts');
       const cfg = { engine: 'pglite' as const, zeroentropy_api_key: 'file-key' };
       const gwCfg = buildGatewayConfig(cfg as any);
-      expect(gwCfg.env?.ZEROENTROPY_API_KEY).toBe('env-wins-key');
+      expect(Redacted.value(gwCfg.credentials).ZEROENTROPY_API_KEY).toBe('env-wins-key');
     } finally {
       if (saved === undefined) delete process.env.ZEROENTROPY_API_KEY;
       else process.env.ZEROENTROPY_API_KEY = saved;
