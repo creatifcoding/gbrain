@@ -11,6 +11,7 @@
  */
 
 import { test, expect, describe, beforeAll, afterAll } from 'bun:test';
+import { Effect } from 'effect';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import {
   readContentChunksEmbeddingDim,
@@ -19,30 +20,13 @@ import {
   resolveSchemaMultimodalDim,
   PGVECTOR_COLUMN_MAX_DIMS,
 } from '../src/core/embedding-dim-check.ts';
-import { configureGateway, resetGateway } from '../src/core/ai/gateway.ts';
 
-// Canonical pattern: single engine per file, init once, disconnect once.
-// The two tests below diverge in whether they want a migrated brain or a
-// pre-initSchema brain — handled by inline reset / second-engine instead of
-// resetting in beforeEach (keeps the migrated state cached for the LATEST case).
+// Canonical pattern: a single engine per file, initialized and disconnected
+// once. Schema dimensions are engine-owned; tests must not mutate gateway
+// process state to influence them.
 let engine: PGLiteEngine;
 
 beforeAll(async () => {
-  // Hermeticity guard (cross-file gateway-state leak class — see CLAUDE.md
-  // "Test-isolation lint and helpers"). initSchema builds the
-  // content_chunks vector column at the gateway's configured dim. The
-  // bunfig preload pins OpenAI/1536, but its beforeEach only re-applies
-  // legacy when the gateway was RESET (throws) — it does NOT correct a
-  // sibling that configured a different LIVE dim (e.g. ZE/1280) and never
-  // reset. Under weight-based shard bin-packing, such a sibling can run
-  // first, so pin 1536 explicitly here BEFORE initSchema (this is exactly
-  // the "call configureGateway() in your own beforeAll" escape hatch the
-  // preload documents). Reset in afterAll so we don't leak 1536 onward.
-  configureGateway({
-    embedding_model: 'openai:text-embedding-3-large',
-    embedding_dimensions: 1536,
-    env: { ...process.env },
-  });
   engine = new PGLiteEngine();
   await engine.connect({});
   await engine.initSchema();
@@ -50,24 +34,13 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await engine.disconnect();
-  resetGateway();
 });
 
 describe('readContentChunksEmbeddingDim', () => {
-  test('returns dims from a migrated brain (1536d via legacy-embedding preload)', async () => {
-    // v0.37 fix wave: the canonical gateway default is now 1280 (ZE).
-    // However, `bunfig.toml` preloads `test/helpers/legacy-embedding-preload.ts`
-    // which configures the gateway to OpenAI/1536 BEFORE any test runs.
-    // This preserves the 20+ test files with hardcoded 1536-d
-    // Float32Array fixtures. So initSchema() under tests produces a
-    // 1536-d column.
-    //
-    // New v0.37 tests that need to assert the ZE/1280 default can call
-    // configureGateway() explicitly in their own beforeAll, which
-    // overrides the preload.
-    const result = await readContentChunksEmbeddingDim(engine);
+  test('returns the current default dimensions from a migrated brain', async () => {
+    const result = await Effect.runPromise(readContentChunksEmbeddingDim(engine));
     expect(result.exists).toBe(true);
-    expect(result.dims).toBe(1536);
+    expect(result.dims).toBe(1280);
   }, 30000);
 
   test('returns { exists: false, dims: null } on a fresh brain (no initSchema)', async () => {
@@ -76,7 +49,7 @@ describe('readContentChunksEmbeddingDim', () => {
     const fresh = new PGLiteEngine();
     await fresh.connect({});
     try {
-      const result = await readContentChunksEmbeddingDim(fresh);
+      const result = await Effect.runPromise(readContentChunksEmbeddingDim(fresh));
       expect(result.exists).toBe(false);
       expect(result.dims).toBeNull();
     } finally {

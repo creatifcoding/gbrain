@@ -13,6 +13,8 @@ import { PostgresEngine } from '../../src/core/postgres-engine.ts';
 import * as db from '../../src/core/db.ts';
 import { importFromContent } from '../../src/core/import-file.ts';
 import { parseMarkdown } from '../../src/core/markdown.ts';
+import { Effect } from 'effect';
+import { makeGatewayTestLayer } from '../helpers/ai-gateway.ts';
 
 // Load .env.testing if present
 const envPath = resolve(import.meta.dir, '../../.env.testing');
@@ -150,7 +152,14 @@ export async function importFixtures() {
     const relPath = relative(FIXTURES_DIR, filePath);
     const content = readFileSync(filePath, 'utf-8');
     const parsed = parseMarkdown(content, relPath);
-    const result = await importFromContent(e, parsed.slug, content, { noEmbed: true });
+    const result = await Effect.runPromise(
+      importFromContent(e, parsed.slug, content, { noEmbed: true }).pipe(
+        Effect.provide(makeGatewayTestLayer()),
+      ),
+    );
+    if (!('slug' in result && 'status' in result && 'chunks' in result)) {
+      throw new Error(`Fixture import was unexpectedly rejected: ${JSON.stringify(result)}`);
+    }
     results.push(result);
   }
 
@@ -165,7 +174,11 @@ export async function importFixture(relativePath: string) {
   const filePath = join(FIXTURES_DIR, relativePath);
   const content = readFileSync(filePath, 'utf-8');
   const parsed = parseMarkdown(content, relativePath);
-  return importFromContent(e, parsed.slug, content, { noEmbed: true });
+  return Effect.runPromise(
+    importFromContent(e, parsed.slug, content, { noEmbed: true }).pipe(
+      Effect.provide(makeGatewayTestLayer()),
+    ),
+  );
 }
 
 /**

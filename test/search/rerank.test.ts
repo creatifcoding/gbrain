@@ -8,6 +8,7 @@ import {
   applyReranker,
   type RerankerOpts,
 } from '../../src/core/search/rerank.ts';
+import { AiError } from '../../src/core/effect/errors.ts';
 import type { SearchResult } from '../../src/core/types.ts';
 
 function result(slug: string, score: number, chunkText: string): SearchResult {
@@ -39,6 +40,15 @@ function run(
 }
 
 const options: RerankerOpts = { enabled: true, topNIn: 3, topNOut: null };
+
+function rerankFailure(reason: AiError['reason']): AiError {
+  return new AiError({
+    reason,
+    provider: 'test',
+    operation: 'rerank',
+    retryable: reason === 'rate_limited' || reason === 'network_failure' || reason === 'timeout',
+  });
+}
 
 describe('applyReranker', () => {
   test('reorders the head and preserves its reranker scores', async () => {
@@ -79,18 +89,30 @@ describe('applyReranker', () => {
     expect((await run('q', results, { ...options, topNIn: 30, topNOut: 10 }, rerank)).length).toBe(10);
   });
 
-  test.each(['auth', 'rate_limit', 'network', 'timeout', 'payload_too_large', 'unknown'] as const)(
+  test.each([
+    'authentication_failed',
+    'rate_limited',
+    'network_failure',
+    'timeout',
+    'payload_too_large',
+    'invalid_response',
+  ] as const)(
     'fails open for %s',
     async (reason) => {
       const results = [result('a', 1, 'A'), result('b', 0.5, 'B')];
-      const output = await run('q', results, { ...options, topNIn: 2 }, () => Effect.fail({ reason }));
+      const output = await run(
+        'q',
+        results,
+        { ...options, topNIn: 2 },
+        () => Effect.fail(rerankFailure(reason)),
+      );
       expect(output).toEqual(results);
     },
   );
 
-  test('fails open for unclassified errors and empty responses', async () => {
+  test('fails open for a provider failure and empty responses', async () => {
     const results = [result('a', 1, 'A')];
-    expect(await run('q', results, options, () => Effect.fail(new Error('upstream down')))).toEqual(results);
+    expect(await run('q', results, options, () => Effect.fail(rerankFailure('invalid_response')))).toEqual(results);
     expect(await run('q', results, options, () => Effect.succeed([]))).toEqual(results);
   });
 

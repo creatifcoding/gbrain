@@ -137,6 +137,43 @@ export interface AiProviderAdapterOperations {
 }
 
 /**
+ * Converts gbrain's provider-neutral ChatMessage[] into AI SDK v6
+ * ModelMessage-compatible records. Tool-result blocks are normalized onto a
+ * dedicated tool role with typed output parts.
+ */
+export function toModelMessages(messages: ReadonlyArray<ChatMessage>): unknown[] {
+  return messages.map((message) => {
+    if (typeof message.content === 'string') return { role: message.role, content: message.content };
+    const blocks = message.content;
+    if (blocks.some((block) => block.type === 'tool-result')) {
+      return {
+        role: 'tool' as const,
+        content: blocks
+          .filter((block): block is Extract<ChatBlock, { type: 'tool-result' }> => block.type === 'tool-result')
+          .map((block) => ({
+            type: 'tool-result' as const,
+            toolCallId: block.toolCallId,
+            toolName: block.toolName,
+            output: block.isError
+              ? { type: 'error-text' as const, value: typeof block.output === 'string' ? block.output : JSON.stringify(block.output) }
+              : (typeof block.output === 'string'
+                ? { type: 'text' as const, value: block.output }
+                : { type: 'json' as const, value: (block.output ?? null) as never }),
+          })),
+      };
+    }
+    return {
+      role: message.role,
+      content: blocks.map((block) => {
+        if (block.type === 'text') return { type: 'text' as const, text: block.text };
+        if (block.type === 'tool-call') return { type: 'tool-call' as const, toolCallId: block.toolCallId, toolName: block.toolName, input: block.input };
+        return block;
+      }),
+    };
+  });
+}
+
+/**
  * Constructs one isolated provider/SDK adapter. The closure owns all provider
  * clients and adaptive state for exactly one Effect Layer instance.
  */
@@ -2188,38 +2225,6 @@ async function generateOcrText(imageBytes: Buffer, mime: string): Promise<string
  * production subagent jobs) throws "messages do not match the ModelMessage[]
  * schema" the moment the model calls a tool. Surfaced by the SkillOpt eval.
  */
-function toModelMessages(messages: ReadonlyArray<ChatMessage>): unknown[] {
-  return messages.map((m) => {
-    if (typeof m.content === 'string') return { role: m.role, content: m.content };
-    const blocks = m.content;
-    if (blocks.some((b) => b.type === 'tool-result')) {
-      // v6: tool results ride on a dedicated `tool` role with structured output.
-      return {
-        role: 'tool' as const,
-        content: blocks
-          .filter((b): b is Extract<ChatBlock, { type: 'tool-result' }> => b.type === 'tool-result')
-          .map((b) => ({
-            type: 'tool-result' as const,
-            toolCallId: b.toolCallId,
-            toolName: b.toolName,
-            output: b.isError
-              ? { type: 'error-text' as const, value: typeof b.output === 'string' ? b.output : JSON.stringify(b.output) }
-              : (typeof b.output === 'string'
-                ? { type: 'text' as const, value: b.output }
-                : { type: 'json' as const, value: (b.output ?? null) as never }),
-          })),
-      };
-    }
-    return {
-      role: m.role,
-      content: blocks.map((b) => {
-        if (b.type === 'text') return { type: 'text' as const, text: b.text };
-        if (b.type === 'tool-call') return { type: 'tool-call' as const, toolCallId: b.toolCallId, toolName: b.toolName, input: b.input };
-        return b;
-      }),
-    };
-  });
-}
 
 
 /**

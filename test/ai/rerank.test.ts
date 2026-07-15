@@ -2,6 +2,7 @@ import { Effect } from 'effect';
 import { describe, expect, test } from 'bun:test';
 
 import { AiGateway } from '../../src/core/ai/gateway.ts';
+import { AiError } from '../../src/core/effect/errors.ts';
 import { makeGatewayTestLayer, type GatewayTestLayerOptions } from '../helpers/ai-gateway.ts';
 import type { RerankInput } from '../../src/core/ai/gateway-contract.ts';
 
@@ -38,8 +39,11 @@ describe('gateway.rerank at the Effect boundary', () => {
       }).pipe(Effect.provide(makeGatewayTestLayer({
         provider: { rerank: async () => Promise.reject({ status }) },
       })))));
-      expect(failure.reason).toBe(reason);
-      expect(failure.operation).toBe('rerank');
+      expect(failure).toBeInstanceOf(AiError);
+      if (failure instanceof AiError) {
+        expect(failure.reason).toBe(reason);
+        expect(failure.operation).toBe('rerank');
+      }
     }
   });
 

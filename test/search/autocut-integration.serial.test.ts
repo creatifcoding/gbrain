@@ -11,24 +11,20 @@
  *  - Per-call autocut:false forces the full top-K even with a cliff (ceiling).
  *  - Composes with adaptive-return without violating the never-empty floor.
  *
- * Serial because it mutates gateway global state (configureGateway +
- * __setEmbedTransportForTests). No API keys; embedding + reranker stubbed.
+ * Serial because it owns a fresh deterministic gateway layer per search. No
+ * API keys or mutable gateway transports are needed.
  */
 
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import { Effect } from 'effect';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { hybridSearch } from '../../src/core/search/hybrid.ts';
-import {
-  configureGateway,
-  resetGateway,
-  __setEmbedTransportForTests,
-} from '../../src/core/ai/gateway.ts';
 import type { PageInput, SearchOpts } from '../../src/core/types.ts';
 import type { RerankInput, RerankResult } from '../../src/core/ai/gateway.ts';
-
+import { makeGatewayTestLayer } from '../helpers/ai-gateway.ts';
 let engine: PGLiteEngine;
 
-const DIMS = 1536;
+const DIMS = 1280;
 const FAKE_EMB = Array.from({ length: DIMS }, (_, j) => (j === 0 ? 1 : 0.01));
 
 beforeAll(async () => {
@@ -51,19 +47,9 @@ beforeAll(async () => {
     ]);
   }
 
-  configureGateway({
-    embedding_model: 'openai:text-embedding-3-large',
-    embedding_dimensions: DIMS,
-    env: { OPENAI_API_KEY: 'sk-test' },
-  });
-  __setEmbedTransportForTests(async (args: any) => ({
-    embeddings: args.values.map(() => FAKE_EMB),
-  }) as any);
 });
 
 afterAll(async () => {
-  __setEmbedTransportForTests(null);
-  resetGateway();
   await engine.disconnect();
 });
 
@@ -84,9 +70,30 @@ function rerankerOpts(scores: number[]): SearchOpts['reranker'] {
   };
 }
 
+function runSearch(query: string, options: SearchOpts) {
+  return Effect.runPromise(
+    hybridSearch(engine, query, { mode: 'balanced', autocut: true, ...options }).pipe(
+      Effect.provide(makeGatewayTestLayer({
+        config: {
+          embedding_model: 'openai:text-embedding-3-large',
+          embedding_dimensions: DIMS,
+        },
+        provider: {
+          embed: async (_config, texts) => texts.map(() => Float32Array.from(FAKE_EMB)),
+          rerank: async (_config, input) => {
+            const override = options.reranker?.rerankerFn;
+            if (!override) return [];
+            return override({ ...input, documents: [...input.documents] });
+          },
+        },
+      })),
+    ),
+  );
+}
+
 describe('autocut — fires on a real cliff', () => {
   test('cliff after rank 2 → result set trimmed to 2', async () => {
-    const out = await hybridSearch(engine, 'alpha keyword', {
+    const out = await runSearch('alpha keyword', {
       limit: 10,
       reranker: rerankerOpts([0.95, 0.9, 0.2, 0.15, 0.1]),
     });
@@ -95,7 +102,7 @@ describe('autocut — fires on a real cliff', () => {
   });
 
   test('cliff after rank 1 → single obvious answer', async () => {
-    const out = await hybridSearch(engine, 'alpha keyword', {
+    const out = await runSearch('alpha keyword', {
       limit: 10,
       reranker: rerankerOpts([0.98, 0.12, 0.1, 0.08, 0.05]),
     });
@@ -105,8 +112,8 @@ describe('autocut — fires on a real cliff', () => {
 
 describe('autocut — declines on a flat curve', () => {
   test('flat rerank scores → full set returned (no trim)', async () => {
-    const baseline = await hybridSearch(engine, 'alpha keyword', { limit: 10 });
-    const out = await hybridSearch(engine, 'alpha keyword', {
+    const baseline = await runSearch('alpha keyword', { limit: 10 });
+    const out = await runSearch('alpha keyword', {
       limit: 10,
       reranker: rerankerOpts([0.9, 0.88, 0.86, 0.84, 0.82]),
     });
@@ -117,8 +124,8 @@ describe('autocut — declines on a flat curve', () => {
 
 describe('autocut — no-op without a reranker (the load-bearing gate)', () => {
   test('reranker disabled → no trim even though autocut is on for the mode', async () => {
-    const baseline = await hybridSearch(engine, 'alpha keyword', { limit: 10 });
-    const out = await hybridSearch(engine, 'alpha keyword', {
+    const baseline = await runSearch('alpha keyword', { limit: 10 });
+    const out = await runSearch('alpha keyword', {
       limit: 10,
       reranker: { enabled: false, topNIn: 30, topNOut: null, rerankerFn: rerankerWithScores([0.95, 0.1]) },
     });
@@ -127,8 +134,8 @@ describe('autocut — no-op without a reranker (the load-bearing gate)', () => {
   });
 
   test('reranker fails open (throws) → no trim (fail-open + autocut no-op)', async () => {
-    const baseline = await hybridSearch(engine, 'alpha keyword', { limit: 10 });
-    const out = await hybridSearch(engine, 'alpha keyword', {
+    const baseline = await runSearch('alpha keyword', { limit: 10 });
+    const out = await runSearch('alpha keyword', {
       limit: 10,
       reranker: {
         enabled: true,
@@ -145,8 +152,8 @@ describe('autocut — no-op without a reranker (the load-bearing gate)', () => {
 
 describe('autocut — ceiling override', () => {
   test('per-call autocut:false forces full top-K even with a cliff', async () => {
-    const baseline = await hybridSearch(engine, 'alpha keyword', { limit: 10 });
-    const out = await hybridSearch(engine, 'alpha keyword', {
+    const baseline = await runSearch('alpha keyword', { limit: 10 });
+    const out = await runSearch('alpha keyword', {
       limit: 10,
       autocut: false,
       reranker: rerankerOpts([0.95, 0.9, 0.2, 0.15, 0.1]),
@@ -158,7 +165,7 @@ describe('autocut — ceiling override', () => {
 
 describe('autocut — composes with adaptive-return (never-empty holds)', () => {
   test('adaptive-return + autocut both on → non-empty, bounded', async () => {
-    const out = await hybridSearch(engine, 'alpha keyword', {
+    const out = await runSearch('alpha keyword', {
       limit: 10,
       adaptiveReturn: true,
       reranker: rerankerOpts([0.95, 0.9, 0.2, 0.15, 0.1]),

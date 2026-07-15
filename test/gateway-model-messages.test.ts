@@ -11,7 +11,8 @@
  * v6 shapes that `generateText` accepts (verified against AI SDK 6.0.174).
  */
 import { describe, test, expect } from 'bun:test';
-import { toModelMessages, type ChatMessage } from '../src/core/ai/gateway.ts';
+import type { ChatMessage } from '../src/core/ai/gateway.ts';
+import { toModelMessages } from '../src/core/ai/provider-adapter.ts';
 
 describe('toModelMessages — v6 ModelMessage shape', () => {
   test('string content passes through unchanged', () => {

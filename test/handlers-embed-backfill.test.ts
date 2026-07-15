@@ -2,9 +2,11 @@ import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:tes
 import { Effect } from 'effect';
 
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
+import { AiGateway } from '../src/core/ai/gateway.ts';
 import { makeEmbedBackfillHandler } from '../src/core/minions/handlers/embed-backfill.ts';
 import { tryAcquireDbLock } from '../src/core/db-lock.ts';
-import { makeBudgetTrackerLayer } from '../src/core/budget/budget-tracker.ts';
+import { type BudgetTrackerService } from '../src/core/budget/budget-tracker.ts';
+import { makeGatewayTestRuntimeLayer } from './helpers/ai-gateway.ts';
 import type { EffectMinionJobContext } from '../src/core/minions/types.ts';
 
 let engine: PGLiteEngine;
@@ -39,8 +41,10 @@ function fakeJob(data: Record<string, unknown>): EffectMinionJobContext {
   };
 }
 
-const run = <A>(effect: Effect.Effect<A, unknown, any>) => Effect.runPromise(
-  effect.pipe(Effect.provide(makeBudgetTrackerLayer({ label: 'test:embed-backfill', maxCostUsd: 10 }))),
+const run = <A, E>(effect: Effect.Effect<A, E, AiGateway | BudgetTrackerService>) => Effect.runPromise(
+  effect.pipe(Effect.provide(makeGatewayTestRuntimeLayer({
+    budget: { label: 'test:embed-backfill', maxCostUsd: 10 },
+  }))),
 );
 
 describe('embed-backfill Effect handler', () => {

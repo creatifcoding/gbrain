@@ -2,6 +2,7 @@ import { Effect } from 'effect';
 import { describe, expect, test } from 'bun:test';
 
 import { AiGateway } from '../../src/core/ai/gateway.ts';
+import { AiError } from '../../src/core/effect/errors.ts';
 import { makeGatewayTestLayer, type GatewayTestLayerOptions } from '../helpers/ai-gateway.ts';
 
 function runEmbed(
@@ -48,7 +49,10 @@ describe('adaptive embedding at the Effect gateway boundary', () => {
       provider: { embed: async () => Promise.reject({ status: 413 }) },
     })))));
 
-    expect(failure.reason).toBe('payload_too_large');
-    expect(failure.operation).toBe('embed');
+    expect(failure).toBeInstanceOf(AiError);
+    if (failure instanceof AiError) {
+      expect(failure.reason).toBe('payload_too_large');
+      expect(failure.operation).toBe('embed');
+    }
   });
 });
