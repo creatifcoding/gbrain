@@ -903,17 +903,22 @@ const importFromContentUnsafe = Effect.fn('GbrainImport.importFromContent')(
   // import. Always called (even with []) so REMOVING an alias from frontmatter
   // clears its row — the content_hash includes non-timestamp frontmatter, so
   // an alias edit changes the hash and reaches this path (not the skip branch).
-  try {
-    const aliasNorms = normalizeAliasList((parsed.frontmatter as Record<string, unknown>).aliases);
-    yield* importPromise('engine.setPageAliases', () => engine.setPageAliases(slug, sourceId ?? 'default', aliasNorms));
-  } catch (e) {
-    if (!isUndefinedTableError(e)) {
-      warnOncePerProcess(
-        'setPageAliases:failed',
-        `[import] page_aliases projection failed (non-fatal): ${e instanceof Error ? e.message : String(e)}`,
-      );
-    }
-  }
+  const aliasNorms = normalizeAliasList(
+    (parsed.frontmatter as Record<string, unknown>).aliases,
+  );
+  yield* importPromise(
+    'engine.setPageAliases',
+    () => engine.setPageAliases(slug, sourceId ?? 'default', aliasNorms),
+  ).pipe(
+    Effect.catch((error) => Effect.sync(() => {
+      if (!isUndefinedTableError(error)) {
+        warnOncePerProcess(
+          'setPageAliases:failed',
+          `[import] page_aliases projection failed (non-fatal): ${error.message}`,
+        );
+      }
+    })),
+  );
 
   return {
     slug,

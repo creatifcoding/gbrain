@@ -10,6 +10,7 @@ import { resetPgliteState } from '../helpers/reset-pglite.ts';
 import { applyAliasHop } from '../../src/core/search/hybrid.ts';
 import { importFromContent } from '../../src/core/import-file.ts';
 import type { SearchResult } from '../../src/core/types.ts';
+import { runGatewayTest } from '../helpers/ai-gateway.ts';
 
 let engine: PGLiteEngine;
 
@@ -39,7 +40,12 @@ describe('pre-migration (no page_aliases table) fail-open', () => {
 
   test('importFromContent with frontmatter aliases does not throw (projection swallows table-missing)', async () => {
     const md = `---\ntype: note\ntitle: X\naliases: [Hall of Light]\n---\nbody`;
-    const res = await importFromContent(engine, 'p/x', md, { sourceId: 'default', noEmbed: true });
+    const res = await runGatewayTest(importFromContent(
+      engine,
+      'p/x',
+      md,
+      { sourceId: 'default', noEmbed: true },
+    ));
     expect(res.status).toBe('imported'); // page write succeeded despite no alias table
   });
 
