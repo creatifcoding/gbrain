@@ -27,14 +27,10 @@
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { importFromContent } from '../../src/core/import-file.ts';
-import {
-  __setEmbedTransportForTests,
-  configureGateway,
-  resetGateway,
-} from '../../src/core/ai/gateway.ts';
+import { runGatewayTest } from '../helpers/ai-gateway.ts';
 import { MARKDOWN_CHUNKER_VERSION } from '../../src/core/chunkers/recursive.ts';
 
-const STUB_DIMS = 1536;
+const STUB_DIMS = 1280;
 
 let engine: PGLiteEngine;
 
@@ -43,32 +39,31 @@ let engine: PGLiteEngine;
 // import-file's wrap step.
 const embedderInputs: string[][] = [];
 
+function importContent(slug: string, content: string) {
+  return runGatewayTest(
+    importFromContent(engine, slug, content, { sourceId: 'default' }),
+    {
+      config: {
+        embedding_model: 'openai:text-embedding-3-large',
+        embedding_dimensions: STUB_DIMS,
+      },
+      provider: {
+        embed: async (_config, texts) => {
+          embedderInputs.push([...texts]);
+          return texts.map(() => new Float32Array(STUB_DIMS).fill(0.001));
+        },
+      },
+    },
+  );
+}
+
 beforeAll(async () => {
   engine = new PGLiteEngine();
   await engine.connect({});
   await engine.initSchema();
-
-  // Configure gateway with a fake API key so embedding provider resolution
-  // succeeds; the transport stub intercepts the actual embedMany call so
-  // no real API request fires.
-  configureGateway({
-    embedding_model: 'openai:text-embedding-3-large',
-    embedding_dimensions: STUB_DIMS,
-    env: { OPENAI_API_KEY: 'sk-test-fake-key-for-stub' },
-  });
-
-  __setEmbedTransportForTests(async ({ values }: any) => {
-    embedderInputs.push([...values]);
-    return {
-      embeddings: values.map(() => new Array<number>(STUB_DIMS).fill(0.001)),
-      usage: { tokens: 0 },
-    } as any;
-  });
 });
 
 afterAll(async () => {
-  __setEmbedTransportForTests(null);
-  resetGateway();
   await engine.disconnect();
 });
 
@@ -92,7 +87,7 @@ This is the body of the page. It will be chunked and embedded.
 
 The wrapper SHOULD prepend the title before sending to the embedder,
 but should NOT mutate what we store as canonical chunk_text.`;
-    await importFromContent(engine, slug, content, { sourceId: 'default' });
+    await importContent(slug, content);
 
     // Verify the embedder saw wrapped text containing the title.
     expect(embedderInputs.length).toBeGreaterThan(0);
@@ -111,9 +106,7 @@ but should NOT mutate what we store as canonical chunk_text.`;
 
   test('pages.contextual_retrieval_mode is stamped after import (D14)', async () => {
     const slug = 'wiki/concepts/post-mode-check';
-    await importFromContent(engine, slug, '---\ntitle: "Test"\n---\n\nBody.', {
-      sourceId: 'default',
-    });
+    await importContent(slug, '---\ntitle: "Test"\n---\n\nBody.');
 
     const rows = await engine.executeRaw<{ mode: string | null; gen: string | null }>(
       `SELECT contextual_retrieval_mode AS mode, corpus_generation AS gen
@@ -126,9 +119,7 @@ but should NOT mutate what we store as canonical chunk_text.`;
 
   test('chunker_version stamps to current version after import', async () => {
     const slug = 'wiki/concepts/chunker-version-check';
-    await importFromContent(engine, slug, '---\ntitle: "V"\n---\n\nBody.', {
-      sourceId: 'default',
-    });
+    await importContent(slug, '---\ntitle: "V"\n---\n\nBody.');
     const rows = await engine.executeRaw<{ cv: number }>(
       `SELECT chunker_version AS cv FROM pages WHERE slug = $1 AND source_id = 'default'`,
       [slug],
@@ -147,7 +138,7 @@ contextual_retrieval: none
 ---
 
 Body that should NOT be wrapped because frontmatter says 'none'.`;
-    await importFromContent(engine, slug, content, { sourceId: 'default' });
+    await importContent(slug, content);
 
     // The embedder should have seen UNWRAPPED text.
     const wrappedTexts = embedderInputs.flat();
