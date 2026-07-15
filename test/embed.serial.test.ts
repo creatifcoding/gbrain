@@ -1,5 +1,8 @@
 import { describe, test, expect, mock, beforeEach, afterEach } from 'bun:test';
+import { Effect } from 'effect';
 import type { BrainEngine } from '../src/core/engine.ts';
+import { runGatewayTest } from './helpers/ai-gateway.ts';
+import { type AiGateway } from '../src/core/ai/gateway.ts';
 
 // Mock the embedding module BEFORE importing runEmbed, so runEmbed picks up
 // the mocked embedBatch. We track max concurrent invocations via a counter
@@ -13,42 +16,46 @@ let lastEmbedBatchOpts: unknown = undefined;
 // D5: pluggable behavior for tests that need to simulate 429s or aborts.
 let embedBatchBehavior: ((texts: string[], opts?: unknown) => Promise<Float32Array[]>) | null = null;
 
+async function testEmbedBatch(texts: ReadonlyArray<string>, options?: unknown): Promise<Float32Array[]> {
+  activeEmbedCalls++;
+  totalEmbedCalls++;
+  lastEmbedBatchOpts = options;
+  if (activeEmbedCalls > maxConcurrentEmbedCalls) {
+    maxConcurrentEmbedCalls = activeEmbedCalls;
+  }
+  try {
+    if (embedBatchBehavior) {
+      return await embedBatchBehavior([...texts], options);
+    }
+    // Real latency is intentional: this integration test measures pool concurrency.
+    const { promise, resolve } = Promise.withResolvers<void>();
+    setTimeout(resolve, 30);
+    await promise;
+    return texts.map(() => new Float32Array(1536));
+  } finally {
+    activeEmbedCalls--;
+  }
+}
+
+function runEmbedWithGateway<A, E>(program: Effect.Effect<A, E, AiGateway>): Promise<A> {
+  return runGatewayTest(program, {
+    provider: {
+      embed: async (_config, texts, options) => testEmbedBatch(texts, options),
+    },
+  });
+}
+
 mock.module('../src/core/embedding.ts', () => ({
-  embedBatch: async (texts: string[], opts?: unknown) => {
-    activeEmbedCalls++;
-    totalEmbedCalls++;
-    lastEmbedBatchOpts = opts;
-    if (activeEmbedCalls > maxConcurrentEmbedCalls) {
-      maxConcurrentEmbedCalls = activeEmbedCalls;
-    }
-    try {
-      if (embedBatchBehavior) {
-        return await embedBatchBehavior(texts, opts);
-      }
-      // Default: simulate API latency so concurrent workers actually overlap.
-      await new Promise(r => setTimeout(r, 30));
-      return texts.map(() => new Float32Array(1536));
-    } finally {
-      activeEmbedCalls--;
-    }
-  },
-  // v0.41.31: embedAll/embedAllStale read the current embedding signature to
-  // stamp provenance. The mock returns a stable value; the mock engine's
-  // setPageEmbeddingSignature / invalidateStaleSignatureEmbeddings resolve to
-  // null via the Proxy default, so the signature value is inert here.
-  currentEmbeddingSignature: () => 'test:model:1536',
+  embedBatch: (texts: string[], options?: unknown) => Effect.tryPromise({
+    try: () => testEmbedBatch(texts, options),
+    catch: (cause) => cause,
+  }),
+  currentEmbeddingSignature: () => Effect.succeed('test:model:1536'),
 }));
 
 // Import AFTER mocking.
 const { runEmbed, runEmbedCore } = await import('../src/commands/embed.ts');
 
-// v0.41.6.0 D1: runEmbedCore now preflights embedding credentials. This
-// test stack uses the LEGACY embedBatch mock path, not the gateway,
-// so the preflight would throw before our mocks see anything. Install
-// the gateway embed transport seam so diagnoseEmbedding's fast-path
-// flags the preflight as ok without touching real env vars.
-const { __setEmbedTransportForTests } = await import('../src/core/ai/gateway.ts');
-__setEmbedTransportForTests(async () => ({ embeddings: [], usage: { tokens: 0 } } as any));
 
 // Proxy-based mock engine that matches test/import-file.test.ts pattern.
 function mockEngine(overrides: Partial<Record<string, any>> = {}): BrainEngine {
@@ -74,11 +81,13 @@ beforeEach(() => {
   totalEmbedCalls = 0;
   lastEmbedBatchOpts = undefined;
   embedBatchBehavior = null;
+  process.env.ZEROENTROPY_API_KEY = 'test-zeroentropy-key';
 });
 
 afterEach(() => {
   delete process.env.GBRAIN_EMBED_CONCURRENCY;
   delete process.env.GBRAIN_EMBED_TIME_BUDGET_MS;
+  delete process.env.ZEROENTROPY_API_KEY;
 });
 
 describe('runEmbed --all (parallel)', () => {
@@ -101,7 +110,7 @@ describe('runEmbed --all (parallel)', () => {
 
     process.env.GBRAIN_EMBED_CONCURRENCY = '10';
 
-    await runEmbed(engine, ['--all']);
+    await runEmbedWithGateway(runEmbed(engine, ['--all']));
 
     expect(totalEmbedCalls).toBe(NUM_PAGES);
     // Concurrency actually happened.
@@ -124,7 +133,7 @@ describe('runEmbed --all (parallel)', () => {
       upsertChunks: async () => {},
     });
 
-    await runEmbed(engine, ['--all']);
+    await runEmbedWithGateway(runEmbed(engine, ['--all']));
 
     // The wiring gap this pins: embedAll must CALL setPageEmbeddingSignature
     // after upsertChunks, with the current signature (mocked to test:model:1536).
@@ -153,7 +162,7 @@ describe('runEmbed --all (parallel)', () => {
 
     const ac = new AbortController();
     ac.abort(new Error('wall-clock'));
-    const result = await runEmbedCore(engine, { all: true, signal: ac.signal });
+    const result = await runEmbedWithGateway(runEmbedCore(engine, { all: true, signal: ac.signal }));
 
     expect(totalEmbedCalls).toBe(0);
     expect(result.embedded).toBe(0);
@@ -169,7 +178,7 @@ describe('runEmbed --all (parallel)', () => {
 
     const ac = new AbortController();
     ac.abort(new Error('lock-lost'));
-    const result = await runEmbedCore(engine, { stale: true, signal: ac.signal });
+    const result = await runEmbedWithGateway(runEmbedCore(engine, { stale: true, signal: ac.signal }));
 
     // The top-of-loop abort check fires before the first listStaleChunks page load.
     expect(listStaleCalls).toBe(0);
@@ -194,7 +203,7 @@ describe('runEmbed --all (parallel)', () => {
 
     process.env.GBRAIN_EMBED_CONCURRENCY = '1';
 
-    await runEmbed(engine, ['--all']);
+    await runEmbedWithGateway(runEmbed(engine, ['--all']));
 
     expect(totalEmbedCalls).toBe(5);
     expect(maxConcurrentEmbedCalls).toBe(1);
@@ -220,7 +229,7 @@ describe('runEmbed --all (parallel)', () => {
 
     process.env.GBRAIN_EMBED_CONCURRENCY = '5';
 
-    await runEmbed(engine, ['--stale']);
+    await runEmbedWithGateway(runEmbed(engine, ['--stale']));
 
     // Only the stale page triggers an embedBatch call.
     expect(totalEmbedCalls).toBe(1);
@@ -261,7 +270,7 @@ describe('runEmbedCore --dry-run never calls the embedding model', () => {
       upsertChunks: async (slug: string) => { upserts.push(slug); },
     });
 
-    const result = await runEmbedCore(engine, { stale: true, dryRun: true });
+    const result = await runEmbedWithGateway(runEmbedCore(engine, { stale: true, dryRun: true }));
 
     // No OpenAI calls.
     expect(totalEmbedCalls).toBe(0);
@@ -297,7 +306,7 @@ describe('runEmbedCore --dry-run never calls the embedding model', () => {
       upsertChunks: async () => {},
     });
 
-    const result = await runEmbedCore(engine, { stale: true, dryRun: true });
+    const result = await runEmbedWithGateway(runEmbedCore(engine, { stale: true, dryRun: true }));
 
     expect(totalEmbedCalls).toBe(0);
     expect(result.dryRun).toBe(true);
@@ -325,7 +334,7 @@ describe('runEmbedCore --dry-run never calls the embedding model', () => {
       upsertChunks: async () => {},
     });
 
-    const result = await runEmbedCore(engine, { slugs: ['my-page'], dryRun: true });
+    const result = await runEmbedWithGateway(runEmbedCore(engine, { slugs: ['my-page'], dryRun: true }));
 
     expect(totalEmbedCalls).toBe(0);
     expect(result.dryRun).toBe(true);
@@ -360,7 +369,7 @@ describe('runEmbedCore --dry-run never calls the embedding model', () => {
 
     process.env.GBRAIN_EMBED_CONCURRENCY = '2';
 
-    const result = await runEmbedCore(engine, { stale: true });
+    const result = await runEmbedWithGateway(runEmbedCore(engine, { stale: true }));
 
     expect(result.dryRun).toBe(false);
     expect(result.embedded).toBe(3); // 1 from a + 2 from b
@@ -389,7 +398,7 @@ describe('runEmbedCore --stale egress fix (SQL-side filter)', () => {
       upsertChunks: async () => {},
     });
 
-    const result = await runEmbedCore(engine, { stale: true });
+    const result = await runEmbedWithGateway(runEmbedCore(engine, { stale: true }));
 
     expect(result.embedded).toBe(0);
     expect(result.pages_processed).toBe(0);
@@ -430,7 +439,7 @@ describe('runEmbedCore --stale egress fix (SQL-side filter)', () => {
       upsertChunks: async (slug: string, chunks: any[]) => { upsertCalls.push({ slug, chunks }); },
     });
 
-    const result = await runEmbedCore(engine, { stale: true });
+    const result = await runEmbedWithGateway(runEmbedCore(engine, { stale: true }));
 
     // listPages must NOT be called in the SQL-side path.
     expect(listPagesCalled).toBe(false);
@@ -467,7 +476,7 @@ describe('runEmbedCore --stale egress fix (SQL-side filter)', () => {
       upsertChunks: async (slug: string) => { upserts.push(slug); },
     });
 
-    const result = await runEmbedCore(engine, { stale: true, dryRun: true });
+    const result = await runEmbedWithGateway(runEmbedCore(engine, { stale: true, dryRun: true }));
 
     expect(totalEmbedCalls).toBe(0);
     expect(upserts).toEqual([]);
@@ -498,7 +507,7 @@ describe('runEmbedCore --stale egress fix (SQL-side filter)', () => {
       upsertChunks: async () => {},
     });
 
-    const result = await runEmbedCore(engine, { all: true });
+    const result = await runEmbedWithGateway(runEmbedCore(engine, { all: true }));
 
     // --all path must NOT take the new short-circuit.
     expect(countStaleCalled).toBe(false);
@@ -682,7 +691,7 @@ describe('runEmbed CLI flag wiring (--stale --source)', () => {
         return 0; // short-circuit so we don't hit listStaleChunks
       },
     });
-    await runEmbed(engine, ['--stale', '--source', 'media-corpus']);
+    await runEmbedWithGateway(runEmbed(engine, ['--stale', '--source', 'media-corpus']));
     expect(receivedOpts).toEqual({ sourceId: 'media-corpus' });
   });
 
@@ -694,7 +703,7 @@ describe('runEmbed CLI flag wiring (--stale --source)', () => {
         return 0;
       },
     });
-    await runEmbed(engine, ['--stale']);
+    await runEmbedWithGateway(runEmbed(engine, ['--stale']));
     expect(receivedOpts).toBeUndefined();
   });
 });
@@ -746,7 +755,7 @@ describe('embedAllStale wall-clock budget end-to-end (D3 + D3a)', () => {
     };
 
     const t0 = Date.now();
-    const result = await runEmbedCore(engine, { stale: true });
+    const result = await runEmbedWithGateway(runEmbedCore(engine, { stale: true }));
     const elapsed = Date.now() - t0;
 
     // Should not have visited all 10 pages.
@@ -767,7 +776,7 @@ describe('embedAllStale --source threading (D7)', () => {
         return 0; // short-circuit
       },
     });
-    await runEmbedCore(engine, { stale: true, sourceId: 'media-corpus' });
+    await runEmbedWithGateway(runEmbedCore(engine, { stale: true, sourceId: 'media-corpus' }));
     expect(receivedOpts).toEqual({ sourceId: 'media-corpus' });
   });
 
@@ -780,7 +789,7 @@ describe('embedAllStale --source threading (D7)', () => {
         return 0;
       },
     });
-    await runEmbedCore(engine, { stale: true });
+    await runEmbedWithGateway(runEmbedCore(engine, { stale: true }));
     expect(receivedOpts).toBeUndefined();
   });
 
@@ -799,7 +808,7 @@ describe('embedAllStale --source threading (D7)', () => {
       getChunks: async () => stale.map(s => ({ chunk_index: s.chunk_index, chunk_text: s.chunk_text, chunk_source: s.chunk_source, embedded_at: null, token_count: 1 })),
       upsertChunks: async () => {},
     });
-    await runEmbedCore(engine, { stale: true, sourceId: 'media-corpus' });
+    await runEmbedWithGateway(runEmbedCore(engine, { stale: true, sourceId: 'media-corpus' }));
     expect((firstCallOpts as { sourceId?: string }).sourceId).toBe('media-corpus');
   });
 });

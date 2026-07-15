@@ -22,11 +22,13 @@
  */
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
+import { Effect } from 'effect';
 import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
-import { configureGateway, resetGateway, __setEmbedTransportForTests } from '../src/core/ai/gateway.ts';
+import { AiGateway } from '../src/core/ai/gateway.ts';
+import { runGatewayTest } from './helpers/ai-gateway.ts';
 import { withEnv } from './helpers/with-env.ts';
 
 // ─────────────────────────────────────────────────────────────────────
@@ -69,14 +71,12 @@ describe('Lane A.7 — chunk-row INSERT default tracks ai/defaults.ts constant',
 // ─────────────────────────────────────────────────────────────────────
 describe('Lane A.8 — schema seed stores full provider:model in DB config', () => {
   test('fresh init with ZE model stores `zeroentropyai:zembed-1`, not `zembed-1`', async () => {
-    // Independent engine + gateway so the assertion is unambiguous.
-    configureGateway({
-      embedding_model: 'zeroentropyai:zembed-1',
-      embedding_dimensions: 1280,
-      env: { ...process.env },
-    });
+    // Engine sizing is now configured at its own runtime boundary.
     const engine = new PGLiteEngine();
-    await engine.connect({});
+    await engine.connect({
+      embeddingModel: 'zeroentropyai:zembed-1',
+      embeddingDimensions: 1280,
+    });
     try {
       await engine.initSchema();
       const stored = await engine.getConfig('embedding_model');
@@ -85,11 +85,6 @@ describe('Lane A.8 — schema seed stores full provider:model in DB config', () 
       expect(stored).not.toBe('zembed-1');
     } finally {
       await engine.disconnect();
-      configureGateway({
-        embedding_model: 'openai:text-embedding-3-large',
-        embedding_dimensions: 1536,
-        env: { ...process.env },
-      });
     }
   });
 });
@@ -113,7 +108,7 @@ describe('Lane B — init precedence chain (CLI > env > existing file > default)
     else process.env.GBRAIN_HOME = origHome;
   });
 
-  test('configureGatewayWithMergedPrecedence honors CLI > env > file > gateway-default', async () => {
+  test('merged precedence produces isolated gateway model and dimensions', async () => {
     // Write an existing config.json to simulate prior install.
     const dotgbrain = join(tmpHome, '.gbrain');
     require('fs').mkdirSync(dotgbrain, { recursive: true });
@@ -124,44 +119,27 @@ describe('Lane B — init precedence chain (CLI > env > existing file > default)
       embedding_dimensions: 1024,
     }));
 
-    // Set an env override that should beat the file value but lose to CLI.
     await withEnv(
       { GBRAIN_EMBEDDING_MODEL: 'openai:text-embedding-3-small', GBRAIN_EMBEDDING_DIMENSIONS: '768' },
       async () => {
-        // The helper is non-exported; we exercise the merged-precedence
-        // resolution that configureGatewayWithMergedPrecedence builds by
-        // calling configureGateway with the equivalent merged payload
-        // and asserting gateway accessors reflect it.
-        //
-        // Path A: no CLI flags → env wins over file (CLI=null, env=given, file=voyage).
-        const { configureGateway: cg1, getEmbeddingModel: gm1, getEmbeddingDimensions: gd1, resetGateway: rg1 } = await import('../src/core/ai/gateway.ts');
-        rg1();
-        cg1({
-          embedding_model: process.env.GBRAIN_EMBEDDING_MODEL ?? 'voyage:voyage-3-large',
-          embedding_dimensions: parseInt(process.env.GBRAIN_EMBEDDING_DIMENSIONS!, 10),
-          env: { ...process.env },
-        });
-        expect(gm1()).toBe('openai:text-embedding-3-small');
-        expect(gd1()).toBe(768);
+        const readGateway = (embedding_model: string, embedding_dimensions: number) =>
+          runGatewayTest(Effect.gen(function*() {
+            const gateway = yield* AiGateway;
+            return [yield* gateway.getEmbeddingModel(), yield* gateway.getEmbeddingDimensions()] as const;
+          }), {
+            config: { embedding_model, embedding_dimensions },
+          });
 
-        // Path B: CLI flag overrides both env and file.
-        rg1();
-        cg1({
-          embedding_model: 'voyage:voyage-2', // simulated CLI flag
-          embedding_dimensions: 1024,
-          env: { ...process.env },
-        });
-        expect(gm1()).toBe('voyage:voyage-2');
-        expect(gd1()).toBe(1024);
+        // No CLI flags: env beats the persisted Voyage value.
+        expect(await readGateway(
+          process.env.GBRAIN_EMBEDDING_MODEL ?? 'voyage:voyage-3-large',
+          parseInt(process.env.GBRAIN_EMBEDDING_DIMENSIONS!, 10),
+        )).toEqual(['openai:text-embedding-3-small', 768]);
+
+        // CLI values override both env and file when composing the layer config.
+        expect(await readGateway('voyage:voyage-2', 1024)).toEqual(['voyage:voyage-2', 1024]);
       },
     );
-
-    // Restore default gateway state for downstream tests.
-    configureGateway({
-      embedding_model: 'openai:text-embedding-3-large',
-      embedding_dimensions: 1536,
-      env: { ...process.env },
-    });
   });
 });
 
@@ -214,17 +192,14 @@ describe('Lane C.3 — env ZEROENTROPY_API_KEY merges into loadConfig', () => {
 describe('Lane D.2 — embed pre-flight catches dim mismatch before worker pool', () => {
   let engine: PGLiteEngine;
 
-  // Fully self-contained: configure gateway EXPLICITLY so schema dim is
-  // deterministic regardless of earlier tests' state. resetGateway() at
-  // teardown so we don't poison downstream tests.
+  // Schema sizing belongs to the engine runtime boundary; each operation gets
+  // a fresh, explicit gateway layer.
   beforeAll(async () => {
-    configureGateway({
-      embedding_model: 'openai:text-embedding-3-large',
-      embedding_dimensions: 1536,
-      env: { ...process.env },
-    });
     engine = new PGLiteEngine();
-    await engine.connect({});
+    await engine.connect({
+      embeddingModel: 'openai:text-embedding-3-large',
+      embeddingDimensions: 1536,
+    });
     await engine.initSchema();
     await engine.putPage('test/d2', { type: 'note', title: 'D.2', compiled_truth: 'hello world' });
     await engine.upsertChunks('test/d2', [
@@ -234,37 +209,30 @@ describe('Lane D.2 — embed pre-flight catches dim mismatch before worker pool'
 
   afterAll(async () => {
     await engine.disconnect();
-    __setEmbedTransportForTests(null);
-    configureGateway({
-      embedding_model: 'openai:text-embedding-3-large',
-      embedding_dimensions: 1536,
-      env: { ...process.env },
-    });
   });
 
   test('schema=1536 + gateway=ZE/1280 → runEmbedCore throws EmbeddingDimMismatchError before transport fires', async () => {
-    // Reconfigure to mismatched dim. Schema (1536) and gateway (1280)
-    // now disagree; pre-flight should throw before the worker pool
-    // calls embedMany.
-    configureGateway({
-      embedding_model: 'zeroentropyai:zembed-1',
-      embedding_dimensions: 1280,
-      env: { ...process.env },
-    });
-
     let transportCalled = false;
-    __setEmbedTransportForTests(async () => {
-      transportCalled = true;
-      throw new Error('Pre-flight should have caught the mismatch before this fires');
-    });
-
     const { runEmbedCore, EmbeddingDimMismatchError } = await import('../src/commands/embed.ts');
     let caught: unknown = null;
-    try {
-      await runEmbedCore(engine, { all: true });
-    } catch (e: unknown) {
-      caught = e;
-    }
+    await withEnv({ ZEROENTROPY_API_KEY: 'test-zeroentropy-key' }, async () => {
+      try {
+        await runGatewayTest(runEmbedCore(engine, { all: true }), {
+          config: {
+            embedding_model: 'zeroentropyai:zembed-1',
+            embedding_dimensions: 1280,
+          },
+          provider: {
+            embed: async () => {
+              transportCalled = true;
+              throw new Error('Pre-flight should have caught the mismatch before this fires');
+            },
+          },
+        });
+      } catch (e: unknown) {
+        caught = e;
+      }
+    });
     expect(caught).toBeInstanceOf(EmbeddingDimMismatchError);
     const err = caught as InstanceType<typeof EmbeddingDimMismatchError>;
     expect(err.recipeMessage).toContain('vector(1536)');
@@ -272,29 +240,18 @@ describe('Lane D.2 — embed pre-flight catches dim mismatch before worker pool'
     // The transport must never have fired — pre-flight's whole point is
     // to kill the N-parallel-API-call-fail-pattern.
     expect(transportCalled).toBe(false);
-
-    // Restore for next test.
-    configureGateway({
-      embedding_model: 'openai:text-embedding-3-large',
-      embedding_dimensions: 1536,
-      env: { ...process.env },
-    });
   });
 
   test('dryRun skips the pre-flight (no embed risk to gate)', async () => {
-    configureGateway({
-      embedding_model: 'zeroentropyai:zembed-1',
-      embedding_dimensions: 1280,
-      env: { ...process.env },
-    });
     const { runEmbedCore } = await import('../src/commands/embed.ts');
-    const result = await runEmbedCore(engine, { all: true, dryRun: true });
-    expect(result.dryRun).toBe(true);
-    configureGateway({
-      embedding_model: 'openai:text-embedding-3-large',
-      embedding_dimensions: 1536,
-      env: { ...process.env },
+    const result = await runGatewayTest(runEmbedCore(engine, { all: true, dryRun: true }), {
+      config: {
+        embedding_model: 'zeroentropyai:zembed-1',
+        embedding_dimensions: 1280,
+        credentials: { ZEROENTROPY_API_KEY: 'test-zeroentropy-key' },
+      },
     });
+    expect(result.dryRun).toBe(true);
   });
 });
 
@@ -333,7 +290,7 @@ describe('Lane E.4 — loadRecommendationContext is provider-aware', () => {
     // shared recipe-aware helper `embeddingProviderConfigured` (so doctor +
     // autopilot can't drift) — assert that shape rather than the old inline
     // ZE strings.
-    const fnIdx = src.indexOf('async function loadRecommendationContext');
+    const fnIdx = src.indexOf('loadRecommendationContext = Effect.fn');
     expect(fnIdx).toBeGreaterThan(0);
     const slice = src.slice(fnIdx, fnIdx + 3000);
     // Delegates to the shared helper + the env→config key map.
@@ -351,17 +308,6 @@ describe('reinit-pglite — backup + reinit', () => {
   let tmpHome: string;
   let origHome: string | undefined;
 
-  // Restore gateway state for downstream tests (defense-in-depth — earlier
-  // tests in this file already restore, but if this describe block ever
-  // mutates the gateway via a future test, the next file in the same
-  // bun-test shard process won't inherit it).
-  afterAll(() => {
-    configureGateway({
-      embedding_model: 'openai:text-embedding-3-large',
-      embedding_dimensions: 1536,
-      env: { ...process.env },
-    });
-  });
 
   beforeEach(() => {
     tmpHome = mkdtempSync(join(tmpdir(), 'gbrain-v37-reinit-'));
