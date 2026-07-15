@@ -2,8 +2,8 @@ import { Effect } from 'effect';
 import { describe, expect, test } from 'bun:test';
 
 import { AiGateway } from '../../src/core/ai/gateway.ts';
-import { embed, embedQuery } from '../../src/core/embedding.ts';
-import { makeGatewaySdkTestLayer, runGatewayTest } from '../helpers/ai-gateway.ts';
+import { embed, embedBatch, embedQuery } from '../../src/core/embedding.ts';
+import { makeGatewaySdkTestLayer } from '../helpers/ai-gateway.ts';
 
 const API_KEY = process.env.ZEROENTROPY_API_KEY;
 const skipAll = !API_KEY;
@@ -14,15 +14,12 @@ function withZe<T>(
   program: Effect.Effect<T, unknown, AiGateway>,
   dimensions = 2560,
 ): Promise<T> {
-  return runGatewayTest(
-    program,
-    makeGatewaySdkTestLayer({
-      embedding_model: 'zeroentropyai:zembed-1',
-      embedding_dimensions: dimensions,
-      reranker_model: 'zeroentropyai:zerank-2',
-      credentials: { ZEROENTROPY_API_KEY: API_KEY ?? '' },
-    }),
-  );
+  return Effect.runPromise(program.pipe(Effect.provide(makeGatewaySdkTestLayer({
+    embedding_model: 'zeroentropyai:zembed-1',
+    embedding_dimensions: dimensions,
+    reranker_model: 'zeroentropyai:zerank-2',
+    credentials: { ZEROENTROPY_API_KEY: API_KEY ?? '' },
+  }))));
 }
 
 function requireKey(): boolean {
@@ -32,9 +29,9 @@ function requireKey(): boolean {
 }
 
 describe('ZE live — embed round-trip', () => {
-  test('embed(["text"]) returns Float32Array[2560]', async () => {
+  test('embed("text") returns Float32Array[2560]', async () => {
     if (!requireKey()) return;
-    const [vector] = await withZe(embed(['hello world']));
+    const vector = await withZe(embed('hello world'));
     expect(vector).toBeInstanceOf(Float32Array);
     expect(vector?.length).toBe(2560);
     expect(Array.from(vector ?? []).some(value => value !== 0)).toBe(true);
@@ -50,7 +47,7 @@ describe('ZE live — embed round-trip', () => {
 
   test('embed batch of 3 returns distinct vectors in order', async () => {
     if (!requireKey()) return;
-    const vectors = await withZe(embed(['one', 'two', 'three']));
+    const vectors = await withZe(embedBatch(['one', 'two', 'three']));
     expect(vectors).toHaveLength(3);
     for (const vector of vectors) {
       expect(vector).toBeInstanceOf(Float32Array);
@@ -103,7 +100,7 @@ describe('ZE live — rerank round-trip', () => {
 describe('ZE live — flexible dims', () => {
   test('1280-dim embedding returns Float32Array[1280]', async () => {
     if (!requireKey()) return;
-    const [vector] = await withZe(embed(['1280 dim test']), 1280);
-    expect(vector?.length).toBe(1280);
+    const vector = await withZe(embed('1280 dim test'), 1280);
+    expect(vector.length).toBe(1280);
   });
 });
