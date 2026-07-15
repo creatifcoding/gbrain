@@ -78,7 +78,11 @@ describe('E2E: fresh gbrain init --pglite → import → embed works end-to-end'
     };
 
     try {
-      await runInit(['--pglite', '--non-interactive', '--skip-embed-check']);
+      await Effect.runPromise(
+        runInit(['--pglite', '--non-interactive', '--skip-embed-check']).pipe(
+          Effect.provide(makeGatewayTestRuntimeLayer()),
+        ),
+      );
     } finally {
       process.stderr.write = origStderrWrite;
       console.log = origLog;
@@ -123,7 +127,11 @@ describe('E2E: fresh gbrain init --pglite → import → embed works end-to-end'
 
     try {
       const { runInit } = await import('../../src/commands/init.ts');
-      await runInit(['--pglite', '--non-interactive', '--skip-embed-check']);
+      await Effect.runPromise(
+        runInit(['--pglite', '--non-interactive', '--skip-embed-check']).pipe(
+          Effect.provide(makeGatewayTestRuntimeLayer()),
+        ),
+      );
     } finally {
       console.log = origLog;
       console.warn = origWarn;
