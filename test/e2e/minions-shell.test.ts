@@ -12,9 +12,11 @@
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
 import { hasDatabase, setupDB, teardownDB, getConn, getEngine } from './helpers.ts';
 import { PostgresEngine } from '../../src/core/postgres-engine.ts';
-import { MinionQueue } from '../../src/core/minions/queue.ts';
-import { MinionWorker } from '../../src/core/minions/worker.ts';
+import { makeMinionQueueService, type MinionQueueEffectService } from '../../src/core/minions/effect-services.ts';
+import { makeMinionWorkerService } from '../../src/core/minions/worker-effect.ts';
 import { shellHandler } from '../../src/core/minions/handlers/shell.ts';
+import { Effect } from 'effect';
+import { runGatewayRuntimeTest } from '../helpers/ai-gateway.ts';
 import { runMigrations } from '../../src/core/migrate.ts';
 import type { OperationContext } from '../../src/core/operations.ts';
 import { runOp } from '../helpers/operations.ts';
@@ -33,15 +35,27 @@ async function makeEngine(): Promise<PostgresEngine> {
   return e;
 }
 
-async function waitTerminal(queue: MinionQueue, id: number, timeoutMs = 15000): Promise<string> {
+async function waitTerminal(
+  queue: MinionQueueEffectService,
+  id: number,
+  timeoutMs = 15000,
+): Promise<string> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const j = await queue.getJob(id);
-    if (j && ['completed', 'failed', 'dead', 'cancelled'].includes(j.status)) return j.status;
-    await new Promise((r) => setTimeout(r, 100));
+    const job = await Effect.runPromise(queue.getJob(id));
+    if (job && ['completed', 'failed', 'dead', 'cancelled'].includes(job.status)) return job.status;
+    await Effect.runPromise(Effect.sleep(100));
   }
-  const j = await queue.getJob(id);
-  throw new Error(`job ${id} did not reach terminal state in ${timeoutMs}ms; last status=${j?.status}`);
+  const job = await Effect.runPromise(queue.getJob(id));
+  throw new Error(`job ${id} did not reach terminal state in ${timeoutMs}ms; last status=${job?.status}`);
+}
+
+async function makeShellWorker(queue: MinionQueueEffectService) {
+  const worker = await Effect.runPromise(
+    makeMinionWorkerService(queue, { pollInterval: 100, lockDuration: 30_000 }),
+  );
+  await Effect.runPromise(worker.register('shell', shellHandler));
+  return worker;
 }
 
 describeE2E('E2E: Minions shell handler', () => {
@@ -76,27 +90,27 @@ describeE2E('E2E: Minions shell handler', () => {
   test('CLI submit → worker claims → shell runs → completes', async () => {
     const engine = await makeEngine();
     try {
-      const queue = new MinionQueue(engine);
-      const job = await queue.add('shell',
+      const queue = makeMinionQueueService(engine);
+      const job = await Effect.runPromise(queue.add(
+        'shell',
         { cmd: 'echo hello', cwd: '/tmp' },
         {},
         { allowProtectedSubmit: true },
-      );
+      ));
       expect(job.name).toBe('shell');
 
-      const worker = new MinionWorker(engine, { pollInterval: 100, lockDuration: 30000 });
-      worker.register('shell', shellHandler);
-      const runPromise = worker.start();
+      const worker = await makeShellWorker(queue);
+      const runPromise = runGatewayRuntimeTest(Effect.scoped(worker.run));
 
       try {
         // 20s tolerates DB warmup variance when run after other E2E files
         const status = await waitTerminal(queue, job.id, 20000);
         expect(status).toBe('completed');
-        const final = await queue.getJob(job.id);
+        const final = await Effect.runPromise(queue.getJob(job.id));
         expect((final!.result as any).exit_code).toBe(0);
         expect((final!.result as any).stdout_tail).toBe('hello\n');
       } finally {
-        worker.stop();
+        await Effect.runPromise(worker.stop);
         await runPromise;
       }
     } finally {
@@ -107,10 +121,10 @@ describeE2E('E2E: Minions shell handler', () => {
   test('MinionQueue.add("shell",...) without trusted arg → throws (defense-in-depth)', async () => {
     const engine = await makeEngine();
     try {
-      const queue = new MinionQueue(engine);
-      await expect(queue.add('shell', { cmd: 'echo ok', cwd: '/tmp' })).rejects.toThrow(/protected job name/);
+      const queue = makeMinionQueueService(engine);
+      await expect(Effect.runPromise(queue.add('shell', { cmd: 'echo ok', cwd: '/tmp' }))).rejects.toThrow(/protected job name/);
       // Whitespace bypass defense (Codex #1)
-      await expect(queue.add(' shell ', { cmd: 'echo ok', cwd: '/tmp' })).rejects.toThrow(/protected job name/);
+      await expect(Effect.runPromise(queue.add(' shell ', { cmd: 'echo ok', cwd: '/tmp' }))).rejects.toThrow(/protected job name/);
     } finally {
       await engine.disconnect();
     }
