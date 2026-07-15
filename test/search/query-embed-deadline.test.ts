@@ -12,40 +12,37 @@
  * insufficient against a wedged provider), and that a shared/elapsed deadline
  * makes a second embed fail FAST (worst case ~one timeout, not two).
  */
-import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
-import {
-  configureGateway,
-  resetGateway,
-  __setEmbedTransportForTests,
-} from '../../src/core/ai/gateway.ts';
-import { embedQueryBounded, makeQueryEmbedDeadline } from '../../src/core/search/hybrid.ts';
+import { describe, test, expect } from 'bun:test';
+import { Effect } from 'effect';
+import { embedQueryBounded, makeQueryEmbedDeadline, type QueryEmbedDeadline } from '../../src/core/search/hybrid.ts';
+import type { AiProviderAdapterService } from '../../src/core/ai/gateway.ts';
+import { makeGatewayTestLayer } from '../helpers/ai-gateway.ts';
 
 describe('embedQueryBounded — query-embed deadline', () => {
-  beforeEach(() => {
-    resetGateway();
-    configureGateway({
-      embedding_model: 'voyage:voyage-4-large',
-      embedding_dimensions: 1024,
-      env: { VOYAGE_API_KEY: 'voyage-fake' },
-    });
-  });
-  afterEach(() => {
-    __setEmbedTransportForTests(null);
-    resetGateway();
-  });
+  const config = {
+    embedding_model: 'voyage:voyage-4-large',
+    embedding_dimensions: 1024,
+    credentials: { VOYAGE_API_KEY: 'voyage-fake' },
+  };
+
+  const run = (text: string, dl: QueryEmbedDeadline, embed: AiProviderAdapterService['embed']) =>
+    Effect.runPromise(
+      embedQueryBounded(text, undefined, dl).pipe(
+        Effect.provide(makeGatewayTestLayer({ config, provider: { embed } })),
+      ),
+    );
 
   test('rejects within the budget when the transport hangs (ignores abort)', async () => {
     // Transport never resolves AND ignores the abort signal — only the
     // Promise.race deadline can save us.
-    __setEmbedTransportForTests(() => new Promise(() => { /* hang forever */ }));
     const dl = makeQueryEmbedDeadline(200);
     const start = Date.now();
     let threw = false;
     try {
-      await embedQueryBounded('locker code', undefined, dl);
+      await run('locker code', dl, async () => new Promise<never>(() => {}));
     } catch (e) {
       threw = true;
-      expect(String((e as Error).message)).toContain('deadline');
+      expect(typeof e === 'object' && e !== null && '_tag' in e ? e._tag : undefined).toBe('TimeoutError');
     }
     const elapsed = Date.now() - start;
     expect(threw).toBe(true);
@@ -55,13 +52,12 @@ describe('embedQueryBounded — query-embed deadline', () => {
   });
 
   test('an already-elapsed shared deadline is floored, not fresh-6s (codex floor)', async () => {
-    __setEmbedTransportForTests(() => new Promise(() => { /* hang forever */ }));
     // Simulate the inner embed reusing a deadline the cache-lookup already spent.
     const dl = { signal: AbortSignal.timeout(1), deadlineAt: Date.now() - 5 };
     const start = Date.now();
     let threw = false;
     try {
-      await embedQueryBounded('q', undefined, dl);
+      await run('q', dl, async () => new Promise<never>(() => {}));
     } catch {
       threw = true;
     }
@@ -76,9 +72,8 @@ describe('embedQueryBounded — query-embed deadline', () => {
 
   test('resolves with the embedding when the transport returns in time', async () => {
     const vec = Array.from({ length: 1024 }, () => 0.1);
-    __setEmbedTransportForTests(async () => ({ embeddings: [vec], usage: { tokens: 1 } }) as any);
     const dl = makeQueryEmbedDeadline(2000);
-    const out = await embedQueryBounded('q', undefined, dl);
+    const out = await run('q', dl, async () => [Float32Array.from(vec)]);
     expect(out).toBeInstanceOf(Float32Array);
     expect(out.length).toBe(1024);
   });

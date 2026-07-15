@@ -14,8 +14,8 @@ import { readFileSync } from 'fs';
 import { join } from 'path';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { hybridSearch } from '../src/core/search/hybrid.ts';
-import { __setEmbedTransportForTests } from '../src/core/ai/gateway.ts';
 import { parseQuestionsJsonl, runRetrievalQuality, evaluateGate, type SearchFn } from '../src/eval/retrieval-quality/harness.ts';
+import { runGatewayTest } from './helpers/ai-gateway.ts';
 import type { ChunkInput } from '../src/core/types.ts';
 
 let engine: PGLiteEngine;
@@ -28,8 +28,6 @@ async function seedPage(slug: string, title: string, type: string, chunks: strin
 }
 
 beforeAll(async () => {
-  // Force keyword + title + alias path: vector embed throws → hybrid falls open.
-  __setEmbedTransportForTests(() => { throw new Error('stub: no embed in NamedThingBench test'); });
   engine = new PGLiteEngine();
   await engine.connect({});
   await engine.initSchema();
@@ -60,7 +58,6 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  __setEmbedTransportForTests(null);
   await engine.disconnect();
 });
 
@@ -70,8 +67,11 @@ describe('NamedThingBench gate (hermetic)', () => {
       readFileSync(join(import.meta.dir, 'fixtures/retrieval-quality/namedthing.jsonl'), 'utf8'),
     );
     const searchFn: SearchFn = async (q) => {
-      const rs = await hybridSearch(engine, q, { limit: 10, sourceId: 'default' });
-      return rs.map(r => r.slug);
+      const rs = await runGatewayTest(
+        hybridSearch(engine, q, { limit: 10, sourceId: 'default' }),
+        { provider: { embed: async () => { throw new Error('stub: no embed in NamedThingBench test'); } } },
+      );
+      return rs.map((r) => r.slug);
     };
     const report = await runRetrievalQuality(questions, searchFn);
     const gate = evaluateGate(report);
@@ -90,8 +90,11 @@ describe('NamedThingBench gate (hermetic)', () => {
   });
 
   test('hard-negative: the named projects do NOT surface for an unrelated query', async () => {
-    const rs = await hybridSearch(engine, 'quarterly tax filing checklist', { limit: 10, sourceId: 'default' });
-    const slugs = rs.map(r => r.slug);
+    const rs = await runGatewayTest(
+      hybridSearch(engine, 'quarterly tax filing checklist', { limit: 10, sourceId: 'default' }),
+      { provider: { embed: async () => { throw new Error('stub: no embed in NamedThingBench test'); } } },
+    );
+    const slugs = rs.map((r) => r.slug);
     expect(slugs).not.toContain('projects/example-amphitheater');
     expect(slugs).not.toContain('projects/example-civic-platform');
   });

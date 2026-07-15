@@ -28,7 +28,7 @@
  * quality run uses --real (against a configured Sonnet).
  */
 
-import { describe, test, expect, beforeAll, afterAll, afterEach } from 'bun:test';
+import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { join } from 'path';
 import {
   mineNotabilityCandidates,
@@ -41,11 +41,8 @@ import {
   type ConfirmedCase,
 } from '../src/commands/notability-eval.ts';
 import { extractFactsFromTurn } from '../src/core/facts/extract.ts';
-import {
-  __setChatTransportForTests,
-  resetGateway,
-  type ChatResult,
-} from '../src/core/ai/gateway.ts';
+import type { AiProviderAdapterService, ChatResult } from '../src/core/ai/gateway.ts';
+import { runGatewayTest } from './helpers/ai-gateway.ts';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 
@@ -59,10 +56,6 @@ afterAll(() => {
   rmSync(tmp, { recursive: true, force: true });
 });
 
-afterEach(() => {
-  __setChatTransportForTests(null);
-  resetGateway();
-});
 
 describe('splitParagraphs', () => {
   test('splits on blank lines and filters by length', () => {
@@ -225,8 +218,8 @@ describe('public-anonymized fixture — shape contract', () => {
  * (A quality run uses --real against a configured Sonnet.)
  */
 describe('eval harness — precision@HIGH contract', () => {
-  function makeChatStub(predictedTier: 'high' | 'medium' | 'low') {
-    __setChatTransportForTests(async (): Promise<ChatResult> => ({
+  function makeChatStub(predictedTier: 'high' | 'medium' | 'low'): AiProviderAdapterService['chat'] {
+    return async (): Promise<ChatResult> => ({
       text: JSON.stringify({
         facts: [{
           fact: 'eval-stub',
@@ -241,7 +234,7 @@ describe('eval harness — precision@HIGH contract', () => {
       usage: { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_creation_tokens: 0 },
       model: 'test:stub',
       providerId: 'test',
-    }));
+    });
   }
 
   test('100% perfect predictor → precision@HIGH = 1, recall@HIGH = 1, F1 = 1', async () => {
@@ -250,11 +243,11 @@ describe('eval harness — precision@HIGH contract', () => {
     let fp = 0;
     let fn = 0;
     for (const c of fixture) {
-      makeChatStub(c.confirmed_tier);
-      const facts = await extractFactsFromTurn({
+      const chat = makeChatStub(c.confirmed_tier);
+      const facts = await runGatewayTest(extractFactsFromTurn({
         turnText: c.paragraph,
         source: 'eval-test',
-      });
+      }), { config: { chat_model: 'anthropic:claude-haiku-4-5' }, provider: { chat } });
       const predicted = facts[0]?.notability ?? 'medium';
       if (c.confirmed_tier === 'high' && predicted === 'high') tp += 1;
       else if (c.confirmed_tier !== 'high' && predicted === 'high') fp += 1;
@@ -271,11 +264,11 @@ describe('eval harness — precision@HIGH contract', () => {
     let tp = 0;
     let fp = 0;
     for (const c of fixture) {
-      makeChatStub('medium');  // always-medium model
-      const facts = await extractFactsFromTurn({
+      const chat = makeChatStub('medium');
+      const facts = await runGatewayTest(extractFactsFromTurn({
         turnText: c.paragraph,
         source: 'eval-test',
-      });
+      }), { config: { chat_model: 'anthropic:claude-haiku-4-5' }, provider: { chat } });
       const predicted = facts[0]?.notability ?? 'medium';
       if (c.confirmed_tier === 'high' && predicted === 'high') tp += 1;
       else if (c.confirmed_tier !== 'high' && predicted === 'high') fp += 1;
@@ -289,11 +282,11 @@ describe('eval harness — precision@HIGH contract', () => {
     let tp = 0;
     let fp = 0;
     for (const c of fixture) {
-      makeChatStub('high');  // always-high model (max false-positive rate)
-      const facts = await extractFactsFromTurn({
+      const chat = makeChatStub('high');
+      const facts = await runGatewayTest(extractFactsFromTurn({
         turnText: c.paragraph,
         source: 'eval-test',
-      });
+      }), { config: { chat_model: 'anthropic:claude-haiku-4-5' }, provider: { chat } });
       const predicted = facts[0]?.notability ?? 'medium';
       if (c.confirmed_tier === 'high' && predicted === 'high') tp += 1;
       else if (c.confirmed_tier !== 'high' && predicted === 'high') fp += 1;

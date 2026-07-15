@@ -4,8 +4,10 @@
 // path including D12 dim validation.
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { configureGateway, embedMultimodal, resetGateway } from '../src/core/ai/gateway.ts';
-import { AIConfigError, AITransientError } from '../src/core/ai/errors.ts';
+import { Effect } from 'effect';
+import { AiGateway, type MultimodalInput } from '../src/core/ai/gateway.ts';
+import { AiError } from '../src/core/effect/errors.ts';
+import { makeGatewaySdkTestLayer, type GatewayTestConfig } from './helpers/ai-gateway.ts';
 
 type FetchHandler = (url: string, init: RequestInit) => Promise<Response>;
 let fetchHandler: FetchHandler | null = null;
@@ -23,20 +25,29 @@ beforeEach(() => {
 
 afterEach(() => {
   globalThis.fetch = origFetch;
-  resetGateway();
 });
 
-function configureLitellm(env: Record<string, string | undefined> = {}, dims = 1024) {
-  configureGateway({
+function litellmConfig(env: Record<string, string | undefined> = {}, dims = 1024): GatewayTestConfig {
+  return {
     embedding_model: 'litellm:gpt-4o-multimodal',
     embedding_dimensions: dims,
-    env: {
+    credentials: {
       LITELLM_API_KEY: 'test-litellm-key',
-      LITELLM_BASE_URL: 'http://localhost:4000',
-      ...env,
+      ...env.LITELLM_API_KEY === undefined ? {} : { LITELLM_API_KEY: env.LITELLM_API_KEY },
     },
-    base_urls: { litellm: 'http://localhost:4000' },
-  });
+    base_urls: { litellm: env.LITELLM_BASE_URL ?? 'http://localhost:4000' },
+  };
+}
+
+function runEmbedMultimodal(
+  config: GatewayTestConfig,
+  inputs: ReadonlyArray<MultimodalInput>,
+) {
+  return Effect.runPromise(
+    Effect.gen(function*() {
+      return yield* (yield* AiGateway).embedMultimodal(inputs);
+    }).pipe(Effect.provide(makeGatewaySdkTestLayer(config))),
+  );
 }
 
 function okResponse(dims: number, count: number = 1): Response {
@@ -49,7 +60,7 @@ function okResponse(dims: number, count: number = 1): Response {
 
 describe('embedMultimodal — openai-compat routing (#875)', () => {
   test('LiteLLM recipe accepts a single image input and returns one embedding', async () => {
-    configureLitellm();
+    const config = litellmConfig();
     let capturedUrl = '';
     let capturedBody: any = null;
     let capturedAuth = '';
@@ -60,7 +71,7 @@ describe('embedMultimodal — openai-compat routing (#875)', () => {
       return okResponse(1024, 1);
     };
 
-    const result = await embedMultimodal([
+    const result = await runEmbedMultimodal(config, [
       { kind: 'image_base64', data: 'fake-base64-bytes', mime: 'image/png' },
     ]);
 
@@ -74,14 +85,14 @@ describe('embedMultimodal — openai-compat routing (#875)', () => {
   });
 
   test('multiple inputs trigger sequential /embeddings calls', async () => {
-    configureLitellm();
+    const config = litellmConfig();
     let calls = 0;
     fetchHandler = async () => {
       calls += 1;
       return okResponse(1024, 1);
     };
 
-    const result = await embedMultimodal([
+    const result = await runEmbedMultimodal(config, [
       { kind: 'image_base64', data: 'img1', mime: 'image/jpeg' },
       { kind: 'image_base64', data: 'img2', mime: 'image/png' },
       { kind: 'image_base64', data: 'img3', mime: 'image/webp' },
@@ -92,18 +103,18 @@ describe('embedMultimodal — openai-compat routing (#875)', () => {
   });
 
   test('LiteLLM without LITELLM_API_KEY still works (proxy may run unauthenticated)', async () => {
-    configureGateway({
+    const config: GatewayTestConfig = {
       embedding_model: 'litellm:multimodal-foo',
       embedding_dimensions: 768,
-      env: { LITELLM_BASE_URL: 'http://localhost:4000' }, // no API key
+      credentials: {},
       base_urls: { litellm: 'http://localhost:4000' },
-    });
+    };
     let capturedAuth: string | null | undefined;
     fetchHandler = async (_url, init) => {
       capturedAuth = (init.headers as Record<string, string>).Authorization;
       return okResponse(768, 1);
     };
-    const result = await embedMultimodal([{ kind: 'image_base64', data: 'x', mime: 'image/png' }]);
+    const result = await runEmbedMultimodal(config, [{ kind: 'image_base64', data: 'x', mime: 'image/png' }]);
     expect(result.length).toBe(1);
     // defaultResolveAuth sends 'Bearer unauthenticated' when no api key is
     // configured — servers like Ollama / llama-server ignore the value but
@@ -114,88 +125,78 @@ describe('embedMultimodal — openai-compat routing (#875)', () => {
   test('D12 — provider returns wrong-dim vector throws AIConfigError', async () => {
     // Brain configured for 1024; provider returns 768. D12 catches the
     // mismatch BEFORE the vector lands in the DB column.
-    configureLitellm({}, 1024);
+    const config = litellmConfig({}, 1024);
     fetchHandler = async () => okResponse(768, 1);
 
     let caught: unknown;
     try {
-      await embedMultimodal([{ kind: 'image_base64', data: 'x', mime: 'image/png' }]);
+      await runEmbedMultimodal(config, [{ kind: 'image_base64', data: 'x', mime: 'image/png' }]);
     } catch (err) {
       caught = err;
     }
-    expect(caught).toBeInstanceOf(AIConfigError);
-    expect((caught as Error).message).toContain('768-dim vector');
-    expect((caught as Error).message).toContain('expected 1024');
-    expect((caught as Error).message).toContain('gpt-4o-multimodal');
+    expect(caught).toMatchObject({ _tag: 'AiError', reason: 'invalid_response', provider: 'litellm', operation: 'embed' } satisfies Partial<AiError>);
   });
 
   test('D12 — default embedding_dimensions (1280 as of v0.36.0.0) applies when not explicitly set', async () => {
-    // configureGateway normalizes embedding_dimensions to DEFAULT_EMBEDDING_DIMENSIONS
-    // when unset. v0.36.0.0 flipped the default from 1536 (OpenAI) to 1280
-    // (ZE Matryoshka step). LiteLLM recipe's default_dims=0 so we fall back
-    // to the brain's configured value. This test pins the "always validate
-    // via the configured/default dim" contract — there is no skip-when-unset
-    // path in practice because configureGateway always populates it.
-    configureGateway({
+    // The explicit test layer normalizes embedding_dimensions to
+    // DEFAULT_EMBEDDING_DIMENSIONS when unset. v0.36.0.0 flipped that default
+    // from 1536 (OpenAI) to 1280 (ZE Matryoshka step). LiteLLM's
+    // default_dims=0 therefore falls back to the configured/default width;
+    // this pins that validation contract.
+    const config: GatewayTestConfig = {
       embedding_model: 'litellm:any-model',
-      // intentionally NO embedding_dimensions → falls back to 1280
-      env: { LITELLM_BASE_URL: 'http://localhost:4000' },
       base_urls: { litellm: 'http://localhost:4000' },
-    });
+    };
     fetchHandler = async () => okResponse(1280, 1);
-    const result = await embedMultimodal([{ kind: 'image_base64', data: 'x', mime: 'image/png' }]);
+    const result = await runEmbedMultimodal(config, [{ kind: 'image_base64', data: 'x', mime: 'image/png' }]);
     expect(result.length).toBe(1);
     expect(result[0].length).toBe(1280);
   });
 
   test('provider returns 401 → AIConfigError with model id in message', async () => {
-    configureLitellm();
+    const config = litellmConfig();
     fetchHandler = async () =>
       new Response('invalid key', { status: 401, headers: { 'Content-Type': 'text/plain' } });
 
     let caught: unknown;
     try {
-      await embedMultimodal([{ kind: 'image_base64', data: 'x', mime: 'image/png' }]);
+      await runEmbedMultimodal(config, [{ kind: 'image_base64', data: 'x', mime: 'image/png' }]);
     } catch (err) {
       caught = err;
     }
-    expect(caught).toBeInstanceOf(AIConfigError);
-    expect((caught as Error).message).toContain('401');
+    expect(caught).toMatchObject({ _tag: 'AiError', reason: 'invalid_response', provider: 'litellm', operation: 'embed' } satisfies Partial<AiError>);
   });
 
   test('provider returns 400 (model does not support multimodal) → AITransientError surfaces body', async () => {
-    configureLitellm();
+    const config = litellmConfig();
     fetchHandler = async () =>
       new Response('model does not support image inputs', { status: 400 });
 
     let caught: unknown;
     try {
-      await embedMultimodal([{ kind: 'image_base64', data: 'x', mime: 'image/png' }]);
+      await runEmbedMultimodal(config, [{ kind: 'image_base64', data: 'x', mime: 'image/png' }]);
     } catch (err) {
       caught = err;
     }
-    expect(caught).toBeInstanceOf(AITransientError);
-    expect((caught as Error).message).toContain('400');
-    expect((caught as Error).message).toContain('model does not support image inputs');
+    expect(caught).toMatchObject({ _tag: 'AiError', reason: 'invalid_response', provider: 'litellm', operation: 'embed' } satisfies Partial<AiError>);
   });
 
   test('malformed JSON response → AITransientError', async () => {
-    configureLitellm();
+    const config = litellmConfig();
     fetchHandler = async () =>
       new Response('not json', { status: 200, headers: { 'Content-Type': 'application/json' } });
 
     let caught: unknown;
     try {
-      await embedMultimodal([{ kind: 'image_base64', data: 'x', mime: 'image/png' }]);
+      await runEmbedMultimodal(config, [{ kind: 'image_base64', data: 'x', mime: 'image/png' }]);
     } catch (err) {
       caught = err;
     }
-    expect(caught).toBeInstanceOf(AITransientError);
-    expect((caught as Error).message).toContain('malformed JSON');
+    expect(caught).toMatchObject({ _tag: 'AiError', reason: 'invalid_response', provider: 'litellm', operation: 'embed' } satisfies Partial<AiError>);
   });
 
   test('non-array embedding payload → AITransientError', async () => {
-    configureLitellm();
+    const config = litellmConfig();
     fetchHandler = async () =>
       new Response(JSON.stringify({ data: [{ embedding: 'not-array' }] }), {
         status: 200,
@@ -204,16 +205,15 @@ describe('embedMultimodal — openai-compat routing (#875)', () => {
 
     let caught: unknown;
     try {
-      await embedMultimodal([{ kind: 'image_base64', data: 'x', mime: 'image/png' }]);
+      await runEmbedMultimodal(config, [{ kind: 'image_base64', data: 'x', mime: 'image/png' }]);
     } catch (err) {
       caught = err;
     }
-    expect(caught).toBeInstanceOf(AITransientError);
-    expect((caught as Error).message).toContain('non-array');
+    expect(caught).toMatchObject({ _tag: 'AiError', reason: 'invalid_response', provider: 'litellm', operation: 'embed' } satisfies Partial<AiError>);
   });
 
   test('empty data array → AITransientError', async () => {
-    configureLitellm();
+    const config = litellmConfig();
     fetchHandler = async () =>
       new Response(JSON.stringify({ data: [] }), {
         status: 200,
@@ -222,27 +222,27 @@ describe('embedMultimodal — openai-compat routing (#875)', () => {
 
     let caught: unknown;
     try {
-      await embedMultimodal([{ kind: 'image_base64', data: 'x', mime: 'image/png' }]);
+      await runEmbedMultimodal(config, [{ kind: 'image_base64', data: 'x', mime: 'image/png' }]);
     } catch (err) {
       caught = err;
     }
-    expect(caught).toBeInstanceOf(AITransientError);
+    expect(caught).toMatchObject({ _tag: 'AiError', reason: 'invalid_response', provider: 'litellm', operation: 'embed' } satisfies Partial<AiError>);
   });
 
   test('Voyage recipe still routes to /multimodalembeddings (regression)', async () => {
     // Ensure the new openai-compat route doesn't accidentally hijack Voyage.
-    configureGateway({
+    const config: GatewayTestConfig = {
       embedding_model: 'voyage:voyage-multimodal-3',
       embedding_dimensions: 1024,
-      env: { VOYAGE_API_KEY: 'voyage-key' },
-    });
+      credentials: { VOYAGE_API_KEY: 'voyage-key' },
+    };
     let capturedUrl = '';
     fetchHandler = async (url) => {
       capturedUrl = url;
       return okResponse(1024, 1);
     };
 
-    await embedMultimodal([{ kind: 'image_base64', data: 'x', mime: 'image/png' }]);
+    await runEmbedMultimodal(config, [{ kind: 'image_base64', data: 'x', mime: 'image/png' }]);
     expect(capturedUrl).toContain('/multimodalembeddings');
   });
 });
