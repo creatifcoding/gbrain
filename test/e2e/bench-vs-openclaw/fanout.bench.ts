@@ -24,8 +24,10 @@ import { performance } from 'node:perf_hooks';
 import Anthropic from '@anthropic-ai/sdk';
 import { hasDatabase, setupDB, teardownDB, getConn, getEngine } from '../helpers.ts';
 import { PostgresEngine } from '../../../src/core/postgres-engine.ts';
-import { MinionQueue } from '../../../src/core/minions/queue.ts';
-import { MinionWorker } from '../../../src/core/minions/worker.ts';
+import { makeMinionQueueService } from '../../../src/core/minions/effect-services.ts';
+import { makeMinionWorkerService } from '../../../src/core/minions/worker-effect.ts';
+import { Effect } from 'effect';
+import { runGatewayRuntimeTest } from '../../helpers/ai-gateway.ts';
 import { runMigrations } from '../../../src/core/migrate.ts';
 import { BENCH_MODEL, BENCH_PROMPT, openclawDispatch } from './harness.ts';
 
@@ -70,31 +72,36 @@ describeBench('Bench: Fan-out (parent → 10 children in parallel)', () => {
     await engine.connect({ engine: 'postgres', database_url: url, poolSize: 16 });
 
     try {
-      const queue = new MinionQueue(engine);
-      const worker = new MinionWorker(engine, {
+      const queue = makeMinionQueueService(engine);
+      const worker = await Effect.runPromise(makeMinionWorkerService(queue, {
         concurrency: CHILDREN,
         pollInterval: 25,
         lockDuration: 60_000,
         stalledInterval: 60_000,
-      });
+      }));
 
       const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
 
-      worker.register('bench-child', async () => {
-        const resp = await client.messages.create({
-          model: BENCH_MODEL,
-          max_tokens: 64,
-          messages: [{ role: 'user', content: BENCH_PROMPT }],
-        });
-        return {
-          reply: resp.content
-            .map((c) => (c.type === 'text' ? c.text : ''))
-            .join('')
-            .trim(),
-        };
-      });
+      await Effect.runPromise(worker.register('bench-child', () =>
+        Effect.tryPromise({
+          try: async () => {
+            const resp = await client.messages.create({
+              model: BENCH_MODEL,
+              max_tokens: 64,
+              messages: [{ role: 'user', content: BENCH_PROMPT }],
+            });
+            return {
+              reply: resp.content
+                .map((c) => (c.type === 'text' ? c.text : ''))
+                .join('')
+                .trim(),
+            };
+          },
+          catch: (cause) => cause,
+        }),
+      ));
 
-      const startP = worker.start();
+      const startP = runGatewayRuntimeTest(Effect.scoped(worker.run));
       const runs: RunResult[] = [];
 
       for (let run = 0; run < RUNS; run++) {
@@ -108,7 +115,7 @@ describeBench('Bench: Fan-out (parent → 10 children in parallel)', () => {
         // Parent-less children so there's no cap; the parent is just
         // the test process initiating the fan-out.
         for (let i = 0; i < CHILDREN; i++) {
-          const job = await queue.add('bench-child', { i, run });
+          const job = await Effect.runPromise(queue.add('bench-child', { i, run }));
           ids.push(job.id);
         }
 
@@ -124,7 +131,7 @@ describeBench('Bench: Fan-out (parent → 10 children in parallel)', () => {
           ok = rows.filter((r) => r.status === 'completed').length;
           fail = rows.filter((r) => r.status === 'failed' || r.status === 'dead').length;
           if (ok + fail === CHILDREN) break;
-          await new Promise((r) => setTimeout(r, 50));
+          await Effect.runPromise(Effect.sleep(50));
         }
 
         const wallMs = Math.round(performance.now() - t0);
@@ -134,7 +141,7 @@ describeBench('Bench: Fan-out (parent → 10 children in parallel)', () => {
         );
       }
 
-      worker.stop();
+      await Effect.runPromise(worker.stop);
       await startP;
 
       console.log(`\n${summarize('[minions-fanout]', runs)}`);

@@ -30,8 +30,10 @@ import { spawn } from 'node:child_process';
 import { performance } from 'node:perf_hooks';
 import { hasDatabase, setupDB, teardownDB, getConn, getEngine } from '../helpers.ts';
 import { PostgresEngine } from '../../../src/core/postgres-engine.ts';
-import { MinionQueue } from '../../../src/core/minions/queue.ts';
-import { MinionWorker } from '../../../src/core/minions/worker.ts';
+import { makeMinionQueueService } from '../../../src/core/minions/effect-services.ts';
+import { makeMinionWorkerService } from '../../../src/core/minions/worker-effect.ts';
+import { Effect } from 'effect';
+import { runGatewayRuntimeTest } from '../../helpers/ai-gateway.ts';
 import { runMigrations } from '../../../src/core/migrate.ts';
 import { BENCH_PROMPT } from './harness.ts';
 
@@ -68,7 +70,7 @@ describeBench('Bench: Durability (SIGKILL mid-flight)', () => {
     await engine.connect({ engine: 'postgres', database_url: url, poolSize: 4 });
 
     try {
-      const queue = new MinionQueue(engine);
+      const queue = makeMinionQueueService(engine);
       const conn = getConn();
 
       // Seed: 10 jobs that look like they were claimed by a worker which
@@ -89,23 +91,22 @@ describeBench('Bench: Durability (SIGKILL mid-flight)', () => {
       `);
       expect(seeded.length).toBe(N);
 
-      const rescue = new MinionWorker(engine, {
+      const rescue = await Effect.runPromise(makeMinionWorkerService(queue, {
         concurrency: 4,
         pollInterval: 50,
         lockDuration: 5_000,
         stalledInterval: 100, // fast stall requeue
         maxStalledCount: 3,
-      });
+      }));
 
       const completedAt = new Map<number, number>();
-      rescue.register('bench-rescue', async () => {
-        // Tiny work so we measure dispatch+reclaim overhead, not LLM latency.
-        await new Promise((r) => setTimeout(r, 10));
-        return { ok: true };
-      });
+      await Effect.runPromise(rescue.register(
+        'bench-rescue',
+        () => Effect.sleep(10).pipe(Effect.as({ ok: true })),
+      ));
 
       const t0 = performance.now();
-      const startP = rescue.start();
+      const startP = runGatewayRuntimeTest(Effect.scoped(rescue.run));
 
       const deadline = Date.now() + 15_000;
       const ids = new Set(seeded.map((r) => r.id));
@@ -119,10 +120,10 @@ describeBench('Bench: Durability (SIGKILL mid-flight)', () => {
             ids.delete(row.id);
           }
         }
-        if (ids.size > 0) await new Promise((r) => setTimeout(r, 50));
+        if (ids.size > 0) await Effect.runPromise(Effect.sleep(50));
       }
 
-      rescue.stop();
+      await Effect.runPromise(rescue.stop);
       await startP;
 
       const outcome: Outcome = {

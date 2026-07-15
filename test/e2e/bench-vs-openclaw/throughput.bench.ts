@@ -26,8 +26,10 @@ import { performance } from 'node:perf_hooks';
 import Anthropic from '@anthropic-ai/sdk';
 import { hasDatabase, setupDB, teardownDB, getConn, getEngine } from '../helpers.ts';
 import { PostgresEngine } from '../../../src/core/postgres-engine.ts';
-import { MinionQueue } from '../../../src/core/minions/queue.ts';
-import { MinionWorker } from '../../../src/core/minions/worker.ts';
+import { makeMinionQueueService } from '../../../src/core/minions/effect-services.ts';
+import { makeMinionWorkerService } from '../../../src/core/minions/worker-effect.ts';
+import { Effect } from 'effect';
+import { runGatewayRuntimeTest } from '../../helpers/ai-gateway.ts';
 import { runMigrations } from '../../../src/core/migrate.ts';
 import {
   BENCH_MODEL,
@@ -69,43 +71,48 @@ describeBench('Bench: Throughput (per-dispatch wall clock)', () => {
     await engine.connect({ engine: 'postgres', database_url: url, poolSize: 4 });
 
     try {
-      const queue = new MinionQueue(engine);
-      const worker = new MinionWorker(engine, {
+      const queue = makeMinionQueueService(engine);
+      const worker = await Effect.runPromise(makeMinionWorkerService(queue, {
         concurrency: 1,
         pollInterval: 25,
         lockDuration: 60_000,
         stalledInterval: 60_000,
-      });
+      }));
 
       const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
 
-      worker.register('bench-throughput', async () => {
-        const resp = await client.messages.create({
-          model: BENCH_MODEL,
-          max_tokens: 64,
-          messages: [{ role: 'user', content: BENCH_PROMPT }],
-        });
-        const reply = resp.content
-          .map((c) => (c.type === 'text' ? c.text : ''))
-          .join('')
-          .trim();
-        if (!reply) throw new Error('empty reply');
-        return { reply };
-      });
+      await Effect.runPromise(worker.register('bench-throughput', () =>
+        Effect.tryPromise({
+          try: async () => {
+            const resp = await client.messages.create({
+              model: BENCH_MODEL,
+              max_tokens: 64,
+              messages: [{ role: 'user', content: BENCH_PROMPT }],
+            });
+            const reply = resp.content
+              .map((c) => (c.type === 'text' ? c.text : ''))
+              .join('')
+              .trim();
+            if (!reply) throw new Error('empty reply');
+            return { reply };
+          },
+          catch: (cause) => cause,
+        }),
+      ));
 
-      const startP = worker.start();
+      const startP = runGatewayRuntimeTest(Effect.scoped(worker.run));
       const results: CallResult[] = [];
 
       for (let i = 0; i < N; i++) {
         const t0 = performance.now();
-        const job = await queue.add('bench-throughput', { i });
+        const job = await Effect.runPromise(queue.add('bench-throughput', { i }));
 
         // Poll for completion
         const deadline = Date.now() + 60_000;
         let finalStatus = '';
         let reply = '';
         while (Date.now() < deadline) {
-          const j = await queue.getJob(job.id);
+          const j = await Effect.runPromise(queue.getJob(job.id));
           if (j && (j.status === 'completed' || j.status === 'failed' || j.status === 'dead')) {
             finalStatus = j.status;
             reply = typeof j.result === 'object' && j.result && 'reply' in j.result
@@ -113,7 +120,7 @@ describeBench('Bench: Throughput (per-dispatch wall clock)', () => {
               : '';
             break;
           }
-          await new Promise((r) => setTimeout(r, 25));
+          await Effect.runPromise(Effect.sleep(25));
         }
 
         const wallMs = Math.round(performance.now() - t0);
@@ -124,7 +131,7 @@ describeBench('Bench: Throughput (per-dispatch wall clock)', () => {
         );
       }
 
-      worker.stop();
+      await Effect.runPromise(worker.stop);
       await startP;
 
       const s = statsFromResults(results);

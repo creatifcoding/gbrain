@@ -21,8 +21,10 @@ import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:tes
 import { spawn, execFileSync } from 'node:child_process';
 import { hasDatabase, setupDB, teardownDB, getConn, getEngine } from '../helpers.ts';
 import { PostgresEngine } from '../../../src/core/postgres-engine.ts';
-import { MinionQueue } from '../../../src/core/minions/queue.ts';
-import { MinionWorker } from '../../../src/core/minions/worker.ts';
+import { makeMinionQueueService } from '../../../src/core/minions/effect-services.ts';
+import { makeMinionWorkerService } from '../../../src/core/minions/worker-effect.ts';
+import { Deferred, Effect } from 'effect';
+import { runGatewayRuntimeTest } from '../../helpers/ai-gateway.ts';
 import { runMigrations } from '../../../src/core/migrate.ts';
 import { BENCH_PROMPT } from './harness.ts';
 
@@ -79,56 +81,62 @@ describeBench('Bench: Memory (RSS with 10 subagents in flight)', () => {
     await engine.connect({ engine: 'postgres', database_url: url, poolSize: 16 });
 
     try {
-      const queue = new MinionQueue(engine);
-      const worker = new MinionWorker(engine, {
+      const queue = makeMinionQueueService(engine);
+      const worker = await Effect.runPromise(makeMinionWorkerService(queue, {
         concurrency: IN_FLIGHT,
         pollInterval: 25,
         lockDuration: 60_000,
         stalledInterval: 60_000,
-      });
+      }));
 
       let active = 0;
       let peakActive = 0;
       const rssSamples: number[] = [];
-      const release: Array<() => void> = [];
+      const release: Array<Deferred.Deferred<void>> = [];
 
-      worker.register('bench-mem', async () => {
-        active++;
-        peakActive = Math.max(peakActive, active);
-        await new Promise<void>((resolve) => {
-          release.push(resolve);
-        });
-        active--;
-        return { ok: true };
-      });
+      await Effect.runPromise(worker.register('bench-mem', () =>
+        Effect.gen(function* () {
+          active++;
+          peakActive = Math.max(peakActive, active);
+          const gate = yield* Deferred.make<void>();
+          release.push(gate);
+          yield* Deferred.await(gate);
+          active--;
+          return { ok: true };
+        }),
+      ));
 
       const baselineRssMB = rssMB();
-      const startP = worker.start();
+      const startP = runGatewayRuntimeTest(Effect.scoped(worker.run));
 
       // Submit 10 jobs, let them all get claimed and sit
       const ids: number[] = [];
       for (let i = 0; i < IN_FLIGHT; i++) {
-        const job = await queue.add('bench-mem', { i });
+        const job = await Effect.runPromise(queue.add('bench-mem', { i }));
         ids.push(job.id);
       }
 
       // Wait for all 10 to be claimed
       const deadline = Date.now() + 10_000;
       while (Date.now() < deadline && peakActive < IN_FLIGHT) {
-        await new Promise((r) => setTimeout(r, 50));
+        await Effect.runPromise(Effect.sleep(50));
       }
       expect(peakActive).toBe(IN_FLIGHT);
 
       // Sample RSS 5× while all 10 are in flight
       for (let i = 0; i < 5; i++) {
         rssSamples.push(rssMB());
-        await new Promise((r) => setTimeout(r, 200));
+        await Effect.runPromise(Effect.sleep(200));
       }
       const peakInFlightRssMB = Math.max(...rssSamples);
       const deltaRssMB = peakInFlightRssMB - baselineRssMB;
 
       // Release all handlers
-      for (const r of release) r();
+      await Effect.runPromise(Effect.forEach(
+        release,
+        (gate) => Deferred.succeed(gate, undefined),
+        { discard: true },
+      ));
 
       // Wait for completion
       const doneDeadline = Date.now() + 5000;
@@ -138,10 +146,10 @@ describeBench('Bench: Memory (RSS with 10 subagents in flight)', () => {
           [ids],
         );
         if (rows[0].n === IN_FLIGHT) break;
-        await new Promise((r) => setTimeout(r, 50));
+        await Effect.runPromise(Effect.sleep(50));
       }
 
-      worker.stop();
+      await Effect.runPromise(worker.stop);
       await startP;
 
       console.log(
