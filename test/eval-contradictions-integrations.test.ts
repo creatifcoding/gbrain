@@ -7,12 +7,18 @@
  */
 
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
+import { Effect } from 'effect';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { resetPgliteState } from './helpers/reset-pglite.ts';
 import { operations, operationsByName, type OperationContext } from '../src/core/operations.ts';
 import { loadTrend, writeRunRow } from '../src/core/eval-contradictions/trends.ts';
 import type { ProbeReport } from '../src/core/eval-contradictions/types.ts';
 import { runOp } from './helpers/operations.ts';
+
+const loadTrendTest = (...args: Parameters<typeof loadTrend>) =>
+  Effect.runPromise(loadTrend(...args));
+const writeRunRowTest = (...args: Parameters<typeof writeRunRow>) =>
+  Effect.runPromise(writeRunRow(...args));
 
 /** Minimal OperationContext for hermetic op-handler tests. */
 function mkCtx(): OperationContext {
@@ -123,17 +129,13 @@ describe('M3 find_contradictions MCP op', () => {
   });
 
   test('returns findings from latest run', async () => {
-    await writeRunRow(
-      engine,
-      mkReport({
-        run_id: 'r1',
-        findings: [
-          { severity: 'high', axis: 'MRR figure', slugA: 'companies/acme', slugB: 'openclaw/chat/x' },
-          { severity: 'low', axis: 'naming', slugA: 'people/alice', slugB: 'people/alice-smith' },
-        ],
-      }),
-      45000,
-    );
+    await writeRunRowTest(engine, mkReport({
+      run_id: 'r1',
+      findings: [
+        { severity: 'high', axis: 'MRR figure', slugA: 'companies/acme', slugB: 'openclaw/chat/x' },
+        { severity: 'low', axis: 'naming', slugA: 'people/alice', slugB: 'people/alice-smith' },
+      ],
+    }), 45000);
     const op = operationsByName['find_contradictions'];
     const result = await runOp(engine, op, mkCtx(), {}) as { contradictions: unknown[]; total_in_run?: number; run_id?: string };
     expect(result.contradictions.length).toBe(2);
@@ -142,16 +144,12 @@ describe('M3 find_contradictions MCP op', () => {
   });
 
   test('severity filter narrows results', async () => {
-    await writeRunRow(
-      engine,
-      mkReport({
-        findings: [
-          { severity: 'high', axis: 'a', slugA: 'x/1', slugB: 'y/1' },
-          { severity: 'low', axis: 'b', slugA: 'x/2', slugB: 'y/2' },
-        ],
-      }),
-      1,
-    );
+    await writeRunRowTest(engine, mkReport({
+      findings: [
+        { severity: 'high', axis: 'a', slugA: 'x/1', slugB: 'y/1' },
+        { severity: 'low', axis: 'b', slugA: 'x/2', slugB: 'y/2' },
+      ],
+    }), 1);
     const op = operationsByName['find_contradictions'];
     const result = await runOp(engine, op, mkCtx(), { severity: 'high' }) as { contradictions: Array<{ severity: string }> };
     expect(result.contradictions.length).toBe(1);
@@ -159,16 +157,12 @@ describe('M3 find_contradictions MCP op', () => {
   });
 
   test('slug filter (substring match) narrows by either side', async () => {
-    await writeRunRow(
-      engine,
-      mkReport({
-        findings: [
-          { severity: 'medium', axis: 'a', slugA: 'companies/acme', slugB: 'daily/x' },
-          { severity: 'medium', axis: 'b', slugA: 'people/alice', slugB: 'openclaw/chat/y' },
-        ],
-      }),
-      1,
-    );
+    await writeRunRowTest(engine, mkReport({
+      findings: [
+        { severity: 'medium', axis: 'a', slugA: 'companies/acme', slugB: 'daily/x' },
+        { severity: 'medium', axis: 'b', slugA: 'people/alice', slugB: 'openclaw/chat/y' },
+      ],
+    }), 1);
     const op = operationsByName['find_contradictions'];
     const result = await runOp(engine, op, mkCtx(), { slug: 'acme' }) as { contradictions: unknown[] };
     expect(result.contradictions.length).toBe(1);
@@ -181,7 +175,7 @@ describe('M3 find_contradictions MCP op', () => {
       slugA: `x/${i}`,
       slugB: `y/${i}`,
     }));
-    await writeRunRow(engine, mkReport({ findings: many }), 1);
+    await writeRunRowTest(engine, mkReport({ findings: many }), 1);
     const op = operationsByName['find_contradictions'];
     const result = await runOp(engine, op, mkCtx(), { limit: 5 }) as { contradictions: unknown[]; total_in_run: number };
     expect(result.contradictions.length).toBe(5);
@@ -194,22 +188,18 @@ describe('M1 doctor contradictions check (data-shape contract)', () => {
   // exercise the engine surface the check reads, which is what the check
   // would see. Full doctor end-to-end is covered by the E2E test in commit 9.
   test('empty trend looks like the doctor "no probe runs" case', async () => {
-    const rows = await loadTrend(engine, 7);
+    const rows = await loadTrendTest(engine, 7);
     expect(rows).toEqual([]);
   });
 
   test('populated trend yields severity-bucketable findings for the check', async () => {
-    await writeRunRow(
-      engine,
-      mkReport({
-        findings: [
-          { severity: 'high', axis: 'CFO role', slugA: 'people/alice', slugB: 'companies/acme' },
-          { severity: 'medium', axis: 'MRR', slugA: 'companies/widget', slugB: 'openclaw/chat/x' },
-        ],
-      }),
-      1,
-    );
-    const rows = await loadTrend(engine, 7);
+    await writeRunRowTest(engine, mkReport({
+      findings: [
+        { severity: 'high', axis: 'CFO role', slugA: 'people/alice', slugB: 'companies/acme' },
+        { severity: 'medium', axis: 'MRR', slugA: 'companies/widget', slugB: 'openclaw/chat/x' },
+      ],
+    }), 1);
+    const rows = await loadTrendTest(engine, 7);
     expect(rows.length).toBe(1);
     const findings = rows[0].report_json.per_query.flatMap((q) => q.contradictions);
     expect(findings.length).toBe(2);
@@ -228,21 +218,17 @@ describe('M2 synthesize prompt injection (priorContradictionsBlock)', () => {
     // Since the helper is private, we exercise the integration end-to-end
     // through engine.loadContradictionsTrend which returns []; the
     // synthesize.ts helper handles empty gracefully (silent '').
-    const rows = await loadTrend(engine, 30);
+    const rows = await loadTrendTest(engine, 30);
     expect(rows.length).toBe(0);
   });
 
   test('populated trend yields findings that the prompt could use', async () => {
-    await writeRunRow(
-      engine,
-      mkReport({
-        findings: [
-          { severity: 'high', axis: 'CEO change', slugA: 'people/alice', slugB: 'companies/acme' },
-        ],
-      }),
-      1,
-    );
-    const rows = await loadTrend(engine, 30);
+    await writeRunRowTest(engine, mkReport({
+      findings: [
+        { severity: 'high', axis: 'CEO change', slugA: 'people/alice', slugB: 'companies/acme' },
+      ],
+    }), 1);
+    const rows = await loadTrendTest(engine, 30);
     expect(rows.length).toBe(1);
     const report = rows[0].report_json;
     const findings = report.per_query.flatMap((q) => q.contradictions);

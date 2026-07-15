@@ -3,6 +3,11 @@ import { Effect } from 'effect';
 import { runCorrectnessGate } from '../../src/core/bench/correctness-gate.ts';
 import type { QrelsFile } from '../../src/core/bench/qrels-file.ts';
 import type { BrainEngine } from '../../src/core/engine.ts';
+import { runGatewayTest } from '../helpers/ai-gateway.ts';
+
+const runCorrectnessGateTest = (...args: Parameters<typeof runCorrectnessGate>) =>
+  runGatewayTest(runCorrectnessGate(...args));
+
 
 // The correctness gate's only engine touchpoint is `searchFn`, which is
 // injectable. Tests pass a fake engine + a deterministic search stub.
@@ -22,13 +27,13 @@ describe('correctness-gate: per-query iteration + aggregate math', () => {
         expected_top1: { source_id: 'default', slug: 'a' },
       },
     ]);
-    const result = await Effect.runPromise(runCorrectnessGate(fakeEngine, qrels, {
+    const result = await runCorrectnessGateTest(fakeEngine, qrels, {
       k: 10,
       searchFn: () => Effect.succeed([
         { source_id: 'default', slug: 'a' },
         { source_id: 'default', slug: 'b' },
       ]),
-    }));
+    });
     expect(result.summary.mean_recall_at_k).toBe(1);
     expect(result.summary.first_relevant_hit_rate).toBe(1);
     expect(result.summary.expected_top1_hit_rate).toBe(1);
@@ -52,7 +57,7 @@ describe('correctness-gate: per-query iteration + aggregate math', () => {
       },
     ]);
     let called = 0;
-    const result = await Effect.runPromise(runCorrectnessGate(fakeEngine, qrels, {
+    const result = await runCorrectnessGateTest(fakeEngine, qrels, {
       k: 10,
       searchFn: () => {
         called++;
@@ -60,7 +65,7 @@ describe('correctness-gate: per-query iteration + aggregate math', () => {
           ? Effect.fail(new Error('simulated brain timeout'))
           : Effect.succeed([{ source_id: 'default', slug: 'b' }]);
       },
-    }));
+    });
     expect(result.summary.queries_total).toBe(2);
     expect(result.summary.queries_run).toBe(1);
     expect(result.summary.queries_errored).toBe(1);
@@ -79,9 +84,9 @@ describe('correctness-gate: per-query iteration + aggregate math', () => {
         relevant: [{ source_id: 'default', slug: 'a' }, { source_id: 'default', slug: 'b' }],
       },
     ]);
-    const result = await Effect.runPromise(runCorrectnessGate(fakeEngine, qrels, {
+    const result = await runCorrectnessGateTest(fakeEngine, qrels, {
       searchFn: () => Effect.succeed([{ source_id: 'default', slug: 'a' }]), // only 'a' retrieved
-    }));
+    });
     expect(result.summary.mean_recall_at_k).toBe(0.5); // 1 of 2 relevant
     expect(result.summary.first_relevant_hit_rate).toBe(1); // top-1 was 'a' which is relevant
   });
@@ -95,9 +100,9 @@ describe('correctness-gate: per-query iteration + aggregate math', () => {
         expected_top1: { source_id: 'default', slug: 'a' },
       },
     ]);
-    const result = await Effect.runPromise(runCorrectnessGate(fakeEngine, qrels, {
+    const result = await runCorrectnessGateTest(fakeEngine, qrels, {
       searchFn: () => Effect.succeed([]),
-    }));
+    });
     expect(result.summary.mean_recall_at_k).toBe(0);
     expect(result.summary.first_relevant_hit_rate).toBe(0);
     expect(result.summary.expected_top1_hit_rate).toBe(0);
@@ -117,9 +122,9 @@ describe('correctness-gate: per-query iteration + aggregate math', () => {
         expected_top1: { source_id: 'host', slug: 'people/alice' },
       },
     ]);
-    const result = await Effect.runPromise(runCorrectnessGate(fakeEngine, qrels, {
+    const result = await runCorrectnessGateTest(fakeEngine, qrels, {
       searchFn: () => Effect.succeed([{ source_id: 'team-a', slug: 'people/alice' }]),
-    }));
+    });
     expect(result.summary.mean_recall_at_k).toBe(0);
     expect(result.summary.first_relevant_hit_rate).toBe(0);
     expect(result.summary.expected_top1_hit_rate).toBe(0);
@@ -140,9 +145,9 @@ describe('correctness-gate: per-query iteration + aggregate math', () => {
         // no expected_top1 set
       },
     ]);
-    const result = await Effect.runPromise(runCorrectnessGate(fakeEngine, qrels, {
+    const result = await runCorrectnessGateTest(fakeEngine, qrels, {
       searchFn: (_engine, query) => Effect.succeed([{ source_id: 'default', slug: query }]),
-    }));
+    });
     // 1 of 1 query with expected_top1 matched (q1).
     expect(result.summary.expected_top1_denominator).toBe(1);
     expect(result.summary.expected_top1_hit_rate).toBe(1);

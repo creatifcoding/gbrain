@@ -14,7 +14,13 @@ import { describe, test, expect } from 'bun:test';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
-import { runEvalCrossModal, runWithLimit, type BatchSummary } from '../src/commands/eval-cross-modal.ts';
+import {
+  runEvalCrossModal,
+  runWithLimit,
+  type BatchSummary,
+  type RunCrossModalOpts,
+} from '../src/commands/eval-cross-modal.ts';
+import { AiGateway } from '../src/core/ai/gateway.ts';
 import type { RunEvalResult } from '../src/core/cross-modal-eval/runner.ts';
 import type { AggregateResult } from '../src/core/cross-modal-eval/aggregate.ts';
 
@@ -29,26 +35,33 @@ function writeBatchFixture(rows: object[]): string {
   return path;
 }
 
-function makeStubRunEval(verdicts: Array<'pass' | 'fail' | 'inconclusive' | 'throw'>) {
+function makeStubRunEval(
+  verdicts: Array<'pass' | 'fail' | 'inconclusive' | 'throw'>,
+): NonNullable<RunCrossModalOpts['runEval']> {
   let index = 0;
-  return (_opts: unknown) => {
+  return (_opts) => Effect.gen(function*() {
+    yield* AiGateway;
     const current = index++;
     const verdict = verdicts[current % verdicts.length]!;
-    if (verdict === 'throw') return Effect.fail(new Error(`stub error for question ${current}`));
+    if (verdict === 'throw') {
+      return yield* Effect.die(new Error(`stub error for question ${current}`));
+    }
     const aggregate: AggregateResult = {
       verdict,
       verdictMessage: `stub: ${verdict}`,
-      overall: verdict === 'pass' ? 8 : verdict === 'fail' ? 4 : 0,
-      perDimension: {},
-      successCount: 3,
-      modelCount: 3,
-    } as AggregateResult;
-    return Effect.succeed({
+      overall: verdict === 'pass' ? 8 : verdict === 'fail' ? 4 : undefined,
+      dimensions: {},
+      successes: 3,
+      failures: 0,
+      topImprovements: [],
+      errors: [],
+    };
+    return {
       finalAggregate: aggregate,
       cycles: [],
       finalReceiptPath: '/tmp/fake-receipt.json',
-    } satisfies RunEvalResult);
-  };
+    } satisfies RunEvalResult;
+  });
 }
 
 // ---------------------------------------------------------------------------

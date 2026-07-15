@@ -23,6 +23,13 @@ import { runDream } from '../src/commands/dream.ts';
 import { runCycle } from '../src/core/cycle.ts';
 import { resetPgliteState } from './helpers/reset-pglite.ts';
 import { runCyclePhase } from './helpers/cycle-effect-runtime.ts';
+import { runGatewayTest } from './helpers/ai-gateway.ts';
+import type { CycleReport } from '../src/core/cycle.ts';
+
+const runDreamTest = (...args: Parameters<typeof runDream>) =>
+  runGatewayTest(runDream(...args));
+
+type CyclePhaseReport = CycleReport['phases'][number];
 
 let engine: PGLiteEngine;
 
@@ -40,15 +47,15 @@ beforeEach(async () => {
   await resetPgliteState(engine);
 });
 
-function phase(report: any, name: string) {
-  return report.phases.find((p: any) => p.phase === name);
+function phase(report: CycleReport, name: string): CyclePhaseReport | undefined {
+  return report.phases.find((candidate) => candidate.phase === name);
 }
 
 // ─── BUG 2: no checkout → DB phases run, FS phases skip ──────────────
 
 describe('runDream — checkout-less brain (no --dir, no sync.repo_path)', () => {
   test('full --dry-run returns a report with brain_dir null (no "No brain directory found" exit)', async () => {
-    const report = await runDream(engine, ['--dry-run', '--json']);
+    const report = await runDreamTest(engine, ['--dry-run', '--json']);
     expect(report).toBeTruthy();
     if (!report) return;
     expect(report.brain_dir).toBeNull();
@@ -63,7 +70,7 @@ describe('runDream — checkout-less brain (no --dir, no sync.repo_path)', () =>
   });
 
   test('--phase resolve_symbol_edges runs on a checkout-less brain (the call-graph phase)', async () => {
-    const report = await runDream(engine, ['--phase', 'resolve_symbol_edges', '--json']);
+    const report = await runDreamTest(engine, ['--phase', 'resolve_symbol_edges', '--json']);
     expect(report).toBeTruthy();
     if (!report) return;
     expect(report.brain_dir).toBeNull();
@@ -76,7 +83,7 @@ describe('runDream — checkout-less brain (no --dir, no sync.repo_path)', () =>
   });
 
   test('--phase lint skips with no_brain_dir (does not exit 1)', async () => {
-    const report = await runDream(engine, ['--phase', 'lint', '--json']);
+    const report = await runDreamTest(engine, ['--phase', 'lint', '--json']);
     expect(report).toBeTruthy();
     if (!report) return;
     const lint = phase(report, 'lint');
@@ -90,7 +97,7 @@ describe('runDream — checkout-less brain (no --dir, no sync.repo_path)', () =>
        VALUES ('repo-a', 'repo-a', NULL, '{}'::jsonb, NOW()) ON CONFLICT (id) DO NOTHING`,
       [],
     );
-    const report = await runDream(engine, ['--source', 'repo-a', '--dry-run', '--json']);
+    const report = await runDreamTest(engine, ['--source', 'repo-a', '--dry-run', '--json']);
     expect(report).toBeTruthy();
     if (!report) return;
     expect(report.brain_dir).toBeNull();
@@ -124,7 +131,7 @@ describe('runDream — A1 per-source scope (no checkout)', () => {
       [fence],
     );
 
-    const report = await runDream(engine, ['--source', 'repo-a', '--phase', 'extract_facts', '--json']);
+    const report = await runDreamTest(engine, ['--source', 'repo-a', '--phase', 'extract_facts', '--json']);
     expect(report).toBeTruthy();
     if (!report) return;
     expect(report.brain_dir).toBeNull();
@@ -151,7 +158,7 @@ describe('runDream — A1 per-source scope (no checkout)', () => {
          VALUES ('repo-a', 'repo-a', NULL, '{}'::jsonb, NOW()) ON CONFLICT (id) DO NOTHING`,
         [],
       );
-      const report = await runDream(engine, ['--source', 'repo-a', '--phase', 'lint', '--json']);
+      const report = await runDreamTest(engine, ['--source', 'repo-a', '--phase', 'lint', '--json']);
       expect(report).toBeTruthy();
       if (!report) return;
       // brain_dir must be null — NOT the globalRepo path.
@@ -211,7 +218,7 @@ describe('runDream — both-null (no engine, no dir) still exits 1', () => {
     const errSpy = spyOn(console, 'error').mockImplementation(() => {});
     let threw = '';
     try {
-      await runDream(null, []);
+      await runDreamTest(null, []);
     } catch (e) {
       threw = (e as Error).message;
     }
@@ -227,7 +234,7 @@ describe('runDream — both-null (no engine, no dir) still exits 1', () => {
     const errSpy = spyOn(console, 'error').mockImplementation(() => {});
     let threw = '';
     try {
-      await runDream(null, ['--phase', 'orphans']);
+      await runDreamTest(null, ['--phase', 'orphans']);
     } catch (e) {
       threw = (e as Error).message;
     }

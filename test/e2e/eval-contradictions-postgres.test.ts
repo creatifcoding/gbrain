@@ -19,12 +19,18 @@
  */
 
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
+import { Effect } from 'effect';
 import { PostgresEngine } from '../../src/core/postgres-engine.ts';
 import { writeRunRow, loadTrend } from '../../src/core/eval-contradictions/trends.ts';
 import { JudgeCache, buildCacheKey } from '../../src/core/eval-contradictions/cache.ts';
 import type { ProbeReport } from '../../src/core/eval-contradictions/types.ts';
 import { operationsByName, type OperationContext } from '../../src/core/operations.ts';
 import { runOp } from '../helpers/operations.ts';
+
+const loadTrendTest = (...args: Parameters<typeof loadTrend>) =>
+  Effect.runPromise(loadTrend(...args));
+const writeRunRowTest = (...args: Parameters<typeof writeRunRow>) =>
+  Effect.runPromise(writeRunRow(...args));
 
 const DATABASE_URL = process.env.DATABASE_URL;
 
@@ -137,11 +143,11 @@ describe('E2E: eval_contradictions migrations applied cleanly', () => {
 describe('E2E: JSONB round-trip on Postgres (regression class)', () => {
   test('writeContradictionsRun → loadTrend preserves nested objects, not strings', async () => {
     if (!engine) return;
-    await writeRunRow(engine, mkReport({
+    await writeRunRowTest(engine, mkReport({
       run_id: 'jsonb-1',
       source_tier_breakdown: { curated_vs_curated: 7, curated_vs_bulk: 8, bulk_vs_bulk: 9, other: 0 },
     }), 100);
-    const rows = await loadTrend(engine, 30);
+    const rows = await loadTrendTest(engine, 30);
     expect(rows.length).toBe(1);
     // The classic v0.12 double-encode bug stores '{"curated_vs_curated":7,...}' as a string.
     // We must see a parsed object, not a string.
@@ -154,7 +160,7 @@ describe('E2E: JSONB round-trip on Postgres (regression class)', () => {
 
   test('postgres jsonb_typeof confirms object shape (defense in depth)', async () => {
     if (!engine) return;
-    await writeRunRow(engine, mkReport({ run_id: 'jsonb-2' }), 100);
+    await writeRunRowTest(engine, mkReport({ run_id: 'jsonb-2' }), 100);
     const rows = await engine.executeRaw<{ kind: string }>(
       `SELECT jsonb_typeof(source_tier_breakdown) AS kind
        FROM eval_contradictions_runs
@@ -168,11 +174,11 @@ describe('E2E: P2 persistent cache with real now()', () => {
   test('lookup returns null for missing key, upsert + lookup round-trips', async () => {
     if (!engine) return;
     const cache = new JudgeCache({ engine, modelId: 'haiku-pg-test' });
-    expect(await cache.lookup('text-a', 'text-b')).toBeNull();
-    await cache.store('text-a', 'text-b', {
+    expect(await Effect.runPromise(cache.lookup('text-a', 'text-b'))).toBeNull();
+    await Effect.runPromise(cache.store('text-a', 'text-b', {
       verdict: 'contradiction', severity: 'high', axis: 'pg-test', confidence: 0.9, resolution_kind: 'dream_synthesize',
-    });
-    const hit = await cache.lookup('text-a', 'text-b');
+    }));
+    const hit = await Effect.runPromise(cache.lookup('text-a', 'text-b'));
     expect(hit).not.toBeNull();
     expect(hit?.verdict).toBe('contradiction');
     expect(hit?.severity).toBe('high');
@@ -181,9 +187,9 @@ describe('E2E: P2 persistent cache with real now()', () => {
   test('expired rows hidden from lookup; sweepContradictionCache deletes', async () => {
     if (!engine) return;
     const cache = new JudgeCache({ engine, modelId: 'haiku-pg-test', ttlSeconds: 60 });
-    await cache.store('expire-me-a', 'expire-me-b', {
+    await Effect.runPromise(cache.store('expire-me-a', 'expire-me-b', {
       verdict: 'no_contradiction', severity: 'info', axis: '', confidence: 0.3, resolution_kind: null,
-    });
+    }));
     // Backdate expires_at by 1 second.
     const key = buildCacheKey({ textA: 'expire-me-a', textB: 'expire-me-b', modelId: 'haiku-pg-test' });
     await engine.executeRaw(
@@ -192,7 +198,7 @@ describe('E2E: P2 persistent cache with real now()', () => {
        WHERE chunk_a_hash = $1 AND chunk_b_hash = $2`,
       [key.chunk_a_hash, key.chunk_b_hash],
     );
-    expect(await cache.lookup('expire-me-a', 'expire-me-b')).toBeNull();
+    expect(await Effect.runPromise(cache.lookup('expire-me-a', 'expire-me-b'))).toBeNull();
     const swept = await engine.sweepContradictionCache();
     expect(swept).toBeGreaterThanOrEqual(1);
   });
@@ -200,9 +206,9 @@ describe('E2E: P2 persistent cache with real now()', () => {
   test('different prompt_version is a different cache key (Codex fix)', async () => {
     if (!engine) return;
     const cache1 = new JudgeCache({ engine, modelId: 'haiku-pg-test' });
-    await cache1.store('shared-a', 'shared-b', {
+    await Effect.runPromise(cache1.store('shared-a', 'shared-b', {
       verdict: 'contradiction', severity: 'medium', axis: '', confidence: 0.85, resolution_kind: 'manual_review',
-    });
+    }));
     // Direct engine call with a different prompt_version should miss.
     const wrong = await engine.getContradictionCacheEntry({
       chunk_a_hash: buildCacheKey({ textA: 'shared-a', textB: 'shared-b', modelId: 'haiku-pg-test' }).chunk_a_hash,
@@ -218,26 +224,26 @@ describe('E2E: P2 persistent cache with real now()', () => {
 describe('E2E: M5 trend semantics on Postgres', () => {
   test('trend ordered newest first with TIMESTAMPTZ', async () => {
     if (!engine) return;
-    await writeRunRow(engine, mkReport({ run_id: 'older' }), 100);
+    await writeRunRowTest(engine, mkReport({ run_id: 'older' }), 100);
     // Add a small delay so the second row gets a strictly-later now().
     await new Promise((r) => setTimeout(r, 50));
-    await writeRunRow(engine, mkReport({ run_id: 'newer' }), 100);
-    const rows = await loadTrend(engine, 30);
+    await writeRunRowTest(engine, mkReport({ run_id: 'newer' }), 100);
+    const rows = await loadTrendTest(engine, 30);
     expect(rows[0].run_id).toBe('newer');
     expect(rows[1].run_id).toBe('older');
   });
 
   test('days window filters via ran_at >= cutoff', async () => {
     if (!engine) return;
-    await writeRunRow(engine, mkReport({ run_id: 'recent' }), 100);
+    await writeRunRowTest(engine, mkReport({ run_id: 'recent' }), 100);
     // Backdate one row to 10 days ago.
     await engine.executeRaw(
       `UPDATE eval_contradictions_runs SET ran_at = now() - interval '10 days' WHERE run_id = $1`,
       ['recent'],
     );
-    const oneDayRows = await loadTrend(engine, 1);
+    const oneDayRows = await loadTrendTest(engine, 1);
     expect(oneDayRows.length).toBe(0);
-    const fifteenDayRows = await loadTrend(engine, 15);
+    const fifteenDayRows = await loadTrendTest(engine, 15);
     expect(fifteenDayRows.length).toBe(1);
   });
 });
@@ -261,7 +267,7 @@ describe('E2E: find_contradictions MCP op on Postgres', () => {
 
   test('returns latest run findings with slug+severity filters', async () => {
     if (!engine) return;
-    await writeRunRow(engine, mkReport({
+    await writeRunRowTest(engine, mkReport({
       run_id: 'pg-mcp',
       per_query: [{
         query: 'q',

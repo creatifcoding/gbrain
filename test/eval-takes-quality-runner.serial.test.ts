@@ -1,29 +1,31 @@
 /**
- * takes-quality-eval/runner — end-to-end orchestrator test with a stubbed
- * gateway.chat. Quarantined as *.serial.test.ts because mock.module leaks
- * across files in the same shard process (R2 in scripts/check-test-isolation.sh).
+ * takes-quality-eval/runner — end-to-end orchestrator test through an explicit,
+ * deterministic `AiGateway` layer. It retains its serial filename while no
+ * process-global gateway state or module replacement is used.
  *
  * Covers:
  *   - happy path: 3 model successes → PASS receipt with all dim scores
  *   - mixed: 1 success, 2 errors → INCONCLUSIVE
  *   - budget cap fires mid-run → budgetAborted=true; receipt still produced
  */
-import { describe, test, expect, beforeAll, afterAll, mock } from 'bun:test';
+import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
+import { runEval } from '../src/core/takes-quality-eval/runner.ts';
+import { RUBRIC_DIMENSIONS } from '../src/core/takes-quality-eval/rubric.ts';
+import type { ChatOpts, ChatResult } from '../src/core/ai/gateway.ts';
+import { runGatewayTest } from './helpers/ai-gateway.ts';
 
-// Stub gateway.chat BEFORE importing the runner so the runner picks up
-// the mocked module.
-let chatHandler: ((opts: any) => Promise<any>) | null = null;
-mock.module('../src/core/ai/gateway.ts', () => ({
-  chat: async (opts: any) => {
-    if (!chatHandler) throw new Error('chatHandler not set in test');
-    return chatHandler(opts);
-  },
-  configureGateway: () => undefined,
-}));
+let chatHandler: ((opts: Omit<ChatOpts, 'abortSignal'>) => Promise<ChatResult>) | null = null;
 
-const { runEval } = await import('../src/core/takes-quality-eval/runner.ts');
-const { RUBRIC_DIMENSIONS } = await import('../src/core/takes-quality-eval/rubric.ts');
+const runEvalTest = (...args: Parameters<typeof runEval>) =>
+  runGatewayTest(runEval(...args), {
+    provider: {
+      chat: async (_config, opts) => {
+        if (chatHandler === null) throw new Error('chatHandler not set in test');
+        return chatHandler(opts);
+      },
+    },
+  });
 
 let engine: PGLiteEngine;
 
@@ -77,7 +79,7 @@ describe('runner — happy path (3 successes)', () => {
       providerId: 'openai',
     });
 
-    const r = await runEval(engine, {
+    const r = await runEvalTest(engine, {
       limit: 5,
       cycles: 1,
       models: ['openai:gpt-4o', 'anthropic:claude-opus-4-7', 'google:gemini-1.5-pro'],
@@ -102,7 +104,7 @@ describe('runner — INCONCLUSIVE branches', () => {
       throw new Error('synthetic provider error');
     };
 
-    const r = await runEval(engine, {
+    const r = await runEvalTest(engine, {
       limit: 5,
       cycles: 1,
       models: ['openai:gpt-4o', 'anthropic:claude-opus-4-7', 'google:gemini-1.5-pro'],
@@ -132,7 +134,7 @@ describe('runner — INCONCLUSIVE branches', () => {
       throw new Error('synthetic error for slot ' + callCount);
     };
 
-    const r = await runEval(engine, {
+    const r = await runEvalTest(engine, {
       limit: 5,
       cycles: 1,
       models: ['openai:gpt-4o', 'anthropic:claude-opus-4-7', 'google:gemini-1.5-pro'],
@@ -153,7 +155,7 @@ describe('runner — FAIL branch', () => {
       providerId: 'openai',
     });
 
-    const r = await runEval(engine, {
+    const r = await runEvalTest(engine, {
       limit: 5,
       cycles: 1,
       models: ['openai:gpt-4o', 'anthropic:claude-opus-4-7', 'google:gemini-1.5-pro'],
@@ -173,7 +175,7 @@ describe('runner — budget cap (codex review #4)', () => {
       throw new Error('chat should not be called when budget pre-flight aborts');
     };
 
-    const r = await runEval(engine, {
+    const r = await runEvalTest(engine, {
       limit: 5,
       cycles: 3,
       models: ['openai:gpt-4o', 'anthropic:claude-opus-4-7', 'google:gemini-1.5-pro'],
@@ -196,7 +198,7 @@ describe('runner — budget cap (codex review #4)', () => {
       providerId: 'openai',
     });
 
-    const r = await runEval(engine, {
+    const r = await runEvalTest(engine, {
       limit: 5,
       cycles: 1,
       models: ['openai:gpt-4o'],

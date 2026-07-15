@@ -23,6 +23,10 @@ import { tmpdir } from 'os';
 import { execSync } from 'child_process';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { runDream } from '../src/commands/dream.ts';
+import { runGatewayTest } from './helpers/ai-gateway.ts';
+
+const runDreamTest = (...args: Parameters<typeof runDream>) =>
+  runGatewayTest(runDream(...args));
 
 // ─── Helpers ───────────────────────────────────────────────────────
 
@@ -64,14 +68,14 @@ describe('runDream — brainDir resolution', () => {
 
   test('explicit --dir takes precedence over engine config', async () => {
     await engine.setConfig('sync.repo_path', '/configured/dir');
-    const report = await runDream(engine, ['--dir', repo, '--json']);
+    const report = await runDreamTest(engine, ['--dir', repo, '--json']);
     expect(report).toBeTruthy();
     if (report) expect(report.brain_dir).toBe(repo);
   });
 
   test('no --dir + engine-configured: uses engine.getConfig("sync.repo_path")', async () => {
     await engine.setConfig('sync.repo_path', repo);
-    const report = await runDream(engine, ['--json']);
+    const report = await runDreamTest(engine, ['--json']);
     expect(report).toBeTruthy();
     if (report) expect(report.brain_dir).toBe(repo);
   });
@@ -80,7 +84,7 @@ describe('runDream — brainDir resolution', () => {
     const spy = spyOn(process, 'exit').mockImplementation(() => { throw new Error('EXIT'); });
     const errSpy = spyOn(console, 'error').mockImplementation(() => {});
     try {
-      await runDream(null, []);
+      await runDreamTest(null, []);
     } catch (e: any) {
       expect(e.message).toBe('EXIT');
     }
@@ -93,7 +97,7 @@ describe('runDream — brainDir resolution', () => {
     const spy = spyOn(process, 'exit').mockImplementation(() => { throw new Error('EXIT'); });
     const errSpy = spyOn(console, 'error').mockImplementation(() => {});
     try {
-      await runDream(null, ['--dir', '/does/not/exist/hopefully']);
+      await runDreamTest(null, ['--dir', '/does/not/exist/hopefully']);
     } catch (e: any) {
       expect(e.message).toBe('EXIT');
     }
@@ -120,7 +124,7 @@ describe('runDream — --phase <name> restricts the cycle', () => {
   }, 60_000);
 
   test('--phase lint produces a report with exactly one phase = lint', async () => {
-    const report = await runDream(engine, ['--dir', repo, '--phase', 'lint', '--json']);
+    const report = await runDreamTest(engine, ['--dir', repo, '--phase', 'lint', '--json']);
     expect(report).toBeTruthy();
     if (report) {
       expect(report.phases.length).toBe(1);
@@ -129,7 +133,7 @@ describe('runDream — --phase <name> restricts the cycle', () => {
   });
 
   test('--phase orphans produces a report with exactly one phase = orphans', async () => {
-    const report = await runDream(engine, ['--dir', repo, '--phase', 'orphans', '--json']);
+    const report = await runDreamTest(engine, ['--dir', repo, '--phase', 'orphans', '--json']);
     expect(report).toBeTruthy();
     if (report) {
       expect(report.phases.length).toBe(1);
@@ -141,7 +145,7 @@ describe('runDream — --phase <name> restricts the cycle', () => {
     const spy = spyOn(process, 'exit').mockImplementation(() => { throw new Error('EXIT'); });
     const errSpy = spyOn(console, 'error').mockImplementation(() => {});
     try {
-      await runDream(null, ['--dir', repo, '--phase', 'garbage']);
+      await runDreamTest(null, ['--dir', repo, '--phase', 'garbage']);
     } catch (e: any) {
       expect(e.message).toBe('EXIT');
     }
@@ -170,7 +174,7 @@ describe('runDream — output format', () => {
   test('--json emits parsable CycleReport JSON with schema_version', async () => {
     const lines: string[] = [];
     const logSpy = spyOn(console, 'log').mockImplementation((msg: string) => { lines.push(String(msg)); });
-    await runDream(engine, ['--dir', repo, '--phase', 'lint', '--json']);
+    await runDreamTest(engine, ['--dir', repo, '--phase', 'lint', '--json']);
     logSpy.mockRestore();
     const parsed = JSON.parse(lines.join('\n'));
     expect(parsed.schema_version).toBe('1');
@@ -183,7 +187,7 @@ describe('runDream — output format', () => {
     const lines: string[] = [];
     const logSpy = spyOn(console, 'log').mockImplementation((msg: string) => { lines.push(String(msg)); });
     // Single-phase lint run on a clean repo → status=clean.
-    await runDream(engine, ['--dir', repo, '--phase', 'lint']);
+    await runDreamTest(engine, ['--dir', repo, '--phase', 'lint']);
     logSpy.mockRestore();
     expect(lines.join('\n')).toContain('Brain is healthy');
   });
@@ -210,7 +214,7 @@ describe('runDream — dry-run propagates through to runCycle', () => {
     const { rows: before } = await (engine as any).db.query('SELECT COUNT(*)::int AS n FROM pages');
     expect(before[0].n).toBe(0);
 
-    await runDream(engine, ['--dir', repo, '--dry-run', '--json']);
+    await runDreamTest(engine, ['--dir', repo, '--dry-run', '--json']);
 
     // After dry-run: still 0 pages. The cycle ran but wrote nothing.
     const { rows: after } = await (engine as any).db.query('SELECT COUNT(*)::int AS n FROM pages');
@@ -236,7 +240,7 @@ describe('runDream — exit-code semantics', () => {
 
   test('clean/ok/partial statuses do not call process.exit', async () => {
     const spy = spyOn(process, 'exit').mockImplementation(() => { throw new Error('UNEXPECTED_EXIT'); });
-    await runDream(engine, ['--dir', repo, '--phase', 'lint', '--json']);
+    await runDreamTest(engine, ['--dir', repo, '--phase', 'lint', '--json']);
     expect(spy).not.toHaveBeenCalled();
     spy.mockRestore();
   });
@@ -292,7 +296,7 @@ describe('runDream — --source / --source-id (v0.41.13)', () => {
     const exitSpy = spyOn(process, 'exit').mockImplementation(() => { throw new Error('EXIT'); });
     const errSpy = spyOn(console, 'error').mockImplementation(() => {});
     try {
-      await runDream(engine, ['--source']);
+      await runDreamTest(engine, ['--source']);
     } catch (e: any) {
       expect(e.message).toBe('EXIT');
     }
@@ -306,7 +310,7 @@ describe('runDream — --source / --source-id (v0.41.13)', () => {
     const exitSpy = spyOn(process, 'exit').mockImplementation(() => { throw new Error('EXIT'); });
     const errSpy = spyOn(console, 'error').mockImplementation(() => {});
     try {
-      await runDream(engine, ['--source-id']);
+      await runDreamTest(engine, ['--source-id']);
     } catch (e: any) {
       expect(e.message).toBe('EXIT');
     }
@@ -320,7 +324,7 @@ describe('runDream — --source / --source-id (v0.41.13)', () => {
     const exitSpy = spyOn(process, 'exit').mockImplementation(() => { throw new Error('EXIT'); });
     const errSpy = spyOn(console, 'error').mockImplementation(() => {});
     try {
-      await runDream(engine, ['--source', 'foo', '--source', 'bar']);
+      await runDreamTest(engine, ['--source', 'foo', '--source', 'bar']);
     } catch (e: any) {
       expect(e.message).toBe('EXIT');
     }
@@ -332,7 +336,7 @@ describe('runDream — --source / --source-id (v0.41.13)', () => {
 
   test('--source X --source X (repeated, same value) is accepted', async () => {
     await seedSource('alpha');
-    const report = await runDream(engine, ['--dir', repo, '--phase', 'lint', '--source', 'alpha', '--source', 'alpha', '--json']);
+    const report = await runDreamTest(engine, ['--dir', repo, '--phase', 'lint', '--source', 'alpha', '--source', 'alpha', '--json']);
     expect(report).toBeTruthy();
     if (report) expect(['ok', 'clean']).toContain(report.status);
   }, 60_000);
@@ -341,7 +345,7 @@ describe('runDream — --source / --source-id (v0.41.13)', () => {
     const exitSpy = spyOn(process, 'exit').mockImplementation(() => { throw new Error('EXIT'); });
     const errSpy = spyOn(console, 'error').mockImplementation(() => {});
     try {
-      await runDream(engine, ['--source', 'foo', '--source-id', 'bar']);
+      await runDreamTest(engine, ['--source', 'foo', '--source-id', 'bar']);
     } catch (e: any) {
       expect(e.message).toBe('EXIT');
     }
@@ -358,7 +362,7 @@ describe('runDream — --source / --source-id (v0.41.13)', () => {
     const exitSpy = spyOn(process, 'exit').mockImplementation(() => { throw new Error('EXIT'); });
     const logSpy = spyOn(console, 'log').mockImplementation(() => {});
     try {
-      const result = await runDream(null, ['--help', '--source', 'anything']);
+      const result = await runDreamTest(null, ['--help', '--source', 'anything']);
       expect(result).toBeUndefined();
     } catch (e: any) {
       throw new Error('--help with --source should NOT exit; got: ' + e.message);
@@ -375,7 +379,7 @@ describe('runDream — --source / --source-id (v0.41.13)', () => {
     const exitSpy = spyOn(process, 'exit').mockImplementation(() => { throw new Error('EXIT'); });
     const errSpy = spyOn(console, 'error').mockImplementation(() => {});
     try {
-      await runDream(null, ['--source', 'whatever']);
+      await runDreamTest(null, ['--source', 'whatever']);
     } catch (e: any) {
       expect(e.message).toBe('EXIT');
     }
@@ -391,7 +395,7 @@ describe('runDream — --source / --source-id (v0.41.13)', () => {
     const exitSpy = spyOn(process, 'exit').mockImplementation(() => { throw new Error('EXIT'); });
     const errSpy = spyOn(console, 'error').mockImplementation(() => {});
     try {
-      await runDream(engine, ['--source', 'no-such-source']);
+      await runDreamTest(engine, ['--source', 'no-such-source']);
     } catch (e: any) {
       expect(e.message).toBe('EXIT');
     }
@@ -413,7 +417,7 @@ describe('runDream — --source / --source-id (v0.41.13)', () => {
     const exitSpy = spyOn(process, 'exit').mockImplementation(() => { throw new Error('EXIT'); });
     const errSpy = spyOn(console, 'error').mockImplementation(() => {});
     try {
-      await runDream(engine, ['--source', 'archived-thing']);
+      await runDreamTest(engine, ['--source', 'archived-thing']);
     } catch (e: any) {
       expect(e.message).toBe('EXIT');
     }
@@ -436,7 +440,7 @@ describe('runDream — --source / --source-id (v0.41.13)', () => {
     expect(before).toBeNull();
 
     const t0 = Date.now();
-    const report = await runDream(engine, ['--dir', repo, '--source', 'media-corpus', '--phase', 'lint', '--json']);
+    const report = await runDreamTest(engine, ['--dir', repo, '--source', 'media-corpus', '--phase', 'lint', '--json']);
     expect(report).toBeTruthy();
     if (report) expect(['ok', 'clean']).toContain(report.status);
 
@@ -452,7 +456,7 @@ describe('runDream — --source / --source-id (v0.41.13)', () => {
   test('gbrain dream (no --source) leaves all sources untouched (back-compat regression)', async () => {
     await seedSource('alpha');
     await seedSource('beta');
-    const report = await runDream(engine, ['--dir', repo, '--phase', 'lint', '--json']);
+    const report = await runDreamTest(engine, ['--dir', repo, '--phase', 'lint', '--json']);
     expect(report).toBeTruthy();
     expect(await readLastFullCycleAt('alpha')).toBeNull();
     expect(await readLastFullCycleAt('beta')).toBeNull();
@@ -465,7 +469,7 @@ describe('runDream — --source / --source-id (v0.41.13)', () => {
     const before = await readLastFullCycleAt('beta');
     expect(before).toBeNull();
 
-    const report = await runDream(engine, ['--dir', repo, '--source-id', 'beta', '--phase', 'lint', '--json']);
+    const report = await runDreamTest(engine, ['--dir', repo, '--source-id', 'beta', '--phase', 'lint', '--json']);
     expect(report).toBeTruthy();
     if (report) expect(['ok', 'clean']).toContain(report.status);
 
@@ -496,7 +500,7 @@ describe('runDream — --source / --source-id (v0.41.13)', () => {
         return original(sql, params);
       };
       await expect(
-        runDream(engine, ['--dir', repo, '--source', 'gamma', '--phase', 'lint', '--json'])
+        runDreamTest(engine, ['--dir', repo, '--source', 'gamma', '--phase', 'lint', '--json'])
       ).rejects.toThrow(/synthetic-test-bug/);
     } finally {
       (engine as any).executeRaw = original;
@@ -542,7 +546,7 @@ describe('runDream → checkCycleFreshness end-to-end (D5)', () => {
     expect(beforeCheck.status).not.toBe('ok');
 
     // Run dream against the stale source.
-    const report = await runDream(engine, ['--dir', repo, '--source', 'gamma', '--phase', 'lint', '--json']);
+    const report = await runDreamTest(engine, ['--dir', repo, '--source', 'gamma', '--phase', 'lint', '--json']);
     expect(report).toBeTruthy();
     if (report) expect(['ok', 'clean']).toContain(report.status);
 

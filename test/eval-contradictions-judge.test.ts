@@ -12,14 +12,19 @@
  */
 
 import { describe, test, expect } from 'bun:test';
+import { Effect } from 'effect';
 import {
   buildJudgePrompt,
   judgeContradiction,
   normalizeVerdict,
   truncateUtf8,
   DEFAULT_MAX_PAIR_CHARS,
+  type JudgeInput,
 } from '../src/core/eval-contradictions/judge.ts';
 import type { ChatOpts, ChatResult } from '../src/core/ai/gateway.ts';
+import { runGatewayTest } from './helpers/ai-gateway.ts';
+
+const runJudgeTest = (input: JudgeInput) => runGatewayTest(judgeContradiction(input));
 
 function mkResult(text: string, overrides: Partial<ChatResult> = {}): ChatResult {
   return {
@@ -33,11 +38,13 @@ function mkResult(text: string, overrides: Partial<ChatResult> = {}): ChatResult
   };
 }
 
-function stubChat(response: ChatResult | ((opts: ChatOpts) => ChatResult | Promise<ChatResult>)) {
-  return async (opts: ChatOpts): Promise<ChatResult> => {
-    if (typeof response === 'function') return await response(opts);
-    return response;
-  };
+function stubChat(
+  response: ChatResult | ((opts: Omit<ChatOpts, 'abortSignal'>) => ChatResult | Promise<ChatResult>),
+): NonNullable<JudgeInput['chatFn']> {
+  return (opts) => Effect.tryPromise({
+    try: async () => typeof response === 'function' ? await response(opts) : response,
+    catch: (cause) => cause,
+  });
 }
 
 describe('truncateUtf8', () => {
@@ -259,7 +266,7 @@ describe('judgeContradiction', () => {
   };
 
   test('happy path: direct-parse JSON response', async () => {
-    const out = await judgeContradiction({
+    const out = await runJudgeTest({
       ...baseInput,
       chatFn: stubChat(mkResult(JSON.stringify({
         verdict: 'contradiction',
@@ -281,7 +288,7 @@ describe('judgeContradiction', () => {
       severity: 'info',
       confidence: 0.3,
     }) + '\n```';
-    const out = await judgeContradiction({
+    const out = await runJudgeTest({
       ...baseInput,
       chatFn: stubChat(mkResult(fenced)),
     });
@@ -290,7 +297,7 @@ describe('judgeContradiction', () => {
 
   test('throws on parse failure (counted in judge_errors)', async () => {
     await expect(
-      judgeContradiction({
+      runJudgeTest({
         ...baseInput,
         chatFn: stubChat(mkResult('not valid json at all')),
       })
@@ -299,7 +306,7 @@ describe('judgeContradiction', () => {
 
   test('detects refusal via stopReason', async () => {
     await expect(
-      judgeContradiction({
+      runJudgeTest({
         ...baseInput,
         chatFn: stubChat(mkResult('Anything', { stopReason: 'refusal' })),
       })
@@ -308,7 +315,7 @@ describe('judgeContradiction', () => {
 
   test('detects refusal via response text', async () => {
     await expect(
-      judgeContradiction({
+      runJudgeTest({
         ...baseInput,
         chatFn: stubChat(mkResult("I can't help with that")),
       })
@@ -317,7 +324,7 @@ describe('judgeContradiction', () => {
 
   test('passes maxPairChars through to truncation', async () => {
     let capturedPrompt = '';
-    await judgeContradiction({
+    await runJudgeTest({
       ...baseInput,
       a: { slug: 'a', text: 'x'.repeat(5000) },
       b: { slug: 'b', text: 'y'.repeat(5000) },
@@ -338,7 +345,7 @@ describe('judgeContradiction', () => {
   });
 
   test('C1 enforcement reaches the verdict (low-confidence contradiction → no_contradiction)', async () => {
-    const out = await judgeContradiction({
+    const out = await runJudgeTest({
       ...baseInput,
       chatFn: stubChat(mkResult(JSON.stringify({
         verdict: 'contradiction',
@@ -352,7 +359,7 @@ describe('judgeContradiction', () => {
 
   test('query appears in the rendered prompt (Codex fix)', async () => {
     let capturedQuery = '';
-    await judgeContradiction({
+    await runJudgeTest({
       ...baseInput,
       query: 'distinctive-query-marker-12345',
       chatFn: stubChat(async (opts) => {

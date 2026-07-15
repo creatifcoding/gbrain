@@ -9,21 +9,21 @@
  * Run: DATABASE_URL=... bun test test/e2e/dream.test.ts
  */
 
-import { describe, test, expect, mock, beforeAll, afterAll } from 'bun:test';
+import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { mkdtempSync, writeFileSync, rmSync, mkdirSync } from 'fs';
 import { join } from 'path';
 import { execSync } from 'child_process';
 import { tmpdir } from 'os';
+import { runDream } from '../../src/commands/dream.ts';
+import { runGatewayTest } from '../helpers/ai-gateway.ts';
 import { hasDatabase, setupDB, teardownDB, getEngine, getConn } from './helpers.ts';
 
-// Mock embedBatch so embed phase doesn't call OpenAI.
-mock.module('../../src/core/embedding.ts', () => ({
-  embedBatch: async (texts: string[]) => texts.map(() => new Float32Array(1536)),
-  // v0.41.31: embed phase reads the current signature to stamp provenance.
-  currentEmbeddingSignature: () => 'test:model:1536',
-}));
-
-const { runDream } = await import('../../src/commands/dream.ts');
+const runDreamTest = (...args: Parameters<typeof runDream>) =>
+  runGatewayTest(runDream(...args), {
+    provider: {
+      embed: async (_config, texts) => texts.map(() => new Float32Array(1536)),
+    },
+  });
 
 const skip = !hasDatabase();
 const describeE2E = skip ? describe.skip : describe;
@@ -80,7 +80,7 @@ describeE2E('E2E: gbrain dream CLI against real Postgres', () => {
     const beforePages = await conn.unsafe(`SELECT count(*)::int AS n FROM pages`);
 
     const { output } = await captureLog(() =>
-      runDream(getEngine(), ['--dir', repo, '--dry-run', '--json']),
+      runDreamTest(getEngine(), ['--dir', repo, '--dry-run', '--json']),
     );
 
     // dream prints a CycleReport as pretty-printed JSON. It may be
@@ -103,7 +103,7 @@ describeE2E('E2E: gbrain dream CLI against real Postgres', () => {
   test('dream (no --dry-run) syncs pages into the real DB', async () => {
     const conn = getConn();
 
-    await captureLog(() => runDream(getEngine(), ['--dir', repo, '--json']));
+    await captureLog(() => runDreamTest(getEngine(), ['--dir', repo, '--json']));
 
     const pages = await conn.unsafe(`SELECT slug FROM pages ORDER BY slug`);
     const slugs = (pages as unknown as Array<{ slug: string }>).map(p => p.slug);
@@ -123,7 +123,7 @@ describeE2E('E2E: gbrain dream CLI against real Postgres', () => {
     );
 
     const { result } = await captureLog(() =>
-      runDream(getEngine(), ['--dir', repo, '--phase', 'orphans', '--json']),
+      runDreamTest(getEngine(), ['--dir', repo, '--phase', 'orphans', '--json']),
     );
 
     expect(result).toBeTruthy();

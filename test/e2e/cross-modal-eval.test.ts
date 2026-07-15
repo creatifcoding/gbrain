@@ -1,10 +1,7 @@
 /**
- * E2E for `gbrain eval cross-modal` runner via mocked gateway chat().
- *
- * Lives under test/e2e/ so the test-isolation lint (R2 — mock.module quarantine)
- * does not require a *.serial.test.ts rename: test/e2e/* is exempt from the
- * lint, and `scripts/run-e2e.sh` already runs one file per Bun process so
- * `mock.module` leaks are contained.
+ * E2E for `gbrain eval cross-modal` runner via a deterministic `AiGateway`
+ * layer. The provider adapter is explicit and local, so no module mocking,
+ * mutable gateway configuration, or process-global test state is involved.
  *
  * Verifies the verdict / exit-code contract end-to-end:
  *   PASS         (verdict='pass') when every dim mean >=7 and no model <5
@@ -12,41 +9,39 @@
  *   INCONCLUSIVE (verdict='inconclusive') when <2/3 model calls succeed
  */
 
-import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-
-import { configureGateway } from '../../src/core/ai/gateway.ts';
+import { runEval } from '../../src/core/cross-modal-eval/runner.ts';
+import type { ChatOpts, ChatResult } from '../../src/core/ai/gateway.ts';
+import { runGatewayTest } from '../helpers/ai-gateway.ts';
 
 let tempDir: string;
 
 beforeEach(() => {
   tempDir = mkdtempSync(join(tmpdir(), 'gbrain-cme-e2e-'));
-  // Configure the gateway so our mock can pretend providers are available.
-  configureGateway({
-    embedding_model: 'openai:text-embedding-3-large',
-    embedding_dimensions: 1536,
-    expansion_model: 'anthropic:claude-haiku-4-5-20251001',
-    chat_model: 'anthropic:claude-sonnet-4-6',
-    base_urls: undefined,
-    env: {
-      OPENAI_API_KEY: 'sk-test',
-      ANTHROPIC_API_KEY: 'sk-ant-test',
-      GOOGLE_GENERATIVE_AI_API_KEY: 'sk-google-test',
-    },
-  });
 });
 
 afterEach(() => {
   rmSync(tempDir, { recursive: true, force: true });
-  mock.restore();
 });
 
-function makeChatStub(scoresBySlot: Record<string, number[]>) {
+const runEvalTest = (
+  options: Parameters<typeof runEval>[0],
+  chat: (opts: Omit<ChatOpts, 'abortSignal'>) => Promise<ChatResult>,
+) => runGatewayTest(runEval(options), {
+  provider: {
+    chat: async (_config, opts) => chat(opts),
+  },
+});
+
+function makeChatStub(
+  scoresBySlot: Record<string, number[]>,
+): (opts: Omit<ChatOpts, 'abortSignal'>) => Promise<ChatResult> {
   let callIdx = 0;
   const order = ['openai:gpt-4o', 'anthropic:claude-opus-4-7', 'google:gemini-1.5-pro'];
-  return mock(async (opts: { model?: string }) => {
+  return async (opts) => {
     const model = opts.model ?? '';
     callIdx++;
     const slotIdx = order.indexOf(model);
@@ -68,7 +63,7 @@ function makeChatStub(scoresBySlot: Record<string, number[]>) {
       model,
       providerId: model.split(':')[0]!,
     };
-  });
+  };
 }
 
 describe('gbrain eval cross-modal — runner verdict contract', () => {
@@ -78,20 +73,13 @@ describe('gbrain eval cross-modal — runner verdict contract', () => {
       'anthropic:claude-opus-4-7': [8, 7],
       'google:gemini-1.5-pro': [8, 8],
     });
-    mock.module('../../src/core/ai/gateway.ts', () => ({
-      chat: chatStub,
-      configureGateway,
-      isAvailable: () => true,
-    }));
-
-    const { runEval } = await import('../../src/core/cross-modal-eval/runner.ts');
-    const result = await runEval({
+    const result = await runEvalTest({
       task: 'sample task',
       output: 'sample output content',
       slug: 'demo',
       receiptDir: tempDir,
       cycles: 1,
-    });
+    }, chatStub);
 
     expect(result.finalAggregate.verdict).toBe('pass');
     expect(result.cycles).toHaveLength(1);
@@ -109,20 +97,13 @@ describe('gbrain eval cross-modal — runner verdict contract', () => {
       'anthropic:claude-opus-4-7': [8, 6],
       'google:gemini-1.5-pro': [8, 6],
     });
-    mock.module('../../src/core/ai/gateway.ts', () => ({
-      chat: chatStub,
-      configureGateway,
-      isAvailable: () => true,
-    }));
-
-    const { runEval } = await import('../../src/core/cross-modal-eval/runner.ts');
-    const result = await runEval({
+    const result = await runEvalTest({
       task: 'sample task',
       output: 'sample output content',
       slug: 'demo',
       receiptDir: tempDir,
       cycles: 1,
-    });
+    }, chatStub);
 
     expect(result.finalAggregate.verdict).toBe('fail');
     expect(result.finalAggregate.dimensions.depth!.failReason).toBe('mean_below_7');
@@ -134,27 +115,20 @@ describe('gbrain eval cross-modal — runner verdict contract', () => {
       'anthropic:claude-opus-4-7': [8, 8],
       'google:gemini-1.5-pro': [4, 8], // goal=4 trips the floor
     });
-    mock.module('../../src/core/ai/gateway.ts', () => ({
-      chat: chatStub,
-      configureGateway,
-      isAvailable: () => true,
-    }));
-
-    const { runEval } = await import('../../src/core/cross-modal-eval/runner.ts');
-    const result = await runEval({
+    const result = await runEvalTest({
       task: 'sample task',
       output: 'sample output content',
       slug: 'demo',
       receiptDir: tempDir,
       cycles: 1,
-    });
+    }, chatStub);
 
     expect(result.finalAggregate.verdict).toBe('fail');
     expect(result.finalAggregate.dimensions.goal!.failReason).toBe('min_below_5');
   });
 
   test('INCONCLUSIVE: 2 of 3 mock 5xx -> exit 2 contract (Q3)', async () => {
-    const chatStub = mock(async (opts: { model?: string }) => {
+    const chatStub = async (opts: Omit<ChatOpts, 'abortSignal'>): Promise<ChatResult> => {
       if (opts.model === 'openai:gpt-4o') {
         return {
           text: JSON.stringify({
@@ -169,21 +143,14 @@ describe('gbrain eval cross-modal — runner verdict contract', () => {
         };
       }
       throw new Error(`mock: forced 5xx for ${opts.model}`);
-    });
-    mock.module('../../src/core/ai/gateway.ts', () => ({
-      chat: chatStub,
-      configureGateway,
-      isAvailable: () => true,
-    }));
-
-    const { runEval } = await import('../../src/core/cross-modal-eval/runner.ts');
-    const result = await runEval({
+    };
+    const result = await runEvalTest({
       task: 'sample task',
       output: 'sample output content',
       slug: 'demo',
       receiptDir: tempDir,
       cycles: 1,
-    });
+    }, chatStub);
 
     expect(result.finalAggregate.verdict).toBe('inconclusive');
     expect(result.finalAggregate.successes).toBe(1);

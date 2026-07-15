@@ -19,12 +19,15 @@ import {
 import type { JudgeOutput } from '../src/core/eval-contradictions/judge.ts';
 import type { SearchResult } from '../src/core/types.ts';
 
-import { makeBudgetTrackerLayer } from '../src/core/budget/budget-tracker.ts';
+import { runGatewayRuntimeTest } from './helpers/ai-gateway.ts';
 let engine: PGLiteEngine;
 const runProbe = (opts: Parameters<typeof runContradictionProbe>[0]) =>
-  Effect.runPromise(runContradictionProbe(opts).pipe(
-    Effect.provide(makeBudgetTrackerLayer({ label: 'eval-contradictions-runner-test', auditPath: '/tmp/eval-contradictions-runner-test.jsonl' })),
-  ));
+  runGatewayRuntimeTest(runContradictionProbe(opts), {
+    budget: {
+      label: 'eval-contradictions-runner-test',
+      auditPath: '/tmp/eval-contradictions-runner-test.jsonl',
+    },
+  });
 
 beforeAll(async () => {
   engine = new PGLiteEngine();
