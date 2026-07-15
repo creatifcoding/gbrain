@@ -356,7 +356,7 @@ async function runShellHandler(ctx: ShellHandlerContext): Promise<ShellJobResult
 }
 
 /** Process execution is isolated at this adapter boundary; worker lifecycle stays Effect-native. */
-export const shellHandler: EffectMinionHandler<ShellJobResult> = (ctx) =>
+export const shellHandler: EffectMinionHandler<ShellJobResult, never> = (ctx) =>
   Effect.tryPromise({
     try: (signal) => runShellHandler({ ...ctx, signal, shutdownSignal: signal }),
     catch: () => new MinionError({ reason: 'sql_failure', operation: 'shell_handler', retryable: false }),

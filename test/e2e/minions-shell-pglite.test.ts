@@ -15,22 +15,36 @@
 
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
-import { MinionQueue } from '../../src/core/minions/queue.ts';
-import { MinionWorker } from '../../src/core/minions/worker.ts';
+import { makeMinionQueueService, type MinionQueueEffectService } from '../../src/core/minions/effect-services.ts';
+import { makeMinionWorkerService } from '../../src/core/minions/worker-effect.ts';
+import { Effect } from 'effect';
+import { runGatewayRuntimeTest } from '../helpers/ai-gateway.ts';
 import { registerBuiltinHandlers } from '../../src/commands/jobs.ts';
 
 let engine: PGLiteEngine;
 let originalAllowShellJobs: string | undefined;
 
-async function waitTerminal(queue: MinionQueue, id: number, timeoutMs = 15000): Promise<string> {
+async function waitTerminal(
+  queue: MinionQueueEffectService,
+  id: number,
+  timeoutMs = 15000,
+): Promise<string> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const j = await queue.getJob(id);
-    if (j && ['completed', 'failed', 'dead', 'cancelled'].includes(j.status)) return j.status;
-    await new Promise((r) => setTimeout(r, 50));
+    const job = await Effect.runPromise(queue.getJob(id));
+    if (job && ['completed', 'failed', 'dead', 'cancelled'].includes(job.status)) return job.status;
+    await Effect.runPromise(Effect.sleep(50));
   }
-  const j = await queue.getJob(id);
-  throw new Error(`job ${id} did not reach terminal state in ${timeoutMs}ms; last status=${j?.status}`);
+  const job = await Effect.runPromise(queue.getJob(id));
+  throw new Error(`job ${id} did not reach terminal state in ${timeoutMs}ms; last status=${job?.status}`);
+}
+
+async function makeShellWorker(queue: MinionQueueEffectService) {
+  const worker = await Effect.runPromise(
+    makeMinionWorkerService(queue, { pollInterval: 100, lockDuration: 30_000 }),
+  );
+  await Effect.runPromise(registerBuiltinHandlers(worker, engine));
+  return worker;
 }
 
 beforeAll(async () => {
@@ -64,31 +78,28 @@ describe('E2E: Minions shell handler on PGLite (--follow inline path)', () => {
   });
 
   test('submit → worker registered via registerBuiltinHandlers → shell runs → completes', async () => {
-    const queue = new MinionQueue(engine);
-    const job = await queue.add(
-      'shell',
-      { cmd: 'echo hello', cwd: '/tmp' },
-      {},
-      { allowProtectedSubmit: true },
-    );
+    const queue = makeMinionQueueService(engine);
+    const job = await Effect.runPromise(queue.add('shell',
+    { cmd: 'echo hello', cwd: '/tmp' },
+    {},
+    { allowProtectedSubmit: true },));
     expect(job.name).toBe('shell');
     expect(job.status).toBe('waiting');
 
     // This is the exact dispatch path --follow takes (src/commands/jobs.ts:207).
     // Gates shell on GBRAIN_ALLOW_SHELL_JOBS=1 (set in beforeAll above).
-    const worker = new MinionWorker(engine, { pollInterval: 100, lockDuration: 30000 });
-    await registerBuiltinHandlers(worker, engine);
-    expect(worker.registeredNames).toContain('shell');
+    const worker = await makeShellWorker(queue);
+    expect(await Effect.runPromise(worker.registeredNames)).toContain('shell');
 
-    const runPromise = worker.start();
+    const runPromise = runGatewayRuntimeTest(Effect.scoped(worker.run));
     try {
       const status = await waitTerminal(queue, job.id, 20000);
       expect(status).toBe('completed');
-      const final = await queue.getJob(job.id);
+      const final = await Effect.runPromise(queue.getJob(job.id));
       expect((final!.result as any).exit_code).toBe(0);
       expect((final!.result as any).stdout_tail).toBe('hello\n');
     } finally {
-      worker.stop();
+      await Effect.runPromise(worker.stop);
       await runPromise;
     }
   }, 30000);
@@ -125,18 +136,16 @@ describe('E2E: Minions shell handler on PGLite (--follow inline path)', () => {
     delete process.env.DATABASE_URL;
 
     try {
-      const queue = new MinionQueue(engine);
-      const job = await queue.add(
-        'shell',
-        // `printenv` reflects the child env to stdout — proves the inherited
-        // secret reached the child without us having to leak it via the test.
-        { cmd: 'printenv GBRAIN_DATABASE_URL', cwd: '/tmp', inherit: ['database_url'] },
-        {},
-        { allowProtectedSubmit: true },
-      );
+      const queue = makeMinionQueueService(engine);
+      const job = await Effect.runPromise(queue.add('shell',
+      // `printenv` reflects the child env to stdout — proves the inherited
+      // secret reached the child without us having to leak it via the test.
+      { cmd: 'printenv GBRAIN_DATABASE_URL', cwd: '/tmp', inherit: ['database_url'] },
+      {},
+      { allowProtectedSubmit: true },));
 
       // T7 regression assertion: the persisted row carries names only, NEVER values.
-      const persisted = await queue.getJob(job.id);
+      const persisted = await Effect.runPromise(queue.getJob(job.id));
       expect((persisted!.data as Record<string, unknown>).inherit).toEqual(['database_url']);
       // T1 + T7 negative-shape: the URL substring must not appear ANYWHERE in
       // the persisted row's data JSON. Pinpoint the load-bearing R1 invariant.
@@ -144,17 +153,16 @@ describe('E2E: Minions shell handler on PGLite (--follow inline path)', () => {
       expect(rowJson).not.toContain('T0P_5ECR3T');
       expect(rowJson).not.toContain(testDbUrl);
 
-      const worker = new MinionWorker(engine, { pollInterval: 100, lockDuration: 30000 });
-      await registerBuiltinHandlers(worker, engine);
-      const runPromise = worker.start();
+      const worker = await makeShellWorker(queue);
+      const runPromise = runGatewayRuntimeTest(Effect.scoped(worker.run));
       try {
         const status = await waitTerminal(queue, job.id, 20000);
         expect(status).toBe('completed');
-        const final = await queue.getJob(job.id);
+        const final = await Effect.runPromise(queue.getJob(job.id));
         // The child saw GBRAIN_DATABASE_URL = the configured URL.
         expect((final!.result as Record<string, unknown>).stdout_tail).toBe(testDbUrl + '\n');
       } finally {
-        worker.stop();
+        await Effect.runPromise(worker.stop);
         await runPromise;
       }
     } finally {
@@ -195,31 +203,28 @@ describe('E2E: Minions shell handler on PGLite (--follow inline path)', () => {
     delete process.env.ANTHROPIC_API_KEY;
 
     try {
-      const queue = new MinionQueue(engine);
-      const job = await queue.add(
-        'shell',
-        { cmd: 'printenv ANTHROPIC_API_KEY', cwd: '/tmp', inherit: ['anthropic_api_key'] },
-        {},
-        { allowProtectedSubmit: true },
-      );
+      const queue = makeMinionQueueService(engine);
+      const job = await Effect.runPromise(queue.add('shell',
+      { cmd: 'printenv ANTHROPIC_API_KEY', cwd: '/tmp', inherit: ['anthropic_api_key'] },
+      {},
+      { allowProtectedSubmit: true },));
 
       // Row carries name only — not value.
-      const persisted = await queue.getJob(job.id);
+      const persisted = await Effect.runPromise(queue.getJob(job.id));
       expect((persisted!.data as Record<string, unknown>).inherit).toEqual(['anthropic_api_key']);
       const rowJson = JSON.stringify(persisted!.data);
       expect(rowJson).not.toContain('sk-ant-test-FAKE-KEY-FOR-E2E');
 
-      const worker = new MinionWorker(engine, { pollInterval: 100, lockDuration: 30000 });
-      await registerBuiltinHandlers(worker, engine);
-      const runPromise = worker.start();
+      const worker = await makeShellWorker(queue);
+      const runPromise = runGatewayRuntimeTest(Effect.scoped(worker.run));
       try {
         const status = await waitTerminal(queue, job.id, 20000);
         expect(status).toBe('completed');
-        const final = await queue.getJob(job.id);
+        const final = await Effect.runPromise(queue.getJob(job.id));
         // Child saw ANTHROPIC_API_KEY = configured key (derived env-name from snake_case)
         expect((final!.result as Record<string, unknown>).stdout_tail).toBe(fakeKey + '\n');
       } finally {
-        worker.stop();
+        await Effect.runPromise(worker.stop);
         await runPromise;
       }
     } finally {
@@ -262,26 +267,23 @@ describe('E2E: Minions shell handler on PGLite (--follow inline path)', () => {
     delete process.env.ANTHROPIC_API_KEY;
 
     try {
-      const queue = new MinionQueue(engine);
-      const job = await queue.add(
-        'shell',
-        {
-          cmd: 'printenv GBRAIN_DATABASE_URL && printenv ANTHROPIC_API_KEY',
-          cwd: '/tmp',
-          inherit: ['database_url', 'anthropic_api_key'],
-          redact_secrets: true,
-        },
-        {},
-        { allowProtectedSubmit: true },
-      );
+      const queue = makeMinionQueueService(engine);
+      const job = await Effect.runPromise(queue.add('shell',
+      {
+        cmd: 'printenv GBRAIN_DATABASE_URL && printenv ANTHROPIC_API_KEY',
+        cwd: '/tmp',
+        inherit: ['database_url', 'anthropic_api_key'],
+        redact_secrets: true,
+      },
+      {},
+      { allowProtectedSubmit: true },));
 
-      const worker = new MinionWorker(engine, { pollInterval: 100, lockDuration: 30000 });
-      await registerBuiltinHandlers(worker, engine);
-      const runPromise = worker.start();
+      const worker = await makeShellWorker(queue);
+      const runPromise = runGatewayRuntimeTest(Effect.scoped(worker.run));
       try {
         const status = await waitTerminal(queue, job.id, 20000);
         expect(status).toBe('completed');
-        const final = await queue.getJob(job.id);
+        const final = await Effect.runPromise(queue.getJob(job.id));
         const stdoutTail = (final!.result as Record<string, unknown>).stdout_tail as string;
         // The actual values must NOT appear in the persisted row.
         expect(stdoutTail).not.toContain('R3DACT_ME');
@@ -291,7 +293,7 @@ describe('E2E: Minions shell handler on PGLite (--follow inline path)', () => {
         expect(stdoutTail).toContain('<REDACTED:database_url>');
         expect(stdoutTail).toContain('<REDACTED:anthropic_api_key>');
       } finally {
-        worker.stop();
+        await Effect.runPromise(worker.stop);
         await runPromise;
       }
     } finally {
@@ -330,33 +332,30 @@ describe('E2E: Minions shell handler on PGLite (--follow inline path)', () => {
     delete process.env.DATABASE_URL;
 
     try {
-      const queue = new MinionQueue(engine);
-      const job = await queue.add(
-        'shell',
-        {
-          cmd: 'printenv GBRAIN_DATABASE_URL',
-          cwd: '/tmp',
-          inherit: ['database_url'],
-          redact_secrets: false,
-        },
-        {},
-        { allowProtectedSubmit: true },
-      );
+      const queue = makeMinionQueueService(engine);
+      const job = await Effect.runPromise(queue.add('shell',
+      {
+        cmd: 'printenv GBRAIN_DATABASE_URL',
+        cwd: '/tmp',
+        inherit: ['database_url'],
+        redact_secrets: false,
+      },
+      {},
+      { allowProtectedSubmit: true },));
 
-      const worker = new MinionWorker(engine, { pollInterval: 100, lockDuration: 30000 });
-      await registerBuiltinHandlers(worker, engine);
-      const runPromise = worker.start();
+      const worker = await makeShellWorker(queue);
+      const runPromise = runGatewayRuntimeTest(Effect.scoped(worker.run));
       try {
         const status = await waitTerminal(queue, job.id, 20000);
         expect(status).toBe('completed');
-        const final = await queue.getJob(job.id);
+        const final = await Effect.runPromise(queue.getJob(job.id));
         const stdoutTail = (final!.result as Record<string, unknown>).stdout_tail as string;
         // Plaintext URL DOES appear when redact is off — back-compat with
         // earlier inherit:["database_url"] tests in this file.
         expect(stdoutTail).toBe(fakeUrl + '\n');
         expect(stdoutTail).not.toContain('<REDACTED:');
       } finally {
-        worker.stop();
+        await Effect.runPromise(worker.stop);
         await runPromise;
       }
     } finally {
@@ -385,7 +384,8 @@ describe('E2E: Minions shell handler on PGLite (--follow inline path)', () => {
         attempt: 1,
         engine,
       };
-      await expect(shellHandler(ctx)).rejects.toThrow(/GBRAIN_ALLOW_SHELL_JOBS=1/);
+      const failure = await Effect.runPromise(Effect.flip(shellHandler(ctx)));
+      expect(failure).toMatchObject({ reason: 'sql_failure', operation: 'shell_handler' });
     } finally {
       process.env.GBRAIN_ALLOW_SHELL_JOBS = saved;
     }
