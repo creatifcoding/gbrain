@@ -10,7 +10,7 @@ import { assertEmbeddingEnabled } from '../core/embedding-dim-check.ts';
 import { loadConfig } from '../core/config.ts';
 import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
 import { runWithAiGateway } from './ai-gateway-runtime.ts';
-import { validateEmbeddingCreds } from '../core/embed-preflight.ts';
+import { EmbeddingCredentialError, validateEmbeddingCreds } from '../core/embed-preflight.ts';
 import { slog, serr } from '../core/console-prefix.ts';
 import { filterOutEmbedSkipped } from '../core/embed-skip.ts';
 import { runSlidingPool } from '../core/worker-pool.ts';
@@ -446,107 +446,110 @@ export function parsePaceArgs(
   return { ...(perCallMode !== undefined && { perCallMode }), ...(perCall && { perCall }) };
 }
 
-export async function runEmbed(engine: BrainEngine, args: string[]): Promise<EmbedResult | undefined> {
-  // v0.36+ T7: --background submits via Minion queue, returns job_id to
-  // stdout, exits. Same semantics in TTY and cron (D9).
-  if (args.includes('--background')) {
-    const { maybeBackground } = await import('../core/cli-options.ts');
-    const backgrounded = await maybeBackground({
-      engine,
-      args,
-      jobName: 'embed',
-      paramBuilder: (cleanArgs) => {
-        const slugsI = cleanArgs.indexOf('--slugs');
-        const srcI = cleanArgs.indexOf('--source');
-        return {
-          all: cleanArgs.includes('--all'),
-          stale: cleanArgs.includes('--stale'),
-          dryRun: cleanArgs.includes('--dry-run'),
-          slugs: slugsI >= 0 ? cleanArgs.slice(slugsI + 1).filter(a => !a.startsWith('--')) : undefined,
-          sourceId: srcI >= 0 ? cleanArgs[srcI + 1] : undefined,
-          // CX1+CX5: carry explicit pace overrides into the `embed` job payload
-          // (the job name CLI --background actually submits). The handler
-          // re-resolves env > config > bundle at execution.
-          ...(parsePaceArgs(cleanArgs) && { pace: parsePaceArgs(cleanArgs) }),
-        };
-      },
-      source: 'cli',
-    });
-    if (backgrounded) return;
-    // PGLite degraded to inline — fall through.
-  }
-
-  const slugsIdx = args.indexOf('--slugs');
-  const all = args.includes('--all');
-  const stale = args.includes('--stale');
-  const dryRun = args.includes('--dry-run');
-  // v0.31.12: --source <id> scopes to a single source.
-  const sourceIdx = args.indexOf('--source');
-  const sourceId = sourceIdx >= 0 ? args[sourceIdx + 1] : undefined;
-  // v0.41.18.0 (A13): --batch-size N, --priority recent, --catch-up flags.
-  const batchSizeIdx = args.indexOf('--batch-size');
-  const batchSizeRaw = batchSizeIdx >= 0 ? args[batchSizeIdx + 1] : undefined;
-  const batchSize = batchSizeRaw ? Math.max(1, Math.min(10_000, parseInt(batchSizeRaw, 10) || 0)) : undefined;
-  const priorityIdx = args.indexOf('--priority');
-  const priorityRaw = priorityIdx >= 0 ? args[priorityIdx + 1] : undefined;
-  const priority = priorityRaw === 'recent' ? 'recent' as const : undefined;
-  const catchUp = args.includes('--catch-up');
-  const pace = parsePaceArgs(args);
-
-  let opts: EmbedOpts;
-  if (slugsIdx >= 0) {
-    opts = { slugs: args.slice(slugsIdx + 1).filter(a => !a.startsWith('--')), dryRun, sourceId, batchSize, priority, catchUp };
-  } else if (all || stale) {
-    // E-2: CLI-only single-flight for stale runs (the minion path locks itself).
-    opts = { all, stale, dryRun, sourceId, batchSize, priority, catchUp, ...(pace && { pace }), ...(stale && { singleFlight: true }) };
-  } else {
-    const slug = args.find(a => !a.startsWith('--'));
-    if (!slug) {
-      serr('Usage: gbrain embed [<slug>|--all|--stale|--slugs s1 s2 ...] [--dry-run] [--batch-size N] [--priority recent] [--catch-up]');
-      process.exit(1);
+export const runEmbed = Effect.fn('Embed.run')(
+  function*(engine: BrainEngine, args: string[]) {
+    // v0.36+ T7: --background submits via Minion queue, returns job_id to
+    // stdout, exits. Same semantics in TTY and cron (D9).
+    if (args.includes('--background')) {
+      const { maybeBackground } = yield* Effect.tryPromise({
+        try: () => import('../core/cli-options.ts'),
+        catch: (cause) => cause,
+      });
+      const backgrounded = yield* Effect.tryPromise({
+        try: () => maybeBackground({
+          engine,
+          args,
+          jobName: 'embed',
+          paramBuilder: (cleanArgs) => {
+            const slugsI = cleanArgs.indexOf('--slugs');
+            const srcI = cleanArgs.indexOf('--source');
+            return {
+              all: cleanArgs.includes('--all'),
+              stale: cleanArgs.includes('--stale'),
+              dryRun: cleanArgs.includes('--dry-run'),
+              slugs: slugsI >= 0 ? cleanArgs.slice(slugsI + 1).filter(a => !a.startsWith('--')) : undefined,
+              sourceId: srcI >= 0 ? cleanArgs[srcI + 1] : undefined,
+              // CX1+CX5: carry explicit pace overrides into the `embed` job payload
+              // (the job name CLI --background actually submits). The handler
+              // re-resolves env > config > bundle at execution.
+              ...(parsePaceArgs(cleanArgs) && { pace: parsePaceArgs(cleanArgs) }),
+            };
+          },
+          source: 'cli',
+        }),
+        catch: (cause) => cause,
+      });
+      if (backgrounded) return undefined;
+      // PGLite degraded to inline — fall through.
     }
-    opts = { slug, dryRun, sourceId, batchSize, priority, catchUp };
-  }
 
-  // CLI path: wire a reporter so --progress-json / --quiet / TTY rendering
-  // all work. Minion handlers call runEmbedCore directly with their own
-  // onProgress (see jobs.ts).
-  const progress = createProgress(cliOptsToProgressOptions(getCliOptions()));
-  let progressStarted = false;
-  opts.onProgress = (done, total, _embedded, _phase) => Effect.sync(() => {
-    if (!progressStarted) {
-      progress.start('embed.pages', total);
-      progressStarted = true;
-    }
-    progress.tick(1);
-  });
+    const slugsIdx = args.indexOf('--slugs');
+    const all = args.includes('--all');
+    const stale = args.includes('--stale');
+    const dryRun = args.includes('--dry-run');
+    // v0.31.12: --source <id> scopes to a single source.
+    const sourceIdx = args.indexOf('--source');
+    const sourceId = sourceIdx >= 0 ? args[sourceIdx + 1] : undefined;
+    // v0.41.18.0 (A13): --batch-size N, --priority recent, --catch-up flags.
+    const batchSizeIdx = args.indexOf('--batch-size');
+    const batchSizeRaw = batchSizeIdx >= 0 ? args[batchSizeIdx + 1] : undefined;
+    const batchSize = batchSizeRaw ? Math.max(1, Math.min(10_000, parseInt(batchSizeRaw, 10) || 0)) : undefined;
+    const priorityIdx = args.indexOf('--priority');
+    const priorityRaw = priorityIdx >= 0 ? args[priorityIdx + 1] : undefined;
+    const priority = priorityRaw === 'recent' ? 'recent' as const : undefined;
+    const catchUp = args.includes('--catch-up');
+    const pace = parsePaceArgs(args);
 
-  try {
-    const result = await runWithAiGateway(
-      buildGatewayConfig(loadConfig() ?? { engine: engine.kind }),
-      runEmbedCore(engine, opts),
-    );
-    if (progressStarted) progress.finish();
-    return result;
-  } catch (e) {
-    if (progressStarted) progress.finish();
-    // v0.41.6.0 D1: preflight throws EmbeddingCredentialError; surface the
-    // paste-ready userMessage instead of the bare exception text.
-    const { EmbeddingCredentialError } = await import('../core/embed-preflight.ts');
-    if (e instanceof EmbeddingCredentialError) {
-      serr('');
-      serr(e.userMessage);
-      serr('');
-    } else if (e instanceof EmbeddingDimMismatchError) {
-      // D.2: surface dim-mismatch failures with the paste-ready recipe
-      // instead of the raw Postgres error message.
-      serr('\n' + e.recipeMessage + '\n');
+    let opts: EmbedOpts;
+    if (slugsIdx >= 0) {
+      opts = { slugs: args.slice(slugsIdx + 1).filter(a => !a.startsWith('--')), dryRun, sourceId, batchSize, priority, catchUp };
+    } else if (all || stale) {
+      // E-2: CLI-only single-flight for stale runs (the minion path locks itself).
+      opts = { all, stale, dryRun, sourceId, batchSize, priority, catchUp, ...(pace && { pace }), ...(stale && { singleFlight: true }) };
     } else {
-      serr(e instanceof Error ? e.message : String(e));
+      const slug = args.find(a => !a.startsWith('--'));
+      if (!slug) {
+        return yield* Effect.sync(() => {
+          serr('Usage: gbrain embed [<slug>|--all|--stale|--slugs s1 s2 ...] [--dry-run] [--batch-size N] [--priority recent] [--catch-up]');
+          process.exit(1);
+        });
+      }
+      opts = { slug, dryRun, sourceId, batchSize, priority, catchUp };
     }
-    process.exit(1);
-  }
-}
+
+    // CLI path: wire a reporter so --progress-json / --quiet / TTY rendering
+    // all work. Minion handlers call runEmbedCore directly with their own
+    // onProgress (see jobs.ts).
+    const progress = createProgress(cliOptsToProgressOptions(getCliOptions()));
+    let progressStarted = false;
+    opts.onProgress = (done, total, _embedded, _phase) => Effect.sync(() => {
+      if (!progressStarted) {
+        progress.start('embed.pages', total);
+        progressStarted = true;
+      }
+      progress.tick(1);
+    });
+
+    return yield* runEmbedCore(engine, opts).pipe(
+      Effect.ensuring(Effect.sync(() => {
+        if (progressStarted) progress.finish();
+      })),
+      Effect.catch((cause) => Effect.sync(() => {
+        // v0.41.6.0 D1: preflight failures surface their paste-ready recipe.
+        if (cause instanceof EmbeddingCredentialError) {
+          serr('');
+          serr(cause.userMessage);
+          serr('');
+        } else if (cause instanceof EmbeddingDimMismatchError) {
+          serr('\n' + cause.recipeMessage + '\n');
+        } else {
+          serr(cause instanceof Error ? cause.message : String(cause));
+        }
+        process.exit(1);
+      })),
+    );
+  },
+);
 
 async function embedPage(
   engine: BrainEngine,

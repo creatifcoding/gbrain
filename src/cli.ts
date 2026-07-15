@@ -1625,7 +1625,10 @@ async function handleCliOnly(command: string, args: string[]) {
       }
       case 'embed': {
         const { runEmbed } = await import('./commands/embed.ts');
-        await runEmbed(engine, args);
+        await runWithAiGateway(
+          buildGatewayConfig(loadConfig() ?? { engine: engine.kind }),
+          runEmbed(engine, args),
+        );
         break;
       }
       case 'serve': {
