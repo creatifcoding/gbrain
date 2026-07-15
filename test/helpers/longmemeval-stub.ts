@@ -9,6 +9,7 @@
  * tests can assert on prompt-construction. No real Anthropic API calls.
  */
 
+import { Effect } from 'effect';
 import type Anthropic from '@anthropic-ai/sdk';
 import type { ThinkLLMClient } from '../../src/core/think/index.ts';
 
@@ -21,11 +22,17 @@ export interface StubCall {
 export function makeStubClient(cannedText: string): { client: ThinkLLMClient; calls: StubCall[] } {
   const calls: StubCall[] = [];
   const client: ThinkLLMClient = {
-    async create(params: Anthropic.MessageCreateParamsNonStreaming): Promise<Anthropic.Message> {
+    create: (params) => Effect.sync(() => {
       const sys = typeof params.system === 'string'
         ? params.system
         : Array.isArray(params.system)
-          ? params.system.map(b => (typeof b === 'string' ? b : (b as any).text ?? '')).join('\n')
+          ? params.system.map(block => (
+            typeof block === 'string'
+              ? block
+              : 'text' in block && typeof block.text === 'string'
+                ? block.text
+                : ''
+          )).join('\n')
           : '';
       const userMsg = params.messages[0];
       const userContent = typeof userMsg.content === 'string'
@@ -50,7 +57,7 @@ export function makeStubClient(cannedText: string): { client: ThinkLLMClient; ca
         },
         container: null,
       } as unknown as Anthropic.Message;
-    },
+    }),
   };
   return { client, calls };
 }

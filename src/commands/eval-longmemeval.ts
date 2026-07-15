@@ -530,29 +530,31 @@ const runEvalLongMemEvalImpl = Effect.fn('LongMemEval.commandImpl')(function*(ar
     }
     for (const q of questions) {
       const qStart = Date.now();
-      try {
-        yield* runOneQuestion(engine, q, opts, model, client, emitter, recallByType, {
-          trajectoryEnabled,
-          extractorClient,
-          extractorModel,
-        });
-        progress.tick(1, q.question_id);
-      } catch (err: any) {
-        errorCount++;
-        // v0.40.1.0 Track D (codex CDX-1): emit the `question` text on error
-        // rows too so the cross-modal --batch consumer can flag them as
-        // upstream errors instead of silently dropping them from the
-        // denominator. Also carry question_type so by-type summary stays
-        // accurate across error rows.
-        emitter.emit({
-          question_id: q.question_id,
-          question: q.question,
-          question_type: q.question_type,
-          hypothesis: '',
-          error: String(err?.message ?? err),
-        });
-        progress.tick(1, `${q.question_id} (error)`);
-      }
+      const completed = yield* runOneQuestion(engine, q, opts, model, client, emitter, recallByType, {
+        trajectoryEnabled,
+        extractorClient,
+        extractorModel,
+      }).pipe(
+        Effect.as(true),
+        Effect.catchCause((cause) => Effect.sync(() => {
+          errorCount++;
+          // v0.40.1.0 Track D (codex CDX-1): emit the `question` text on error
+          // rows too so the cross-modal --batch consumer can flag them as
+          // upstream errors instead of silently dropping them from the
+          // denominator. Also carry question_type so by-type summary stays
+          // accurate across error rows.
+          emitter.emit({
+            question_id: q.question_id,
+            question: q.question,
+            question_type: q.question_type,
+            hypothesis: '',
+            error: String(cause),
+          });
+          progress.tick(1, `${q.question_id} (error)`);
+          return false;
+        })),
+      );
+      if (completed) progress.tick(1, q.question_id);
       // Per-question latency surfaced in stderr at debug level only — keeps
       // CI logs grep-able without spamming a 500-question run.
       if (process.env.GBRAIN_LME_DEBUG === '1') {

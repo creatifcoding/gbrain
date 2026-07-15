@@ -17,6 +17,7 @@
  * Stub MessagesClient lives in test/helpers/longmemeval-stub.ts.
  */
 
+import { Effect } from 'effect';
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { mkdtempSync, readFileSync, existsSync, rmSync } from 'fs';
 import { join } from 'path';
@@ -26,6 +27,9 @@ import type { LongMemEvalQuestion } from '../src/eval/longmemeval/adapter.ts';
 import { createBenchmarkBrain } from '../src/eval/longmemeval/harness.ts';
 import type { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { makeStubClient } from './helpers/longmemeval-stub.ts';
+import { runGatewayTest } from './helpers/ai-gateway.ts';
+const runLongMemEvalTest = (...args: Parameters<typeof runEvalLongMemEval>) =>
+  runGatewayTest(runEvalLongMemEval(...args));
 
 const FIXTURE_PATH = join(import.meta.dir, 'fixtures', 'longmemeval-mini.jsonl');
 
@@ -35,7 +39,7 @@ const FIXTURE_PATH = join(import.meta.dir, 'fixtures', 'longmemeval-mini.jsonl')
 let sharedEngine: PGLiteEngine;
 
 beforeAll(async () => {
-  sharedEngine = await createBenchmarkBrain();
+  sharedEngine = await Effect.runPromise(createBenchmarkBrain());
 });
 
 afterAll(async () => {
@@ -52,7 +56,7 @@ describe('runEvalLongMemEval: end-to-end with stubbed LLM', () => {
     const outPath = join(tmp, 'hypothesis.jsonl');
     try {
       const { client, calls } = makeStubClient('canned-answer-stub');
-      await runEvalLongMemEval(
+      await runLongMemEvalTest(
         [FIXTURE_PATH, '--keyword-only', '--limit', '5', '--output', outPath, '--top-k', '3'],
         { client, engine: sharedEngine },
       );
@@ -97,7 +101,7 @@ describe('runEvalLongMemEval: --retrieval-only path', () => {
     const outPath = join(tmp, 'hypothesis.jsonl');
     try {
       // No client passed: retrieval-only never calls the client, so this works.
-      await runEvalLongMemEval(
+      await runLongMemEvalTest(
         [FIXTURE_PATH, '--keyword-only', '--retrieval-only',
          '--limit', '5', '--output', outPath, '--top-k', '3'],
         { engine: sharedEngine },
@@ -128,7 +132,7 @@ describe('JSONL format guard', () => {
     const outPath = join(tmp, 'hypothesis.jsonl');
     try {
       const { client } = makeStubClient('format-stub');
-      await runEvalLongMemEval(
+      await runLongMemEvalTest(
         [FIXTURE_PATH, '--keyword-only', '--limit', '3', '--output', outPath],
         { client, engine: sharedEngine },
       );
@@ -165,7 +169,7 @@ describe('JSONL key contract', () => {
     const tmp = mkdtempSync(join(tmpdir(), 'lme-test-'));
     const outPath = join(tmp, 'hypothesis.jsonl');
     try {
-      await runEvalLongMemEval(
+      await runLongMemEvalTest(
         [FIXTURE_PATH, '--keyword-only', '--retrieval-only',
          '--limit', '3', '--output', outPath],
         { engine: sharedEngine },
@@ -221,7 +225,7 @@ describe('per-question failure handling', () => {
         JSON.stringify(valid) + '\n' + JSON.stringify(broken) + '\n' + JSON.stringify(valid) + '\n',
         'utf8',
       );
-      await runEvalLongMemEval(
+      await runLongMemEvalTest(
         [fixturePath, '--keyword-only', '--retrieval-only', '--output', outPath],
         { engine: sharedEngine },
       );
@@ -266,7 +270,7 @@ describe('runEvalLongMemEval --resume-from (v0.35.1.0)', () => {
       );
 
       const { client } = makeStubClient('resumed-answer');
-      await runEvalLongMemEval(
+      await runLongMemEvalTest(
         [FIXTURE_PATH, '--keyword-only', '--limit', '5', '--top-k', '3',
          '--output', outPath, '--resume-from', outPath],
         { client, engine: sharedEngine },
@@ -301,7 +305,7 @@ describe('runEvalLongMemEval --resume-from (v0.35.1.0)', () => {
         'utf8',
       );
       const { client, calls } = makeStubClient('should-not-be-called');
-      await runEvalLongMemEval(
+      await runLongMemEvalTest(
         [FIXTURE_PATH, '--keyword-only', '--limit', '5',
          '--output', outPath, '--resume-from', outPath],
         { client, engine: sharedEngine },
@@ -328,7 +332,7 @@ describe('runEvalLongMemEval --by-type (v0.40.1.0 Track D / T1+T2)', () => {
     const outPath = join(tmp, 'hypothesis.jsonl');
     try {
       const { client } = makeStubClient('canned');
-      await runEvalLongMemEval(
+      await runLongMemEvalTest(
         [FIXTURE_PATH, '--keyword-only', '--limit', '3', '--output', outPath],
         { client, engine: sharedEngine },
       );
@@ -351,11 +355,11 @@ describe('runEvalLongMemEval --by-type (v0.40.1.0 Track D / T1+T2)', () => {
     const withoutFlag = join(tmp, 'without-by-type.jsonl');
     try {
       const { client } = makeStubClient('canned');
-      await runEvalLongMemEval(
+      await runLongMemEvalTest(
         [FIXTURE_PATH, '--keyword-only', '--limit', '3', '--output', withFlag, '--by-type'],
         { client, engine: sharedEngine },
       );
-      await runEvalLongMemEval(
+      await runLongMemEvalTest(
         [FIXTURE_PATH, '--keyword-only', '--limit', '3', '--output', withoutFlag],
         { client, engine: sharedEngine },
       );
@@ -391,7 +395,7 @@ describe('runEvalLongMemEval --by-type (v0.40.1.0 Track D / T1+T2)', () => {
     try {
       const { client } = makeStubClient('canned');
       // First run: --limit 3 produces 3 rows + 1 summary = 4 lines.
-      await runEvalLongMemEval(
+      await runLongMemEvalTest(
         [FIXTURE_PATH, '--keyword-only', '--limit', '3', '--output', outPath, '--by-type'],
         { client, engine: sharedEngine },
       );
@@ -405,7 +409,7 @@ describe('runEvalLongMemEval --by-type (v0.40.1.0 Track D / T1+T2)', () => {
       // Re-run with --limit 5 + --resume-from same path: 2 NEW questions get
       // processed, by-type fires again, prior summary must be replaced (not
       // duplicated). Exercises the full resume-replace code path.
-      await runEvalLongMemEval(
+      await runLongMemEvalTest(
         [FIXTURE_PATH, '--keyword-only', '--limit', '5', '--output', outPath,
          '--resume-from', outPath, '--by-type'],
         { client, engine: sharedEngine },
@@ -463,13 +467,13 @@ describe('codex CDX-3 — resume + --by-type-floor enforcement on no-op resume',
       // Wrap to catch process.exit thrown from inside.
       const exitCapture: { code: number | null } = { code: null };
       const originalExit = process.exit;
-      // @ts-ignore — runtime override for test
-      process.exit = ((code: number) => {
-        exitCapture.code = code;
+      const exit: typeof process.exit = (code) => {
+        exitCapture.code = typeof code === 'number' ? code : null;
         throw new Error('__exit__');
-      }) as any;
+      };
+      process.exit = exit;
       try {
-        await runEvalLongMemEval(
+        await runLongMemEvalTest(
           [FIXTURE_PATH, '--keyword-only', '--limit', '5',
            '--output', outPath, '--resume-from', outPath,
            '--by-type', '--by-type-floor', '0.5'],

@@ -13,6 +13,7 @@
  * Hermetic — uses PGLite in-memory + a small fixture file.
  */
 
+import { Effect } from 'effect';
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { writeFileSync, mkdtempSync, rmSync, readFileSync } from 'fs';
 import { tmpdir } from 'os';
@@ -20,6 +21,9 @@ import { join } from 'path';
 import { runEvalLongMemEval } from '../src/commands/eval-longmemeval.ts';
 import type { ThinkLLMClient } from '../src/core/think/index.ts';
 import type { LongMemEvalQuestion } from '../src/eval/longmemeval/adapter.ts';
+import { runGatewayTest } from './helpers/ai-gateway.ts';
+const runLongMemEvalTest = (...args: Parameters<typeof runEvalLongMemEval>) =>
+  runGatewayTest(runEvalLongMemEval(...args));
 
 let tmpDir: string;
 let datasetPath: string;
@@ -79,7 +83,7 @@ function stubClients(state: StubState): {
   extractorClient: ThinkLLMClient;
 } {
   const answerClient: ThinkLLMClient = {
-    create: async (params) => {
+    create: (params) => Effect.sync(() => {
       const userMsg = params.messages[0]?.content;
       state.answerCalls.push(typeof userMsg === 'string' ? userMsg : '');
       return {
@@ -88,10 +92,10 @@ function stubClients(state: StubState): {
         usage: { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, server_tool_use: null, service_tier: null },
         content: [{ type: 'text', text: `${ANSWER_GEN_MARKER} stubbed answer` }],
       } as never;
-    },
+    }),
   };
   const extractorClient: ThinkLLMClient = {
-    create: async (params) => {
+    create: (params) => Effect.sync(() => {
       state.extractorCalls++;
       const userMsg = params.messages[0]?.content;
       const text = typeof userMsg === 'string' ? userMsg : '';
@@ -115,7 +119,7 @@ function stubClients(state: StubState): {
         usage: { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, server_tool_use: null, service_tier: null },
         content: [{ type: 'text', text: JSON.stringify(claims) }],
       } as never;
-    },
+    }),
   };
   return { answerClient, extractorClient };
 }
@@ -129,7 +133,7 @@ describe('runEvalLongMemEval — trajectory routing on (default)', () => {
   test('temporal-reasoning question gets the trajectory block in the prompt', async () => {
     const state: StubState = { answerCalls: [], extractorCalls: 0 };
     const { answerClient, extractorClient } = stubClients(state);
-    await runEvalLongMemEval(
+    await runLongMemEvalTest(
       [datasetPath, '--keyword-only', '--output', outputPath],
       { client: answerClient, extractorClient, extractorModel: 'stub' },
     );
@@ -163,7 +167,7 @@ describe('runEvalLongMemEval — --no-trajectory bypasses both extractor and inj
   test('--no-trajectory: extractor never called, no trajectory block, envelope omits new fields', async () => {
     const state: StubState = { answerCalls: [], extractorCalls: 0 };
     const { answerClient, extractorClient } = stubClients(state);
-    await runEvalLongMemEval(
+    await runLongMemEvalTest(
       [datasetPath, '--keyword-only', '--no-trajectory', '--output', outputPath],
       { client: answerClient, extractorClient, extractorModel: 'stub' },
     );
@@ -184,7 +188,7 @@ describe('runEvalLongMemEval — methodology_note presence', () => {
   test('default run stamps methodology_note on every routed row', async () => {
     const state: StubState = { answerCalls: [], extractorCalls: 0 };
     const { answerClient, extractorClient } = stubClients(state);
-    await runEvalLongMemEval(
+    await runLongMemEvalTest(
       [datasetPath, '--keyword-only', '--output', outputPath],
       { client: answerClient, extractorClient, extractorModel: 'stub' },
     );
@@ -209,7 +213,7 @@ describe('runEvalLongMemEval — perf gate preserved', () => {
     const state: StubState = { answerCalls: [], extractorCalls: 0 };
     const { answerClient, extractorClient } = stubClients(state);
     const start = Date.now();
-    await runEvalLongMemEval(
+    await runLongMemEvalTest(
       [datasetPath, '--keyword-only', '--output', outputPath],
       { client: answerClient, extractorClient, extractorModel: 'stub' },
     );

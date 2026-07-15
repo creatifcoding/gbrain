@@ -39,32 +39,28 @@ function stubClient(claimsBySession: Map<string, ExtractedClaim[]>): {
   calls: number;
 } {
   const calls = { count: 0 };
-  const client: ThinkLLMClient = {
-    create: async (params) => {
-      calls.count++;
-      const userMsg = params.messages[0]?.content;
-      const userText = typeof userMsg === 'string' ? userMsg : '';
-      // Stub looks for the session-id marker we embed in body keys to
-      // return per-session claim sets.
-      let claims: ExtractedClaim[] = [];
-      for (const [key, value] of claimsBySession.entries()) {
-        if (userText.includes(key)) {
-          claims = value;
-          break;
-        }
-      }
-      return {
-        id: 'stub',
-        type: 'message',
-        role: 'assistant',
-        model: 'stub',
-        stop_reason: 'end_turn',
-        stop_sequence: null,
-        usage: { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, server_tool_use: null, service_tier: null },
-        content: [{ type: 'text', text: JSON.stringify(claims) }],
-      } as never;
-    },
-  };
+  const client: ThinkLLMClient = { create: (params) => Effect.sync(() => { calls.count++;
+  const userMsg = params.messages[0]?.content;
+  const userText = typeof userMsg === 'string' ? userMsg : '';
+  // Stub looks for the session-id marker we embed in body keys to
+  // return per-session claim sets.
+  let claims: ExtractedClaim[] = [];
+  for (const [key, value] of claimsBySession.entries()) {
+    if (userText.includes(key)) {
+      claims = value;
+      break;
+    }
+  }
+  return {
+    id: 'stub',
+    type: 'message',
+    role: 'assistant',
+    model: 'stub',
+    stop_reason: 'end_turn',
+    stop_sequence: null,
+    usage: { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, server_tool_use: null, service_tier: null },
+    content: [{ type: 'text', text: JSON.stringify(claims) }],
+  } as never; }) }
   return { client, get calls() { return calls.count; } } as { client: ThinkLLMClient; calls: number };
 }
 
@@ -213,19 +209,15 @@ describe('extractAndInsertClaims — content-hash cache', () => {
   test('second call with identical body hits cache (no extra LLM call)', async () => {
     const aliasMap = makeAliasMap();
     const callCounter = { count: 0 };
-    const client: ThinkLLMClient = {
-      create: async () => {
-        callCounter.count++;
-        return {
-          id: 'x', type: 'message', role: 'assistant', model: 's',
-          stop_reason: 'end_turn', stop_sequence: null,
-          usage: { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, server_tool_use: null, service_tier: null },
-          content: [{ type: 'text', text: JSON.stringify([
-            { entity: 'X', metric: 'role', value: 1, unit: null, period: null, event_type: null, valid_from: '2026-01-01', text: 'role X' },
-          ]) }],
-        } as never;
-      },
-    };
+    const client: ThinkLLMClient = { create: () => Effect.sync(() => { callCounter.count++;
+    return {
+      id: 'x', type: 'message', role: 'assistant', model: 's',
+      stop_reason: 'end_turn', stop_sequence: null,
+      usage: { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, server_tool_use: null, service_tier: null },
+      content: [{ type: 'text', text: JSON.stringify([
+        { entity: 'X', metric: 'role', value: 1, unit: null, period: null, event_type: null, valid_from: '2026-01-01', text: 'role X' },
+      ]) }],
+    } as never; }) }
     const body = 'identical session body text';
     const r1 = await Effect.runPromise(extractAndInsertClaims({
       engine, client, model: 'stub',
@@ -248,17 +240,13 @@ describe('extractAndInsertClaims — content-hash cache', () => {
   test('different bodies miss cache', async () => {
     const aliasMap = makeAliasMap();
     const callCounter = { count: 0 };
-    const client: ThinkLLMClient = {
-      create: async () => {
-        callCounter.count++;
-        return {
-          id: 'x', type: 'message', role: 'assistant', model: 's',
-          stop_reason: 'end_turn', stop_sequence: null,
-          usage: { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, server_tool_use: null, service_tier: null },
-          content: [{ type: 'text', text: '[]' }],
-        } as never;
-      },
-    };
+    const client: ThinkLLMClient = { create: () => Effect.sync(() => { callCounter.count++;
+    return {
+      id: 'x', type: 'message', role: 'assistant', model: 's',
+      stop_reason: 'end_turn', stop_sequence: null,
+      usage: { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, server_tool_use: null, service_tier: null },
+      content: [{ type: 'text', text: '[]' }],
+    } as never; }) }
     await Effect.runPromise(extractAndInsertClaims({ engine, client, model: 'stub', sessionSlug: 'chat/a', sessionId: 'a', sessionBody: 'body A', sourceId: 'default', aliasMap }));
     await Effect.runPromise(extractAndInsertClaims({ engine, client, model: 'stub', sessionSlug: 'chat/b', sessionId: 'b', sessionBody: 'body B', sourceId: 'default', aliasMap }));
     expect(callCounter.count).toBe(2);
@@ -269,12 +257,10 @@ describe('extractAndInsertClaims — fail-open paths', () => {
   test('malformed JSON output → 0 inserted, no throw', async () => {
     const aliasMap = makeAliasMap();
     const client: ThinkLLMClient = {
-      create: async () => ({
-        id: 'x', type: 'message', role: 'assistant', model: 's',
-        stop_reason: 'end_turn', stop_sequence: null,
-        usage: { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, server_tool_use: null, service_tier: null },
-        content: [{ type: 'text', text: 'this is not JSON {{{' }],
-      } as never),
+      create: () => Effect.succeed({ id: 'x', type: 'message', role: 'assistant', model: 's',
+      stop_reason: 'end_turn', stop_sequence: null,
+      usage: { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, server_tool_use: null, service_tier: null },
+      content: [{ type: 'text', text: 'this is not JSON {{{' }], } as never),
     };
     const result = await Effect.runPromise(extractAndInsertClaims({
       engine, client, model: 'stub', sessionSlug: 'chat/a', sessionId: 'a',
@@ -286,7 +272,7 @@ describe('extractAndInsertClaims — fail-open paths', () => {
   test('Haiku call throws → 0 inserted, no throw', async () => {
     const aliasMap = makeAliasMap();
     const client: ThinkLLMClient = {
-      create: async () => { throw new Error('synthetic API failure'); },
+      create: () => Effect.fail(new Error('synthetic API failure')),
     };
     const result = await Effect.runPromise(extractAndInsertClaims({
       engine, client, model: 'stub', sessionSlug: 'chat/a', sessionId: 'a',
@@ -298,12 +284,10 @@ describe('extractAndInsertClaims — fail-open paths', () => {
   test('empty array output → 0 inserted, no throw', async () => {
     const aliasMap = makeAliasMap();
     const client: ThinkLLMClient = {
-      create: async () => ({
-        id: 'x', type: 'message', role: 'assistant', model: 's',
-        stop_reason: 'end_turn', stop_sequence: null,
-        usage: { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, server_tool_use: null, service_tier: null },
-        content: [{ type: 'text', text: '[]' }],
-      } as never),
+      create: () => Effect.succeed({ id: 'x', type: 'message', role: 'assistant', model: 's',
+      stop_reason: 'end_turn', stop_sequence: null,
+      usage: { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, server_tool_use: null, service_tier: null },
+      content: [{ type: 'text', text: '[]' }], } as never),
     };
     const result = await Effect.runPromise(extractAndInsertClaims({
       engine, client, model: 'stub', sessionSlug: 'chat/a', sessionId: 'a',
@@ -316,16 +300,14 @@ describe('extractAndInsertClaims — fail-open paths', () => {
   test('invalid records (missing entity, bad date) are dropped silently', async () => {
     const aliasMap = makeAliasMap();
     const client: ThinkLLMClient = {
-      create: async () => ({
-        id: 'x', type: 'message', role: 'assistant', model: 's',
-        stop_reason: 'end_turn', stop_sequence: null,
-        usage: { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, server_tool_use: null, service_tier: null },
-        content: [{ type: 'text', text: JSON.stringify([
-          { metric: 'mrr', value: 100, text: 'missing entity', valid_from: '2026-01-01' },  // no entity
-          { entity: 'X', metric: 'mrr', value: 100, text: 'bad date', valid_from: 'not-a-date' },
-          { entity: 'Valid', metric: 'mrr', value: 50, unit: null, period: null, event_type: null, valid_from: '2026-01-01', text: 'ok row' },  // ok
-        ]) }],
-      } as never),
+      create: () => Effect.succeed({ id: 'x', type: 'message', role: 'assistant', model: 's',
+      stop_reason: 'end_turn', stop_sequence: null,
+      usage: { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, server_tool_use: null, service_tier: null },
+      content: [{ type: 'text', text: JSON.stringify([
+        { metric: 'mrr', value: 100, text: 'missing entity', valid_from: '2026-01-01' },  // no entity
+        { entity: 'X', metric: 'mrr', value: 100, text: 'bad date', valid_from: 'not-a-date' },
+        { entity: 'Valid', metric: 'mrr', value: 50, unit: null, period: null, event_type: null, valid_from: '2026-01-01', text: 'ok row' },  // ok
+      ]) }], } as never),
     };
     const result = await Effect.runPromise(extractAndInsertClaims({
       engine, client, model: 'stub', sessionSlug: 'chat/a', sessionId: 'a',
@@ -576,19 +558,15 @@ describe('extractAndInsertClaims — cache key invariance', () => {
     resetExtractorState();
     const aliasMap = makeAliasMap();
     const callCounter = { count: 0 };
-    const client: ThinkLLMClient = {
-      create: async () => {
-        callCounter.count++;
-        return {
-          id: 'k', type: 'message', role: 'assistant', model: 's',
-          stop_reason: 'end_turn', stop_sequence: null,
-          usage: { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, server_tool_use: null, service_tier: null },
-          content: [{ type: 'text', text: JSON.stringify([
-            { entity: 'X', metric: 'mrr', value: 1, unit: null, period: null, event_type: null, valid_from: '2026-01-01', text: 'x' },
-          ]) }],
-        } as never;
-      },
-    };
+    const client: ThinkLLMClient = { create: () => Effect.sync(() => { callCounter.count++;
+    return {
+      id: 'k', type: 'message', role: 'assistant', model: 's',
+      stop_reason: 'end_turn', stop_sequence: null,
+      usage: { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, server_tool_use: null, service_tier: null },
+      content: [{ type: 'text', text: JSON.stringify([
+        { entity: 'X', metric: 'mrr', value: 1, unit: null, period: null, event_type: null, valid_from: '2026-01-01', text: 'x' },
+      ]) }],
+    } as never; }) }
     const body = 'identical body shared across two completely different sessions';
 
     const r1 = await Effect.runPromise(extractAndInsertClaims({

@@ -16,6 +16,7 @@
  * so the connect cost amortizes across the file.
  */
 
+import { Effect } from 'effect';
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { mkdtempSync, rmSync } from 'fs';
 import { join } from 'path';
@@ -28,6 +29,7 @@ import { haystackToPages, type LongMemEvalQuestion } from '../src/eval/longmemev
 import { loadResumeSet } from '../src/commands/eval-longmemeval.ts';
 import { importFromContent } from '../src/core/import-file.ts';
 import { DEFAULT_SOURCE_BOOSTS } from '../src/core/search/source-boost.ts';
+import { runGatewayTest } from './helpers/ai-gateway.ts';
 import type { PGLiteEngine } from '../src/core/pglite-engine.ts';
 
 // ---------------------------------------------------------------------------
@@ -37,7 +39,7 @@ import type { PGLiteEngine } from '../src/core/pglite-engine.ts';
 let sharedEngine: PGLiteEngine;
 
 beforeAll(async () => {
-  sharedEngine = await createBenchmarkBrain();
+  sharedEngine = await Effect.runPromise(createBenchmarkBrain());
 });
 
 afterAll(async () => {
@@ -50,14 +52,14 @@ afterAll(async () => {
 
 describe('harness lifecycle', () => {
   test('create -> reset -> import -> search -> assert hits', async () => {
-    await resetTables(sharedEngine);
+    await Effect.runPromise(resetTables(sharedEngine));
     for (let i = 0; i < 5; i++) {
       const slug = `chat/lifecycle-${i}`;
       const content =
         `---\ntype: note\nsession_id: lifecycle-${i}\n---\n\n` +
         `**user:** I bought a chocolate labrador puppy named Biscuit.\n\n` +
         `**assistant:** That's a great choice for a family dog.\n`;
-      await importFromContent(sharedEngine, slug, content, { noEmbed: true });
+      await runGatewayTest(importFromContent(sharedEngine, slug, content, { noEmbed: true }));
     }
     const results = await sharedEngine.searchKeyword('chocolate labrador', { limit: 5 });
     expect(results.length).toBeGreaterThan(0);
@@ -75,14 +77,14 @@ describe('resetTables clears all tables', () => {
     for (let i = 0; i < 3; i++) {
       const slug = `chat/reset-${i}`;
       const content = `---\ntype: note\n---\n\n**user:** seed content reset-${i}\n`;
-      await importFromContent(sharedEngine, slug, content, { noEmbed: true });
+      await runGatewayTest(importFromContent(sharedEngine, slug, content, { noEmbed: true }));
     }
     const beforeCount = await sharedEngine.executeRaw<{ c: number }>(
       `SELECT COUNT(*)::int AS c FROM pages`,
     );
     expect(beforeCount[0].c).toBeGreaterThan(0);
 
-    await resetTables(sharedEngine);
+    await Effect.runPromise(resetTables(sharedEngine));
 
     const afterPages = await sharedEngine.executeRaw<{ c: number }>(
       `SELECT COUNT(*)::int AS c FROM pages`,
@@ -137,11 +139,11 @@ describe('warm-create speed gate', () => {
     const samples: number[] = [];
     for (let i = 0; i < trials; i++) {
       const t0 = performance.now();
-      await resetTables(sharedEngine);
+      await Effect.runPromise(resetTables(sharedEngine));
       for (let j = 0; j < 5; j++) {
         const slug = `chat/speed-${i}-${j}`;
         const content = `---\ntype: note\n---\n\n**user:** speed sample ${i}-${j} keyword apple\n`;
-        await importFromContent(sharedEngine, slug, content, { noEmbed: true });
+        await runGatewayTest(importFromContent(sharedEngine, slug, content, { noEmbed: true }));
       }
       await sharedEngine.searchKeyword('apple', { limit: 5 });
       samples.push(performance.now() - t0);
