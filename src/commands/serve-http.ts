@@ -146,7 +146,8 @@ type HostedIngestionRejectionDetails = {
     category: string;
     count: number;
     confidence: number;
-    sourceKind: string;
+    target: 'body' | 'metadata';
+    metadataField?: string;
   }>;
   nextAction?: string;
 };
@@ -178,12 +179,13 @@ function projectHostedIngestionRejectionDetails(outcome: {
       if (finding === null || typeof finding !== 'object') continue;
       const record = finding as Record<string, unknown>;
       const category = safeHostedRejectionLabel(record.category, 64);
-      const sourceKind = safeHostedRejectionLabel(record.sourceKind, 64);
+      const metadataField = safeHostedRejectionLabel(record.metadataField, 128);
       const count = record.count;
       const confidence = record.confidence;
+      const target = record.target;
       if (
         category === undefined ||
-        sourceKind === undefined ||
+        (target !== 'body' && target !== 'metadata') ||
         typeof count !== 'number' ||
         !Number.isSafeInteger(count) ||
         count < 0 ||
@@ -193,7 +195,13 @@ function projectHostedIngestionRejectionDetails(outcome: {
         confidence < 0 ||
         confidence > 1
       ) continue;
-      findings.push({ category, count, confidence, sourceKind });
+      findings.push({
+        category,
+        count,
+        confidence,
+        target,
+        ...(metadataField === undefined ? {} : { metadataField }),
+      });
     }
     if (findings.length > 0 || outcome.findings.length === 0) {
       details.findings = findings;

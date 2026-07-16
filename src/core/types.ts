@@ -1684,7 +1684,6 @@ export type HostedIngestionResult =
   | {
       status: 'rejected';
       code: string;
-      message: string;
       statusCode: 400 | 409 | 413 | 422 | 429 | 503;
       /** Safe admission policy metadata, projected only after host validation. */
       policyId?: string;
@@ -1694,7 +1693,8 @@ export type HostedIngestionResult =
         category: string;
         count: number;
         confidence: number;
-        sourceKind: string;
+        target: 'body' | 'metadata';
+        metadataField?: string;
       }[];
       nextAction?: string;
     };

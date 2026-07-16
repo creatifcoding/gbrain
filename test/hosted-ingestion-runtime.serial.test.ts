@@ -265,7 +265,6 @@ describe("hosted ingestion runtime host seam", () => {
                   return {
                     status: "rejected",
                     code: `untrusted-code:${untrustedRuntimeRejectionText}`,
-                    message: `untrusted-message:${untrustedRuntimeRejectionText}`,
                     statusCode: 503,
                   };
                 }
@@ -273,7 +272,6 @@ describe("hosted ingestion runtime host seam", () => {
                   return {
                     status: "rejected",
                     code: "idempotency_conflict",
-                    message: untrustedRuntimeRejectionText,
                     statusCode: 503,
                   };
                 }
@@ -582,7 +580,6 @@ describe("hosted ingestion runtime host seam", () => {
         outcome = {
           status: "rejected",
           code: "pii_detected",
-          message: `untrusted-message:${untrustedRuntimeRejectionText}`,
           statusCode: 503,
           policyId: "network_ingest",
           policyVersion: "v1",
@@ -592,7 +589,14 @@ describe("hosted ingestion runtime host seam", () => {
               category: "credential",
               count: 2,
               confidence: 0.95,
-              sourceKind: "body",
+              target: "body",
+            },
+            {
+              category: "personal_data",
+              count: 1,
+              confidence: 0.9,
+              target: "metadata",
+              metadataField: "client_name",
             },
           ],
           nextAction: "redact_and_retry",
@@ -611,7 +615,14 @@ describe("hosted ingestion runtime host seam", () => {
               category: "credential",
               count: 2,
               confidence: 0.95,
-              sourceKind: "body",
+              target: "body",
+            },
+            {
+              category: "personal_data",
+              count: 1,
+              confidence: 0.9,
+              target: "metadata",
+              metadataField: "client_name",
             },
           ],
           nextAction: "redact_and_retry",
@@ -620,7 +631,6 @@ describe("hosted ingestion runtime host seam", () => {
         outcome = {
           status: "rejected",
           code: "pii_detected",
-          message: `untrusted-message:${untrustedRuntimeRejectionText}`,
           statusCode: 503,
           policyId: `unsafe-${RUNTIME_REJECTION_CANARY_TOKENS[3]}/path`,
           policyVersion: `unsafe-${RUNTIME_REJECTION_CANARY_TOKENS[4]}/version`,
@@ -630,7 +640,8 @@ describe("hosted ingestion runtime host seam", () => {
               category: `unsafe-${RUNTIME_REJECTION_CANARY_TOKENS[0]}`,
               count: -1,
               confidence: Number.NaN,
-              sourceKind: `unsafe-${RUNTIME_REJECTION_CANARY_TOKENS[5]}`,
+              target: "invalid" as never,
+              metadataField: `unsafe-${RUNTIME_REJECTION_CANARY_TOKENS[5]}`,
             },
           ],
           nextAction: `unsafe-${RUNTIME_REJECTION_CANARY_TOKENS[6]}/action`,
@@ -657,7 +668,6 @@ describe("hosted ingestion runtime host seam", () => {
           outcome = {
             status: "rejected",
             code,
-            message: `untrusted-message:${untrustedRuntimeRejectionText}`,
             statusCode: 422,
           };
           const rejected = await postIngest(host, `# ${code}`);
