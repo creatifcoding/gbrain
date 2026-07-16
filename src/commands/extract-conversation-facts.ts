@@ -1173,11 +1173,11 @@ export const runExtractConversationFacts = (engine: BrainEngine, args: string[])
     maxCostUsd: parsed.maxCostUsd ?? DEFAULT_MAX_COST_USD,
     label: 'extract-conversation-facts',
   });
-  const gateway = makeAiGatewayLiveLayer(buildGatewayConfig(loadConfig() ?? { engine: 'pglite' })).pipe(
-    Layer.provide(budget),
-  );
+  const services = makeAiGatewayLiveLayer(
+    buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }),
+  ).pipe(Layer.provideMerge(budget));
   return runExtractConversationFactsProgram(engine, args).pipe(
-    Effect.provide(Layer.merge(gateway, budget)),
+    Effect.provide(services),
   );
 };
 

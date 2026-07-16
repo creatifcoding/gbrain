@@ -21,27 +21,27 @@
  *     When exceeded, remaining sources skipped + recorded in
  *     `result.skipped_by_brain_wide_walltime`.
  *
- *   - Symmetric two-layer protection: per-source cap (`max_cost_usd` /
- *     `max_walltime_min`) AND brain-wide cap (`max_total_cost_usd` /
- *     `max_total_walltime_min`). Defaults: $1/source, $5 total, 20min/
- *     source, 30min total.
+ *   - A single brain-wide cost/runtime cap is installed in the phase's
+ *     BudgetTrackerService layer. The gateway and every source share that
+ *     service, so BudgetExhausted stops the remaining sources deterministically.
  *
  * Config keys (all defaults explicit):
  *
- *   cycle.conversation_facts_backfill.enabled              (false)
- *   cycle.conversation_facts_backfill.max_cost_usd         (1.00)
- *   cycle.conversation_facts_backfill.max_total_cost_usd   (5.00)
- *   cycle.conversation_facts_backfill.max_walltime_min     (20)
+ *   cycle.conversation_facts_backfill.enabled                (false)
+ *   cycle.conversation_facts_backfill.max_total_cost_usd     (5.00)
  *   cycle.conversation_facts_backfill.max_total_walltime_min (30)
- *   cycle.conversation_facts_backfill.types                (["conversation","meeting","slack","email"])
+ *   cycle.conversation_facts_backfill.types                  (["conversation","meeting","slack","email"])
  *
  * `.types` is the single source of truth for "enabled types" — the CLI
  * default reads from the same key (Eng-v2 A2).
  */
 
-import { Effect } from 'effect';
+import { Effect, Layer } from 'effect';
 import type { BrainEngine } from '../engine.ts';
-import { BudgetExhausted, BudgetTrackerService } from '../budget/budget-tracker.ts';
+import { BudgetExhausted, BudgetTrackerService, makeBudgetTrackerLayer } from '../budget/budget-tracker.ts';
+import { makeAiGatewayLiveLayer } from '../ai/provider-adapter-live.ts';
+import { buildGatewayConfig } from '../ai/build-gateway-config.ts';
+import { loadConfig } from '../config.ts';
 import { listSources } from '../sources-ops.ts';
 import {
   runExtractConversationFactsCore,
@@ -69,25 +69,38 @@ const CFG_PREFIX = 'cycle.conversation_facts_backfill';
 
 interface ResolvedConfig {
   enabled: boolean;
-  maxCostUsd: number;          // per source per cycle
-  maxTotalCostUsd: number;     // brain-wide per cycle
-  maxWalltimeMin: number;      // per source per cycle
-  maxTotalWalltimeMin: number; // brain-wide per cycle
+  maxTotalCostUsd: number;
+  maxTotalWalltimeMin: number;
   types: AllowedType[];
   /**
    * v0.41.15.0 (D9 in cycle context): in-process worker count per
-   * per-source invocation. Default 1 — cycle is opt-in per CLAUDE.md,
-   * and aggressive concurrency inside a 30-min walltime cap stays
-   * opt-in via this config key. PGLite engines clamp to 1 regardless.
+   * source invocation. PGLite engines clamp to 1 regardless.
    */
   workers: number;
 }
 
-const loadCfg = (engine: BrainEngine) => Effect.tryPromise(async () => {
-  const get = (key: string) => engine.getConfig(`${CFG_PREFIX}.${key}`);
-  const [enabled, maxCost, maxTotalCost, maxWall, maxTotalWall, typesRaw, workersRaw] = await Promise.all([
-    get('enabled'), get('max_cost_usd'), get('max_total_cost_usd'), get('max_walltime_min'),
-    get('max_total_walltime_min'), get('types'), get('workers'),
+const loadCfg = Effect.fn('Cycle.loadConversationFactsBackfillConfig')(function*(engine: BrainEngine) {
+  const [enabled, maxTotalCost, maxTotalWall, typesRaw, workersRaw] = yield* Effect.all([
+    Effect.tryPromise({
+      try: () => engine.getConfig(`${CFG_PREFIX}.enabled`),
+      catch: (cause) => cause,
+    }),
+    Effect.tryPromise({
+      try: () => engine.getConfig(`${CFG_PREFIX}.max_total_cost_usd`),
+      catch: (cause) => cause,
+    }),
+    Effect.tryPromise({
+      try: () => engine.getConfig(`${CFG_PREFIX}.max_total_walltime_min`),
+      catch: (cause) => cause,
+    }),
+    Effect.tryPromise({
+      try: () => engine.getConfig(`${CFG_PREFIX}.types`),
+      catch: (cause) => cause,
+    }),
+    Effect.tryPromise({
+      try: () => engine.getConfig(`${CFG_PREFIX}.workers`),
+      catch: (cause) => cause,
+    }),
   ]);
   const enabledFlag = enabled !== null && !['false', '0', 'no', 'off', ''].includes(enabled.trim().toLowerCase());
   const numberOr = (raw: string | null, fallback: number) => {
@@ -103,77 +116,91 @@ const loadCfg = (engine: BrainEngine) => Effect.tryPromise(async () => {
       );
       if (valid.length > 0) types = valid;
     }
-  } catch {}
-  const workers = Math.max(1, Number.parseInt(workersRaw ?? '1', 10) || 1);
+  } catch {
+    // Invalid config falls back to the complete, safe allowlist.
+  }
   return {
     enabled: enabledFlag,
-    maxCostUsd: numberOr(maxCost, 1),
     maxTotalCostUsd: numberOr(maxTotalCost, 5),
-    maxWalltimeMin: numberOr(maxWall, 20),
     maxTotalWalltimeMin: numberOr(maxTotalWall, 30),
     types,
-    workers,
+    workers: Math.max(1, Number.parseInt(workersRaw ?? '1', 10) || 1),
   } satisfies ResolvedConfig;
 });
 
-export const runPhaseConversationFactsBackfill = Effect.fn('Cycle.runConversationFactsBackfill')(function*(
+const failedSourceResult = (error: unknown): ExtractConversationFactsResult & { error: string } => ({
+  pages_considered: 0,
+  pages_processed: 0,
+  pages_skipped: 0,
+  pages_skipped_too_large: 0,
+  pages_skipped_disappeared: 0,
+  pages_lock_skipped: 0,
+  orphan_facts_cleaned: 0,
+  segments_processed: 0,
+  facts_extracted: 0,
+  facts_inserted: 0,
+  error: error instanceof Error ? error.message : String(error),
+});
+
+const runEnabledPhase = Effect.fn('Cycle.runEnabledConversationFactsBackfill')(function*(
   engine: BrainEngine,
-  opts: ConversationFactsBackfillPhaseOpts = {},
+  cfg: ResolvedConfig,
+  opts: ConversationFactsBackfillPhaseOpts,
 ) {
-  const cfg = yield* loadCfg(engine);
-  if (!cfg.enabled) {
-    return {
-      phase: 'conversation_facts_backfill' as const,
-      status: 'skipped' as const,
-      duration_ms: 0,
-      summary: 'cycle.conversation_facts_backfill.enabled=false (default OFF)',
-      details: { reason: 'disabled', enable_hint: 'gbrain config set cycle.conversation_facts_backfill.enabled true' },
-    };
-  }
   const startedAt = Date.now();
-  const sources = yield* Effect.tryPromise(() => listSources(engine));
+  const sources = yield* Effect.tryPromise({
+    try: () => listSources(engine),
+    catch: (cause) => cause,
+  });
   if (sources.length === 0) {
     return {
-      phase: 'conversation_facts_backfill' as const, status: 'ok' as const,
-      duration_ms: Date.now() - startedAt, summary: 'no sources to process', details: { sources_count: 0 },
+      phase: 'conversation_facts_backfill' as const,
+      status: 'ok' as const,
+      duration_ms: Date.now() - startedAt,
+      summary: 'no sources to process',
+      details: { sources_count: 0 },
     };
   }
+
   const tracker = yield* BudgetTrackerService;
   const results: Record<string, ExtractConversationFactsResult & { error?: string }> = {};
   let skippedByBrainWideCap = 0;
   let skippedByBrainWideWalltime = 0;
   for (let index = 0; index < sources.length; index++) {
     const source = sources[index]!;
-    if (opts.signal?.aborted) return yield* Effect.fail(new Error('conversation_facts_backfill: aborted'));
+    if (opts.signal?.aborted) {
+      return yield* Effect.fail(new Error('conversation_facts_backfill: aborted'));
+    }
     if (Date.now() - startedAt > cfg.maxTotalWalltimeMin * 60_000) {
       skippedByBrainWideWalltime = sources.length - index;
       break;
     }
-    try {
-      const result = yield* runExtractConversationFactsCore(engine, {
-        sourceId: source.id,
-        types: cfg.types,
-        dryRun: opts.dryRun,
-        workers: cfg.workers,
-      }, opts.signal);
-      results[source.id] = result;
-      if (result.budget_exhausted) {
+
+    const outcome = yield* runExtractConversationFactsCore(engine, {
+      sourceId: source.id,
+      types: cfg.types,
+      dryRun: opts.dryRun,
+      workers: cfg.workers,
+    }, opts.signal).pipe(Effect.match({
+      onFailure: (error) => ({ _tag: 'Failure' as const, error }),
+      onSuccess: (result) => ({ _tag: 'Success' as const, result }),
+    }));
+    if (outcome._tag === 'Failure') {
+      if (outcome.error instanceof BudgetExhausted) {
         skippedByBrainWideCap = sources.length - index - 1;
         break;
       }
-    } catch (error) {
-      if (error instanceof BudgetExhausted) {
-        skippedByBrainWideCap = sources.length - index - 1;
-        break;
-      }
-      results[source.id] = {
-        pages_considered: 0, pages_processed: 0, pages_skipped: 0, pages_skipped_too_large: 0,
-        pages_skipped_disappeared: 0, pages_lock_skipped: 0, orphan_facts_cleaned: 0,
-        segments_processed: 0, facts_extracted: 0, facts_inserted: 0,
-        error: error instanceof Error ? error.message : String(error),
-      };
+      results[source.id] = failedSourceResult(outcome.error);
+      continue;
+    }
+
+    results[source.id] = outcome.result;
+    if (outcome.result.budget_exhausted) {
+      skippedByBrainWideCap = sources.length - index - 1;
+      break;
     }
   }
+
   const snapshot = yield* tracker.snapshot();
   const totals = Object.values(results).reduce(
     (total, result) => ({
@@ -202,4 +229,30 @@ export const runPhaseConversationFactsBackfill = Effect.fn('Cycle.runConversatio
       per_source: results,
     },
   };
+});
+
+export const runPhaseConversationFactsBackfill = Effect.fn('Cycle.runConversationFactsBackfill')(function*(
+  engine: BrainEngine,
+  opts: ConversationFactsBackfillPhaseOpts = {},
+) {
+  const cfg = yield* loadCfg(engine);
+  if (!cfg.enabled) {
+    return {
+      phase: 'conversation_facts_backfill' as const,
+      status: 'skipped' as const,
+      duration_ms: 0,
+      summary: 'cycle.conversation_facts_backfill.enabled=false (default OFF)',
+      details: { reason: 'disabled', enable_hint: 'gbrain config set cycle.conversation_facts_backfill.enabled true' },
+    };
+  }
+
+  const budget = makeBudgetTrackerLayer({
+    maxCostUsd: cfg.maxTotalCostUsd,
+    maxRuntimeMs: cfg.maxTotalWalltimeMin * 60_000,
+    label: 'cycle:conversation_facts_backfill',
+  });
+  const services = makeAiGatewayLiveLayer(
+    buildGatewayConfig(loadConfig() ?? { engine: engine.kind }),
+  ).pipe(Layer.provideMerge(budget));
+  return yield* runEnabledPhase(engine, cfg, opts).pipe(Effect.provide(services));
 });
