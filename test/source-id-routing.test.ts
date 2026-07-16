@@ -13,6 +13,7 @@ import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:tes
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { resetPgliteState } from './helpers/reset-pglite.ts';
 import { importFromContent } from '../src/core/import-file.ts';
+import { runGatewayTest } from './helpers/ai-gateway.ts';
 
 let engine: PGLiteEngine;
 
@@ -39,10 +40,10 @@ beforeEach(async () => {
 
 describe('source-id routing (v0.36.x #891 + #978 regression)', () => {
   test('importFromContent({sourceId: "work"}) lands the page at source_id=work', async () => {
-    await importFromContent(engine, 'people/alice', '---\ntype: person\ntitle: Alice\n---\n# Alice\n\nWorks at Acme.', {
+    await runGatewayTest(importFromContent(engine, 'people/alice', '---\ntype: person\ntitle: Alice\n---\n# Alice\n\nWorks at Acme.', {
       noEmbed: true,
       sourceId: 'work',
-    });
+    }));
 
     const rows = await engine.executeRaw<{ source_id: string; slug: string }>(
       `SELECT source_id, slug FROM pages WHERE slug = 'people/alice'`,
@@ -53,14 +54,14 @@ describe('source-id routing (v0.36.x #891 + #978 regression)', () => {
   });
 
   test('two sources can independently hold the same slug', async () => {
-    await importFromContent(engine, 'people/alice', '---\ntype: person\ntitle: Work Alice\n---\nWork persona.', {
+    await runGatewayTest(importFromContent(engine, 'people/alice', '---\ntype: person\ntitle: Work Alice\n---\nWork persona.', {
       noEmbed: true,
       sourceId: 'work',
-    });
-    await importFromContent(engine, 'people/alice', '---\ntype: person\ntitle: Personal Alice\n---\nFriend persona.', {
+    }));
+    await runGatewayTest(importFromContent(engine, 'people/alice', '---\ntype: person\ntitle: Personal Alice\n---\nFriend persona.', {
       noEmbed: true,
       sourceId: 'personal',
-    });
+    }));
 
     const rows = await engine.executeRaw<{ source_id: string; title: string }>(
       `SELECT source_id, title FROM pages WHERE slug = 'people/alice' ORDER BY source_id`,
@@ -73,9 +74,9 @@ describe('source-id routing (v0.36.x #891 + #978 regression)', () => {
   });
 
   test('omitting sourceId falls through to default (regression-guard for the legacy path)', async () => {
-    await importFromContent(engine, 'people/bob', '---\ntype: person\ntitle: Bob\n---\nBob.', {
+    await runGatewayTest(importFromContent(engine, 'people/bob', '---\ntype: person\ntitle: Bob\n---\nBob.', {
       noEmbed: true,
-    });
+    }));
     const rows = await engine.executeRaw<{ source_id: string }>(
       `SELECT source_id FROM pages WHERE slug = 'people/bob'`,
     );
@@ -84,10 +85,10 @@ describe('source-id routing (v0.36.x #891 + #978 regression)', () => {
   });
 
   test('chunks land under the requested source, not default', async () => {
-    await importFromContent(engine, 'people/carol', '---\ntype: person\ntitle: Carol\n---\n\nNotes about Carol.', {
+    await runGatewayTest(importFromContent(engine, 'people/carol', '---\ntype: person\ntitle: Carol\n---\n\nNotes about Carol.', {
       noEmbed: true,
       sourceId: 'work',
-    });
+    }));
     const chunks = await engine.executeRaw<{ source_id: string }>(
       `SELECT p.source_id FROM content_chunks c JOIN pages p ON p.id = c.page_id WHERE p.slug = 'people/carol'`,
     );
@@ -96,10 +97,10 @@ describe('source-id routing (v0.36.x #891 + #978 regression)', () => {
   });
 
   test('tags land under the requested source, not default', async () => {
-    await importFromContent(engine, 'people/dave', '---\ntype: person\ntitle: Dave\ntags: [investor, founder]\n---\nDave.', {
+    await runGatewayTest(importFromContent(engine, 'people/dave', '---\ntype: person\ntitle: Dave\ntags: [investor, founder]\n---\nDave.', {
       noEmbed: true,
       sourceId: 'work',
-    });
+    }));
     const tags = await engine.executeRaw<{ source_id: string; tag: string }>(
       `SELECT p.source_id, t.tag FROM tags t JOIN pages p ON p.id = t.page_id WHERE p.slug = 'people/dave' ORDER BY t.tag`,
     );
@@ -115,10 +116,10 @@ describe('source-id routing — FK integrity (v0.36.x #1078)', () => {
     // assumed. This is the smoke test that the entire import path is FK-clean
     // for named sources.
     await expect(
-      importFromContent(engine, 'people/eve', '---\ntype: person\ntitle: Eve\n---\nEve.', {
+      runGatewayTest(importFromContent(engine, 'people/eve', '---\ntype: person\ntitle: Eve\n---\nEve.', {
         noEmbed: true,
         sourceId: 'work',
-      }),
+      })),
     ).resolves.toBeTruthy();
   });
 });

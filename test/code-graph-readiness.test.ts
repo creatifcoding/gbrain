@@ -16,6 +16,7 @@ import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:tes
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import type { BrainEngine } from '../src/core/engine.ts';
 import { importCodeFile } from '../src/core/import-file.ts';
+import { runGatewayTest } from './helpers/ai-gateway.ts';
 import { resolveCodeReadiness, readinessHint } from '../src/core/code-graph-readiness.ts';
 
 let engine: PGLiteEngine;
@@ -64,7 +65,7 @@ describe('resolveCodeReadiness — code synced, edges unresolved', () => {
   beforeEach(async () => {
     // importCodeFile writes code chunks with edges_backfilled_at = NULL
     // (resolve phase hasn't run), exactly the "graph still building" state.
-    await importCodeFile(engine, 'src/sample.ts', SAMPLE, { noEmbed: true });
+    await runGatewayTest(importCodeFile(engine, 'src/sample.ts', SAMPLE, { noEmbed: true }));
   });
 
   test('symbol grain → ready (symbol metadata is at chunk time)', async () => {
@@ -100,7 +101,7 @@ describe('resolveCodeReadiness — code synced, edges unresolved', () => {
 
 describe('resolveCodeReadiness — source scoping', () => {
   beforeEach(async () => {
-    await importCodeFile(engine, 'src/sample.ts', SAMPLE, { noEmbed: true });
+    await runGatewayTest(importCodeFile(engine, 'src/sample.ts', SAMPLE, { noEmbed: true }));
   });
 
   test('scoped to a source with no code → not_built', async () => {

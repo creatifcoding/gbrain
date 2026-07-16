@@ -436,7 +436,7 @@ describeE2E('E2E: Versions', () => {
     const modified = readFileSync(join(FIXTURES_PATH, 'people/sarah-chen.md'), 'utf-8')
       .replace('Sarah Chen', 'Sarah Chen (Modified)');
     const engine = getEngine();
-    await importFromContent(engine, 'people/sarah-chen', modified, { noEmbed: true });
+    await runGatewayTest(importFromContent(engine, 'people/sarah-chen', modified, { noEmbed: true }));
 
     // Check versions exist
     const versions = await callOp('get_versions', { slug: 'people/sarah-chen' }) as any[];

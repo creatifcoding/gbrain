@@ -13,6 +13,7 @@
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { importCodeFile } from '../src/core/import-file.ts';
+import { runGatewayTest } from './helpers/ai-gateway.ts';
 import { findCodeDef } from '../src/commands/code-def.ts';
 import { findCodeRefs } from '../src/commands/code-refs.ts';
 
@@ -142,8 +143,8 @@ export async function performDump(engine: BrainEngine, slug: string): Promise<Br
   return engine;
 }
 `;
-  await importCodeFile(engine, 'src/engine.ts', brainEngineSrc, { noEmbed: true });
-  await importCodeFile(engine, 'src/sync.ts', consumerSrc, { noEmbed: true });
+  await runGatewayTest(importCodeFile(engine, 'src/engine.ts', brainEngineSrc, { noEmbed: true }));
+  await runGatewayTest(importCodeFile(engine, 'src/sync.ts', consumerSrc, { noEmbed: true }));
 });
 
 afterAll(async () => {

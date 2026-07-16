@@ -9,6 +9,7 @@ import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { resetPgliteState } from '../helpers/reset-pglite.ts';
 import { applyAliasHop } from '../../src/core/search/hybrid.ts';
 import { importFromContent } from '../../src/core/import-file.ts';
+import { runGatewayTest } from '../helpers/ai-gateway.ts';
 import type { SearchResult } from '../../src/core/types.ts';
 
 let engine: PGLiteEngine;
@@ -101,7 +102,7 @@ describe('applyAliasHop', () => {
 describe('ingest projection (importFromContent)', () => {
   test('frontmatter aliases: land in page_aliases on import', async () => {
     const md = `---\ntype: note\ntitle: The Mingtang\naliases:\n  - Hall of Light\n  - 明堂\n---\nIndoor Greek amphitheater.`;
-    await importFromContent(engine, 'projects/mingtang', md, { sourceId: 'default', noEmbed: true });
+    await runGatewayTest(importFromContent(engine, 'projects/mingtang', md, { sourceId: 'default', noEmbed: true }));
     const m = await engine.resolveAliases(['hall of light', '明堂'], { sourceId: 'default' });
     expect((m.get('hall of light') ?? []).map(r => r.slug)).toEqual(['projects/mingtang']);
     expect((m.get('明堂') ?? []).map(r => r.slug)).toEqual(['projects/mingtang']);
@@ -109,9 +110,9 @@ describe('ingest projection (importFromContent)', () => {
 
   test('removing an alias from frontmatter clears it on re-import', async () => {
     const v1 = `---\ntype: note\ntitle: X\naliases: [old name, keep name]\n---\nbody one`;
-    await importFromContent(engine, 'p/x', v1, { sourceId: 'default', noEmbed: true });
+    await runGatewayTest(importFromContent(engine, 'p/x', v1, { sourceId: 'default', noEmbed: true }));
     const v2 = `---\ntype: note\ntitle: X\naliases: [keep name]\n---\nbody two changed`;
-    await importFromContent(engine, 'p/x', v2, { sourceId: 'default', noEmbed: true });
+    await runGatewayTest(importFromContent(engine, 'p/x', v2, { sourceId: 'default', noEmbed: true }));
     const m = await engine.resolveAliases(['old name', 'keep name'], { sourceId: 'default' });
     expect(m.get('old name')).toBeUndefined();
     expect((m.get('keep name') ?? []).map(r => r.slug)).toEqual(['p/x']);

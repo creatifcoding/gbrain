@@ -19,6 +19,7 @@
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { importCodeFile } from '../src/core/import-file.ts';
+import { runGatewayTest } from './helpers/ai-gateway.ts';
 
 describe('Cathedral II BrainBench — call_graph_recall', () => {
   let engine: PGLiteEngine;
@@ -31,18 +32,14 @@ describe('Cathedral II BrainBench — call_graph_recall', () => {
     // Import two related files. A calls helper; B defines helper.
     // Layer 5 edge extraction should capture the calls edge from A's
     // body to 'helper'.
-    await importCodeFile(
-      engine,
-      'src/a.ts',
-      'export function runner() { return helper(); }\n',
-      { noEmbed: true },
-    );
-    await importCodeFile(
-      engine,
-      'src/b.ts',
-      'export function helper() { return 42; }\n',
-      { noEmbed: true },
-    );
+    await runGatewayTest(importCodeFile(engine,
+    'src/a.ts',
+    'export function runner() { return helper(); }\n',
+    { noEmbed: true },));
+    await runGatewayTest(importCodeFile(engine,
+    'src/b.ts',
+    'export function helper() { return 42; }\n',
+    { noEmbed: true },));
   });
 
   afterAll(async () => {
@@ -66,12 +63,10 @@ describe('Cathedral II BrainBench — call_graph_recall', () => {
 
   test('re-importing the same file is idempotent (no duplicate edges)', async () => {
     const before = await engine.getCallersOf('helper', { allSources: true });
-    await importCodeFile(
-      engine,
-      'src/a.ts',
-      'export function runner() { return helper(); }\n',
-      { noEmbed: true, force: true },
-    );
+    await runGatewayTest(importCodeFile(engine,
+    'src/a.ts',
+    'export function runner() { return helper(); }\n',
+    { noEmbed: true, force: true },));
     const after = await engine.getCallersOf('helper', { allSources: true });
     // Per-chunk invalidation wipes then re-writes, so counts should match.
     expect(after.length).toBe(before.length);
@@ -89,16 +84,14 @@ describe('Cathedral II BrainBench — parent_scope_coverage', () => {
     // A class with 2 methods. Layer 6 A3 should emit 3 chunks: the
     // class + each method. Each method chunk should carry the
     // parentSymbolPath [ClassName].
-    await importCodeFile(
-      engine,
-      'src/brain.ts',
-      `export class BrainEngine {
-  searchKeyword(q: string) { return q; }
-  searchVector(emb: Float32Array) { return emb; }
-}
-`,
-      { noEmbed: true },
-    );
+    await runGatewayTest(importCodeFile(engine,
+    'src/brain.ts',
+    `export class BrainEngine {
+      searchKeyword(q: string) { return q; }
+      searchVector(emb: Float32Array) { return emb; }
+    }
+    `,
+    { noEmbed: true },));
   });
 
   afterAll(async () => {
@@ -129,17 +122,15 @@ describe('Cathedral II BrainBench — parent_scope_coverage', () => {
   test('getCallersOf("searchKeyword") matches the bare short name', async () => {
     // Add a caller that invokes searchKeyword so we can verify the
     // short-name match path (Layer 5's unresolved capture).
-    await importCodeFile(
-      engine,
-      'src/caller.ts',
-      `import { BrainEngine } from './brain';
-function demo() {
-  const e = new BrainEngine();
-  return e.searchKeyword('hi');
-}
-`,
-      { noEmbed: true },
-    );
+    await runGatewayTest(importCodeFile(engine,
+    'src/caller.ts',
+    `import { BrainEngine } from './brain';
+    function demo() {
+      const e = new BrainEngine();
+      return e.searchKeyword('hi');
+    }
+    `,
+    { noEmbed: true },));
     const callers = await engine.getCallersOf('searchKeyword', { allSources: true });
     expect(callers.length).toBeGreaterThanOrEqual(1);
   });

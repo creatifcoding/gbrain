@@ -9,6 +9,7 @@
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { importFromContent } from '../src/core/import-file.ts';
+import { runGatewayTest } from './helpers/ai-gateway.ts';
 
 describe('Layer 8 D2 — markdown fence extraction', () => {
   let engine: PGLiteEngine;
@@ -36,7 +37,7 @@ export function hello(name: string): string {
 
 More prose.`;
 
-    await importFromContent(engine, 'guides/fence-ts', md, { noEmbed: true });
+    await runGatewayTest(importFromContent(engine, 'guides/fence-ts', md, { noEmbed: true }));
     const chunks = await engine.getChunks('guides/fence-ts');
     const fenceChunks = chunks.filter(c => c.chunk_source === 'fenced_code');
     expect(fenceChunks.length).toBeGreaterThan(0);
@@ -51,7 +52,7 @@ def greet(name):
     return f"hi, {name}"
 \`\`\`
 `;
-    await importFromContent(engine, 'guides/fence-py', md, { noEmbed: true });
+    await runGatewayTest(importFromContent(engine, 'guides/fence-py', md, { noEmbed: true }));
     const chunks = await engine.getChunks('guides/fence-py');
     const fenceChunks = chunks.filter(c => c.chunk_source === 'fenced_code');
     expect(fenceChunks.length).toBeGreaterThan(0);
@@ -65,7 +66,7 @@ class Foo
   def bar; 42; end
 end
 \`\`\``;
-    await importFromContent(engine, 'guides/fence-rb', md, { noEmbed: true });
+    await runGatewayTest(importFromContent(engine, 'guides/fence-rb', md, { noEmbed: true }));
     const chunks = await engine.getChunks('guides/fence-rb');
     const fenceChunks = chunks.filter(c => c.chunk_source === 'fenced_code');
     expect(fenceChunks.length).toBeGreaterThan(0);
@@ -83,7 +84,7 @@ graph TD
 \`\`\`unknown-lang-xyz
 do stuff
 \`\`\``;
-    await importFromContent(engine, 'guides/fence-unknown', md, { noEmbed: true });
+    await runGatewayTest(importFromContent(engine, 'guides/fence-unknown', md, { noEmbed: true }));
     const chunks = await engine.getChunks('guides/fence-unknown');
     const fenceChunks = chunks.filter(c => c.chunk_source === 'fenced_code');
     // No extraction — no chunks with fenced_code source. Prose still chunks normally.
@@ -96,7 +97,7 @@ do stuff
 \`\`\`
 some ambiguous code
 \`\`\``;
-    await importFromContent(engine, 'guides/fence-no-tag', md, { noEmbed: true });
+    await runGatewayTest(importFromContent(engine, 'guides/fence-no-tag', md, { noEmbed: true }));
     const chunks = await engine.getChunks('guides/fence-no-tag');
     const fenceChunks = chunks.filter(c => c.chunk_source === 'fenced_code');
     expect(fenceChunks.length).toBe(0);
@@ -118,7 +119,7 @@ x = 2
 echo hi
 \`\`\`
 `;
-    await importFromContent(engine, 'guides/fence-multi', md, { noEmbed: true });
+    await runGatewayTest(importFromContent(engine, 'guides/fence-multi', md, { noEmbed: true }));
     const chunks = await engine.getChunks('guides/fence-multi');
     const fenceChunks = chunks.filter(c => c.chunk_source === 'fenced_code');
     // Three fences, each produces at least one chunk. Languages vary.
@@ -131,7 +132,7 @@ echo hi
 
   test('empty fence body is skipped (no chunks)', async () => {
     const md = "Intro.\n\n```ts\n```\n";
-    await importFromContent(engine, 'guides/fence-empty', md, { noEmbed: true });
+    await runGatewayTest(importFromContent(engine, 'guides/fence-empty', md, { noEmbed: true }));
     const chunks = await engine.getChunks('guides/fence-empty');
     const fenceChunks = chunks.filter(c => c.chunk_source === 'fenced_code');
     expect(fenceChunks.length).toBe(0);

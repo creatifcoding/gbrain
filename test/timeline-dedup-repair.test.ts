@@ -16,6 +16,7 @@ import {
   repairTimelineDedupIndex,
 } from '../src/core/timeline-dedup-repair.ts';
 import { importFromContent } from '../src/core/import-file.ts';
+import { runGatewayTest } from './helpers/ai-gateway.ts';
 
 let engine: PGLiteEngine;
 let pageId: string;
@@ -24,11 +25,11 @@ beforeAll(async () => {
   engine = new PGLiteEngine();
   await engine.connect({});
   await engine.initSchema();
-  await importFromContent(engine, 'people/alice-example', `---\ntitle: Alice\ntype: note\n---\n\n# Alice\n`, {
+  await runGatewayTest(importFromContent(engine, 'people/alice-example', `---\ntitle: Alice\ntype: note\n---\n\n# Alice\n`, {
     noEmbed: true,
     sourceId: 'default',
     sourcePath: 'people/alice-example.md',
-  });
+  }));
   const pid = await engine.executeRaw<{ id: string }>(
     `SELECT id::text AS id FROM pages WHERE slug = 'people/alice-example' AND source_id = 'default'`,
   );
