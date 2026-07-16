@@ -33,14 +33,17 @@ export interface MinionWorkerHealth {
   readonly unhealthy: UnhealthyReason | null;
 }
 
-export interface MinionWorkerEffectService {
-  readonly register: (name: string, handler: EffectMinionHandler) => Effect.Effect<void>;
+export interface MinionWorkerEffectService<Requirements = WorkerRequirements> {
+  readonly register: (
+    name: string,
+    handler: EffectMinionHandler<unknown, Requirements>,
+  ) => Effect.Effect<void>;
   readonly registeredNames: Effect.Effect<ReadonlyArray<string>>;
   readonly health: Effect.Effect<MinionWorkerHealth>;
   /** Interrupts the claim loop; in-flight handlers receive Effect interruption. */
   readonly stop: Effect.Effect<void>;
-  /** Runs until SIGTERM/SIGINT, stop, or an unhealthy condition. Requires scope and handler services. */
-  readonly run: Effect.Effect<void, MinionError, Scope.Scope | WorkerRequirements>;
+  /** Runs until SIGTERM/SIGINT, stop, or an unhealthy condition. */
+  readonly run: Effect.Effect<void, MinionError, Scope.Scope | Requirements>;
 }
 
 export class MinionWorkerService extends Context.Service<MinionWorkerService, MinionWorkerEffectService>()(
@@ -87,12 +90,16 @@ const processSignal = Effect.callback<void>((resume) => {
  * MinionQueueEffectService; process signals are captured only at this runtime
  * edge. Individual handlers never evaluate Effects themselves.
  */
-export const makeMinionWorkerService = (
+export const makeMinionWorkerService = <
+  Requirements = WorkerRequirements,
+>(
   queue: MinionQueueEffectService,
   options: MinionWorkerOpts = {},
-): Effect.Effect<MinionWorkerEffectService> =>
+): Effect.Effect<MinionWorkerEffectService<Requirements>> =>
   Effect.gen(function*() {
-    const handlers = yield* Ref.make(new Map<string, EffectMinionHandler<unknown, WorkerRequirements>>());
+    const handlers = yield* Ref.make(
+      new Map<string, EffectMinionHandler<unknown, Requirements>>(),
+    );
     const running = yield* Ref.make(0);
     const stopping = yield* Ref.make(false);
     const unhealthy = yield* Ref.make<UnhealthyReason | null>(null);
@@ -117,12 +124,14 @@ export const makeMinionWorkerService = (
     const maxStalledCount = options.maxStalledCount ?? 1;
     const getRss = options.getRss ?? (() => process.memoryUsage().rss);
 
-    const register: MinionWorkerEffectService['register'] = (name, handler: EffectMinionHandler<unknown, WorkerRequirements>) =>
-      Ref.update(handlers, (current) => new Map(current).set(name, handler));
+    const register: MinionWorkerEffectService<Requirements>['register'] = (
+      name,
+      handler,
+    ) => Ref.update(handlers, (current) => new Map(current).set(name, handler));
 
     const registeredNames = Ref.get(handlers).pipe(Effect.map((current) => [...current.keys()]));
 
-    const health: MinionWorkerEffectService['health'] = Effect.gen(function*() {
+    const health: MinionWorkerEffectService<Requirements>['health'] = Effect.gen(function*() {
       const current = yield* Ref.get(handlers);
       return {
         registered: current.size,
@@ -186,7 +195,11 @@ export const makeMinionWorkerService = (
       return queue.failJob(job.id, lockToken, message(error), status, backoffMs).pipe(Effect.asVoid);
     };
 
-    const execute = (job: MinionJob, lockToken: string, handler: EffectMinionHandler) =>
+    const execute = (
+      job: MinionJob,
+      lockToken: string,
+      handler: EffectMinionHandler<unknown, Requirements>,
+    ) =>
       Effect.scoped(
         Effect.gen(function*() {
           const lastSuccessfulRenewal = yield* Ref.make(Date.now());
@@ -385,10 +398,14 @@ export const makeMinionWorkerService = (
       yield* Effect.forkScoped(execute(job, lockToken, handler));
     });
 
-    const loop = (): Effect.Effect<void, MinionError, WorkerRequirements> =>
-      Ref.get(stopping).pipe(Effect.flatMap((isStopping) => isStopping ? Effect.void : step.pipe(Effect.andThen(loop))));
+    const loop = (): Effect.Effect<void, MinionError, Scope.Scope | Requirements> =>
+      Ref.get(stopping).pipe(
+        Effect.flatMap((isStopping) =>
+          isStopping ? Effect.void : step.pipe(Effect.andThen(loop))
+        ),
+      );
 
-    const run: MinionWorkerEffectService['run'] = Effect.gen(function*() {
+    const run: MinionWorkerEffectService<Requirements>['run'] = Effect.gen(function*() {
       if ((yield* Ref.get(handlers)).size === 0) {
         return yield* Effect.fail(new MinionError({ reason: 'job_not_found', operation: 'worker.run', retryable: false }));
       }
@@ -400,7 +417,7 @@ export const makeMinionWorkerService = (
       yield* loop();
     });
 
-    return MinionWorkerService.of({ register, registeredNames, health, stop, run });
+    return { register, registeredNames, health, stop, run };
   });
 
 export const makeMinionWorkerLayer = (queue: MinionQueueEffectService, options?: MinionWorkerOpts) =>
