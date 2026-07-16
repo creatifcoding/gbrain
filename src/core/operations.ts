@@ -16,7 +16,6 @@ import {
   type BrainReservedSession,
   type BrainTransactor,
 } from './effect/services.ts';
-import { legacyPromise } from './effect/legacy-async.ts';
 import { runAdvisor } from './advisor/run.ts';
 import { VERSION } from '../version.ts';
 import { makeMinionQueueService, type MinionQueueEffectService } from './minions/effect-services.ts';
@@ -869,7 +868,7 @@ const put_page: Operation = {
     // page_types. Best-effort: pack load failure falls back to legacy inferType
     // (parity gate preserved). Federated-read closure correction is T19's scope.
     const activePackOutcome = yield* Effect.exit(
-      legacyPromise(async () => {
+      Effect.tryPromise(async () => {
         const { loadActivePack } = await import('./schema-pack/load-active.ts');
         const { loadConfig } = await import('./config.ts');
         const resolved = await loadActivePack({
@@ -878,7 +877,7 @@ const put_page: Operation = {
           sourceId: ctx.sourceId,
         });
         return { page_types: resolved.manifest.page_types };
-      }),
+      }).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error))),
     );
     const activePack = Exit.isSuccess(activePackOutcome) ? activePackOutcome.value : undefined;
     const importOpts = {
@@ -932,7 +931,7 @@ const put_page: Operation = {
         const pageType = (result as { page?: { type?: string } }).page?.type ?? null;
         const knownTypes = new Set(activePack.page_types.map((t) => t.name));
         if (pageType && !knownTypes.has(pageType)) {
-          const { logSchemaEvent } = yield* legacyPromise(() => import('./schema-events.ts'));
+          const { logSchemaEvent } = yield* Effect.tryPromise(() => import('./schema-events.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
           logSchemaEvent({
             verb: 'put_page:unknown_type',
             outcome: 'success',
@@ -967,10 +966,10 @@ const put_page: Operation = {
       // Shared canonical write-through (also used by `gbrain brainstorm/lsd
       // --save`). Renders the file from the saved DB row and writes it
       // atomically; never throws (failures land in skipped/error).
-      writeThrough = yield* legacyPromise(() => writePageThrough(engine, result.slug, {
+      writeThrough = yield* Effect.tryPromise(() => writePageThrough(engine, result.slug, {
         sourceId,
         logger: ctx.logger,
-      }));
+      })).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
     } else if (isSandboxSubagent) {
       writeThrough = { written: false, skipped: 'subagent_sandbox' };
     } else if (ctx.dryRun) {
@@ -1012,9 +1011,9 @@ const put_page: Operation = {
     } else if (result.parsedPage) {
       const parsedPage = result.parsedPage;
       try {
-        const enabled = yield* legacyPromise(() => isAutoLinkEnabled(engine));
+        const enabled = yield* Effect.tryPromise(() => isAutoLinkEnabled(engine)).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
         if (enabled) {
-          autoLinks = yield* legacyPromise(() => runAutoLink(engine, slug, parsedPage, ctx.sourceId ? { sourceId: ctx.sourceId } : undefined));
+          autoLinks = yield* Effect.tryPromise(() => runAutoLink(engine, slug, parsedPage, ctx.sourceId ? { sourceId: ctx.sourceId } : undefined)).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
         }
       } catch (e) {
         autoLinks = { error: e instanceof Error ? e.message : String(e) };
@@ -1024,7 +1023,7 @@ const put_page: Operation = {
       // addTimelineEntriesBatch keeps it idempotent across re-writes, so a
       // page that's edited and re-written won't duplicate its own timeline.
       try {
-        const enabled = yield* legacyPromise(() => isAutoTimelineEnabled(engine));
+        const enabled = yield* Effect.tryPromise(() => isAutoTimelineEnabled(engine)).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
         if (enabled) {
           const fullContent = parsedPage.compiled_truth + '\n' + parsedPage.timeline;
           const entries = parseTimelineEntries(fullContent);
@@ -1038,7 +1037,7 @@ const put_page: Operation = {
             // v0.41.18.0: engine self-retries on Supavisor circuit-breaker
             // recovery. auditSite label routes the audit JSONL emission so
             // operators can attribute losses to the agent-write path.
-            const created = yield* legacyPromise(() => engine.addTimelineEntriesBatch(batch, { auditSite: 'mcp.put_page.autolink' }));
+            const created = yield* Effect.tryPromise(() => engine.addTimelineEntriesBatch(batch, { auditSite: 'mcp.put_page.autolink' })).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
             autoTimeline = { created };
           } else {
             autoTimeline = { created: 0 };
@@ -1065,7 +1064,7 @@ const put_page: Operation = {
       factsQueued = { skipped: 'hosted_admission' };
     } else {
     try {
-      const { runFactsBackstop } = yield* legacyPromise(() => import('./facts/backstop.ts'));
+      const { runFactsBackstop } = yield* Effect.tryPromise(() => import('./facts/backstop.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
       const r = yield* runFactsBackstop(
         {
           slug,
@@ -1115,8 +1114,8 @@ const put_page: Operation = {
       chronicleQueued = { skipped: 'remote' };
     } else if (result.parsedPage) {
       try {
-        const { runChronicleBackstop } = yield* legacyPromise(() => import('./chronicle/backstop.ts'));
-        const r = yield* legacyPromise(() => runChronicleBackstop(
+        const { runChronicleBackstop } = yield* Effect.tryPromise(() => import('./chronicle/backstop.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
+        const r = yield* Effect.tryPromise(() => runChronicleBackstop(
           {
             slug,
             type: result.parsedPage!.type,
@@ -1124,7 +1123,7 @@ const put_page: Operation = {
             frontmatter: result.parsedPage!.frontmatter,
           },
           { engine, sourceId: ctx.sourceId ?? 'default' },
-        ));
+        )).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
         chronicleQueued = r.enqueued ? { queued: true } : { skipped: r.skipped ?? 'skipped' };
       } catch {
         chronicleQueued = { skipped: 'backstop_error' };
@@ -1141,8 +1140,8 @@ const put_page: Operation = {
       writerLint = { skipped: 'hosted_admission' };
     } else {
     try {
-      const { runPostWriteLint } = yield* legacyPromise(() => import('./output/post-write.ts'));
-      const lint = yield* legacyPromise(() => runPostWriteLint(engine, result.slug));
+      const { runPostWriteLint } = yield* Effect.tryPromise(() => import('./output/post-write.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
+      const lint = yield* Effect.tryPromise(() => runPostWriteLint(engine, result.slug)).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
       if (lint.ran) {
         writerLint = {
           error_count: lint.findings.filter(f => f.severity === 'error').length,
@@ -1529,7 +1528,7 @@ const search: Operation = {
       // #1699: the keyword-only opt-out must STILL surface the content_flag
       // agent-warning channel (hybridSearch stamps it; this branch bypasses
       // hybridSearch, so stamp explicitly). Fail-open inside the helper.
-      yield* legacyPromise(() => stampContentFlags(engine, results));
+      yield* Effect.tryPromise(() => stampContentFlags(engine, results)).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
       bumpLastRetrievedAt(engine, results.map((r) => r.page_id));
       maybeCaptureSearch(ctx, queryText, results, Date.now() - startedAt, false);
       return results;
@@ -1949,7 +1948,7 @@ const think: Operation = {
     // forwards to findTrajectory. CLI callers don't go through this op
     // and get default scope + remote=false from runThink's CLI path.
     const scope = sourceScopeOpts(ctx);
-    const { runThink, persistSynthesis } = (yield* legacyPromise(() => import('./think/index.ts'))) as typeof import('./think/index.ts');
+    const { runThink, persistSynthesis } = (yield* Effect.tryPromise(() => import('./think/index.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)))) as typeof import('./think/index.ts');
     const result = yield* runThink(engine, {
       question: String(p.question),
       anchor: p.anchor ? String(p.anchor) : undefined,
@@ -2397,8 +2396,8 @@ const list_skills: Operation = {
   handler: (ctx, p) => Effect.gen(function* () {
     const { engine } = yield* BrainEngineResource;
     const requestCtx = { ...ctx, engine };
-    const sc = yield* legacyPromise(() => import('./skill-catalog.ts'));
-    const publish = yield* legacyPromise(() => sc.readMcpPublishSkills(requestCtx));
+    const sc = yield* Effect.tryPromise(() => import('./skill-catalog.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
+    const publish = yield* Effect.tryPromise(() => sc.readMcpPublishSkills(requestCtx)).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
     yield* Effect.suspend(() => {
       try {
         sc.assertPublishEnabled(requestCtx, publish);
@@ -2407,7 +2406,7 @@ const list_skills: Operation = {
         return error instanceof OperationError ? Effect.fail(error) : Effect.die(error);
       }
     });
-    const override = yield* legacyPromise(() => sc.readMcpSkillsDir(requestCtx));
+    const override = yield* Effect.tryPromise(() => sc.readMcpSkillsDir(requestCtx)).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
     const { dir, source } = yield* Effect.suspend(() => {
       try {
         return Effect.succeed(sc.resolveSkillsDir(requestCtx, override));
@@ -2447,8 +2446,8 @@ const get_skill: Operation = {
   handler: (ctx, p) => Effect.gen(function* () {
     const { engine } = yield* BrainEngineResource;
     const requestCtx = { ...ctx, engine };
-    const sc = yield* legacyPromise(() => import('./skill-catalog.ts'));
-    const publish = yield* legacyPromise(() => sc.readMcpPublishSkills(requestCtx));
+    const sc = yield* Effect.tryPromise(() => import('./skill-catalog.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
+    const publish = yield* Effect.tryPromise(() => sc.readMcpPublishSkills(requestCtx)).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
     yield* Effect.suspend(() => {
       try {
         sc.assertPublishEnabled(requestCtx, publish);
@@ -2460,11 +2459,11 @@ const get_skill: Operation = {
     // Brain-resident path: when source_id is supplied, fetch the per-source pack
     // skill (confined to that source's pack root) rather than the host catalog.
     if (typeof p.source_id === 'string' && p.source_id.length > 0) {
-      const brl = yield* legacyPromise(() => import('./skillpack/brain-resident-locate.ts'));
+      const brl = yield* Effect.tryPromise(() => import('./skillpack/brain-resident-locate.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
       const slug = typeof p.name === 'string' ? p.name : '';
-      return yield* legacyPromise(() => brl.getResidentSkillDetail(requestCtx, p.source_id as string, slug));
+      return yield* Effect.tryPromise(() => brl.getResidentSkillDetail(requestCtx, p.source_id as string, slug)).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
     }
-    const override = yield* legacyPromise(() => sc.readMcpSkillsDir(requestCtx));
+    const override = yield* Effect.tryPromise(() => sc.readMcpSkillsDir(requestCtx)).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
     const { dir } = yield* Effect.suspend(() => {
       try {
         return Effect.succeed(sc.resolveSkillsDir(requestCtx, override));
@@ -2496,8 +2495,8 @@ const list_brain_skillpack: Operation = {
   handler: (ctx) => Effect.gen(function* () {
     const { engine } = yield* BrainEngineResource;
     const requestCtx = { ...ctx, engine };
-    const sc = yield* legacyPromise(() => import('./skill-catalog.ts'));
-    const publish = yield* legacyPromise(() => sc.readMcpPublishSkills(requestCtx));
+    const sc = yield* Effect.tryPromise(() => import('./skill-catalog.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
+    const publish = yield* Effect.tryPromise(() => sc.readMcpPublishSkills(requestCtx)).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
     yield* Effect.suspend(() => {
       try {
         sc.assertPublishEnabled(requestCtx, publish);
@@ -2506,8 +2505,8 @@ const list_brain_skillpack: Operation = {
         return error instanceof OperationError ? Effect.fail(error) : Effect.die(error);
       }
     });
-    const brl = yield* legacyPromise(() => import('./skillpack/brain-resident-locate.ts'));
-    return yield* legacyPromise(() => brl.loadResidentPacksForServer(requestCtx));
+    const brl = yield* Effect.tryPromise(() => import('./skillpack/brain-resident-locate.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
+    return yield* Effect.tryPromise(() => brl.loadResidentPacksForServer(requestCtx)).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
   }),
   scope: 'read',
   cliHints: { name: 'brain-skillpack', positional: [] },
@@ -2591,8 +2590,8 @@ const get_status_snapshot: Operation = {
   handler: (_ctx) => Effect.gen(function* () {
     const { engine } = yield* BrainEngineResource;
     const sql = yield* BrainSql;
-    const { buildSyncStatusReport } = yield* legacyPromise(() => import('../commands/sync.ts'));
-    const { buildCycleSnapshot } = yield* legacyPromise(() => import('../commands/status.ts'));
+    const { buildSyncStatusReport } = yield* Effect.tryPromise(() => import('../commands/sync.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
+    const { buildCycleSnapshot } = yield* Effect.tryPromise(() => import('../commands/status.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
     // Pull sources first (handles brains with zero declared sources too).
     const query = `SELECT id, name, local_path, config FROM sources WHERE COALESCE(archived, FALSE) = FALSE ORDER BY id`;
     const fallbackQuery = `SELECT id, name, local_path, config FROM sources ORDER BY id`;
@@ -2606,11 +2605,11 @@ const get_status_snapshot: Operation = {
       local_path: row.local_path as string | null,
       config: (row.config as Record<string, unknown> | null) ?? {},
     }));
-    const sync = yield* legacyPromise(() => buildSyncStatusReport(engine, sources));
-    const cycle = yield* legacyPromise(() => buildCycleSnapshot(engine));
+    const sync = yield* Effect.tryPromise(() => buildSyncStatusReport(engine, sources)).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
+    const cycle = yield* Effect.tryPromise(() => buildCycleSnapshot(engine)).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
     // #1984: report the brain server's version so a thin-client `gbrain status`
     // can surface remote_version alongside its own local CLI version.
-    const { VERSION } = yield* legacyPromise(() => import('../version.ts'));
+    const { VERSION } = yield* Effect.tryPromise(() => import('../version.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
     return { schema_version: 1 as const, version: VERSION, sync, cycle };
   }),
   scope: 'admin',
@@ -2640,8 +2639,8 @@ const run_doctor: Operation = {
   params: {},
   handler: () => Effect.gen(function* () {
     const { engine } = yield* BrainEngineResource;
-    const { doctorReportRemote } = yield* legacyPromise(() => import('../commands/doctor.ts'));
-    return yield* legacyPromise(() => doctorReportRemote(engine));
+    const { doctorReportRemote } = yield* Effect.tryPromise(() => import('../commands/doctor.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
+    return yield* Effect.tryPromise(() => doctorReportRemote(engine)).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
   }),
   scope: 'admin',
   localOnly: false,
@@ -2715,7 +2714,7 @@ const sync_brain: Operation = {
   localOnly: true,
   handler: (ctx, p) => Effect.gen(function* () {
     const { engine } = yield* BrainEngineResource;
-    const { performSync } = yield* legacyPromise(() => import('../commands/sync.ts'));
+    const { performSync } = yield* Effect.tryPromise(() => import('../commands/sync.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
     return yield* performSync(engine, {
       repoPath: p.repo as string | undefined,
       dryRun: ctx.dryRun || (p.dry_run as boolean) || false,
@@ -2855,13 +2854,11 @@ const file_list: Operation = {
     const sql = yield* Effect.sync(() => db.getConnection());
     const slug = p.slug as string | undefined;
     if (slug) {
-      return yield* legacyPromise(() =>
-        sql`SELECT id, page_slug, filename, storage_path, mime_type, size_bytes, content_hash, created_at FROM files WHERE page_slug = ${slug} ORDER BY filename LIMIT ${FILE_LIST_LIMIT}`,
-      );
+      return yield* Effect.tryPromise(() =>
+        sql`SELECT id, page_slug, filename, storage_path, mime_type, size_bytes, content_hash, created_at FROM files WHERE page_slug = ${slug} ORDER BY filename LIMIT ${FILE_LIST_LIMIT}`).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
     }
-    return yield* legacyPromise(() =>
-      sql`SELECT id, page_slug, filename, storage_path, mime_type, size_bytes, content_hash, created_at FROM files ORDER BY page_slug, filename LIMIT ${FILE_LIST_LIMIT}`,
-    );
+    return yield* Effect.tryPromise(() =>
+      sql`SELECT id, page_slug, filename, storage_path, mime_type, size_bytes, content_hash, created_at FROM files ORDER BY page_slug, filename LIMIT ${FILE_LIST_LIMIT}`).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
   }),
 };
 
@@ -2929,16 +2926,15 @@ const file_upload: Operation = {
     });
 
     const sql = yield* Effect.sync(() => db.getConnection());
-    const existing = yield* legacyPromise(() =>
-      sql`SELECT id FROM files WHERE content_hash = ${file.hash} AND storage_path = ${storagePath}`,
-    );
+    const existing = yield* Effect.tryPromise(() =>
+      sql`SELECT id FROM files WHERE content_hash = ${file.hash} AND storage_path = ${storagePath}`).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
     if (existing.length > 0) {
       return { status: 'already_exists', storage_path: storagePath };
     }
 
     // Upload to storage backend if configured
     if (storageConfig) {
-      yield* legacyPromise(async () => {
+      yield* Effect.tryPromise(async () => {
         const storage = await createStorage(storageConfig);
         try {
           await storage.upload(storagePath, file.content, mimeType || undefined);
@@ -2948,10 +2944,10 @@ const file_upload: Operation = {
             `Upload failed: ${uploadErr instanceof Error ? uploadErr.message : String(uploadErr)}`,
           );
         }
-      });
+      }).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
     }
 
-    yield* legacyPromise(async () => {
+    yield* Effect.tryPromise(async () => {
       try {
         await sql`
           INSERT INTO files (page_slug, filename, storage_path, mime_type, size_bytes, content_hash, metadata)
@@ -2971,7 +2967,7 @@ const file_upload: Operation = {
         }
         throw dbErr;
       }
-    });
+    }).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
 
     return { status: 'uploaded', storage_path: storagePath, size_bytes: file.size };
   }),
@@ -2987,9 +2983,8 @@ const file_url: Operation = {
   localOnly: true,
   handler: (_ctx, p) => Effect.gen(function* () {
     const sql = yield* Effect.sync(() => db.getConnection());
-    const rows = yield* legacyPromise(() =>
-      sql`SELECT storage_path, mime_type, size_bytes FROM files WHERE storage_path = ${p.storage_path as string}`,
-    );
+    const rows = yield* Effect.tryPromise(() =>
+      sql`SELECT storage_path, mime_type, size_bytes FROM files WHERE storage_path = ${p.storage_path as string}`).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
     if (rows.length === 0) {
       return yield* Effect.fail(new OperationError('storage_error', `File not found: ${p.storage_path}`));
     }
@@ -3023,7 +3018,7 @@ const submit_job: Operation = {
     // (the second is MinionQueue.add's check). Independent of the worker-side
     // GBRAIN_ALLOW_SHELL_JOBS env flag — even if that flag is on, MCP callers
     // cannot submit protected-type jobs.
-    const { isProtectedJobName } = yield* legacyPromise(() => import('./minions/protected-names.ts'));
+    const { isProtectedJobName } = yield* Effect.tryPromise(() => import('./minions/protected-names.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
     // F7b fail-closed: anything that is not strictly false (i.e., remote=true OR
     // the field somehow leaks in undefined despite the required type) rejects
     // protected job submissions. Closes the HTTP MCP shell-job RCE that surfaced
@@ -3048,7 +3043,7 @@ const submit_job: Operation = {
     // it stays here as defense-in-depth in case a future code path widens
     // the trust gate above.
     if (name === 'shell' && trusted) {
-      const { validateShellJobParams } = yield* legacyPromise(() => import('./minions/handlers/shell-validate.ts'));
+      const { validateShellJobParams } = yield* Effect.tryPromise(() => import('./minions/handlers/shell-validate.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
       validateShellJobParams(jobData);
     }
 
@@ -3067,7 +3062,7 @@ const submit_job: Operation = {
     // failures never block submission.
     if (name === 'shell' && trusted) {
       yield* Effect.exit(Effect.gen(function* () {
-        const { logShellSubmission } = yield* legacyPromise(() => import('./minions/handlers/shell-audit.ts'));
+        const { logShellSubmission } = yield* Effect.tryPromise(() => import('./minions/handlers/shell-audit.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
         const inheritNames = Array.isArray(jobData.inherit)
           ? (jobData.inherit as unknown[]).filter((s): s is string => typeof s === 'string')
           : undefined;
@@ -3128,9 +3123,9 @@ const submit_agent: Operation = {
 
     const { engine } = yield* BrainEngineResource;
     // Load the binding row.
-    const { sqlQueryForEngine } = yield* legacyPromise(() => import('./sql-query.ts'));
+    const { sqlQueryForEngine } = yield* Effect.tryPromise(() => import('./sql-query.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
     const sql = sqlQueryForEngine(engine);
-    const bindingRows = yield* legacyPromise(async () => {
+    const bindingRows = yield* Effect.tryPromise(async () => {
       try {
         return await sql`
           SELECT bound_tools, bound_source_id, bound_brain_id, bound_slug_prefixes,
@@ -3144,7 +3139,7 @@ const submit_agent: Operation = {
           `submit_agent: could not load OAuth client binding: ${err instanceof Error ? err.message : String(err)}`,
         );
       }
-    });
+    }).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
     if (bindingRows.length === 0) {
       return yield* Effect.fail(new OperationError('permission_denied', `submit_agent: client_id ${clientId} not found.`));
     }
@@ -3185,13 +3180,13 @@ const submit_agent: Operation = {
     }
 
     // Concurrency cap: count active+waiting agent jobs for this client.
-    const inflight = yield* legacyPromise(() => sql`
+    const inflight = yield* Effect.tryPromise(() => sql`
       SELECT COUNT(*)::int AS n
         FROM minion_jobs j
        WHERE j.name = 'subagent'
          AND j.status IN ('waiting', 'active', 'waiting-children')
          AND j.data->>'__owner_client_id' = ${clientId}
-    `);
+    `).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
     const inflightCount = Number((inflight[0]?.n as number | string | undefined) ?? 0);
     if (inflightCount >= boundMaxConcurrent) {
       return yield* Effect.fail(new OperationError(
@@ -3233,7 +3228,7 @@ const submit_agent: Operation = {
 
     // Audit trail (D4) — best-effort JSONL.
     yield* Effect.exit(Effect.gen(function* () {
-      const { logAgentSubmission } = yield* legacyPromise(() => import('./minions/agent-audit.ts'));
+      const { logAgentSubmission } = yield* Effect.tryPromise(() => import('./minions/agent-audit.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
       const budgetCapCents = budgetCapText ? Math.round(parseFloat(budgetCapText) * 100) : null;
       const promptText = typeof p.prompt === 'string' ? p.prompt : '';
       logAgentSubmission({
@@ -3431,17 +3426,17 @@ const find_orphans: Operation = {
   scope: 'read',
   handler: (ctx, p) => Effect.gen(function* () {
     const { engine } = yield* BrainEngineResource;
-    const { findOrphans } = yield* legacyPromise(() => import('../commands/orphans.ts'));
+    const { findOrphans } = yield* Effect.tryPromise(() => import('../commands/orphans.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
     // v0.41.29.0 (Codex F8): scope by the caller's source (ctx.sourceId /
     // ctx.auth.allowedSources) via the canonical sourceScopeOpts ladder.
     // Pre-fix, find_orphans returned brain-wide orphans regardless of a
     // source-bound OAuth client's scope — a read leak in the v0.34.1
     // source-isolation class. Local CLI callers route through `gbrain
     // orphans --source` instead (ctx.remote === false → empty scope here).
-    return yield* legacyPromise(() => findOrphans(engine, {
+    return yield* Effect.tryPromise(() => findOrphans(engine, {
       includePseudo: (p.include_pseudo as boolean) || false,
       ...sourceScopeOpts(ctx),
-    }));
+    })).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
   }),
   cliHints: { name: 'orphans', hidden: true },
 };
@@ -3466,11 +3461,11 @@ const get_calibration_profile: Operation = {
   },
   handler: (ctx, p) => Effect.gen(function* () {
     const { engine } = yield* BrainEngineResource;
-    const { getCalibrationProfileOp } = yield* legacyPromise(() => import('../commands/calibration.ts'));
-    return yield* legacyPromise(() => getCalibrationProfileOp(
+    const { getCalibrationProfileOp } = yield* Effect.tryPromise(() => import('../commands/calibration.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
+    return yield* Effect.tryPromise(() => getCalibrationProfileOp(
       { ...ctx, engine },
       { ...(typeof p.holder === 'string' ? { holder: p.holder } : {}) },
-    ));
+    )).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
   }),
 };
 
@@ -3559,12 +3554,12 @@ const volunteer_context: Operation = {
   },
   handler: (ctx, p) => Effect.gen(function* () {
     const { engine } = yield* BrainEngineResource;
-    const { parseWindow, volunteerContext, volunteerUsageStats } = yield* legacyPromise(() => import('./context/volunteer.ts'));
+    const { parseWindow, volunteerContext, volunteerUsageStats } = yield* Effect.tryPromise(() => import('./context/volunteer.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
     const scope = sourceScopeOpts(ctx);
     const sourceIds = scope.sourceIds ?? (scope.sourceId ? [scope.sourceId] : ['default']);
 
     if (p.stats === true) {
-      return yield* legacyPromise(() => volunteerUsageStats(engine, sourceIds, typeof p.days === 'number' ? p.days : undefined));
+      return yield* Effect.tryPromise(() => volunteerUsageStats(engine, sourceIds, typeof p.days === 'number' ? p.days : undefined)).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
     }
 
     if (typeof p.window !== 'string' || !p.window.trim()) {
@@ -3575,17 +3570,17 @@ const volunteer_context: Operation = {
       ));
     }
     const turns = parseWindow(p.window);
-    const pages = yield* legacyPromise(() => volunteerContext(engine, turns, {
+    const pages = yield* Effect.tryPromise(() => volunteerContext(engine, turns, {
       sourceIds,
       priorContext: typeof p.prior_context === 'string' ? p.prior_context : undefined,
       maxPages: typeof p.max_pages === 'number' ? p.max_pages : undefined,
       minConfidence: typeof p.min_confidence === 'number' ? p.min_confidence : undefined,
-    }));
+    })).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
 
     // Feedback-loop logging: fire-and-forget batched INSERT through the
     // volunteer-events sink (drained at exit). Never fails the op.
     if (pages.length) {
-      const events = yield* Effect.exit(legacyPromise(() => import('./context/volunteer-events.ts')));
+      const events = yield* Effect.exit(Effect.tryPromise(() => import('./context/volunteer-events.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error))));
       if (Exit.isSuccess(events)) {
         // Trust-boundary clamps (remote MCP callers): cap session_id length so
         // a read-scoped token can't bank unbounded TEXT per request, and only
@@ -3657,7 +3652,7 @@ const find_experts: Operation = {
   },
   handler: (ctx, p) => Effect.gen(function* () {
     const { engine } = yield* BrainEngineResource;
-    const { findExperts } = yield* legacyPromise(() => import('../commands/whoknows.ts'));
+    const { findExperts } = yield* Effect.tryPromise(() => import('../commands/whoknows.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
     const topic = typeof p.topic === 'string' ? p.topic : '';
     if (!topic.trim()) {
       return yield* Effect.fail(new OperationError('invalid_params', '`topic` is required and must be a non-empty string.'));
@@ -3670,16 +3665,16 @@ const find_experts: Operation = {
     // v0.40.6.0 T1.5 wiring (D4): consult the active pack for expert
     // types; pack-load failure → empty filter (NOT hardcoded defaults
     // per the silent-violation bug class Finding 1.3 closed).
-    const { loadActivePackBestEffort, expertTypesFromPack } = yield* legacyPromise(() => import('./schema-pack/index.ts'));
-    const pack = yield* legacyPromise(() => loadActivePackBestEffort({ ...ctx, engine }));
+    const { loadActivePackBestEffort, expertTypesFromPack } = yield* Effect.tryPromise(() => import('./schema-pack/index.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
+    const pack = yield* Effect.tryPromise(() => loadActivePackBestEffort({ ...ctx, engine })).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
     const types = pack ? expertTypesFromPack(pack.manifest) : [];
-    return yield* legacyPromise(() => findExperts(engine, {
+    return yield* Effect.tryPromise(() => findExperts(engine, {
       topic,
       limit: typeof p.limit === 'number' ? p.limit : undefined,
       explain: p.explain === true,
       types: types as never,
       ...sourceScopeOpts(ctx),
-    }));
+    })).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
   }),
   cliHints: { name: 'whoknows', positional: ['topic'] },
 };
@@ -3874,12 +3869,12 @@ const get_recent_transcripts: Operation = {
       ));
     }
     const { engine } = yield* BrainEngineResource;
-    const { listRecentTranscripts } = yield* legacyPromise(() => import('./transcripts.ts'));
-    return yield* legacyPromise(() => listRecentTranscripts(engine, {
+    const { listRecentTranscripts } = yield* Effect.tryPromise(() => import('./transcripts.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
+    return yield* Effect.tryPromise(() => listRecentTranscripts(engine, {
       days: typeof p.days === 'number' ? p.days : undefined,
       summary: typeof p.summary === 'boolean' ? p.summary : undefined,
       limit: typeof p.limit === 'number' ? p.limit : undefined,
-    }));
+    })).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
   }),
   cliHints: { name: 'transcripts', hidden: true },
 };
@@ -3974,7 +3969,7 @@ const sources_add: Operation = {
   scope: 'sources_admin',
   handler: (ctx, p) => Effect.gen(function* () {
     const { engine } = yield* BrainEngineResource;
-    const { addSource } = yield* legacyPromise(() => import('./sources-ops.ts'));
+    const { addSource } = yield* Effect.tryPromise(() => import('./sources-ops.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
 
     // v0.28.1 codex finding (CRITICAL + HIGH): a `sources_admin` token over
     // HTTP MCP must not be able to plant content at arbitrary host paths.
@@ -4003,7 +3998,7 @@ const sources_add: Operation = {
       );
     }
 
-    return yield* legacyPromise(() => addSource(engine, {
+    return yield* Effect.tryPromise(() => addSource(engine, {
       id: p.id as string,
       name: p.name as string | undefined,
       localPath: remotePath,
@@ -4011,7 +4006,7 @@ const sources_add: Operation = {
       federated:
         p.federated === undefined ? null : (p.federated as boolean),
       cloneDir: remoteCloneDir,
-    }));
+    })).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
   }),
   cliHints: { name: 'sources_add', hidden: true },
 };
@@ -4028,11 +4023,11 @@ const sources_list: Operation = {
   scope: 'read',
   handler: (_ctx, p) => Effect.gen(function* () {
     const { engine } = yield* BrainEngineResource;
-    const { listSources } = yield* legacyPromise(() => import('./sources-ops.ts'));
+    const { listSources } = yield* Effect.tryPromise(() => import('./sources-ops.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
     return {
-      sources: yield* legacyPromise(() => listSources(engine, {
+      sources: yield* Effect.tryPromise(() => listSources(engine, {
         includeArchived: (p.include_archived as boolean) === true,
-      })),
+      })).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error))),
     };
   }),
   cliHints: { name: 'sources_list', hidden: true },
@@ -4062,13 +4057,13 @@ const sources_remove: Operation = {
   scope: 'sources_admin',
   handler: (ctx, p) => Effect.gen(function* () {
     const { engine } = yield* BrainEngineResource;
-    const { removeSource } = yield* legacyPromise(() => import('./sources-ops.ts'));
-    return yield* legacyPromise(() => removeSource(engine, {
+    const { removeSource } = yield* Effect.tryPromise(() => import('./sources-ops.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
+    return yield* Effect.tryPromise(() => removeSource(engine, {
       id: p.id as string,
       confirmDestructive: (p.confirm_destructive as boolean) === true,
       dryRun: (p.dry_run as boolean) === true || ctx.dryRun,
       keepStorage: (p.keep_storage as boolean) === true,
-    }));
+    })).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
   }),
   cliHints: { name: 'sources_remove', hidden: true },
 };
@@ -4086,8 +4081,8 @@ const sources_status: Operation = {
   scope: 'read',
   handler: (_ctx, p) => Effect.gen(function* () {
     const { engine } = yield* BrainEngineResource;
-    const { getSourceStatus } = yield* legacyPromise(() => import('./sources-ops.ts'));
-    return yield* legacyPromise(() => getSourceStatus(engine, p.id as string));
+    const { getSourceStatus } = yield* Effect.tryPromise(() => import('./sources-ops.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
+    return yield* Effect.tryPromise(() => getSourceStatus(engine, p.id as string)).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
   }),
   cliHints: { name: 'sources_status', hidden: true },
 };
@@ -4112,8 +4107,8 @@ const extract_facts: Operation = {
   handler: (ctx, p) => Effect.gen(function* () {
     if (ctx.dryRun) return { dry_run: true, action: 'extract_facts' };
     const { engine } = yield* BrainEngineResource;
-    const { isFactsExtractionEnabled } = yield* legacyPromise(() => import('./facts/extract.ts'));
-    const { runFactsPipeline } = yield* legacyPromise(() => import('./facts/backstop.ts'));
+    const { isFactsExtractionEnabled } = yield* Effect.tryPromise(() => import('./facts/extract.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
+    const { runFactsPipeline } = yield* Effect.tryPromise(() => import('./facts/backstop.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
 
     // D15: kill switch. Operator can disable facts extraction across the
     // brain without binary downgrade by setting `facts.extraction_enabled`
@@ -4202,8 +4197,8 @@ const recall: Operation = {
       }
       if (typeof p.entity === 'string' && p.entity.length > 0) {
         const { engine } = yield* BrainEngineResource;
-        const { resolveEntitySlug } = yield* legacyPromise(() => import('./entities/resolve.ts'));
-        const slug = (yield* legacyPromise(() => resolveEntitySlug(engine, sourceId, p.entity as string))) ?? p.entity;
+        const { resolveEntitySlug } = yield* Effect.tryPromise(() => import('./entities/resolve.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
+        const slug = (yield* Effect.tryPromise(() => resolveEntitySlug(engine, sourceId, p.entity as string)).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)))) ?? p.entity;
         return yield* store.listFactsByEntity(sourceId, slug, {
           activeOnly: !includeExpired,
           limit,
@@ -4294,8 +4289,8 @@ const forget_fact: Operation = {
     const { engine } = yield* BrainEngineResource;
     const id = p.id as number;
     const reason = typeof p.reason === 'string' ? p.reason : undefined;
-    const { forgetFactInFence } = yield* legacyPromise(() => import('./facts/forget.ts'));
-    const result = yield* legacyPromise(() => forgetFactInFence(engine, id, { reason }));
+    const { forgetFactInFence } = yield* Effect.tryPromise(() => import('./facts/forget.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
+    const result = yield* Effect.tryPromise(() => forgetFactInFence(engine, id, { reason })).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
     if (!result.ok && result.path === 'not_found') {
       return yield* Effect.fail(new OperationError('fact_not_found', `Fact id ${id} not found.`));
     }
@@ -4375,9 +4370,9 @@ const code_callers: Operation = {
       allSources,
       sourceId,
     });
-    const readiness = yield* legacyPromise(() => resolveCodeReadiness(engine, {
+    const readiness = yield* Effect.tryPromise(() => resolveCodeReadiness(engine, {
       kind: 'edge', count: edges.length, sourceId, allSources,
-    }));
+    })).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
     return { symbol, count: edges.length, status: readiness.status, ready: readiness.ready, callers: edges };
   }),
   cliHints: { name: 'code_callers', hidden: true },
@@ -4406,9 +4401,9 @@ const code_callees: Operation = {
       allSources,
       sourceId,
     });
-    const readiness = yield* legacyPromise(() => resolveCodeReadiness(engine, {
+    const readiness = yield* Effect.tryPromise(() => resolveCodeReadiness(engine, {
       kind: 'edge', count: edges.length, sourceId, allSources,
-    }));
+    })).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
     return { symbol, count: edges.length, status: readiness.status, ready: readiness.ready, callees: edges };
   }),
   cliHints: { name: 'code_callees', hidden: true },
@@ -4425,14 +4420,14 @@ const code_def: Operation = {
   scope: 'read',
   handler: (_ctx, p) => Effect.gen(function* () {
     const { engine } = yield* BrainEngineResource;
-    const { findCodeDef } = yield* legacyPromise(() => import('../commands/code-def.ts'));
-    const defs = yield* legacyPromise(() => findCodeDef(engine, p.symbol as string, {
+    const { findCodeDef } = yield* Effect.tryPromise(() => import('../commands/code-def.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
+    const defs = yield* Effect.tryPromise(() => findCodeDef(engine, p.symbol as string, {
       limit: (p.limit as number) ?? 20,
       language: (p.lang as string) || undefined,
-    }));
+    })).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
     // code_def is brain-wide (not source-scoped); readiness is 'symbol' grain.
-    const { resolveCodeReadiness } = yield* legacyPromise(() => import('./code-graph-readiness.ts'));
-    const readiness = yield* legacyPromise(() => resolveCodeReadiness(engine, { kind: 'symbol', count: defs.length }));
+    const { resolveCodeReadiness } = yield* Effect.tryPromise(() => import('./code-graph-readiness.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
+    const readiness = yield* Effect.tryPromise(() => resolveCodeReadiness(engine, { kind: 'symbol', count: defs.length })).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
     return { symbol: p.symbol as string, count: defs.length, status: readiness.status, ready: readiness.ready, defs };
   }),
   cliHints: { name: 'code_def', hidden: true },
@@ -4449,14 +4444,14 @@ const code_refs: Operation = {
   scope: 'read',
   handler: (_ctx, p) => Effect.gen(function* () {
     const { engine } = yield* BrainEngineResource;
-    const { findCodeRefs } = yield* legacyPromise(() => import('../commands/code-refs.ts'));
-    const refs = yield* legacyPromise(() => findCodeRefs(engine, p.symbol as string, {
+    const { findCodeRefs } = yield* Effect.tryPromise(() => import('../commands/code-refs.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
+    const refs = yield* Effect.tryPromise(() => findCodeRefs(engine, p.symbol as string, {
       limit: (p.limit as number) ?? 50,
       language: (p.lang as string) || undefined,
-    }));
+    })).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
     // code_refs is brain-wide (not source-scoped); readiness is 'symbol' grain.
-    const { resolveCodeReadiness } = yield* legacyPromise(() => import('./code-graph-readiness.ts'));
-    const readiness = yield* legacyPromise(() => resolveCodeReadiness(engine, { kind: 'symbol', count: refs.length }));
+    const { resolveCodeReadiness } = yield* Effect.tryPromise(() => import('./code-graph-readiness.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
+    const readiness = yield* Effect.tryPromise(() => resolveCodeReadiness(engine, { kind: 'symbol', count: refs.length })).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
     return { symbol: p.symbol as string, count: refs.length, status: readiness.status, ready: readiness.ready, refs };
   }),
   cliHints: { name: 'code_refs', hidden: true },
@@ -4477,8 +4472,8 @@ const code_blast: Operation = {
   scope: 'read',
   handler: (ctx, p) => Effect.gen(function* () {
     const { engine } = yield* BrainEngineResource;
-    const { runRecursiveWalk } = yield* legacyPromise(() => import('./code-intel/recursive-walk.ts'));
-    const { getCachedOrCompute } = yield* legacyPromise(() => import('./code-intel/traversal-cache.ts'));
+    const { runRecursiveWalk } = yield* Effect.tryPromise(() => import('./code-intel/recursive-walk.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
+    const { getCachedOrCompute } = yield* Effect.tryPromise(() => import('./code-intel/traversal-cache.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
     const symbol = p.symbol as string;
     const depth = Math.min((p.depth as number) ?? 5, 8);
     const max_nodes = Math.min((p.max_nodes as number) ?? 200, 200);
@@ -4495,7 +4490,7 @@ const code_blast: Operation = {
       }
     });
     const sourceId = scope.sourceId ?? ctx.sourceId;
-    return yield* legacyPromise(() => getCachedOrCompute(
+    return yield* Effect.tryPromise(() => getCachedOrCompute(
       engine,
       { symbol_qualified: symbol, depth, source_id: sourceId },
       () => runRecursiveWalk(engine, symbol, {
@@ -4505,7 +4500,7 @@ const code_blast: Operation = {
         sourceId,
         exact,
       }),
-    ));
+    )).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
   }),
   cliHints: { name: 'code_blast', hidden: true },
 };
@@ -4523,8 +4518,8 @@ const code_flow: Operation = {
   scope: 'read',
   handler: (ctx, p) => Effect.gen(function* () {
     const { engine } = yield* BrainEngineResource;
-    const { runRecursiveWalk } = yield* legacyPromise(() => import('./code-intel/recursive-walk.ts'));
-    const { getCachedOrCompute } = yield* legacyPromise(() => import('./code-intel/traversal-cache.ts'));
+    const { runRecursiveWalk } = yield* Effect.tryPromise(() => import('./code-intel/recursive-walk.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
+    const { getCachedOrCompute } = yield* Effect.tryPromise(() => import('./code-intel/traversal-cache.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
     const symbol = p.entry_point as string;
     const depth = Math.min((p.depth as number) ?? 8, 12);
     const max_nodes = Math.min((p.max_nodes as number) ?? 200, 200);
@@ -4538,7 +4533,7 @@ const code_flow: Operation = {
       }
     });
     const sourceId = scope.sourceId ?? ctx.sourceId;
-    return yield* legacyPromise(() => getCachedOrCompute(
+    return yield* Effect.tryPromise(() => getCachedOrCompute(
       engine,
       { symbol_qualified: symbol + ':flow', depth, source_id: sourceId },
       () => runRecursiveWalk(engine, symbol, {
@@ -4548,7 +4543,7 @@ const code_flow: Operation = {
         sourceId,
         exact,
       }),
-    ));
+    )).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
   }),
   cliHints: { name: 'code_flow', hidden: true },
 };
@@ -4569,17 +4564,17 @@ const code_traversal_cache_clear: Operation = {
     // INTENTIONAL exemption from resolveRequestedScope: this is a localOnly
     // admin/destructive op with its own D8 all_sources guard. The read-side
     // trust+grant resolver does not apply here (no remote caller reaches it).
-    const { clearTraversalCache } = yield* legacyPromise(() => import('./code-intel/traversal-cache.ts'));
+    const { clearTraversalCache } = yield* Effect.tryPromise(() => import('./code-intel/traversal-cache.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
     const sourceId = (p.source_id as string | undefined) ?? ctx.sourceId;
     const allSources = (p.all_sources as boolean) ?? false;
     if (ctx.dryRun) {
       return { dry_run: true, action: 'code_traversal_cache_clear', source_id: sourceId, all_sources: allSources };
     }
     const { engine } = yield* BrainEngineResource;
-    const deleted = yield* legacyPromise(() => clearTraversalCache(engine, {
+    const deleted = yield* Effect.tryPromise(() => clearTraversalCache(engine, {
       sourceId: allSources ? undefined : sourceId,
       allSources,
-    }));
+    })).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
     return { deleted, source_id: allSources ? null : sourceId, all_sources: allSources };
   }),
   cliHints: { name: 'code_traversal_cache_clear', hidden: true },
@@ -4637,21 +4632,21 @@ const search_by_image: Operation = {
     // Local CLI callers (ctx.remote=false) bypass the cap (clientId="").
     const clientId = (ctx.remote === true ? (ctx.auth?.clientId ?? '') : '');
     if (clientId) {
-      const budgetUsd = yield* legacyPromise(() => getDailyImageBudgetUsd(engine));
-      const { checkBudget } = yield* legacyPromise(() => import('./spend-log.ts'));
-      yield* legacyPromise(() => checkBudget(engine, clientId, Math.round(budgetUsd * 100)));
+      const budgetUsd = yield* Effect.tryPromise(() => getDailyImageBudgetUsd(engine)).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
+      const { checkBudget } = yield* Effect.tryPromise(() => import('./spend-log.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
+      yield* Effect.tryPromise(() => checkBudget(engine, clientId, Math.round(budgetUsd * 100))).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
     }
 
     // Resolve image bytes via the SSRF-defended loader. For remote callers,
     // tighter byte cap.
-    const remoteCap = yield* legacyPromise(() => getRemoteMaxBytes(engine));
-    const localCap = yield* legacyPromise(() => getLocalMaxBytes(engine));
+    const remoteCap = yield* Effect.tryPromise(() => getRemoteMaxBytes(engine)).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
+    const localCap = yield* Effect.tryPromise(() => getLocalMaxBytes(engine)).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
     const cap = ctx.remote === true ? remoteCap : localCap;
-    const { loadImageInput } = yield* legacyPromise(() => import('./search/image-loader.ts'));
-    const loaded = yield* legacyPromise(() => loadImageInput(
+    const { loadImageInput } = yield* Effect.tryPromise(() => import('./search/image-loader.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
+    const loaded = yield* Effect.tryPromise(() => loadImageInput(
       (imagePath ?? imageUrl ?? `data:${imageMime ?? 'image/png'};base64,${imageData}`)!,
       { maxBytes: cap },
-    ));
+    )).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
 
     // Resolve source-scope through the single trust+grant resolver. Pre-fix
     // this branch computed resolvedSourceId then spread sourceScopeOpts(ctx)
@@ -4660,7 +4655,7 @@ const search_by_image: Operation = {
     // one spread — `__all__` spans the brain only for trusted local callers.
     const imageSourceScope = resolveRequestedScope(ctx, sourceIdParam);
 
-    const { searchByImage } = yield* legacyPromise(() => import('./search/by-image.ts'));
+    const { searchByImage } = yield* Effect.tryPromise(() => import('./search/by-image.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
     const results = yield* searchByImage(
       engine,
       { base64: loaded.base64, mime: loaded.contentType },
@@ -4680,7 +4675,7 @@ const search_by_image: Operation = {
     // D23-#6 — record successful Voyage call. Best-effort; failures don't
     // block the response.
     if (clientId) {
-      const { recordSpend, VOYAGE_MULTIMODAL_3_PER_IMAGE_CENTS } = yield* legacyPromise(() => import('./spend-log.ts'));
+      const { recordSpend, VOYAGE_MULTIMODAL_3_PER_IMAGE_CENTS } = yield* Effect.tryPromise(() => import('./spend-log.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
       // Approximate: 1 image embed + (query ? 1 text embed : 0). Both are
       // billed at the same per-call rate by Voyage.
       const calls = 1 + (queryRefinement ? 1 : 0);
@@ -4754,13 +4749,13 @@ const get_active_schema_pack: Operation = {
   params: {},
   scope: 'read',
   handler: (ctx) => Effect.gen(function* () {
-    const { loadActivePack, resolveActivePackNameOnly } = yield* legacyPromise(() => import('./schema-pack/load-active.ts'));
-    const { loadConfig } = yield* legacyPromise(() => import('./config.ts'));
+    const { loadActivePack, resolveActivePackNameOnly } = yield* Effect.tryPromise(() => import('./schema-pack/load-active.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
+    const { loadConfig } = yield* Effect.tryPromise(() => import('./config.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
     const cfg = loadConfig();
     const sourceOpts: Record<string, unknown> = {};
     if (ctx.sourceId) sourceOpts.sourceId = ctx.sourceId;
     const resolution = resolveActivePackNameOnly({ cfg, remote: ctx.remote ?? true, ...sourceOpts });
-    const pack = yield* legacyPromise(() => loadActivePack({ cfg, remote: ctx.remote ?? true, ...sourceOpts }));
+    const pack = yield* Effect.tryPromise(() => loadActivePack({ cfg, remote: ctx.remote ?? true, ...sourceOpts })).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
     const primitiveSummary: Record<string, number> = {};
     for (const type of pack.manifest.page_types) {
       primitiveSummary[type.primitive] = (primitiveSummary[type.primitive] ?? 0) + 1;
@@ -4784,9 +4779,9 @@ const list_schema_packs: Operation = {
   params: {},
   scope: 'read',
   handler: () => Effect.gen(function* () {
-    const { existsSync, readdirSync } = yield* legacyPromise(() => import('node:fs'));
-    const { join } = yield* legacyPromise(() => import('node:path'));
-    const { gbrainPath } = yield* legacyPromise(() => import('./config.ts'));
+    const { existsSync, readdirSync } = yield* Effect.tryPromise(() => import('node:fs')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
+    const { join } = yield* Effect.tryPromise(() => import('node:path')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
+    const { gbrainPath } = yield* Effect.tryPromise(() => import('./config.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
     const bundled = ['gbrain-base', 'gbrain-recommended'];
     const installedDir = gbrainPath('schema-packs');
     const installed: string[] = [];
@@ -4812,12 +4807,12 @@ const schema_stats: Operation = {
   scope: 'read',
   handler: (ctx) => Effect.gen(function* () {
     const { engine } = yield* BrainEngineResource;
-    const { runStatsCore } = yield* legacyPromise(() => import('./schema-pack/stats.ts'));
+    const { runStatsCore } = yield* Effect.tryPromise(() => import('./schema-pack/stats.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
     const scope = sourceScopeOpts(ctx);
     const opts: { sourceId?: string; sourceIds?: string[] } = {};
     if (scope.sourceIds && scope.sourceIds.length > 0) opts.sourceIds = scope.sourceIds;
     else if (scope.sourceId) opts.sourceId = scope.sourceId;
-    return yield* legacyPromise(() => runStatsCore({ ...ctx, engine }, opts));
+    return yield* Effect.tryPromise(() => runStatsCore({ ...ctx, engine }, opts)).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
   }),
 };
 
@@ -4829,11 +4824,11 @@ const schema_lint: Operation = {
   },
   scope: 'read',
   handler: (ctx, p) => Effect.gen(function* () {
-    const { runAllLintRules } = yield* legacyPromise(() => import('./schema-pack/lint-rules.ts'));
-    const { loadActivePack } = yield* legacyPromise(() => import('./schema-pack/load-active.ts'));
-    const { loadConfig, gbrainPath } = yield* legacyPromise(() => import('./config.ts'));
-    const { existsSync } = yield* legacyPromise(() => import('node:fs'));
-    const { join } = yield* legacyPromise(() => import('node:path'));
+    const { runAllLintRules } = yield* Effect.tryPromise(() => import('./schema-pack/lint-rules.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
+    const { loadActivePack } = yield* Effect.tryPromise(() => import('./schema-pack/load-active.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
+    const { loadConfig, gbrainPath } = yield* Effect.tryPromise(() => import('./config.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
+    const { existsSync } = yield* Effect.tryPromise(() => import('node:fs')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
+    const { join } = yield* Effect.tryPromise(() => import('node:path')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
     const cfg = loadConfig();
     let manifest;
     if (p.pack) {
@@ -4850,15 +4845,15 @@ const schema_lint: Operation = {
         }
       }
       if (!path) return { error: 'pack_not_found', pack: packName };
-      const { loadPackFromFile } = yield* legacyPromise(() => import('./schema-pack/loader.ts'));
+      const { loadPackFromFile } = yield* Effect.tryPromise(() => import('./schema-pack/loader.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
       manifest = loadPackFromFile(path);
     } else {
-      const resolved = yield* legacyPromise(() => loadActivePack({ cfg, remote: ctx.remote ?? true, sourceId: ctx.sourceId }));
+      const resolved = yield* Effect.tryPromise(() => loadActivePack({ cfg, remote: ctx.remote ?? true, sourceId: ctx.sourceId })).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
       manifest = resolved.manifest;
     }
     // File-plane only over MCP; the engine-aware --with-db opt-in is
     // CLI-only (Phase 5 wiring). MCP callers get the 9 file-plane rules.
-    return yield* legacyPromise(() => runAllLintRules(manifest));
+    return yield* Effect.tryPromise(() => runAllLintRules(manifest)).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
   }),
 };
 
@@ -4868,10 +4863,10 @@ const schema_graph: Operation = {
   params: {},
   scope: 'read',
   handler: (ctx) => Effect.gen(function* () {
-    const { loadActivePack } = yield* legacyPromise(() => import('./schema-pack/load-active.ts'));
-    const { loadConfig } = yield* legacyPromise(() => import('./config.ts'));
+    const { loadActivePack } = yield* Effect.tryPromise(() => import('./schema-pack/load-active.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
+    const { loadConfig } = yield* Effect.tryPromise(() => import('./config.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
     const cfg = loadConfig();
-    const pack = yield* legacyPromise(() => loadActivePack({ cfg, remote: ctx.remote ?? true, sourceId: ctx.sourceId }));
+    const pack = yield* Effect.tryPromise(() => loadActivePack({ cfg, remote: ctx.remote ?? true, sourceId: ctx.sourceId })).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
     const nodes = pack.manifest.page_types.map((type) => ({ name: type.name, primitive: type.primitive }));
     const edges: Array<{ from: string; verb: string; to: string }> = [];
     for (const linkType of pack.manifest.link_types) {
@@ -4898,10 +4893,10 @@ const schema_explain_type: Operation = {
   },
   scope: 'read',
   handler: (ctx, p) => Effect.gen(function* () {
-    const { loadActivePack } = yield* legacyPromise(() => import('./schema-pack/load-active.ts'));
-    const { loadConfig } = yield* legacyPromise(() => import('./config.ts'));
+    const { loadActivePack } = yield* Effect.tryPromise(() => import('./schema-pack/load-active.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
+    const { loadConfig } = yield* Effect.tryPromise(() => import('./config.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
     const cfg = loadConfig();
-    const pack = yield* legacyPromise(() => loadActivePack({ cfg, remote: ctx.remote ?? true, sourceId: ctx.sourceId }));
+    const pack = yield* Effect.tryPromise(() => loadActivePack({ cfg, remote: ctx.remote ?? true, sourceId: ctx.sourceId })).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
     const found = pack.manifest.page_types.find((type) => type.name === p.type);
     if (!found) return { error: 'type_not_found', type: p.type as string, pack: pack.manifest.name };
     return { schema_version: 1, pack: pack.manifest.name, type: found };
@@ -4959,7 +4954,7 @@ const schema_apply_mutations: Operation = {
   mutating: true,
   handler: (ctx, p) => Effect.gen(function* () {
     const { engine } = yield* BrainEngineResource;
-    return yield* legacyPromise(async () => {
+    return yield* Effect.tryPromise(async () => {
       const pack = p.pack as string;
       const mutations = p.mutations as Array<{ op: string; [key: string]: unknown }>;
       const force = p.force === true;
@@ -5078,7 +5073,7 @@ const schema_apply_mutations: Operation = {
           partial_results: results,
         };
       }
-    });
+    }).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
   }),
 };
 
@@ -5091,7 +5086,7 @@ const reload_schema_pack: Operation = {
   scope: 'admin',
   mutating: true,
   handler: (_ctx, p) => Effect.gen(function* () {
-    const { invalidatePackCache } = yield* legacyPromise(() => import('./schema-pack/registry.ts'));
+    const { invalidatePackCache } = yield* Effect.tryPromise(() => import('./schema-pack/registry.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
     return invalidatePackCache(p.pack as string | undefined);
   }),
 };
@@ -5138,14 +5133,14 @@ const run_onboard: Operation = {
     const targetScore = typeof p.target_score === 'number' ? p.target_score : 90;
     const maxUsd = typeof p.max_usd === 'number' ? p.max_usd : undefined;
 
-    const { runAllOnboardChecks } = yield* legacyPromise(() => import('./onboard/checks.ts'));
-    const { buildOnboardReport } = yield* legacyPromise(() => import('./onboard/render.ts'));
+    const { runAllOnboardChecks } = yield* Effect.tryPromise(() => import('./onboard/checks.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
+    const { buildOnboardReport } = yield* Effect.tryPromise(() => import('./onboard/render.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
 
     // Per A26: source-scope via sourceScopeOpts(ctx). The recommendation
     // planner is brain-wide today; future extension can scope by reading
     // ctx.sourceId / ctx.auth.allowedSources for per-source plans.
     let extraRemediations: RemediationStep[] = [];
-    const checks = yield* Effect.exit(legacyPromise(() => runAllOnboardChecks(engine)));
+    const checks = yield* Effect.exit(Effect.tryPromise(() => runAllOnboardChecks(engine)).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error))));
     if (Exit.isSuccess(checks)) {
       extraRemediations = checks.value.flatMap((check) => check.remediations);
     }
@@ -5172,7 +5167,7 @@ const run_onboard: Operation = {
     // to admin. Admin alone is insufficient.
     const grantedScopes = ctx.auth?.scopes ?? [];
     const canRunProtected = grantedScopes.includes('run_protected_onboard');
-    const { isProtectedJobName } = yield* legacyPromise(() => import('./minions/protected-names.ts'));
+    const { isProtectedJobName } = yield* Effect.tryPromise(() => import('./minions/protected-names.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
 
     const skippedMissingScope: Array<{ id: string; job: string; reason: string }> = [];
     const allowedExtras = extraRemediations.filter((remediation) => {
@@ -5251,7 +5246,7 @@ const run_skillopt: Operation = {
       // `skillopt.allowed_skills` is a JSON-array config of skill names
       // an admin-scoped OAuth client may target. Default DENY-ALL: when
       // unset, MCP cannot drive skillopt on any skill.
-      const allowedRaw = yield* legacyPromise(() => engine.getConfig('skillopt.allowed_skills'));
+      const allowedRaw = yield* Effect.tryPromise(() => engine.getConfig('skillopt.allowed_skills')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
       let allowed: string[] = [];
       try {
         if (allowedRaw) allowed = JSON.parse(allowedRaw) as string[];
@@ -5261,17 +5256,17 @@ const run_skillopt: Operation = {
         return yield* Effect.fail(new OperationError(`run_skillopt: skill '${skillName}' is not in skillopt.allowed_skills allowlist (default deny-all for remote callers)`, 'permission_denied'));
       }
     }
-    const { runSkillOpt } = yield* legacyPromise(() => import('./skillopt/orchestrator.ts'));
-    const { autoDetectSkillsDirReadOnly } = yield* legacyPromise(() => import('./repo-root.ts'));
-    const { resolveModel } = yield* legacyPromise(() => import('./model-config.ts'));
+    const { runSkillOpt } = yield* Effect.tryPromise(() => import('./skillopt/orchestrator.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
+    const { autoDetectSkillsDirReadOnly } = yield* Effect.tryPromise(() => import('./repo-root.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
+    const { resolveModel } = yield* Effect.tryPromise(() => import('./model-config.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
     const detected = autoDetectSkillsDirReadOnly(process.cwd());
     const skillsDir = detected.dir;
     if (!skillsDir) {
       return yield* Effect.fail(new OperationError('run_skillopt: skills directory not found', 'config_error'));
     }
-    const optimizerModel = yield* legacyPromise(() => resolveModel(engine, { tier: 'deep', fallback: 'anthropic:claude-opus-4-7' }));
-    const targetModel = yield* legacyPromise(() => resolveModel(engine, { tier: 'subagent', fallback: 'anthropic:claude-sonnet-4-6' }));
-    const judgeModel = yield* legacyPromise(() => resolveModel(engine, { tier: 'reasoning', fallback: 'anthropic:claude-sonnet-4-6' }));
+    const optimizerModel = yield* Effect.tryPromise(() => resolveModel(engine, { tier: 'deep', fallback: 'anthropic:claude-opus-4-7' })).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
+    const targetModel = yield* Effect.tryPromise(() => resolveModel(engine, { tier: 'subagent', fallback: 'anthropic:claude-sonnet-4-6' })).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
+    const judgeModel = yield* Effect.tryPromise(() => resolveModel(engine, { tier: 'reasoning', fallback: 'anthropic:claude-sonnet-4-6' })).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
     const skillName = p.skill_name as string;
     const benchmarkPath = (p.benchmark_path as string) ??
       `${skillsDir}/${skillName}/skillopt-benchmark.jsonl`;
@@ -5281,8 +5276,8 @@ const run_skillopt: Operation = {
     // arbitrary-read + existence oracle). Confine any caller-supplied path to the
     // skills directory. Local CLI callers (ctx.remote === false) are unconfined.
     if (ctx.remote !== false) {
-      const nodePath = yield* legacyPromise(() => import('node:path'));
-      const nodeFs = yield* legacyPromise(() => import('node:fs'));
+      const nodePath = yield* Effect.tryPromise(() => import('node:path')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
+      const nodeFs = yield* Effect.tryPromise(() => import('node:fs')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
       const rootReal = (() => {
         try { return nodeFs.realpathSync(skillsDir); } catch { return nodePath.resolve(skillsDir); }
       })();
@@ -5561,17 +5556,17 @@ const volunteer_chronicle: Operation = {
   },
   handler: (ctx, p) => Effect.gen(function* () {
     const { engine } = yield* BrainEngineResource;
-    const { loadChronicleContext } = yield* legacyPromise(() => import('./context/chronicle-context.ts'));
+    const { loadChronicleContext } = yield* Effect.tryPromise(() => import('./context/chronicle-context.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
     const entities = typeof p.entities === 'string'
       ? p.entities.split(',').map((entity) => entity.trim()).filter(Boolean)
       : undefined;
-    return yield* legacyPromise(() => loadChronicleContext(engine, {
+    return yield* Effect.tryPromise(() => loadChronicleContext(engine, {
       days: typeof p.days === 'number' ? p.days : undefined,
       entities,
       limit: typeof p.limit === 'number' ? p.limit : undefined,
       remote: ctx.remote !== false,
       ...sourceScopeOpts(ctx),
-    }));
+    })).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
   }),
   cliHints: { name: 'orient' },
 };
@@ -5591,7 +5586,7 @@ const chronicle_backfill: Operation = {
     dry_run: { type: 'boolean', description: 'Count eligible pages without enqueuing.' },
   },
   handler: (ctx, p) => Effect.gen(function* () {
-    const { isChronicleEligible } = yield* legacyPromise(() => import('./chronicle/eligibility.ts'));
+    const { isChronicleEligible } = yield* Effect.tryPromise(() => import('./chronicle/eligibility.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
     const store = yield* BrainStore;
     const TYPES = ['meeting', 'conversation', 'calendar-event'] as const;
     const limit = typeof p.limit === 'number' ? p.limit : 1000;

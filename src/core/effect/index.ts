@@ -65,7 +65,6 @@ export {
   operationServicesFor,
   runHandler,
 } from './operation-runtime.ts';
-export { legacyPromise } from './legacy-async.ts';
 export { makeBrainMigrationsLayer } from './migrations.ts';
 export type {
   BrainMigrationPlan,
