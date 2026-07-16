@@ -2,10 +2,12 @@ import { PGlite } from '@electric-sql/pglite';
 import { vector } from '@electric-sql/pglite/vector';
 import { pg_trgm } from '@electric-sql/pglite/contrib/pg_trgm';
 import type { Extensions, Transaction } from '@electric-sql/pglite';
-import { Effect } from 'effect';
+import { Effect, type Scope } from 'effect';
 import type {
   BrainEngine,
   BatchOpts,
+  EngineLiveQuery,
+  EngineLiveQuerySubscription,
   LinkBatchInput, TimelineBatchInput,
   ReservedConnection,
   DreamVerdict, DreamVerdictInput,
@@ -46,7 +48,6 @@ import type {
   EmotionalWeightInputRow, EmotionalWeightWriteRow,
   DomainBankSampleOpts, CorpusSampleOpts, DomainBankRow,
   EnrichCandidatesOpts, EnrichCandidate,
-  LiveQueryEngine,
 } from './types.ts';
 import { readAdmittedTimestamp } from './admitted-timestamp.ts';
 import { validateSlug, contentHash, rowToPage, rowToStalePage, rowToChunk, rowToSearchResult, takeRowToTake, isUndefinedTableError, warnOncePerProcess } from './utils.ts';
@@ -284,7 +285,7 @@ export class PGLiteEngine implements BrainEngine {
   // PGlite.create(loadDataDir), initSchema is a no-op (schema is already
   // present + migrations already applied). Saves ~1-3s per fresh test PGLite.
   private _snapshotLoaded = false;
-  private _liveQueryEngine: LiveQueryEngine | undefined;
+  private _liveQueryEngine: EngineLiveQuery | undefined;
   private _liveSubscriptionFinalizers = new Set<() => Promise<void>>();
 
   get db(): PGLiteDB {
@@ -292,44 +293,59 @@ export class PGLiteEngine implements BrainEngine {
     return this._db;
   }
 
-  getLiveQueryEngine(): LiveQueryEngine | undefined {
+  getLiveQueryEngine(): EngineLiveQuery | undefined {
     return this._liveQueryEngine;
   }
 
-  private makeLiveQueryEngine(db: PGliteWithLive): LiveQueryEngine {
+  private makeLiveQueryEngine(db: PGliteWithLive): EngineLiveQuery {
     return {
-      query: async <Row>(
+      query: <Row>(
         query: string,
         params: readonly unknown[] = [],
         callback?: (rows: readonly Row[]) => void,
-      ) => {
-        let latestRows: readonly Row[] = [];
-        const onUpdate = (results: LiveQueryResult<Row>): void => {
-          latestRows = results.rows;
-          callback?.(results.rows);
-        };
-        const liveQuery = await db.live.query<Row>(query, [...params], onUpdate);
-        latestRows = liveQuery.initialResults.rows;
-        let active = true;
-        const finalize = async (): Promise<void> => {
-          if (!active) return;
-          active = false;
-          try {
-            await liveQuery.unsubscribe();
-          } finally {
-            this._liveSubscriptionFinalizers.delete(finalize);
-          }
-        };
-        this._liveSubscriptionFinalizers.add(finalize);
-        return {
-          initialResults: liveQuery.initialResults.rows,
-          refresh: async (): Promise<readonly Row[]> => {
-            await liveQuery.refresh();
-            return latestRows;
-          },
-          unsubscribe: finalize,
-        };
-      },
+      ): Effect.Effect<EngineLiveQuerySubscription<Row>, unknown, Scope.Scope> =>
+        Effect.acquireRelease(
+          Effect.tryPromise({
+            try: async () => {
+              let latestRows: readonly Row[] = [];
+              const onUpdate = (results: LiveQueryResult<Row>): void => {
+                latestRows = results.rows;
+                callback?.(results.rows);
+              };
+              const liveQuery = await db.live.query<Row>(query, [...params], onUpdate);
+              latestRows = liveQuery.initialResults.rows;
+              let active = true;
+              const finalize = async (): Promise<void> => {
+                if (!active) return;
+                active = false;
+                try {
+                  await liveQuery.unsubscribe();
+                } finally {
+                  this._liveSubscriptionFinalizers.delete(finalize);
+                }
+              };
+              this._liveSubscriptionFinalizers.add(finalize);
+              return { initialResults: liveQuery.initialResults.rows, latestRows: () => latestRows, liveQuery, finalize };
+            },
+            catch: (error) => error,
+          }),
+          ({ finalize }) =>
+            Effect.tryPromise({
+              try: finalize,
+              catch: (error) => error,
+            }).pipe(Effect.orDie),
+        ).pipe(
+          Effect.map(({ initialResults, latestRows, liveQuery }) => ({
+            initialResults,
+            refresh: Effect.tryPromise({
+              try: async () => {
+                await liveQuery.refresh();
+                return latestRows();
+              },
+              catch: (error) => error,
+            }),
+          })),
+        ),
     };
   }
 

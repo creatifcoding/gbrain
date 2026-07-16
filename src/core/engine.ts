@@ -1,3 +1,5 @@
+import type { Effect, Scope } from 'effect';
+
 import type {
   Page, PageInput, PageFilters, GetPageOpts,
   Chunk, ChunkInput, StaleChunkRow, StalePageRow,
@@ -20,7 +22,6 @@ import type {
   DomainBankSampleOpts, CorpusSampleOpts, DomainBankRow,
   AdjacencyRow,
   EnrichCandidatesOpts, EnrichCandidate,
-  LiveQueryEngine,
 } from './types.ts';
 
 /**
@@ -210,19 +211,29 @@ export interface TimelineBatchInput {
  * transaction itself is waiting to write.
  */
 export interface ReservedConnection {
-  /**
-   * v0.41.18.0 (A20, codex #7): optional 3rd-arg `opts.signal` lets callers
-   * actually cancel a running query. Init nudge (3s wallclock cap) wires an
-   * AbortController whose timer fires at 3s; queries that haven't returned
-   * by then get cancelled (Postgres: query.cancel(); PGLite: in-process,
-   * Promise.race against signal-rejection — documented gap because PGLite
-   * has no kernel-level cancellation).
-   */
   executeRaw<T = Record<string, unknown>>(
     sql: string,
     params?: unknown[],
     opts?: { signal?: AbortSignal },
   ): Promise<T[]>;
+}
+
+/**
+ * Effect-native scoped subscription returned by an engine live-query
+ * capability. The PGLite driver remains private to its adapter; consumers
+ * never receive a Promise-shaped subscription.
+ */
+export interface EngineLiveQuerySubscription<Row = Record<string, unknown>> {
+  readonly initialResults: ReadonlyArray<Row>;
+  readonly refresh: Effect.Effect<ReadonlyArray<Row>, unknown>;
+}
+
+export interface EngineLiveQuery {
+  readonly query: <Row = Record<string, unknown>>(
+    statement: string,
+    parameters?: ReadonlyArray<unknown>,
+    onUpdate?: (rows: ReadonlyArray<Row>) => void,
+  ) => Effect.Effect<EngineLiveQuerySubscription<Row>, unknown, Scope.Scope>;
 }
 
 /**
@@ -682,8 +693,8 @@ export interface BrainEngine {
    * for parity so the call is never a silent no-op.
    */
   reconnect(ctx?: { error?: unknown }): Promise<void>;
-  /** Optional live-query capability owned by this engine connection. */
-  getLiveQueryEngine?(): LiveQueryEngine | undefined;
+  /** Optional Effect-native scoped live-query capability owned by this engine connection. */
+  getLiveQueryEngine?(): EngineLiveQuery | undefined;
 
   initSchema(): Promise<void>;
   transaction<T>(fn: (engine: BrainEngine) => Promise<T>, options?: TransactionOptions): Promise<T>;

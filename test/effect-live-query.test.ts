@@ -86,21 +86,23 @@ function makePgliteLiveDriver(options: {
 } = {}) {
   let unsubscribeCalls = 0;
   const driver = {
-    async query(
+    query(
       _statement: string,
       _parameters?: ReadonlyArray<unknown>,
       _onUpdate?: (rows: ReadonlyArray<Record<string, unknown>>) => void,
     ) {
-      if (options.rejection !== undefined) throw options.rejection;
-      return {
-        initialResults: options.initialRows ?? [],
-        async refresh() {
-          return options.initialRows ?? [];
-        },
-        async unsubscribe() {
+      if (options.rejection !== undefined) return Effect.fail(options.rejection);
+
+      const initialResults = options.initialRows ?? [];
+      return Effect.acquireRelease(
+        Effect.succeed({
+          initialResults,
+          refresh: Effect.succeed(initialResults),
+        }),
+        () => Effect.sync(() => {
           unsubscribeCalls += 1;
-        },
-      };
+        }),
+      );
     },
   };
   return { driver, getUnsubscribeCalls: () => unsubscribeCalls };

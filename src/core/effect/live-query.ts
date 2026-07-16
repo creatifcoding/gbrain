@@ -1,7 +1,6 @@
 import { Effect, Layer } from 'effect';
 
-import type { BrainEngine } from '../engine.ts';
-import type { LiveQueryEngine, LiveQuerySubscription } from '../types.ts';
+import type { BrainEngine, EngineLiveQuery } from '../engine.ts';
 import { BrainEngineError } from './errors.ts';
 import {
   BrainEngineResource,
@@ -32,7 +31,7 @@ export function makeBrainLiveQuery(engine: BrainEngine): BrainLiveQueryService {
       onUpdate?: (rows: ReadonlyArray<Row>) => void,
     ) =>
       Effect.suspend(() => {
-        let driver: LiveQueryEngine | undefined;
+        let driver: EngineLiveQuery | undefined;
         try {
           driver = engine.getLiveQueryEngine?.();
         } catch {
@@ -42,24 +41,13 @@ export function makeBrainLiveQuery(engine: BrainEngine): BrainLiveQueryService {
           return Effect.fail(liveQueryFailure('live_query_unsupported', 'subscribe'));
         }
 
-        return Effect.acquireRelease(
-          Effect.tryPromise({
-            try: () => driver.query<Row>(statement, parameters, onUpdate),
-            catch: () => liveQueryFailure('live_query_failed', 'subscribe'),
-          }),
-          (subscription) =>
-            Effect.promise(() =>
-              Promise.resolve()
-                .then(() => subscription.unsubscribe())
-                .then(() => undefined, () => undefined),
-            ),
-        ).pipe(
+        return driver.query<Row>(statement, parameters, onUpdate).pipe(
+          Effect.mapError(() => liveQueryFailure('live_query_failed', 'subscribe')),
           Effect.map((subscription) => ({
             initialRows: subscription.initialResults,
-            refresh: Effect.tryPromise({
-              try: () => subscription.refresh(),
-              catch: () => liveQueryFailure('live_query_failed', 'refresh'),
-            }),
+            refresh: subscription.refresh.pipe(
+              Effect.mapError(() => liveQueryFailure('live_query_failed', 'refresh')),
+            ),
           })),
         );
       }),
