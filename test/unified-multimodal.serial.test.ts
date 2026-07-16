@@ -9,20 +9,52 @@
 //   - reindex --multimodal cost estimate + dry-run + GBRAIN_NO_REEMBED bypass
 //   - D7 lock acquired during reindex; second reindex receives LOCK_HELD
 
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
+import { Effect } from 'effect';
+import type { AiProviderAdapterService, AiGateway } from '../src/core/ai/gateway.ts';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
-import { resetPgliteState } from './helpers/reset-pglite.ts';
-import { withEnv } from './helpers/with-env.ts';
-import {
-  configureGateway,
-  resetGateway,
-} from '../src/core/ai/gateway.ts';
 import { hybridSearch } from '../src/core/search/hybrid.ts';
 import { runReindexMultimodal } from '../src/commands/reindex-multimodal.ts';
+import { makeGatewayTestLayer } from './helpers/ai-gateway.ts';
+import { resetPgliteState } from './helpers/reset-pglite.ts';
+import { withEnv } from './helpers/with-env.ts';
 
 let engine: PGLiteEngine;
-let fetchHandler: ((url: string, init: RequestInit) => Promise<Response>) | null = null;
-const origFetch = globalThis.fetch;
+
+const TEXT_COLUMN = {
+  name: 'embedding',
+  type: 'vector' as const,
+  dimensions: 1536,
+  embeddingModel: 'openai:text-embedding-3-large',
+};
+
+function embedding(dimensions: number): ReadonlyArray<Float32Array> {
+  return [new Float32Array(dimensions).fill(0.1)];
+}
+
+const defaultProvider: Partial<AiProviderAdapterService> = {
+  embed: async () => embedding(1536),
+  embedMultimodal: async () => embedding(1024),
+};
+
+function runGatewayTest<A, E>(
+  program: Effect.Effect<A, E, AiGateway>,
+  provider: Partial<AiProviderAdapterService> = {},
+): Promise<A> {
+  return Effect.runPromise(
+    program.pipe(
+      Effect.provide(makeGatewayTestLayer({
+        config: {
+          embedding_model: 'openai:text-embedding-3-large',
+          embedding_dimensions: 1536,
+          embedding_multimodal_model: 'voyage:voyage-multimodal-3',
+          credentials: { OPENAI_API_KEY: 'test', VOYAGE_API_KEY: 'test' },
+        },
+        provider: { ...defaultProvider, ...provider },
+      })),
+    ),
+  );
+}
 
 beforeAll(async () => {
   engine = new PGLiteEngine();
@@ -36,25 +68,9 @@ afterAll(async () => {
 
 beforeEach(async () => {
   await resetPgliteState(engine);
-  fetchHandler = async () => new Response(JSON.stringify({
-    data: [{ embedding: Array.from({ length: 1024 }, () => 0.1), index: 0 }],
-    model: 'voyage-multimodal-3',
-  }), { status: 200 });
-  globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
-    if (!fetchHandler) throw new Error('no fetch handler');
-    return fetchHandler(typeof url === 'string' ? url : url.toString(), init ?? {});
-  }) as typeof fetch;
-  configureGateway({
-    embedding_model: 'openai:text-embedding-3-large',
-    embedding_dimensions: 1536,
-    embedding_multimodal_model: 'voyage:voyage-multimodal-3',
-    env: { OPENAI_API_KEY: 'test', VOYAGE_API_KEY: 'test' },
-  });
-});
-
-afterEach(() => {
-  globalThis.fetch = origFetch;
-  resetGateway();
+  await engine.setConfig('embedding_model', 'openai:text-embedding-3-large');
+  await engine.setConfig('embedding_dimensions', '1536');
+  await engine.setConfig('embedding_multimodal_model', 'voyage:voyage-multimodal-3');
 });
 
 describe('Phase 3 schema — v68 migration', () => {
@@ -100,70 +116,56 @@ describe('reindex --multimodal command (Phase 3)', () => {
 });
 
 describe('hybridSearch unified routing (Phase 3)', () => {
-  test('search.unified_multimodal=true routes ALL queries through embedding_multimodal', async () => {
+  test('search.unified_multimodal=true routes all queries through embedding_multimodal', async () => {
     await engine.setConfig('search.unified_multimodal', 'true');
-    let voyageCalled = 0;
-    let openaiCalled = 0;
-    fetchHandler = async (url) => {
-      if (url.includes('multimodalembeddings')) {
-        voyageCalled++;
-        return new Response(JSON.stringify({
-          data: [{ embedding: Array.from({ length: 1024 }, () => 0.1), index: 0 }],
-        }), { status: 200 });
-      }
-      if (url.includes('api.openai.com') && url.includes('embeddings')) {
-        openaiCalled++;
-      }
-      return new Response(JSON.stringify({
-        data: [{ embedding: Array.from({ length: 1536 }, () => 0.1), index: 0 }],
-      }), { status: 200 });
-    };
+    let multimodalCalls = 0;
 
-    await hybridSearch(engine, 'totally text query', { limit: 5 });
-    // Unified routing: text query forced to multimodal endpoint.
-    expect(voyageCalled).toBeGreaterThanOrEqual(1);
+    await runGatewayTest(
+      hybridSearch(engine, 'totally text query', { limit: 5, embeddingColumn: TEXT_COLUMN }),
+      {
+        embedMultimodal: async () => {
+          multimodalCalls += 1;
+          return embedding(1024);
+        },
+      },
+    );
+
+    expect(multimodalCalls).toBeGreaterThanOrEqual(1);
   });
 
   test('D8 fail-open: empty unified column + not strict → falls back to text', async () => {
-    // Set unified flag but DON'T set unified_multimodal_only. Empty DB → unified returns [].
     await engine.setConfig('search.unified_multimodal', 'true');
-    let openaiCalled = 0;
-    fetchHandler = async (url) => {
-      if (url.includes('multimodalembeddings')) {
-        return new Response(JSON.stringify({
-          data: [{ embedding: Array.from({ length: 1024 }, () => 0.1), index: 0 }],
-        }), { status: 200 });
-      }
-      openaiCalled++;
-      return new Response(JSON.stringify({
-        data: [{ embedding: Array.from({ length: 1536 }, () => 0.1), index: 0 }],
-      }), { status: 200 });
-    };
+    let textCalls = 0;
 
-    const results = await hybridSearch(engine, 'whatever', { limit: 5 });
+    const results = await runGatewayTest(
+      hybridSearch(engine, 'whatever', { limit: 5, embeddingColumn: TEXT_COLUMN }),
+      {
+        embed: async () => {
+          textCalls += 1;
+          return embedding(1536);
+        },
+      },
+    );
+
     expect(Array.isArray(results)).toBe(true);
-    // The fall-back path SHOULD call OpenAI (text path) when unified came back empty.
-    expect(openaiCalled).toBeGreaterThanOrEqual(1);
+    expect(textCalls).toBeGreaterThanOrEqual(1);
   });
 
-  test('D8 strict: unified_multimodal_only=true + empty column → does NOT fall back', async () => {
+  test('D8 strict: unified_multimodal_only=true + empty column → does not fall back', async () => {
     await engine.setConfig('search.unified_multimodal', 'true');
     await engine.setConfig('search.unified_multimodal_only', 'true');
-    let openaiCalled = 0;
-    fetchHandler = async (url) => {
-      if (url.includes('multimodalembeddings')) {
-        return new Response(JSON.stringify({
-          data: [{ embedding: Array.from({ length: 1024 }, () => 0.1), index: 0 }],
-        }), { status: 200 });
-      }
-      openaiCalled++;
-      return new Response(JSON.stringify({
-        data: [{ embedding: Array.from({ length: 1536 }, () => 0.1), index: 0 }],
-      }), { status: 200 });
-    };
+    let textCalls = 0;
 
-    await hybridSearch(engine, 'whatever', { limit: 5 });
-    // Strict mode means NO text fallback even when unified is empty.
-    expect(openaiCalled).toBe(0);
+    await runGatewayTest(
+      hybridSearch(engine, 'whatever', { limit: 5, embeddingColumn: TEXT_COLUMN }),
+      {
+        embed: async () => {
+          textCalls += 1;
+          return embedding(1536);
+        },
+      },
+    );
+
+    expect(textCalls).toBe(0);
   });
 });

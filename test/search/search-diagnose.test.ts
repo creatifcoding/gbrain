@@ -6,7 +6,6 @@
 
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
-import { __setEmbedTransportForTests } from '../../src/core/ai/gateway.ts';
 import { runSearchDiagnose } from '../../src/commands/search-diagnose.ts';
 import type { ChunkInput } from '../../src/core/types.ts';
 
@@ -21,7 +20,6 @@ async function captureJson(fn: () => Promise<void>): Promise<any> {
 }
 
 beforeAll(async () => {
-  __setEmbedTransportForTests(() => { throw new Error('stub: no embed'); });
   engine = new PGLiteEngine();
   await engine.connect({});
   await engine.initSchema();
@@ -35,7 +33,7 @@ beforeAll(async () => {
   await engine.setPageAliases('projects/mingtang', 'default', ['hall of light']);
 });
 
-afterAll(async () => { __setEmbedTransportForTests(null); await engine.disconnect(); });
+afterAll(async () => { await engine.disconnect(); });
 
 describe('search diagnose', () => {
   test('alias query: trace shows alias match + hybrid rank 1', async () => {

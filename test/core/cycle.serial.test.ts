@@ -95,7 +95,7 @@ mock.module('../../src/commands/extract.ts', () => ({
 
 // Mock embed
 mock.module('../../src/commands/embed.ts', () => ({
-  runEmbedCore: async (_engine: any, opts: any) => {
+  runEmbedCore: (_engine: unknown, opts: { stale?: boolean; dryRun?: boolean }) => Effect.sync(() => {
     embedCalls.push({ stale: opts.stale, dryRun: opts.dryRun });
     return {
       embedded: opts.dryRun ? 0 : 8,
@@ -105,7 +105,7 @@ mock.module('../../src/commands/embed.ts', () => ({
       pages_processed: 3,
       dryRun: !!opts.dryRun,
     };
-  },
+  }),
   runEmbed: async () => {},
 }));
 

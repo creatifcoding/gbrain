@@ -1121,6 +1121,7 @@ export const hybridSearch: (
   }
   const effectiveModality = regexModality;
   const unifiedRouting = resolvedMode.unified_multimodal === true;
+  const multimodalModel = cfgForColumn?.embedding_multimodal_model;
 
   // Determine query variants (optionally with expansion)
   // expandQuery already includes the original query in its return value,
@@ -1161,8 +1162,8 @@ export const hybridSearch: (
   let unifiedDone = false;
   if (unifiedRouting) {
     const unified = yield* Effect.gen(function*() {
-      if (!(yield* gateway.isAvailable('embedding'))) {
-        return yield* Effect.fail(new Error('gateway not configured for embedding — unified multimodal would also fail'));
+      if (!multimodalModel || !(yield* gateway.isAvailable('embedding', multimodalModel))) {
+        return yield* Effect.fail(new Error('gateway not configured for multimodal embedding'));
       }
       const [embedding] = yield* gateway.embedMultimodal([{ kind: 'text', text: query }], { inputType: 'query' });
       if (embedding === undefined) {
@@ -1200,8 +1201,8 @@ export const hybridSearch: (
     // Attempt image-side embedding. Fail-open: if multimodal is unconfigured
     // OR the embed throws, log a structured warning and fall through to text.
     const image = yield* Effect.gen(function*() {
-      if (!(yield* gateway.isAvailable('embedding'))) {
-        return yield* Effect.fail(new Error('gateway not configured for embedding — multimodal would also fail'));
+      if (!multimodalModel || !(yield* gateway.isAvailable('embedding', multimodalModel))) {
+        return yield* Effect.fail(new Error('gateway not configured for multimodal embedding'));
       }
       const [embedding] = yield* gateway.embedMultimodal([{ kind: 'text', text: query }], { inputType: 'query' });
       if (embedding === undefined) {
