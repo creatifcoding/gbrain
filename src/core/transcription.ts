@@ -6,6 +6,13 @@
  * For files >25MB: ffmpeg segmentation into <25MB chunks, transcribe each, concatenate.
  */
 
+import { Data, Effect } from 'effect';
+
+export class TranscriptionError extends Data.TaggedError('TranscriptionError')<{
+  readonly message: string;
+  readonly cause: unknown;
+}> {}
+
 import { statSync, readFileSync, rmSync } from 'fs';
 import { basename, extname, join } from 'path';
 
@@ -66,7 +73,7 @@ const AUDIO_EXTENSIONS = new Set([
  * Transcribe an audio file using Groq Whisper (default) or OpenAI Whisper.
  * Files >25MB are segmented with ffmpeg before transcription.
  */
-export async function transcribe(
+async function transcribeUnsafe(
   audioPath: string,
   config: TranscriptionConfig = {},
 ): Promise<TranscriptionResult> {
@@ -347,3 +354,19 @@ async function checkFfmpeg(): Promise<boolean> {
     return false;
   }
 }
+
+export const transcribe = Effect.fn('GbrainTranscription.transcribe')(
+  function* (audioPath: string, config: TranscriptionConfig = {}) {
+    return yield* Effect.tryPromise({
+      try: (signal) =>
+        transcribeUnsafe(audioPath, {
+          ...config,
+          signal: config.signal ? AbortSignal.any([config.signal, signal]) : signal,
+        }),
+      catch: (cause) => new TranscriptionError({
+        message: cause instanceof Error ? cause.message : String(cause),
+        cause,
+      }),
+    });
+  },
+);

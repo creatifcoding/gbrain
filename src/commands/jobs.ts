@@ -1582,7 +1582,7 @@ export const registerBuiltinHandlers = (
     const importArgs: string[] = [];
     if (job.data.dir) importArgs.push(String(job.data.dir));
     if (job.data.noEmbed) importArgs.push('--no-embed');
-    await runImport(engine, importArgs);
+    await Effect.runPromise(runImport(engine, importArgs));
     return { imported: true };
 
       },

@@ -1,3 +1,4 @@
+import { Effect } from 'effect';
 import { existsSync, readFileSync, writeFileSync, renameSync, unlinkSync } from 'fs';
 import { relative, isAbsolute } from 'path';
 
@@ -49,7 +50,7 @@ const OLD_FORMAT_LOG = 'Older checkpoint format detected — re-walking (cheap v
  *     so users see why a partial import is re-walking)
  *   - `completedPaths` is missing or not an array of strings
  */
-export function loadCheckpoint(path: string, currentDir: string): ImportCheckpoint | null {
+function loadCheckpointUnsafe(path: string, currentDir: string): ImportCheckpoint | null {
   if (!existsSync(path)) return null;
 
   let parsed: unknown;
@@ -92,7 +93,7 @@ export function loadCheckpoint(path: string, currentDir: string): ImportCheckpoi
  * is cheap because `importFile` short-circuits unchanged files via
  * `content_hash`.
  */
-export function saveCheckpoint(path: string, cp: ImportCheckpoint): void {
+function saveCheckpointUnsafe(path: string, cp: ImportCheckpoint): void {
   try {
     const tmp = `${path}.tmp`;
     // Sort for stable serialization — keeps diffs across snapshots minimal
@@ -134,10 +135,28 @@ export function resumeFilter(
  * Convenience for callers: remove a checkpoint file. Wraps the existing
  * cleanup-on-clean-exit site in import.ts. Non-fatal.
  */
-export function clearCheckpoint(path: string): void {
+function clearCheckpointUnsafe(path: string): void {
   try {
     if (existsSync(path)) unlinkSync(path);
   } catch {
     /* non-fatal */
   }
 }
+
+export const loadCheckpoint = Effect.fn('GbrainImport.loadCheckpoint')(
+  function* (path: string, currentDir: string) {
+    return yield* Effect.sync(() => loadCheckpointUnsafe(path, currentDir));
+  },
+);
+
+export const saveCheckpoint = Effect.fn('GbrainImport.saveCheckpoint')(
+  function* (path: string, checkpoint: ImportCheckpoint) {
+    yield* Effect.sync(() => saveCheckpointUnsafe(path, checkpoint));
+  },
+);
+
+export const clearCheckpoint = Effect.fn('GbrainImport.clearCheckpoint')(
+  function* (path: string) {
+    yield* Effect.sync(() => clearCheckpointUnsafe(path));
+  },
+);

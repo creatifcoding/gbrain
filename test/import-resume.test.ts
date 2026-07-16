@@ -19,6 +19,7 @@
  *   - PGLite via the canonical block (`beforeAll` + `resetPgliteState` +
  *     `afterAll`) per CLAUDE.md test-isolation rules R3 + R4.
  */
+import { Effect } from 'effect';
 import { describe, test, expect, beforeAll, afterAll, beforeEach, afterEach } from 'bun:test';
 import { mkdtempSync, writeFileSync, readFileSync, existsSync, rmSync, mkdirSync } from 'fs';
 import { tmpdir } from 'os';
@@ -100,7 +101,7 @@ describe('runImport checkpoint resume — v0.33.2 path-based', () => {
       };
 
       try {
-        const result = await runImport(engine, [brainDir, '--no-embed']);
+        const result = await Effect.runPromise(runImport(engine, [brainDir, '--no-embed']));
         expect(result.imported + result.skipped).toBeGreaterThan(0);
       } finally {
         console.error = origErr;
@@ -123,7 +124,7 @@ describe('runImport checkpoint resume — v0.33.2 path-based', () => {
         timestamp: '2026-05-14T00:00:00Z',
       }));
 
-      const result = await runImport(engine, [brainDir, '--no-embed']);
+      const result = await Effect.runPromise(runImport(engine, [brainDir, '--no-embed']));
       // Only c.md should have been imported this run. The other two are
       // already in `completed` and got filtered out before processFile.
       expect(result.imported).toBe(1);
@@ -137,7 +138,7 @@ describe('runImport checkpoint resume — v0.33.2 path-based', () => {
       // No prior checkpoint.
       expect(existsSync(cpPath)).toBe(false);
 
-      const result = await runImport(engine, [brainDir, '--no-embed']);
+      const result = await Effect.runPromise(runImport(engine, [brainDir, '--no-embed']));
       expect(result.errors).toBe(0);
       expect(result.imported).toBe(1);
 
@@ -160,7 +161,7 @@ describe('runImport checkpoint resume — v0.33.2 path-based', () => {
       ].join('\n'));
 
       // First run: bob fails with SLUG_MISMATCH, others succeed.
-      const result1 = await runImport(engine, [brainDir, '--no-embed']);
+      const result1 = await Effect.runPromise(runImport(engine, [brainDir, '--no-embed']));
       // `failures` includes both thrown-exception (errors++) and
       // returned-skipped-with-error paths. SLUG_MISMATCH hits the latter.
       expect(result1.failures.length).toBeGreaterThan(0);
@@ -172,7 +173,7 @@ describe('runImport checkpoint resume — v0.33.2 path-based', () => {
       // Second run: every file should now succeed. Critically, bob.md must
       // process — not silently skipped because of a stale checkpoint
       // pointer (the pre-v0.33.2 bug class).
-      const result2 = await runImport(engine, [brainDir, '--no-embed']);
+      const result2 = await Effect.runPromise(runImport(engine, [brainDir, '--no-embed']));
       expect(result2.failures.length).toBe(0);
 
       // bob now exists in the DB.
@@ -204,7 +205,7 @@ describe('runImport checkpoint resume — v0.33.2 path-based', () => {
       };
 
       try {
-        const result = await runImport(engine, [brainDir, '--no-embed']);
+        const result = await Effect.runPromise(runImport(engine, [brainDir, '--no-embed']));
         // Dir mismatch → discard → re-walk → import the file fresh.
         expect(result.imported).toBe(1);
       } finally {

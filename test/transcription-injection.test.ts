@@ -9,6 +9,7 @@
  * attacker-influenced path — hence the harden over delete.
  */
 
+import { Effect } from 'effect';
 import { describe, test, expect } from 'bun:test';
 import {
   mkdtempSync, writeFileSync, rmSync, existsSync, readFileSync,
@@ -51,7 +52,7 @@ describe('transcription — command injection (#245)', () => {
     const evil = join(dir, `clip$(touch ${sentinelName}).mp3`);
     writeFileSync(evil, Buffer.alloc(26 * 1024 * 1024)); // >25MB → large-file path
     try {
-      await transcribe(evil, { apiKey: 'dummy', provider: 'groq' });
+      await Effect.runPromise(transcribe(evil, { apiKey: 'dummy', provider: 'groq' }));
     } catch {
       // Expected: ffprobe/ffmpeg reject the garbage file, or transcribeFile has
       // no real key. We only care that no shell ran.

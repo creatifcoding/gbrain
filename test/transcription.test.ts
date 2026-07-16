@@ -1,3 +1,4 @@
+import { Effect } from 'effect';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -53,7 +54,7 @@ describe('transcription', () => {
     writeFileSync(textPath, 'not audio');
 
     await expect(
-      transcribe(textPath, { provider: 'openai', apiKey: 'openai-test-key' }),
+      Effect.runPromise(transcribe(textPath, { provider: 'openai', apiKey: 'openai-test-key' })),
     ).rejects.toThrow('Unsupported audio format');
   });
 
@@ -97,7 +98,7 @@ describe('transcription', () => {
         DEEPGRAM_API_KEY: undefined,
         [envKey]: apiKey,
       },
-      () => transcribe(audioPath, { provider }),
+      () => Effect.runPromise(transcribe(audioPath, { provider })),
     );
 
     expect(requests).toEqual([
@@ -148,7 +149,7 @@ describe('transcription', () => {
         OPENAI_API_KEY: undefined,
         DEEPGRAM_API_KEY: 'deepgram-isolation-key',
       },
-      () => transcribe(audioPath, { provider: 'deepgram', model, language }),
+      () => Effect.runPromise(transcribe(audioPath, { provider: 'deepgram', model, language })),
     );
 
     expect(request).toEqual({

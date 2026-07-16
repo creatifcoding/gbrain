@@ -1,3 +1,4 @@
+import { Effect } from 'effect';
 import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
 import { writeFileSync, readFileSync, existsSync, mkdtempSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
@@ -42,12 +43,12 @@ afterEach(() => {
 
 describe('loadCheckpoint', () => {
   test('returns null when file is missing', () => {
-    expect(loadCheckpoint(cpPath, '/some/dir')).toBeNull();
+    expect(Effect.runSync(loadCheckpoint(cpPath, '/some/dir'))).toBeNull();
   });
 
   test('returns null when JSON is malformed', () => {
     writeFileSync(cpPath, 'not json at all');
-    expect(loadCheckpoint(cpPath, '/some/dir')).toBeNull();
+    expect(Effect.runSync(loadCheckpoint(cpPath, '/some/dir'))).toBeNull();
   });
 
   test('returns null when dir mismatches the current run', () => {
@@ -57,7 +58,7 @@ describe('loadCheckpoint', () => {
       timestamp: '2026-05-14T00:00:00Z',
     };
     writeFileSync(cpPath, JSON.stringify(cp));
-    expect(loadCheckpoint(cpPath, '/different/brain')).toBeNull();
+    expect(Effect.runSync(loadCheckpoint(cpPath, '/different/brain'))).toBeNull();
   });
 
   test('returns null and logs to stderr for old positional format', () => {
@@ -68,7 +69,7 @@ describe('loadCheckpoint', () => {
       processedIndex: 5000,
       timestamp: '2026-01-01T00:00:00Z',
     }));
-    const result = loadCheckpoint(cpPath, '/tmp/example-brain');
+    const result = Effect.runSync(loadCheckpoint(cpPath, '/tmp/example-brain'));
     expect(result).toBeNull();
     expect(stderrCaptured).toContain('Older checkpoint format detected');
   });
@@ -82,7 +83,7 @@ describe('loadCheckpoint', () => {
       dir: '/tmp/example-brain',
       timestamp: '2026-01-01T00:00:00Z',
     }));
-    expect(loadCheckpoint(cpPath, '/tmp/example-brain')).toBeNull();
+    expect(Effect.runSync(loadCheckpoint(cpPath, '/tmp/example-brain'))).toBeNull();
     expect(stderrCaptured).not.toContain('Older checkpoint format');
   });
 
@@ -92,7 +93,7 @@ describe('loadCheckpoint', () => {
       completedPaths: ['a.md', 42, 'b.md'],
       timestamp: '2026-01-01T00:00:00Z',
     }));
-    expect(loadCheckpoint(cpPath, '/tmp/example-brain')).toBeNull();
+    expect(Effect.runSync(loadCheckpoint(cpPath, '/tmp/example-brain'))).toBeNull();
   });
 
   test('returns the checkpoint for valid v0.33.2 payload', () => {
@@ -102,7 +103,7 @@ describe('loadCheckpoint', () => {
       timestamp: '2026-05-14T12:34:56Z',
     };
     writeFileSync(cpPath, JSON.stringify(cp));
-    const loaded = loadCheckpoint(cpPath, '/tmp/example-brain');
+    const loaded = Effect.runSync(loadCheckpoint(cpPath, '/tmp/example-brain'));
     expect(loaded).not.toBeNull();
     expect(loaded?.dir).toBe('/tmp/example-brain');
     expect(loaded?.completedPaths).toEqual(['meetings/2026-05-13.md', 'concepts/foo.md']);
@@ -117,28 +118,28 @@ describe('saveCheckpoint', () => {
       completedPaths: ['a.md', 'b.md', 'c.md'],
       timestamp: '2026-05-14T00:00:00Z',
     };
-    saveCheckpoint(cpPath, cp);
-    const loaded = loadCheckpoint(cpPath, '/tmp/example-brain');
+    Effect.runSync(saveCheckpoint(cpPath, cp));
+    const loaded = Effect.runSync(loadCheckpoint(cpPath, '/tmp/example-brain'));
     expect(loaded?.completedPaths).toEqual(['a.md', 'b.md', 'c.md']);
     expect(loaded?.dir).toBe('/tmp/example-brain');
   });
 
   test('serializes completedPaths sorted (deterministic output)', () => {
-    saveCheckpoint(cpPath, {
+    Effect.runSync(saveCheckpoint(cpPath, {
       dir: '/tmp/example-brain',
       completedPaths: ['z.md', 'a.md', 'm.md'],
       timestamp: '2026-05-14T00:00:00Z',
-    });
+    }));
     const onDisk = JSON.parse(readFileSync(cpPath, 'utf-8'));
     expect(onDisk.completedPaths).toEqual(['a.md', 'm.md', 'z.md']);
   });
 
   test('atomic-ish write — no stray .tmp file after success', () => {
-    saveCheckpoint(cpPath, {
+    Effect.runSync(saveCheckpoint(cpPath, {
       dir: '/tmp/example-brain',
       completedPaths: ['a.md'],
       timestamp: '2026-05-14T00:00:00Z',
-    });
+    }));
     expect(existsSync(cpPath)).toBe(true);
     expect(existsSync(`${cpPath}.tmp`)).toBe(false);
   });
@@ -147,11 +148,11 @@ describe('saveCheckpoint', () => {
     // Should NOT throw, just silently skip the write.
     const badPath = join(workDir, 'does-not-exist', 'cp.json');
     expect(() =>
-      saveCheckpoint(badPath, {
+      Effect.runSync(saveCheckpoint(badPath, {
         dir: '/tmp/example-brain',
         completedPaths: ['a.md'],
         timestamp: '2026-05-14T00:00:00Z',
-      }),
+      })),
     ).not.toThrow();
     expect(existsSync(badPath)).toBe(false);
   });
@@ -201,12 +202,12 @@ describe('clearCheckpoint', () => {
   test('removes the checkpoint file when present', () => {
     writeFileSync(cpPath, '{}');
     expect(existsSync(cpPath)).toBe(true);
-    clearCheckpoint(cpPath);
+    Effect.runSync(clearCheckpoint(cpPath));
     expect(existsSync(cpPath)).toBe(false);
   });
 
   test('is a no-op when the checkpoint file is missing', () => {
     expect(existsSync(cpPath)).toBe(false);
-    expect(() => clearCheckpoint(cpPath)).not.toThrow();
+    expect(() => Effect.runSync(clearCheckpoint(cpPath))).not.toThrow();
   });
 });

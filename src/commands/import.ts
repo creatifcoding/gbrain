@@ -1,3 +1,10 @@
+import { Data, Effect } from 'effect';
+
+export class ImportCommandError extends Data.TaggedError('ImportCommandError')<{
+  readonly message: string;
+  readonly cause: unknown;
+}> {}
+
 import { readdirSync, lstatSync, existsSync } from 'fs';
 import { execFileSync } from 'child_process';
 import { join, relative } from 'path';
@@ -44,7 +51,7 @@ export interface RunImportResult {
   failures: Array<{ path: string; error: string }>;
 }
 
-export async function runImport(
+async function runImportUnsafe(
   engine: BrainEngine,
   args: string[],
   opts: { commit?: string; strategy?: SyncStrategy; sourceId?: string; managedBookmark?: boolean } = {},
@@ -197,7 +204,7 @@ export async function runImport(
   const checkpointPath = gbrainPath('import-checkpoint.json');
   const completed = new Set<string>();
   if (!fresh) {
-    const cp = loadCheckpoint(checkpointPath, dir);
+    const cp = Effect.runSync(loadCheckpoint(checkpointPath, dir));
     if (cp) {
       for (const p of cp.completedPaths) completed.add(p);
       console.log(`Resuming from checkpoint: skipping ${completed.size} already-processed files`);
@@ -289,11 +296,11 @@ export async function runImport(
         try { const { mkdirSync } = await import('fs'); mkdirSync(cpDir, { recursive: true }); }
         catch { /* non-fatal */ }
       }
-      saveCheckpoint(checkpointPath, {
+      Effect.runSync(saveCheckpoint(checkpointPath, {
         dir,
         completedPaths: Array.from(completed),
         timestamp: new Date().toISOString(),
-      });
+      }));
     }
   }
 
@@ -370,7 +377,7 @@ export async function runImport(
   // preserves only the successfully-completed paths, so the next run retries
   // failed files automatically (they never entered `completed`).
   if (errors === 0) {
-    clearCheckpoint(checkpointPath);
+    Effect.runSync(clearCheckpoint(checkpointPath));
   } else if (existsSync(checkpointPath)) {
     console.log(`  Checkpoint preserved (${errors} errors). Run again to retry failed files.`);
   }
@@ -469,6 +476,21 @@ export async function runImport(
 
   return { imported, skipped, errors, chunksCreated, failures };
 }
+
+export const runImport = Effect.fn('GbrainImport.runImport')(
+  function* (...args: Parameters<typeof runImportUnsafe>) {
+    return yield* Effect.tryPromise({
+      try: (signal) => {
+        signal.throwIfAborted();
+        return runImportUnsafe(...args);
+      },
+      catch: (cause) => new ImportCommandError({
+        message: cause instanceof Error ? cause.message : String(cause),
+        cause,
+      }),
+    });
+  },
+);
 
 /**
  * v0.31.2: max walker depth before bailing out. 32 levels is more than
