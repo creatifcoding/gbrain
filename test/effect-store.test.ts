@@ -24,6 +24,10 @@ interface StoreModules {
       readonly kind: 'pglite' | 'postgres';
       readonly getPage: (slug: string, options?: unknown) => EffectType.Effect<unknown, unknown, never>;
       readonly putPage: (slug: string, page: unknown, options?: unknown) => EffectType.Effect<unknown, unknown, never>;
+      readonly deletePages: (
+        slugs: ReadonlyArray<string>,
+        options: { readonly sourceId: string },
+      ) => EffectType.Effect<ReadonlyArray<string>, unknown, never>;
     };
     readonly makeBrainStoreLayer: () => Layer.Layer<never, never, never>;
   };
@@ -141,6 +145,28 @@ describe('BrainStore mapped domain service — G4.1', () => {
         },
       ]);
     }
+  });
+
+  test('exposes domain methods added to BrainEngine without a second hand-maintained allow-list', async () => {
+    const modules = await loadStoreModules();
+    const calls: Array<ReadonlyArray<unknown>> = [];
+    const engine = {
+      kind: 'pglite' as const,
+      async deletePages(slugs: ReadonlyArray<string>, options: { readonly sourceId: string }) {
+        calls.push([slugs, options]);
+        return [...slugs];
+      },
+    };
+
+    const store = modules.store.makeBrainStore(engine);
+    const deleted = await Effect.runPromise(
+      store.deletePages(['pages/one', 'pages/two'], { sourceId: 'default' }),
+    );
+
+    expect(deleted).toEqual(['pages/one', 'pages/two']);
+    expect(calls).toEqual([
+      [['pages/one', 'pages/two'], { sourceId: 'default' }],
+    ]);
   });
 
   test('closes a rejected domain call to domain_method_failed without raw error details', async () => {

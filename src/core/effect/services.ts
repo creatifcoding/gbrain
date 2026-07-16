@@ -1,26 +1,5 @@
 import { Context, type Effect, type Redacted, type Scope } from 'effect';
-import type {
-  BrainEngine,
-  CalibrationBucket,
-  CalibrationCurveOpts,
-  Take,
-  TakeHit,
-  TakesListOpts,
-  TakesScorecard,
-  TakesScorecardOpts,
-  TransactionOptions,
-} from '../engine.ts';
-import type {
-  BrainHealth,
-  BrainStats,
-  GetPageOpts,
-  OntologyConflict,
-  Page,
-  PageFilters,
-  PageInput,
-  SearchOpts,
-  SearchResult,
-} from '../types.ts';
+import type { BrainEngine, TransactionOptions } from '../engine.ts';
 import type {
   AiError,
   BrainEngineError,
@@ -55,122 +34,54 @@ export class BrainSql extends Context.Service<BrainSql, BrainSqlService>()(
   '@gbrain/core/storage/BrainSql',
 ) {}
 
+type PromiseMethodKey<Service> = {
+  readonly [Key in keyof Service]-?: Service[Key] extends (
+    ...arguments_: infer _Arguments
+  ) => Promise<unknown>
+    ? Key
+    : never;
+}[keyof Service];
+
+export const storageAuthorityMethods = [
+  'connect',
+  'disconnect',
+  'reconnect',
+  'getLiveQueryEngine',
+  'initSchema',
+  'transaction',
+  'withReservedConnection',
+  'runMigration',
+  'executeRaw',
+  'executeRawDirect',
+] as const;
+
+type StorageAuthorityMethod = (typeof storageAuthorityMethods)[number];
+
+export type BrainStoreMethodKey = Exclude<
+  PromiseMethodKey<BrainEngine>,
+  StorageAuthorityMethod
+>;
+
 type EffectDomainMethod<Method> =
   Method extends (...arguments_: infer Arguments) => Promise<infer Result>
     ? (...arguments_: Arguments) => Effect.Effect<Result, BrainEngineError>
     : never;
 
+type EffectDomainMethods = {
+  readonly [Key in BrainStoreMethodKey]: EffectDomainMethod<BrainEngine[Key]>;
+};
+
 /**
  * Effect-native domain persistence contract.
  *
- * This intentionally names the operations admitted to the domain capability.
- * Lifecycle, migrations, raw SQL, transaction, and reserved-session
- * authorities live behind their own services.
+ * Every Promise-returning engine method belongs here except lifecycle, raw
+ * SQL, transaction, reserved-session, and migration authorities, which have
+ * dedicated services below. `BrainEngine` is the internal database-driver
+ * adapter; domain code consumes this contract and yields its operations.
  */
-export interface BrainStoreService {
-  readonly kind: 'postgres' | 'pglite';
-  readonly getPage: (slug: string, options?: GetPageOpts) => Effect.Effect<Page | null, BrainEngineError>;
-  readonly putPage: (
-    slug: string,
-    page: PageInput,
-    options?: { readonly sourceId?: string },
-  ) => Effect.Effect<Page, BrainEngineError>;
-  readonly resolveSlugs: (
-    partial: string,
-    options?: { readonly sourceId?: string; readonly sourceIds?: string[] },
-  ) => Effect.Effect<string[], BrainEngineError>;
-  readonly softDeletePage: (
-    slug: string,
-    options?: { readonly sourceId?: string },
-  ) => Effect.Effect<{ readonly slug: string } | null, BrainEngineError>;
-  readonly restorePage: (
-    slug: string,
-    options?: { readonly sourceId?: string },
-  ) => Effect.Effect<boolean, BrainEngineError>;
-  readonly purgeDeletedPages: (
-    olderThanHours: number,
-  ) => Effect.Effect<{ readonly slugs: string[]; readonly count: number }, BrainEngineError>;
-  readonly listPages: (filters?: PageFilters) => Effect.Effect<Page[], BrainEngineError>;
-  readonly getTags: (
-    slug: string,
-    options?: { readonly sourceId?: string; readonly sourceIds?: string[] },
-  ) => Effect.Effect<string[], BrainEngineError>;
-  readonly addTag: (
-    slug: string,
-    tag: string,
-    options?: { readonly sourceId?: string },
-  ) => Effect.Effect<void, BrainEngineError>;
-  readonly removeTag: (
-    slug: string,
-    tag: string,
-    options?: { readonly sourceId?: string },
-  ) => Effect.Effect<void, BrainEngineError>;
-  readonly getConfig: (key: string) => Effect.Effect<string | null, BrainEngineError>;
-  readonly searchKeyword: (query: string, options?: SearchOpts) => Effect.Effect<SearchResult[], BrainEngineError>;
-  readonly searchVector: (
-    embedding: Float32Array,
-    options?: SearchOpts,
-  ) => Effect.Effect<SearchResult[], BrainEngineError>;
-  readonly listTakes: (options?: TakesListOpts) => Effect.Effect<Take[], BrainEngineError>;
-  readonly searchTakes: (
-    query: string,
-    options?: SearchOpts & { readonly takesHoldersAllowList?: string[] },
-  ) => Effect.Effect<TakeHit[], BrainEngineError>;
-  readonly getScorecard: (
-    options: TakesScorecardOpts,
-    allowList: string[] | undefined,
-  ) => Effect.Effect<TakesScorecard, BrainEngineError>;
-  readonly getCalibrationCurve: (
-    options: CalibrationCurveOpts,
-    allowList: string[] | undefined,
-  ) => Effect.Effect<CalibrationBucket[], BrainEngineError>;
-  readonly findOntologyConflicts: (
-    options?: {
-      readonly sourceId?: string;
-      readonly sourceIds?: string[];
-      readonly minConfidence?: number;
-    },
-  ) => Effect.Effect<OntologyConflict[], BrainEngineError>;
-  readonly getStats: () => Effect.Effect<BrainStats, BrainEngineError>;
-  readonly getHealth: () => Effect.Effect<BrainHealth, BrainEngineError>;
-  readonly addLink: EffectDomainMethod<BrainEngine['addLink']>;
-  readonly removeLink: EffectDomainMethod<BrainEngine['removeLink']>;
-  readonly getLinks: EffectDomainMethod<BrainEngine['getLinks']>;
-  readonly getBacklinks: EffectDomainMethod<BrainEngine['getBacklinks']>;
-  readonly listLinkSources: EffectDomainMethod<BrainEngine['listLinkSources']>;
-  readonly traverseGraph: EffectDomainMethod<BrainEngine['traverseGraph']>;
-  readonly traversePaths: EffectDomainMethod<BrainEngine['traversePaths']>;
-  readonly addTimelineEntry: EffectDomainMethod<BrainEngine['addTimelineEntry']>;
-  readonly getTimeline: EffectDomainMethod<BrainEngine['getTimeline']>;
-  readonly getVersions: EffectDomainMethod<BrainEngine['getVersions']>;
-  readonly createVersion: EffectDomainMethod<BrainEngine['createVersion']>;
-  readonly revertToVersion: EffectDomainMethod<BrainEngine['revertToVersion']>;
-  readonly putRawData: EffectDomainMethod<BrainEngine['putRawData']>;
-  readonly getRawData: EffectDomainMethod<BrainEngine['getRawData']>;
-  readonly getChunks: EffectDomainMethod<BrainEngine['getChunks']>;
-  readonly logIngest: EffectDomainMethod<BrainEngine['logIngest']>;
-  readonly getIngestLog: EffectDomainMethod<BrainEngine['getIngestLog']>;
-  readonly getRecentSalience: EffectDomainMethod<BrainEngine['getRecentSalience']>;
-  readonly findAnomalies: EffectDomainMethod<BrainEngine['findAnomalies']>;
-  readonly loadContradictionsTrend: EffectDomainMethod<BrainEngine['loadContradictionsTrend']>;
-  readonly findTrajectory: EffectDomainMethod<BrainEngine['findTrajectory']>;
-  readonly listSupersessions: EffectDomainMethod<BrainEngine['listSupersessions']>;
-  readonly listFactsByEntity: EffectDomainMethod<BrainEngine['listFactsByEntity']>;
-  readonly listFactsBySession: EffectDomainMethod<BrainEngine['listFactsBySession']>;
-  readonly listFactsSince: EffectDomainMethod<BrainEngine['listFactsSince']>;
-  readonly countUnconsolidatedFacts: EffectDomainMethod<BrainEngine['countUnconsolidatedFacts']>;
-  readonly getCallersOf: EffectDomainMethod<BrainEngine['getCallersOf']>;
-  readonly getCalleesOf: EffectDomainMethod<BrainEngine['getCalleesOf']>;
-  readonly getTimelineForDate: EffectDomainMethod<BrainEngine['getTimelineForDate']>;
-  readonly getOnThisDay: EffectDomainMethod<BrainEngine['getOnThisDay']>;
-  readonly getSince: EffectDomainMethod<BrainEngine['getSince']>;
-  readonly getLastSeen: EffectDomainMethod<BrainEngine['getLastSeen']>;
-  readonly getOntology: EffectDomainMethod<BrainEngine['getOntology']>;
-  readonly mergeOntologyFact: EffectDomainMethod<BrainEngine['mergeOntologyFact']>;
-  readonly discoverOntologyDimensions: EffectDomainMethod<BrainEngine['discoverOntologyDimensions']>;
-}
-
-export type BrainStoreMethodKey = keyof Omit<BrainStoreService, 'kind'>;
+export type BrainStoreService = {
+  readonly kind: BrainEngine['kind'];
+} & EffectDomainMethods;
 
 export class BrainStore extends Context.Service<BrainStore, BrainStoreService>()(
   '@gbrain/core/storage/BrainStore',
