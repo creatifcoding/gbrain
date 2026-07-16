@@ -32,7 +32,8 @@
     "./privacy": "./src/core/privacy/index.ts",
     "./oauth-provider": "./src/core/oauth-provider.ts",
     "./serve-http": "./src/commands/serve-http.ts",
-    "./migration": "./src/core/migration.ts"
+    "./migration": "./src/core/migration.ts",
+    "./migration/adapter": "./src/core/migration-adapter.ts"
   },
   "scripts": {
     "dev": "bun run src/cli.ts",

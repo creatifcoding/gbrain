@@ -1,16 +1,19 @@
-import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
 import { createHash } from 'crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { Effect } from 'effect';
 import type { BrainEngine } from '../src/core/engine.ts';
+import { BrainStore } from '../src/core/effect/services.ts';
+import { makeBrainStore } from '../src/core/effect/store.ts';
+import * as migration from '../src/core/migration.ts';
 import type { Page } from '../src/core/types.ts';
-import type { SyncOpts, SyncResult } from '../src/commands/sync.ts';
+import type { SyncResult } from '../src/commands/sync.ts';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { runGatewayTest } from './helpers/ai-gateway.ts';
 
-const syncCalls: SyncOpts[] = [];
+const rebuildPaths: string[] = [];
 let nextSyncResult: SyncResult = {
   status: 'synced',
   fromCommit: null,
@@ -24,17 +27,6 @@ let nextSyncResult: SyncResult = {
   pagesAffected: [],
 };
 
-mock.module('../src/commands/sync.ts', () => ({
-  performSync: (_engine: BrainEngine, opts: SyncOpts) =>
-    Effect.sync(() => {
-      syncCalls.push(opts);
-      return nextSyncResult;
-    }),
-}));
-
-// Intentional dynamic import: the test must install the sync boundary mock before
-// evaluating the migration module, so rebuild wiring is exercised without network/models.
-const migration = await import('../src/core/migration.ts');
 
 function makePage(sourceId: string, slug: string, title: string): Page {
   return {
@@ -56,7 +48,7 @@ describe('gbrain/migration', () => {
 
   beforeEach(() => {
     repoPath = mkdtempSync(join(tmpdir(), 'gbrain-migration-'));
-    syncCalls.length = 0;
+    rebuildPaths.length = 0;
     nextSyncResult = {
       status: 'synced',
       fromCommit: null,
@@ -140,7 +132,11 @@ describe('gbrain/migration', () => {
       },
     } as unknown as BrainEngine;
 
-    const inventory = await Effect.runPromise(migration.inventoryMigrationProjection(engine, config));
+    const inventory = await Effect.runPromise(
+      migration.inventoryMigrationProjection(config).pipe(
+        Effect.provideService(BrainStore, makeBrainStore(engine)),
+      ),
+    );
 
     expect(inventory.entries.map(({ sourceId, slug, tier }) => ({ sourceId, slug, tier }))).toEqual([
       { sourceId: 'alpha', slug: 'media/b', tier: 'db_only' },
@@ -185,10 +181,14 @@ describe('gbrain/migration', () => {
         ['default', 'notes/deleted'],
       );
 
-      const inventory = await Effect.runPromise(migration.inventoryMigrationProjection(engine, {
-        db_tracked: ['notes/'],
-        db_only: [],
-      }));
+      const inventory = await Effect.runPromise(
+        migration.inventoryMigrationProjection({
+          db_tracked: ['notes/'],
+          db_only: [],
+        }).pipe(
+          Effect.provideService(BrainStore, makeBrainStore(engine)),
+        ),
+      );
 
       expect(inventory.entries.map(({ sourceId, slug }) => ({ sourceId, slug }))).toEqual([
         { sourceId: 'default', slug: 'notes/live' },
@@ -202,19 +202,25 @@ describe('gbrain/migration', () => {
     writeFileSync(join(repoPath, 'gbrain.yml'), `storage:\n  db_tracked:\n    - notes/\n  db_only: []\n`);
     nextSyncResult = { ...nextSyncResult, status: 'partial', reason: 'timeout' };
 
-    const rebuild = await runGatewayTest(migration.rebuildMigrationProjection({
+    const engine = {
       listAllPageRefs: async () => [],
       getPage: async () => null,
       getTags: async () => [],
-    } as unknown as BrainEngine, repoPath));
+    } as unknown as BrainEngine;
+    const rebuilder = migration.GBrainMigrationRebuilder.of({
+      rebuild: (path) => Effect.sync(() => {
+        rebuildPaths.push(path);
+        return nextSyncResult;
+      }),
+    });
+    const rebuild = await runGatewayTest(
+      migration.rebuildMigrationProjection(repoPath).pipe(
+        Effect.provideService(BrainStore, makeBrainStore(engine)),
+        Effect.provideService(migration.GBrainMigrationRebuilder, rebuilder),
+      ),
+    );
 
-    expect(syncCalls).toEqual([{
-      repoPath,
-      full: true,
-      noPull: true,
-      noEmbed: true,
-      noExtract: true,
-    }]);
+    expect(rebuildPaths).toEqual([repoPath]);
     expect(rebuild.succeeded).toBe(false);
     expect(rebuild.sync).toBe(nextSyncResult);
     expect(rebuild.inventory).toEqual({

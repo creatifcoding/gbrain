@@ -1,10 +1,8 @@
 import { createHash } from 'crypto';
 import { realpathSync, statSync } from 'fs';
 import { resolve } from 'path';
-import { Effect, Schema } from 'effect';
-import { performSync } from '../commands/sync.ts';
+import { Context, Effect, Schema } from 'effect';
 import type { SyncResult } from '../commands/sync.ts';
-import type { BrainEngine } from './engine.ts';
 import { serializePageToMarkdown } from './markdown.ts';
 import {
   getStorageTier,
@@ -13,6 +11,8 @@ import {
 } from './storage-config.ts';
 import { assertValidSourceId } from './source-id.ts';
 import { validateSlug } from './utils.ts';
+import { BrainStore } from './effect/services.ts';
+import type { AiGateway } from './ai/gateway.ts';
 
 const textEncoder = new TextEncoder();
 
@@ -73,6 +73,21 @@ export class GBrainMigrationRebuildError extends Schema.TaggedErrorClass<GBrainM
 )('GBrainMigrationRebuildError', {
   message: Schema.String,
 }) {}
+
+export interface GBrainMigrationRebuilderService {
+  readonly rebuild: (
+    repoPath: string,
+  ) => Effect.Effect<SyncResult, GBrainMigrationRebuildError, AiGateway>;
+}
+
+/**
+ * Explicit projection-rebuild capability. The database-driver adapter supplies
+ * this service; reusable migration code never receives a Promise-shaped engine.
+ */
+export class GBrainMigrationRebuilder extends Context.Service<
+  GBrainMigrationRebuilder,
+  GBrainMigrationRebuilderService
+>()('@gbrain/core/migration/GBrainMigrationRebuilder') {}
 
 const storageConfigError = (message = 'Migration storage configuration is invalid.') =>
   new GBrainMigrationStorageConfigError({ message });
@@ -161,11 +176,11 @@ export function classifyMigrationStorageTier(
  * page/tag projection. The engine ref enumeration excludes soft-deleted pages.
  */
 export const inventoryMigrationProjection = Effect.fn('GbrainMigration.inventoryProjection')(
-  function*(engine: BrainEngine, config: GBrainMigrationStorageConfig) {
-    const refs = yield* Effect.tryPromise({
-      try: () => engine.listAllPageRefs(),
-      catch: () => inventoryError(),
-    });
+  function*(config: GBrainMigrationStorageConfig) {
+    const store = yield* BrainStore;
+    const refs = [...(yield* store.listAllPageRefs().pipe(
+      Effect.mapError(() => inventoryError()),
+    ))];
 
     refs.sort((left, right) => {
       if (left.source_id !== right.source_id) {
@@ -184,18 +199,16 @@ export const inventoryMigrationProjection = Effect.fn('GbrainMigration.inventory
         catch: () => inventoryError('Migration inventory contains an invalid page reference.'),
       });
 
-      const page = yield* Effect.tryPromise({
-        try: () => engine.getPage(slug, { sourceId }),
-        catch: () => inventoryError(),
-      });
+      const page = yield* store.getPage(slug, { sourceId }).pipe(
+        Effect.mapError(() => inventoryError()),
+      );
       if (!page || page.source_id !== sourceId || page.slug !== slug) {
         return yield* Effect.fail(inventoryError('Migration page reference could not be resolved.'));
       }
 
-      const tags = yield* Effect.tryPromise({
-        try: () => engine.getTags(slug, { sourceId }),
-        catch: () => inventoryError(),
-      });
+      const tags = yield* store.getTags(slug, { sourceId }).pipe(
+        Effect.mapError(() => inventoryError()),
+      );
       let tier: GBrainMigrationTier;
       try {
         tier = classifyMigrationStorageTier(slug, config);
@@ -225,7 +238,7 @@ export const inventoryMigrationProjection = Effect.fn('GbrainMigration.inventory
  * Network, embedding, and extraction work are deliberately disabled.
  */
 export const rebuildMigrationProjection = Effect.fn('GbrainMigration.rebuildProjection')(
-  function*(engine: BrainEngine, repoPath: string) {
+  function*(repoPath: string) {
     const canonicalRepoPath = yield* Effect.try({
       try: () => canonicalMigrationRepoPath(repoPath),
       catch: (cause) =>
@@ -240,14 +253,11 @@ export const rebuildMigrationProjection = Effect.fn('GbrainMigration.rebuildProj
           ? cause
           : storageConfigError(),
     });
-    const sync = yield* performSync(engine, {
-      repoPath: canonicalRepoPath,
-      full: true,
-      noPull: true,
-      noEmbed: true,
-      noExtract: true,
-    }).pipe(Effect.catch(() => Effect.fail(rebuildError())));
-    const inventory = yield* inventoryMigrationProjection(engine, config);
+    const rebuilder = yield* GBrainMigrationRebuilder;
+    const sync = yield* rebuilder.rebuild(canonicalRepoPath).pipe(
+      Effect.catch(() => Effect.fail(rebuildError())),
+    );
+    const inventory = yield* inventoryMigrationProjection(config);
     return {
       succeeded: sync.status === 'synced' || sync.status === 'first_sync' || sync.status === 'up_to_date',
       sync,
