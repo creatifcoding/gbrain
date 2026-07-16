@@ -710,7 +710,7 @@ describe("hosted ingestion runtime host seam", () => {
 import { once } from 'node:events';
 import * as fs from 'node:fs';
 import { PGLiteEngine } from ${JSON.stringify(new URL("../src/core/pglite-engine.ts", import.meta.url).href)};
-import { Effect } from 'effect';
+import { Effect } from ${JSON.stringify(import.meta.resolve("effect"))};
 import { createServeHttpOptions, runServeHttp } from ${JSON.stringify(new URL("../src/commands/serve-http.ts", import.meta.url).href)};
 
 const [databasePath, eventsPath] = process.argv.slice(2);
@@ -922,7 +922,7 @@ console.log('GBRAIN_READY:' + address.port);
 import { once } from 'node:events';
 import * as fs from 'node:fs';
 import { PGLiteEngine } from ${JSON.stringify(new URL("../src/core/pglite-engine.ts", import.meta.url).href)};
-import { Effect } from 'effect';
+import { Effect } from ${JSON.stringify(import.meta.resolve("effect"))};
 import { createServeHttpOptions, runServeHttp } from ${JSON.stringify(new URL("../src/commands/serve-http.ts", import.meta.url).href)};
 
 const [databasePath, eventsPath, canary] = process.argv.slice(2);
@@ -1065,7 +1065,7 @@ console.log('GBRAIN_READY:' + address.port);
 import { once } from 'node:events';
 import * as fs from 'node:fs';
 import { PGLiteEngine } from ${JSON.stringify(new URL("../src/core/pglite-engine.ts", import.meta.url).href)};
-import { Effect } from 'effect';
+import { Effect } from ${JSON.stringify(import.meta.resolve("effect"))};
 import { createServeHttpOptions, runServeHttp } from ${JSON.stringify(new URL("../src/commands/serve-http.ts", import.meta.url).href)};
 
 const [databasePath, eventsPath, canary] = process.argv.slice(2);
