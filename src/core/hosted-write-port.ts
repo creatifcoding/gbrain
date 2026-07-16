@@ -56,22 +56,38 @@ export function createHostedWritePort(
   logger: Logger = hostedLogger,
 ): HostedWritePort {
   const services = operationServicesFor(engine);
-  return {
-    async putPage(request: HostedWriteRequest): Promise<HostedWriteResult> {
+  const putPage = Effect.fn('HostedWritePort.putPage')(
+    function*(request: HostedWriteRequest) {
       const operation = operations.find(
         candidate => candidate.name === 'put_page',
       );
-      if (!operation) throw new Error('put_page operation is unavailable');
+      if (!operation) {
+        return yield* Effect.fail(new OperationError(
+          'storage_error',
+          'put_page operation is unavailable',
+        ));
+      }
 
-      const ingestedAt = validateHostedTimestamp(request.ingestedAt);
-      const sourceKind = requireHostedProvenance(
-        request.sourceKind,
-        'sourceKind',
-      );
-      const ingestedVia = request.ingestedVia === undefined
-        ? sourceKind
-        : requireHostedProvenance(request.ingestedVia, 'ingestedVia');
-      const sourceUri = normalizeOptionalHostedProvenance(request.sourceUri);
+      const provenance = yield* Effect.try({
+        try: () => {
+          const ingestedAt = validateHostedTimestamp(request.ingestedAt);
+          const sourceKind = requireHostedProvenance(
+            request.sourceKind,
+            'sourceKind',
+          );
+          const ingestedVia = request.ingestedVia === undefined
+            ? sourceKind
+            : requireHostedProvenance(request.ingestedVia, 'ingestedVia');
+          const sourceUri = normalizeOptionalHostedProvenance(request.sourceUri);
+          return { ingestedAt, sourceKind, ingestedVia, sourceUri };
+        },
+        catch: cause => cause instanceof OperationError
+          ? cause
+          : new OperationError(
+            'storage_error',
+            cause instanceof Error ? cause.message : String(cause),
+          ),
+      });
       const context: OperationContext = {
         engine,
         config: loadConfig() || { engine: 'pglite' },
@@ -82,18 +98,18 @@ export function createHostedWritePort(
         sourceId: request.sourceId,
       };
       grantHostedWritePolicy(context, {
-        sourceKind,
-        sourceUri,
-        ingestedVia,
-      }, ingestedAt);
+        sourceKind: provenance.sourceKind,
+        sourceUri: provenance.sourceUri,
+        ingestedVia: provenance.ingestedVia,
+      }, provenance.ingestedAt);
 
-      const result = await Effect.runPromise(runHandler(services, operation, context, {
+      const result = yield* runHandler(services, operation, context, {
         slug: request.slug,
         content: request.content,
-        source_kind: sourceKind,
-        ...(sourceUri ? { source_uri: sourceUri } : {}),
-        ingested_via: ingestedVia,
-      }));
+        source_kind: provenance.sourceKind,
+        ...(provenance.sourceUri ? { source_uri: provenance.sourceUri } : {}),
+        ingested_via: provenance.ingestedVia,
+      });
       if (
         !result ||
         typeof result !== 'object' ||
@@ -109,15 +125,16 @@ export function createHostedWritePort(
         typeof result.write_through.contentDigest !== 'string' ||
         !/^[a-f0-9]{64}$/.test(result.write_through.contentDigest)
       ) {
-        throw new OperationError(
+        return yield* Effect.fail(new OperationError(
           'storage_error',
           'Hosted write returned an invalid result',
-        );
+        ));
       }
       return {
         canonicalRelativePath: result.write_through.canonicalRelativePath,
         contentDigest: result.write_through.contentDigest,
       };
     },
-  };
+  );
+  return { putPage };
 }

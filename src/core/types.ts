@@ -1,3 +1,6 @@
+import type { Effect } from 'effect';
+import type { EngineLiveQuery } from './engine.ts';
+import type { OperationFailure } from './operations.ts';
 import type { IngestionContentType } from './ingestion/types.ts';
 
 export type { IngestionContentType } from './ingestion/types.ts';
@@ -1698,17 +1701,16 @@ export type HostedIngestionResult =
       }[];
       nextAction?: string;
     };
-
 export interface HostedIngestionRuntime {
-  submit(request: HostedIngestionRequest): Promise<HostedIngestionResult>;
-  close?(): Promise<void>;
+  submit(request: HostedIngestionRequest): Effect.Effect<HostedIngestionResult, Error>;
+  close?(): Effect.Effect<void, Error>;
 }
 
 export interface HostedRuntimeFactory {
   (context: {
     writePort: HostedWritePort;
-    liveQuery?: LiveQueryEngine;
-  }): Promise<HostedIngestionRuntime>;
+    liveQuery?: EngineLiveQuery;
+  }): Effect.Effect<HostedIngestionRuntime, Error>;
 }
 
 export interface HostedWriteRequest {
@@ -1730,24 +1732,10 @@ export interface HostedWriteResult {
   canonicalRelativePath: string;
   contentDigest: string;
 }
-
 export interface HostedWritePort {
-  putPage(request: HostedWriteRequest): Promise<HostedWriteResult>;
+  putPage(request: HostedWriteRequest): Effect.Effect<HostedWriteResult, OperationFailure>;
 }
 
-export interface LiveQuerySubscription<Row = Record<string, unknown>> {
-  initialResults: readonly Row[];
-  refresh(): Promise<readonly Row[]>;
-  unsubscribe(): Promise<void>;
-}
-
-export interface LiveQueryEngine {
-  query<Row = Record<string, unknown>>(
-    query: string,
-    params?: readonly unknown[],
-    callback?: (rows: readonly Row[]) => void,
-  ): Promise<LiveQuerySubscription<Row>>;
-}
 
 // Errors
 export class GBrainError extends Error {

@@ -7,7 +7,7 @@ import {
   expect,
   test,
 } from "bun:test";
-import { Effect } from "effect";
+import { Effect, Exit, Scope } from "effect";
 import matter from "gray-matter";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
@@ -94,15 +94,13 @@ describe("hosted admitted write port", () => {
       const slug = "meetings/hosted-invalid-timestamp";
       await engine.setConfig("sync.repo_path", brainDir);
 
-      await expect(
-        createHostedWritePort(engine).putPage({
-          slug,
-          content: admittedMarkdown,
-          sourceId: "default",
-          sourceKind: "webhook",
-          ingestedAt: "2026-07-11T10:15:30+01:00",
-        }),
-      ).rejects.toMatchObject({ code: "invalid_params" });
+      await expect(Effect.runPromise(createHostedWritePort(engine).putPage({
+        slug,
+        content: admittedMarkdown,
+        sourceId: "default",
+        sourceKind: "webhook",
+        ingestedAt: "2026-07-11T10:15:30+01:00",
+      }))).rejects.toMatchObject({ code: "invalid_params" });
 
       expect(
         await engine.getPage(slug, { sourceId: "default" }),
@@ -131,16 +129,14 @@ describe("hosted admitted write port", () => {
         const slug = `meetings/empty-admitted-${sourceKind || "kind"}-${ingestedVia || "via"}`;
         await engine.setConfig("sync.repo_path", brainDir);
 
-        await expect(
-          createHostedWritePort(engine).putPage({
-            slug,
-            content: admittedMarkdown,
-            sourceId: "default",
-            sourceKind,
-            ingestedVia,
-            ingestedAt: "2026-07-11T10:15:30.123Z",
-          }),
-        ).rejects.toMatchObject({ code: "invalid_params" });
+        await expect(Effect.runPromise(createHostedWritePort(engine).putPage({
+          slug,
+          content: admittedMarkdown,
+          sourceId: "default",
+          sourceKind,
+          ingestedVia,
+          ingestedAt: "2026-07-11T10:15:30.123Z",
+        }))).rejects.toMatchObject({ code: "invalid_params" });
 
         expect(
           await engine.getPage(slug, { sourceId: "default" }),
@@ -159,7 +155,7 @@ describe("hosted admitted write port", () => {
 
       let receipt: { canonicalRelativePath: string; contentDigest: string };
       try {
-        receipt = await createHostedWritePort(engine).putPage({
+        receipt = await Effect.runPromise(createHostedWritePort(engine).putPage({
           slug,
           content: admittedMarkdown,
           sourceId: "default",
@@ -167,7 +163,7 @@ describe("hosted admitted write port", () => {
           sourceUri: " \t ",
           ingestedVia: "hosted-admission",
           ingestedAt: "2026-07-11T10:15:30.123Z",
-        });
+        }));
       } catch (error) {
         expect(error).toMatchObject({ code: "invalid_params" });
         expect(
@@ -298,7 +294,7 @@ describe("hosted admitted write port", () => {
 
       const slug = "meetings/hosted-admission-record";
       const ingestedAt = "2026-07-11T10:15:30.123Z";
-      const result = await createHostedWritePort(engine).putPage({
+      const result = await Effect.runPromise(createHostedWritePort(engine).putPage({
         slug,
         content: admittedMarkdown,
         sourceId: "default",
@@ -306,7 +302,7 @@ describe("hosted admitted write port", () => {
         sourceUri: "https://ingest.example.test/records/42",
         ingestedVia: "brain-admission",
         ingestedAt,
-      });
+      }));
 
       const provenance = await engine.executeRaw<{
         source_kind: string | null;
@@ -420,14 +416,14 @@ ingested_at: "2001-02-03T04:05:06.789Z"
 The hosted admission path must not preserve caller-owned provenance.`;
       await engine.setConfig("sync.repo_path", brainDir);
 
-      const receipt = await createHostedWritePort(engine).putPage({
+      const receipt = await Effect.runPromise(createHostedWritePort(engine).putPage({
         slug,
         content: forgedMarkdown,
         sourceId: "default",
         sourceKind: "hosted-webhook",
         ingestedVia: "hosted-admission",
         ingestedAt,
-      });
+      }));
 
       const rows = await engine.executeRaw<{
         source_kind: string | null;
@@ -485,17 +481,15 @@ The hosted admission path must not preserve caller-owned provenance.`;
   test("surfaces write-through failure even though the index import completed", async () => {
     await withIsolatedHome(async () => {
       const slug = "meetings/hosted-write-through-failure";
-      await expect(
-        createHostedWritePort(engine).putPage({
-          slug,
-          content: admittedMarkdown,
-          sourceId: "default",
-          sourceKind: "webhook",
-          sourceUri: "https://ingest.example.test/records/43",
-          ingestedVia: "brain-admission",
-          ingestedAt: "2026-07-11T10:15:31.123Z",
-        }),
-      ).rejects.toMatchObject({
+      await expect(Effect.runPromise(createHostedWritePort(engine).putPage({
+        slug,
+        content: admittedMarkdown,
+        sourceId: "default",
+        sourceKind: "webhook",
+        sourceUri: "https://ingest.example.test/records/43",
+        ingestedVia: "brain-admission",
+        ingestedAt: "2026-07-11T10:15:31.123Z",
+      }))).rejects.toMatchObject({
         code: "storage_error",
         message: "Hosted admitted write-through failed",
       });
@@ -678,6 +672,7 @@ ${TAKES_FENCE_END}
     );
     const liveEngine = new PGLiteEngine();
     let reopened: PGLiteEngine | undefined;
+    const scope = await Effect.runPromise(Scope.make());
     try {
       await liveEngine.connect({
         database_path: databasePath,
@@ -696,13 +691,15 @@ ${TAKES_FENCE_END}
       const changed = new Promise<void>((resolve) => {
         signalWrite = resolve;
       });
-      const subscription = await liveQuery.query<{ slug: string }>(
-        "SELECT slug FROM pages ORDER BY slug",
-        [],
-        (rows) => {
-          observed = rows;
-          if (rows.some((row) => row.slug === slug)) signalWrite();
-        },
+      const subscription = await Effect.runPromise(
+        liveQuery.query<{ slug: string }>(
+          "SELECT slug FROM pages ORDER BY slug",
+          [],
+          (rows) => {
+            observed = rows;
+            if (rows.some((row) => row.slug === slug)) signalWrite();
+          },
+        ).pipe(Effect.provideService(Scope.Scope, scope)),
       );
 
       expect(subscription.initialResults).toEqual([]);
@@ -718,9 +715,9 @@ ${TAKES_FENCE_END}
       );
       await changed;
       expect(observed.map((row) => row.slug)).toContain(slug);
-      expect((await subscription.refresh()).map((row) => row.slug)).toContain(
-        slug,
-      );
+      expect(
+        (await Effect.runPromise(subscription.refresh)).map((row) => row.slug),
+      ).toContain(slug);
 
       // Deliberately leave the subscription active. The engine owns its live
       // client and must finalize it before releasing the persistent lock.
@@ -734,6 +731,7 @@ ${TAKES_FENCE_END}
         await reopened.getPage(slug, { sourceId: "default" }),
       ).not.toBeNull();
     } finally {
+      await Effect.runPromise(Scope.close(scope, Exit.void));
       await liveEngine.disconnect();
       await reopened?.disconnect();
       fs.rmSync(databasePath, { recursive: true, force: true });

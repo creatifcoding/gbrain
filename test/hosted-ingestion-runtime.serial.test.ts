@@ -24,6 +24,12 @@ import type {
 } from "../src/core/types.ts";
 import { withEnv } from "./helpers/with-env.ts";
 
+const testEffect = <A>(evaluate: () => A | Promise<A>): Effect.Effect<A, Error> =>
+  Effect.tryPromise({
+    try: async () => await evaluate(),
+    catch: (cause) => cause instanceof Error ? cause : new Error(String(cause)),
+  });
+
 interface RunningHost {
   handle: ServeHttpHandle;
   baseUrl: string;
@@ -42,7 +48,7 @@ async function startHost(
   hostedRuntimeFactory: HostedRuntimeFactory | undefined,
   registerHostedRoutes?: (
     context: HostedRouteRegistrarContext,
-  ) => void | Promise<void>,
+  ) => Effect.Effect<void, Error>,
 ): Promise<RunningHost> {
   const provider = new GBrainOAuthProvider({
     sql: sqlQueryForEngine(engine),
@@ -238,67 +244,66 @@ describe("hosted ingestion runtime host seam", () => {
           let submitCalls = 0;
           let runtimeCloseCalls = 0;
 
-          const hostedRuntimeFactory: HostedRuntimeFactory = async (
-            context,
-          ) => {
-            factoryContext = context;
-            return {
-              submit: async (
-                request: HostedIngestionRequest,
-              ): Promise<HostedIngestionResult> => {
-                submitCalls += 1;
-                submitted = {
-                  body: Uint8Array.from(request.body),
-                  contentType: request.contentType,
-                  clientId: request.client.clientId,
-                  sourceId: request.source.sourceId,
-                  sourceUri: request.source.sourceUri,
-                  slug: request.source.slug,
-                };
-                if (submitMode === "throw") {
-                  throw new Error(
-                    "raw hosted admission exception must not cross HTTP",
-                  );
-                }
-                if (submitMode === "reject") {
-                  return {
-                    status: "rejected",
-                    code: `untrusted-code:${untrustedRuntimeRejectionText}`,
-                    statusCode: 503,
-                  };
-                }
-                if (submitMode === "idempotencyConflict") {
-                  return {
-                    status: "rejected",
-                    code: "idempotency_conflict",
-                    statusCode: 503,
-                  };
-                }
-                return {
-                  status: "accepted",
-                  jobId: HOSTED_ACCEPTED_JOB_ID,
-                  replayed: false,
-                };
-              },
-              close: async () => {
-                runtimeCloseCalls += 1;
-              },
-            };
-          };
+          const hostedRuntimeFactory: HostedRuntimeFactory = (context) =>
+            Effect.sync(() => {
+              factoryContext = context;
+              return {
+                submit: (request: HostedIngestionRequest) =>
+                  testEffect((): HostedIngestionResult => {
+                    submitCalls += 1;
+                    submitted = {
+                      body: Uint8Array.from(request.body),
+                      contentType: request.contentType,
+                      clientId: request.client.clientId,
+                      sourceId: request.source.sourceId,
+                      sourceUri: request.source.sourceUri,
+                      slug: request.source.slug,
+                    };
+                    if (submitMode === "throw") {
+                      throw new Error(
+                        "raw hosted admission exception must not cross HTTP",
+                      );
+                    }
+                    if (submitMode === "reject") {
+                      return {
+                        status: "rejected",
+                        code: `untrusted-code:${untrustedRuntimeRejectionText}`,
+                        statusCode: 503,
+                      };
+                    }
+                    if (submitMode === "idempotencyConflict") {
+                      return {
+                        status: "rejected",
+                        code: "idempotency_conflict",
+                        statusCode: 503,
+                      };
+                    }
+                    return {
+                      status: "accepted",
+                      jobId: HOSTED_ACCEPTED_JOB_ID,
+                      replayed: false,
+                    };
+                  }),
+                close: () => Effect.sync(() => {
+                  runtimeCloseCalls += 1;
+                }),
+              };
+            });
 
           hostedHost = await startHost(
             hostedEngine,
             hostedRuntimeFactory,
-            (context) => {
-              routeContext = context;
-              context.app.get("/hosted-owner-proof", (_request, response) => {
-                response.status(200).json({
-                  sameEngine: context.engine === hostedEngine,
-                  sameLiveQuery:
-                    context.liveQuery === hostedEngine!.getLiveQueryEngine(),
+            (context) =>
+              Effect.sync(() => {
+                routeContext = context;
+                context.app.get("/hosted-owner-proof", (_request, response) => {
+                  response.status(200).json({
+                    sameEngine: context.engine === hostedEngine,
+                    sameLiveQuery:
+                      context.liveQuery === hostedEngine!.getLiveQueryEngine(),
+                  });
                 });
-              });
-            },
+              }),
           );
 
           if (!factoryContext)
@@ -308,16 +313,18 @@ describe("hosted ingestion runtime host seam", () => {
               "hosted route registrar was not called before the listener became ready",
             );
           const writePortSlug = "meetings/runtime-write-port-receipt";
-          const writeReceipt = await factoryContext.writePort.putPage({
-            slug: writePortSlug,
-            content:
-              "---\ntype: meeting\ntitle: Runtime write-port receipt\n---\n\nThe runtime owns this admitted write.\n",
-            sourceId: "default",
-            sourceKind: "runtime-fixture",
-            sourceUri: "https://ingest.example.test/runtime/write-port",
-            ingestedVia: "hosted-runtime-fixture",
-            ingestedAt: "2026-07-11T10:15:33.789Z",
-          });
+          const writeReceipt = await Effect.runPromise(
+            factoryContext.writePort.putPage({
+              slug: writePortSlug,
+              content:
+                "---\ntype: meeting\ntitle: Runtime write-port receipt\n---\n\nThe runtime owns this admitted write.\n",
+              sourceId: "default",
+              sourceKind: "runtime-fixture",
+              sourceUri: "https://ingest.example.test/runtime/write-port",
+              ingestedVia: "hosted-runtime-fixture",
+              ingestedAt: "2026-07-11T10:15:33.789Z",
+            }),
+          );
           const canonicalWritePath = path.join(
             writeThroughRoot,
             `${writePortSlug}.md`,
@@ -501,20 +508,25 @@ describe("hosted ingestion runtime host seam", () => {
         }> = [];
 
         engine = await createEngine(true);
-        host = await startHost(engine, async () => ({
-          submit: async (request): Promise<HostedIngestionResult> => {
-            submitCalls += 1;
-            submittedSources.push(
-              request.source.slug === undefined
-                ? { sourceId: request.source.sourceId }
-                : {
-                    sourceId: request.source.sourceId,
-                    slug: request.source.slug,
-                  },
-            );
-            return outcome;
-          },
-        }));
+        host = await startHost(
+          engine,
+          () =>
+            Effect.succeed({
+              submit: (request) =>
+                Effect.sync((): HostedIngestionResult => {
+                  submitCalls += 1;
+                  submittedSources.push(
+                    request.source.slug === undefined
+                      ? { sourceId: request.source.sourceId }
+                      : {
+                          sourceId: request.source.sourceId,
+                          slug: request.source.slug,
+                        },
+                  );
+                  return outcome;
+                }),
+            }),
+        );
 
         const mismatchedSource = await postIngest(
           host,
@@ -734,9 +746,9 @@ const handle = await Effect.runPromise(runServeHttp(
     port: 0,
     bind: '127.0.0.1',
     suppressBootstrapToken: true,
-    hostedRuntimeFactory: async () => ({
-      submit: async () => ({ status: 'accepted' as const, jobId: 'job-0123456789abcdef-fedcba9876543210', replayed: false }),
-      close: async () => { record('runtime-close'); },
+    hostedRuntimeFactory: () => Effect.succeed({
+      submit: () => Effect.succeed({ status: 'accepted' as const, jobId: 'job-0123456789abcdef-fedcba9876543210', replayed: false }),
+      close: () => Effect.sync(() => { record('runtime-close'); }),
     }),
   }),
 ));
@@ -843,22 +855,24 @@ console.log('GBRAIN_READY:' + address.port);
         await engine.initSchema();
 
         const runtime: HostedIngestionRuntime = {
-          submit: async (): Promise<HostedIngestionResult> => {
-            events.push("submit-started");
-            submitStarted.resolve();
-            await releaseSubmit.promise;
-            events.push("submit-finished");
-            return {
-              status: "accepted",
-              jobId: HOSTED_ACCEPTED_JOB_ID,
-              replayed: false,
-            };
-          },
-          close: async (): Promise<void> => {
-            events.push("runtime-close");
-          },
+          submit: () =>
+            testEffect(async (): Promise<HostedIngestionResult> => {
+              events.push("submit-started");
+              submitStarted.resolve();
+              await releaseSubmit.promise;
+              events.push("submit-finished");
+              return {
+                status: "accepted",
+                jobId: HOSTED_ACCEPTED_JOB_ID,
+                replayed: false,
+              };
+            }),
+          close: () =>
+            Effect.sync(() => {
+              events.push("runtime-close");
+            }),
         };
-        host = await startHost(engine, async () => runtime);
+        host = await startHost(engine, () => Effect.succeed(runtime));
         host.handle.server.once("close", () => events.push("listener-stopped"));
 
         const response = postIngest(host, "# active hosted request");
@@ -946,12 +960,11 @@ const handle = await Effect.runPromise(runServeHttp(
     port: 0,
     bind: '127.0.0.1',
     suppressBootstrapToken: true,
-    hostedRuntimeFactory: async () => ({
-      submit: async () => ({ status: 'accepted' as const, jobId: 'job-0123456789abcdef-fedcba9876543210', replayed: false }),
-      close: async () => {
-        record('runtime-close');
-        throw new Error(canary);
-      },
+    hostedRuntimeFactory: () => Effect.succeed({
+      submit: () => Effect.succeed({ status: 'accepted' as const, jobId: 'job-0123456789abcdef-fedcba9876543210', replayed: false }),
+      close: () => Effect.sync(() => { record('runtime-close'); }).pipe(
+        Effect.andThen(Effect.fail(new Error(canary))),
+      ),
     }),
   }),
 ));
@@ -1090,17 +1103,20 @@ const handle = await Effect.runPromise(runServeHttp(
     port: 0,
     bind: '127.0.0.1',
     suppressBootstrapToken: true,
-    hostedRuntimeFactory: async () => ({
-      submit: async () => ({ status: 'accepted' as const, jobId: 'job-0123456789abcdef-fedcba9876543210', replayed: false }),
-      close: async () => {
-        closeCalls += 1;
-        record('runtime-close-' + closeCalls);
-        if (closeCalls === 1) {
-          throw Object.assign(new Error(canary), {
-            reasonCode: 'worker_drain_timeout',
-          });
-        }
-      },
+    hostedRuntimeFactory: () => Effect.succeed({
+      submit: () => Effect.succeed({ status: 'accepted' as const, jobId: 'job-0123456789abcdef-fedcba9876543210', replayed: false }),
+      close: () => Effect.try({
+        try: () => {
+          closeCalls += 1;
+          record('runtime-close-' + closeCalls);
+          if (closeCalls === 1) {
+            throw Object.assign(new Error(canary), {
+              reasonCode: 'worker_drain_timeout',
+            });
+          }
+        },
+        catch: (cause) => cause instanceof Error ? cause : new Error(String(cause)),
+      }),
     }),
   }),
 ));
@@ -1231,22 +1247,27 @@ console.log('GBRAIN_READY:' + address.port);
 
         engine = await createEngine(true);
         const received: Array<{ readonly idempotencyKey?: string }> = [];
-        host = await startHost(engine, async () => ({
-          submit: async (request) => {
-            received.push(
-              request.idempotencyKey === undefined
-                ? {}
-                : { idempotencyKey: request.idempotencyKey },
-            );
-            return {
-              status: "accepted",
-              jobId: `job-0123456789abcdef-${received.length
-                .toString(16)
-                .padStart(16, "0")}`,
-              replayed: false,
-            };
-          },
-        }));
+        host = await startHost(
+          engine,
+          () =>
+            Effect.succeed({
+              submit: (request) =>
+                Effect.sync(() => {
+                  received.push(
+                    request.idempotencyKey === undefined
+                      ? {}
+                      : { idempotencyKey: request.idempotencyKey },
+                  );
+                  return {
+                    status: "accepted" as const,
+                    jobId: `job-0123456789abcdef-${received.length
+                      .toString(16)
+                      .padStart(16, "0")}`,
+                    replayed: false,
+                  };
+                }),
+            }),
+        );
 
         const preferred = await postIngest(host, "# preferred", {
           "idempotency-key": preferredKey,
@@ -1330,13 +1351,14 @@ console.log('GBRAIN_READY:' + address.port);
         await engine.initSchema();
 
         const runtimeWithoutClose: HostedIngestionRuntime = {
-          submit: async (): Promise<HostedIngestionResult> => ({
-            status: "accepted",
-            jobId: HOSTED_ACCEPTED_JOB_ID,
-            replayed: false,
-          }),
+          submit: () =>
+            Effect.succeed({
+              status: "accepted",
+              jobId: HOSTED_ACCEPTED_JOB_ID,
+              replayed: false,
+            }),
         };
-        host = await startHost(engine, async () => runtimeWithoutClose);
+        host = await startHost(engine, () => Effect.succeed(runtimeWithoutClose));
 
         closeAttempted = true;
         await expect(Effect.runPromise(host.handle.close)).resolves.toBeUndefined();

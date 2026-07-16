@@ -23,12 +23,11 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { mcpAuthRouter } from '@modelcontextprotocol/sdk/server/auth/router.js';
 import { requireBearerAuth } from '@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js';
-import type { BrainEngine } from '../core/engine.ts';
+import type { BrainEngine, EngineLiveQuery } from '../core/engine.ts';
 import type {
   HostedIngestionRequest,
   HostedIngestionRuntime,
   HostedRuntimeFactory,
-  LiveQueryEngine,
 } from '../core/types.ts';
 import { createHostedWritePort } from '../core/hosted-write-port.ts';
 import { operations, OperationError } from '../core/operations.ts';
@@ -482,13 +481,13 @@ export interface ServeHttpOptions {
   /** Optional hosted admission runtime. Omit to retain legacy behavior. */
   hostedRuntimeFactory?: HostedRuntimeFactory;
   /** Register owner-scoped routes before the listener is marked ready. */
-  registerHostedRoutes?: (context: HostedRouteRegistrarContext) => void | Promise<void>;
+  registerHostedRoutes?: (context: HostedRouteRegistrarContext) => Effect.Effect<void, Error>;
 }
 
 export interface HostedRouteRegistrarContext {
   app: Application;
   engine: BrainEngine;
-  liveQuery?: LiveQueryEngine;
+  liveQuery?: EngineLiveQuery;
   /** Read-only bearer verification for hosted read routes. */
   verifyBearer: (token: string) => Promise<BearerIdentity>;
 }
@@ -497,7 +496,7 @@ export interface ServeHttpHandle {
   server: HttpServer;
   hosted?: {
     runtime: HostedIngestionRuntime;
-    liveQuery?: LiveQueryEngine;
+    liveQuery?: EngineLiveQuery;
   };
   readonly close: Effect.Effect<void, ServeHttpFailure>;
 }
@@ -735,7 +734,7 @@ async function runServeHttpPromise(
       const closeHostedRuntime = hostedRuntime?.close;
       if (closeHostedRuntime) {
         try {
-          await closeHostedRuntime.call(hostedRuntime);
+          await Effect.runPromise(closeHostedRuntime.call(hostedRuntime));
         } catch (error) {
           // A worker that has not settled still owns the engine. Preserve the
           // engine for a later drain retry instead of disconnecting underneath it.
@@ -793,10 +792,10 @@ async function runServeHttpPromise(
 
   if (options.hostedRuntimeFactory) {
     try {
-      hostedRuntime = await options.hostedRuntimeFactory({
+      hostedRuntime = await Effect.runPromise(options.hostedRuntimeFactory({
         writePort: createHostedWritePort(engine),
         liveQuery,
-      });
+      }));
     } catch (error) {
       try {
         await engine.disconnect();
@@ -2329,7 +2328,7 @@ async function runServeHttpPromise(
               ...(callerSlug ? { slug: callerSlug } : {}),
             },
           };
-          const outcome = await hostedRuntime.submit(hostedRequest);
+          const outcome = await Effect.runPromise(hostedRuntime.submit(hostedRequest));
           if (outcome.status === 'accepted') {
             if (!HOSTED_ACCEPTED_JOB_ID_PATTERN.test(outcome.jobId)) {
               res.status(503).json({
@@ -2622,12 +2621,14 @@ async function runServeHttpPromise(
     },
   );
 
-  await options.registerHostedRoutes?.({
-    app,
-    engine,
-    liveQuery,
-    verifyBearer: token => oauthProvider.verifyBearer(token),
-  });
+  if (options.registerHostedRoutes) {
+    await Effect.runPromise(options.registerHostedRoutes({
+      app,
+      engine,
+      liveQuery,
+      verifyBearer: token => oauthProvider.verifyBearer(token),
+    }));
+  }
 
   // ---------------------------------------------------------------------------
   // Start server
