@@ -16,12 +16,65 @@
  * calibration-corpus rule.
  */
 import { describe, test, expect } from 'bun:test';
+import { Effect, Layer } from 'effect';
 import { runAdvisor } from '../src/core/advisor/run.ts';
 import type { AdvisorContext } from '../src/core/advisor/types.ts';
+import {
+  BrainMigrations,
+  BrainSql,
+  BrainStore,
+} from '../src/core/effect/services.ts';
+
+type AdvisorEngine = Record<string, ((...args: never[]) => Promise<unknown>) | undefined>;
+
+function invokeEngine(
+  engine: AdvisorEngine,
+  method: string,
+  ...args: ReadonlyArray<unknown>
+) {
+  return Effect.tryPromise({
+    try: () => {
+      const operation = engine[method];
+      return operation === undefined
+        ? Promise.reject(new Error(`Missing advisor engine operation: ${method}`))
+        : operation(...args as never[]);
+    },
+    catch: (cause) => cause,
+  });
+}
+
+function advisorLayer(engine: AdvisorEngine) {
+  return Layer.mergeAll(
+    Layer.succeed(BrainStore, {
+      kind: 'pglite',
+      getConfig: (...args: ReadonlyArray<unknown>) => invokeEngine(engine, 'getConfig', ...args),
+      getStats: (...args: ReadonlyArray<unknown>) => invokeEngine(engine, 'getStats', ...args),
+      getHealth: (...args: ReadonlyArray<unknown>) => invokeEngine(engine, 'getHealth', ...args),
+      findOntologyConflicts: (...args: ReadonlyArray<unknown>) =>
+        invokeEngine(engine, 'findOntologyConflicts', ...args),
+    } as never),
+    Layer.succeed(BrainSql, {
+      query: (...args: ReadonlyArray<unknown>) => invokeEngine(engine, 'executeRaw', ...args),
+      queryDirect: (...args: ReadonlyArray<unknown>) => invokeEngine(engine, 'executeRaw', ...args),
+    } as never),
+    Layer.succeed(BrainMigrations, {
+      hasPending: () => Effect.succeed(false),
+    } as never),
+  );
+}
+
+function runAdvisorEffect(
+  context: AdvisorContext,
+  engine: AdvisorEngine,
+) {
+  return Effect.runPromise(
+    runAdvisor(context).pipe(Effect.provide(advisorLayer(engine))),
+  );
+}
 
 interface Fixture {
   name: string;
-  engine: Partial<AdvisorContext['engine']>;
+  engine: AdvisorEngine;
   config?: Partial<AdvisorContext['config']>;
   remote?: boolean;
   /** Finding ids (or id prefixes) we expect to surface. */
@@ -70,7 +123,7 @@ const FIXTURES: Fixture[] = [
         if (/minion_jobs/.test(sql)) return [{ name: 'embed-backfill', n: 3 }];
         if (/sources/.test(sql)) return [{ id: 'wiki' }];
         return [];
-      }) as AdvisorContext['engine']['executeRaw'],
+      }) as AdvisorEngine['executeRaw'],
     },
     expect: ['stalled_job:embed-backfill', 'stale_sync:wiki'],
   },
@@ -84,7 +137,6 @@ const FIXTURES: Fixture[] = [
 
 function ctxFor(fx: Fixture): AdvisorContext {
   return {
-    engine: fx.engine as AdvisorContext['engine'],
     config: (fx.config ?? {}) as AdvisorContext['config'],
     version: '0.43.0.0',
     workspace: null,
@@ -101,7 +153,7 @@ describe('E4 advisor ranking-precision eval', () => {
     const SEV: Record<string, number> = { critical: 0, warn: 1, info: 2 };
 
     for (const fx of FIXTURES) {
-      const report = await runAdvisor(ctxFor(fx));
+      const report = await runAdvisorEffect(ctxFor(fx), fx.engine);
       const ids = report.findings.map((f) => f.id);
 
       for (const want of fx.expect) {
@@ -125,7 +177,10 @@ describe('E4 advisor ranking-precision eval', () => {
   test('remote advisor drops workspace-dependent findings (A1)', async () => {
     // A brain-pack uninstalled finding is workspace_dependent; over MCP it must
     // not appear even though the collector would fire locally.
-    const report = await runAdvisor(ctxFor({ ...FIXTURES[0]!, remote: true }));
+    const report = await runAdvisorEffect(
+      ctxFor({ ...FIXTURES[0]!, remote: true }),
+      FIXTURES[0]!.engine,
+    );
     expect(report.findings.every((f) => !f.workspace_dependent)).toBe(true);
   });
 });

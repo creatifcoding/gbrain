@@ -6,6 +6,7 @@ import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
 import { mkdtempSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import { Effect, Layer } from 'effect';
 
 import { rankFindings, runAdvisor } from '../src/core/advisor/run.ts';
 import { collectUsageShape } from '../src/core/advisor/collect-usage-shape.ts';
@@ -14,6 +15,56 @@ import { collectSetupSmells } from '../src/core/advisor/collect-setup-smells.ts'
 import { appendAdvisorRun, summarizeDeltas } from '../src/core/advisor/history.ts';
 import { renderAdvisorReport } from '../src/core/advisor/render.ts';
 import type { AdvisorContext, AdvisorFinding, AdvisorReport } from '../src/core/advisor/types.ts';
+import {
+  BrainMigrations,
+  BrainSql,
+  BrainStore,
+} from '../src/core/effect/services.ts';
+
+type AdvisorEngine = Record<string, ((...args: never[]) => Promise<unknown>) | undefined>;
+
+function invokeEngine(
+  engine: AdvisorEngine,
+  method: string,
+  ...args: ReadonlyArray<unknown>
+) {
+  return Effect.tryPromise({
+    try: () => {
+      const operation = engine[method];
+      return operation === undefined
+        ? Promise.reject(new Error(`Missing advisor engine operation: ${method}`))
+        : operation(...args as never[]);
+    },
+    catch: (cause) => cause,
+  });
+}
+
+function advisorLayer(engine: AdvisorEngine) {
+  return Layer.mergeAll(
+    Layer.succeed(BrainStore, {
+      kind: 'pglite',
+      getConfig: (...args: ReadonlyArray<unknown>) => invokeEngine(engine, 'getConfig', ...args),
+      getStats: (...args: ReadonlyArray<unknown>) => invokeEngine(engine, 'getStats', ...args),
+      getHealth: (...args: ReadonlyArray<unknown>) => invokeEngine(engine, 'getHealth', ...args),
+      findOntologyConflicts: (...args: ReadonlyArray<unknown>) =>
+        invokeEngine(engine, 'findOntologyConflicts', ...args),
+    } as never),
+    Layer.succeed(BrainSql, {
+      query: (...args: ReadonlyArray<unknown>) => invokeEngine(engine, 'executeRaw', ...args),
+      queryDirect: (...args: ReadonlyArray<unknown>) => invokeEngine(engine, 'executeRaw', ...args),
+    } as never),
+    Layer.succeed(BrainMigrations, {
+      hasPending: () => Effect.succeed(false),
+    } as never),
+  );
+}
+
+function runAdvisorEffect<A, E>(
+  effect: Effect.Effect<A, E, BrainStore | BrainSql | BrainMigrations>,
+  engine: AdvisorEngine,
+): Promise<A> {
+  return Effect.runPromise(effect.pipe(Effect.provide(advisorLayer(engine))));
+}
 
 function finding(over: Partial<AdvisorFinding>): AdvisorFinding {
   return {
@@ -27,9 +78,8 @@ function finding(over: Partial<AdvisorFinding>): AdvisorFinding {
   };
 }
 
-function ctx(engine: Partial<AdvisorContext['engine']>, over: Partial<AdvisorContext> = {}): AdvisorContext {
+function ctx(over: Partial<AdvisorContext> = {}): AdvisorContext {
   return {
-    engine: engine as AdvisorContext['engine'],
     config: {} as AdvisorContext['config'],
     version: '0.43.0.0',
     workspace: null,
@@ -69,7 +119,7 @@ describe('runAdvisor resilience', () => {
       getConfig: async () => { throw new Error('boom'); },
       executeRaw: async () => { throw new Error('boom'); },
     };
-    const report = await runAdvisor(ctx(engine));
+    const report = await runAdvisorEffect(runAdvisor(ctx()), engine);
     expect(report).toBeDefined();
     expect(Array.isArray(report.findings)).toBe(true);
   });
@@ -92,7 +142,7 @@ describe('collect-usage-shape', () => {
         embed_coverage_score: 0, link_density_score: 0, timeline_coverage_score: 0, no_orphans_score: 0, no_dead_links_score: 0,
       }),
     };
-    const out = await collectUsageShape.collect(ctx(engine as never));
+    const out = await runAdvisorEffect(collectUsageShape.collect(ctx()), engine);
     const ids = out.map((f) => f.id);
     expect(ids).toContain('low_embed_coverage');
     expect(ids).toContain('orphan_pages');
@@ -100,14 +150,14 @@ describe('collect-usage-shape', () => {
 
   test('empty brain → no findings', async () => {
     const engine = { getStats: async () => ({ page_count: 0, chunk_count: 0, embedded_count: 0, link_count: 0, tag_count: 0, timeline_entry_count: 0, pages_by_type: {} }) };
-    expect(await collectUsageShape.collect(ctx(engine as never))).toEqual([]);
+    expect(await runAdvisorEffect(collectUsageShape.collect(ctx()), engine)).toEqual([]);
   });
 });
 
 describe('collect-stalled-jobs', () => {
   test('absent minion_jobs table → no error, no finding', async () => {
     const engine = { executeRaw: async () => { throw new Error('relation "minion_jobs" does not exist'); } };
-    expect(await collectStalledJobs.collect(ctx(engine as never))).toEqual([]);
+    expect(await runAdvisorEffect(collectStalledJobs.collect(ctx()), engine)).toEqual([]);
   });
 
   test('reports stalled jobs and stale sync', async () => {
@@ -119,7 +169,7 @@ describe('collect-stalled-jobs', () => {
         return [{ id: 'wiki' }];
       },
     };
-    const out = await collectStalledJobs.collect(ctx(engine as never));
+    const out = await runAdvisorEffect(collectStalledJobs.collect(ctx()), engine);
     expect(out.find((f) => f.id === 'stalled_job:embed-backfill')).toBeDefined();
     expect(out.find((f) => f.id === 'stale_sync:wiki')).toBeDefined();
   });
@@ -128,8 +178,8 @@ describe('collect-stalled-jobs', () => {
 describe('collect-setup-smells', () => {
   test('embeddings disabled → warn', async () => {
     const engine = { getConfig: async () => null };
-    const c = ctx(engine as never, { config: { embedding_disabled: true } as AdvisorContext['config'] });
-    const out = await collectSetupSmells.collect(c);
+    const c = ctx({ config: { embedding_disabled: true } as AdvisorContext['config'] });
+    const out = await runAdvisorEffect(collectSetupSmells.collect(c), engine);
     expect(out.find((f) => f.id === 'embeddings_disabled')).toBeDefined();
   });
 });

@@ -14,6 +14,7 @@
 import { spawnSync } from 'child_process';
 import { createInterface } from 'readline';
 import { resolve as resolvePath } from 'path';
+import { Effect, Layer } from 'effect';
 
 import type { BrainEngine } from '../core/engine.ts';
 import { VERSION } from '../version.ts';
@@ -24,17 +25,20 @@ import { renderAdvisorReport } from '../core/advisor/render.ts';
 import { appendAdvisorRun, summarizeDeltas } from '../core/advisor/history.ts';
 import { resolveApplyTarget } from '../core/advisor/apply.ts';
 import type { AdvisorContext, AdvisorReport } from '../core/advisor/types.ts';
+import { BrainEngineResource } from '../core/effect/services.ts';
+import { makeBrainStoreLayer } from '../core/effect/store.ts';
+import { makeBrainStorageSqlLayer } from '../core/effect/sql.ts';
+import { makeBrainProductionMigrationsLayer } from '../core/effect/production-migrations.ts';
 
 export interface AdvisorCliResult {
   exitCode: 0 | 1 | 2;
 }
 
-function buildContext(engine: BrainEngine): AdvisorContext {
+function buildContext(): AdvisorContext {
   const det = autoDetectSkillsDir();
   const skillsDir = det.dir;
   const workspace = skillsDir ? resolvePath(skillsDir, '..') : null;
   return {
-    engine,
     config: loadConfig() ?? ({} as AdvisorContext['config']),
     version: VERSION,
     workspace,
@@ -42,6 +46,20 @@ function buildContext(engine: BrainEngine): AdvisorContext {
     now: new Date(),
     remote: false, // CLI is always the trusted local owner
   };
+}
+
+function makeAdvisorLayer(engine: BrainEngine) {
+  const resource = Layer.succeed(BrainEngineResource, { engine });
+  const storageSql = makeBrainStorageSqlLayer().pipe(Layer.provide(resource));
+  const migrations = makeBrainProductionMigrationsLayer().pipe(
+    Layer.provide(Layer.merge(resource, storageSql)),
+  );
+
+  return Layer.mergeAll(
+    makeBrainStoreLayer().pipe(Layer.provide(resource)),
+    storageSql,
+    migrations,
+  );
 }
 
 /** Exit-code contract (E2): 0 clean / 1 warn / 2 critical. */
@@ -68,8 +86,10 @@ export async function runAdvisorCli(engine: BrainEngine, args: string[]): Promis
   const applyIdx = args.indexOf('--apply');
   const applyId = applyIdx >= 0 ? args[applyIdx + 1] : undefined;
 
-  const ctx = buildContext(engine);
-  const report = await runAdvisor(ctx);
+  const ctx = buildContext();
+  const report = await Effect.runPromise(
+    runAdvisor(ctx).pipe(Effect.provide(makeAdvisorLayer(engine))),
+  );
 
   if (applyId) {
     return applyFinding(report, applyId);

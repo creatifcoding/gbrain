@@ -7,6 +7,7 @@
  * collectors (A1) are dropped over MCP.
  */
 
+import { Effect } from 'effect';
 import type { AdvisorCollector, AdvisorContext, AdvisorFinding, AdvisorReport, AdvisorSeverity } from './types.ts';
 import { collectVersion } from './collect-version.ts';
 import { collectMigration } from './collect-migration.ts';
@@ -61,33 +62,35 @@ export function rankFindings(findings: AdvisorFinding[], opts: { infoCap?: numbe
  * Run every collector and return a ranked report. Resilient: a collector that
  * throws contributes nothing and never aborts the others.
  */
-export async function runAdvisor(ctx: AdvisorContext): Promise<AdvisorReport> {
+export const runAdvisor = Effect.fn('BrainAdvisor.run')(function* (
+  ctx: AdvisorContext,
+) {
   const all: AdvisorFinding[] = [];
-  for (const c of COLLECTORS) {
-    try {
-      const found = await c.collect(ctx);
-      for (const f of found) {
-        // A1: drop workspace-dependent findings over MCP.
-        if (ctx.remote && f.workspace_dependent) continue;
-        all.push(f);
-      }
-    } catch {
-      // one collector failing must not kill the report
+  for (const collector of COLLECTORS) {
+    const found = yield* collector.collect(ctx).pipe(
+      Effect.catchCause(() => Effect.succeed<AdvisorFinding[]>([])),
+    );
+    for (const finding of found) {
+      // A1: drop workspace-dependent findings over MCP.
+      if (ctx.remote && finding.workspace_dependent) continue;
+      all.push(finding);
     }
   }
+
   const ranked = rankFindings(all);
   const worst: AdvisorSeverity | null =
-    ranked.some((f) => f.severity === 'critical')
+    ranked.some((finding) => finding.severity === 'critical')
       ? 'critical'
-      : ranked.some((f) => f.severity === 'warn')
+      : ranked.some((finding) => finding.severity === 'warn')
         ? 'warn'
         : ranked.length > 0
           ? 'info'
           : null;
+
   return {
     version: ctx.version,
     generated_at: ctx.now.toISOString(),
     findings: ranked,
     worst,
-  };
-}
+  } satisfies AdvisorReport;
+});

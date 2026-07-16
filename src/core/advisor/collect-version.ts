@@ -6,26 +6,23 @@
  * the self-upgrade refresh path.
  */
 
+import { Effect } from 'effect';
 import { readUpdateCache } from '../self-upgrade.ts';
 import type { AdvisorCollector } from './types.ts';
 
 export const collectVersion: AdvisorCollector = {
   id: 'version',
-  collect: async (ctx) => {
-    let latest: string | undefined;
-    try {
-      const entry = readUpdateCache();
-      if (entry && entry.marker.kind === 'upgrade_available' && entry.marker.latest) {
-        latest = entry.marker.latest;
-      }
-    } catch {
-      return [];
-    }
+  collect: (ctx) => Effect.sync(() => {
+    const entry = readUpdateCache();
+    const latest =
+      entry?.marker.kind === 'upgrade_available'
+        ? entry.marker.latest
+        : undefined;
     if (!latest) return [];
     return [
       {
         id: 'version_drift',
-        severity: 'warn',
+        severity: 'warn' as const,
         title: `gbrain ${latest} is available — you're on ${ctx.version}.`,
         detail: 'A newer release shipped fixes and features. Upgrading keeps the brain current.',
         fix: { command_argv: ['gbrain', 'upgrade'] },
@@ -33,5 +30,5 @@ export const collectVersion: AdvisorCollector = {
         ask_user: true,
       },
     ];
-  },
+  }),
 };

@@ -7,37 +7,39 @@
  * workspace_dependent (A1): needs the agent's workspace, so it no-ops over MCP.
  */
 
+import { Effect } from 'effect';
 import { currentRecommendedSet } from './recommended-set.ts';
 import { detectInstalledSlugs } from './../skillpack/post-install-advisory.ts';
-import type { AdvisorCollector, AdvisorFinding } from './types.ts';
+import type { AdvisorCollector } from './types.ts';
 
 export const collectUninstalledBundled: AdvisorCollector = {
   id: 'uninstalled-bundled',
-  collect: async (ctx) => {
+  collect: (ctx) => Effect.sync(() => {
     if (ctx.remote) return []; // A1: no workspace over MCP
     if (!ctx.workspace || !ctx.skillsDir) return [];
 
-    let installed: Set<string>;
-    try {
-      installed = detectInstalledSlugs(ctx.skillsDir, ctx.workspace);
-    } catch {
-      return [];
-    }
-    const missing = currentRecommendedSet().filter((s) => !installed.has(s.slug));
+    const installed = detectInstalledSlugs(ctx.skillsDir, ctx.workspace);
+    const missing = currentRecommendedSet().filter((skill) => !installed.has(skill.slug));
     if (missing.length === 0) return [];
 
-    const findings: AdvisorFinding[] = [
+    return [
       {
         id: 'uninstalled_bundled_skills',
-        severity: 'info',
+        severity: 'info' as const,
         title: `${missing.length} recommended skill${missing.length === 1 ? ' is' : 's are'} not installed in this workspace.`,
-        detail: missing.map((s) => s.slug).join(', '),
-        fix: { command_argv: ['gbrain', 'skillpack', 'scaffold', ...missing.map((s) => s.slug)] },
+        detail: missing.map((skill) => skill.slug).join(', '),
+        fix: {
+          command_argv: [
+            'gbrain',
+            'skillpack',
+            'scaffold',
+            ...missing.map((skill) => skill.slug),
+          ],
+        },
         collector: 'uninstalled-bundled',
         ask_user: true,
         workspace_dependent: true,
       },
     ];
-    return findings;
-  },
+  }),
 };

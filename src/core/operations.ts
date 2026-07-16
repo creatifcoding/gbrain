@@ -9,6 +9,7 @@ import { createHash } from 'crypto';
 import { Cause, Effect, Exit } from 'effect';
 import type { GbrainError } from './effect/errors.ts';
 import {
+  BrainMigrations,
   BrainEngineResource,
   BrainSql,
   BrainStore,
@@ -16,6 +17,8 @@ import {
   type BrainTransactor,
 } from './effect/services.ts';
 import { legacyPromise } from './effect/legacy-async.ts';
+import { runAdvisor } from './advisor/run.ts';
+import { VERSION } from '../version.ts';
 import { makeMinionQueueService, type MinionQueueEffectService } from './minions/effect-services.ts';
 import { AiGateway } from './ai/gateway.ts';
 import { BudgetExhausted, type BudgetTrackerService } from './budget/budget-tracker.ts';
@@ -2520,19 +2523,18 @@ const advisor: Operation = {
     'because diagnostics are not prose skills).',
   params: {},
   handler: (ctx) => Effect.gen(function* () {
-    const { engine } = yield* BrainEngineResource;
+    const store = yield* BrainStore;
     // Publish gate: a remote caller needs mcp.publish_advisor=true. Local
     // (ctx.remote === false) callers bypass — the trust boundary is the OS.
     if (ctx.remote !== false) {
-      let enabled = false;
-      const configResult = yield* Effect.exit(legacyPromise(() => engine.getConfig('mcp.publish_advisor')));
-      if (Exit.isSuccess(configResult)) {
-        enabled = configResult.value != null
+      const configResult = yield* Effect.exit(
+        store.getConfig('mcp.publish_advisor'),
+      );
+      const enabled = Exit.isSuccess(configResult)
+        ? configResult.value != null
           ? configResult.value === 'true'
-          : ctx.config?.mcp?.publish_advisor === true;
-      } else {
-        enabled = ctx.config?.mcp?.publish_advisor === true;
-      }
+          : ctx.config?.mcp?.publish_advisor === true
+        : ctx.config?.mcp?.publish_advisor === true;
       if (!enabled) {
         return yield* Effect.fail(new OperationError(
           'permission_denied',
@@ -2541,20 +2543,18 @@ const advisor: Operation = {
         ));
       }
     }
-    const { runAdvisor } = yield* legacyPromise(() => import('./advisor/run.ts'));
-    const { VERSION } = yield* legacyPromise(() => import('../version.ts'));
+
     // Over MCP there is no agent workspace on the server side: remote=true makes
     // runAdvisor drop workspace-dependent collectors (A1). The op never writes
     // history or nag state — it is strictly read-only.
-    return yield* legacyPromise(() => runAdvisor({
-      engine,
+    return yield* runAdvisor({
       config: ctx.config,
       version: VERSION,
       workspace: null,
       skillsDir: null,
       now: new Date(),
       remote: ctx.remote !== false,
-    }));
+    });
   }),
   scope: 'read',
   // NOT localOnly — exposed over MCP (E1) behind mcp.publish_advisor.

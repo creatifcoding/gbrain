@@ -7,21 +7,15 @@
  * while a remote-MCP brain serves agents (they'd hit an empty list_skills).
  */
 
+import { Effect } from 'effect';
+import { BrainStore } from '../effect/services.ts';
 import type { AdvisorCollector, AdvisorFinding } from './types.ts';
 
-async function dbBool(ctx: { engine: { getConfig(k: string): Promise<string | null> } }, key: string): Promise<boolean | null> {
-  try {
-    const v = await ctx.engine.getConfig(key);
-    if (v == null) return null;
-    return v === 'true';
-  } catch {
-    return null;
-  }
-}
 
 export const collectSetupSmells: AdvisorCollector = {
   id: 'setup-smells',
-  collect: async (ctx) => {
+  collect: (ctx) => Effect.gen(function* () {
+    const store = yield* BrainStore;
     const findings: AdvisorFinding[] = [];
     const cfg = ctx.config ?? ({} as typeof ctx.config);
 
@@ -37,7 +31,6 @@ export const collectSetupSmells: AdvisorCollector = {
         ask_user: true,
       });
     } else if (!cfg.embedding_model && !cfg.zeroentropy_api_key && !process.env.ZEROENTROPY_API_KEY) {
-      // Default provider needs a key; none present anywhere → embeds will fail.
       findings.push({
         id: 'embedding_key_missing',
         severity: 'warn',
@@ -52,7 +45,10 @@ export const collectSetupSmells: AdvisorCollector = {
     // Remote-MCP brain serving agents but skill publishing is off → agents hit
     // an empty list_skills and never learn what the brain can do.
     if (cfg.remote_mcp) {
-      const publishDb = await dbBool(ctx, 'mcp.publish_skills');
+      const publishDb = yield* store.getConfig('mcp.publish_skills').pipe(
+        Effect.map((value) => value == null ? null : value === 'true'),
+        Effect.catch(() => Effect.succeed(null)),
+      );
       const publish = publishDb ?? cfg.mcp?.publish_skills === true;
       if (!publish) {
         findings.push({
@@ -68,5 +64,5 @@ export const collectSetupSmells: AdvisorCollector = {
     }
 
     return findings;
-  },
+  }),
 };

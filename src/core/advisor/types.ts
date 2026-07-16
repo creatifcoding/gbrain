@@ -8,9 +8,9 @@
  * confirm; see commands/advisor.ts). Same print-never-execute discipline as
  * post-install-advisory.ts.
  */
-
-import type { BrainEngine } from '../engine.ts';
+import type { Effect } from 'effect';
 import type { GBrainConfig } from '../config.ts';
+import type { BrainMigrations, BrainSql, BrainStore } from '../effect/services.ts';
 
 export type AdvisorSeverity = 'critical' | 'warn' | 'info';
 
@@ -50,9 +50,9 @@ export interface AdvisorFinding {
    */
   workspace_dependent?: boolean;
 }
+export type AdvisorServices = BrainStore | BrainSql | BrainMigrations;
 
 export interface AdvisorContext {
-  engine: BrainEngine;
   config: GBrainConfig;
   /** Serving gbrain version (src/version.ts VERSION). */
   version: string;
@@ -67,7 +67,9 @@ export interface AdvisorContext {
 
 export interface AdvisorCollector {
   id: string;
-  collect: (ctx: AdvisorContext) => Promise<AdvisorFinding[]>;
+  collect: (
+    ctx: AdvisorContext,
+  ) => Effect.Effect<AdvisorFinding[], unknown, AdvisorServices>;
 }
 
 export interface AdvisorReport {

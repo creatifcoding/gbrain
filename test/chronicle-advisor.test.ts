@@ -2,12 +2,36 @@
  * v0.42.x — Life Chronicle (#2390) advisor collector (Phase A.7).
  */
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
+import { Effect, Layer } from 'effect';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { collectChronicle } from '../src/core/advisor/collect-chronicle.ts';
 import type { AdvisorContext } from '../src/core/advisor/types.ts';
+import { BrainMigrations, BrainSql, BrainStore } from '../src/core/effect/services.ts';
+import { makeBrainSql } from '../src/core/effect/sql.ts';
+import { makeBrainStore } from '../src/core/effect/store.ts';
 
 let engine: PGLiteEngine;
-const ctx = (): AdvisorContext => ({ engine, remote: false } as unknown as AdvisorContext);
+const ctx = (): AdvisorContext => ({
+  config: {} as AdvisorContext['config'],
+  version: 'test',
+  workspace: null,
+  skillsDir: null,
+  now: new Date(),
+  remote: false,
+});
+
+function runCollector() {
+  const layer = Layer.mergeAll(
+    Layer.succeed(BrainStore, makeBrainStore(engine)),
+    Layer.succeed(BrainSql, makeBrainSql(engine)),
+    Layer.succeed(BrainMigrations, {
+      hasPending: () => Effect.succeed(false),
+    } as never),
+  );
+  return Effect.runPromise(
+    collectChronicle.collect(ctx()).pipe(Effect.provide(layer)),
+  );
+}
 
 beforeAll(async () => {
   engine = new PGLiteEngine();
@@ -24,7 +48,7 @@ beforeEach(async () => {
 describe('collectChronicle', () => {
   test('flags recent meetings with no timeline coverage', async () => {
     await engine.putPage('meetings/recent', { type: 'meeting', title: 'recent', compiled_truth: 'x'.repeat(120) });
-    const findings = await collectChronicle.collect(ctx());
+    const findings = await runCollector();
     const gap = findings.find((f) => f.id === 'chronicle_coverage_gap');
     expect(gap).toBeTruthy();
     expect(gap!.severity).toBe('info');
@@ -34,14 +58,14 @@ describe('collectChronicle', () => {
   test('flags unresolved ontology conflicts', async () => {
     await engine.mergeOntologyFact({ entitySlug: 'people/x', dimension: 'role', value: 'advisor', source: 'm/a', validFrom: '2026-05-01' });
     await engine.mergeOntologyFact({ entitySlug: 'people/x', dimension: 'role', value: 'founder', source: 'm/b', validFrom: '2026-01-01' });
-    const findings = await collectChronicle.collect(ctx());
+    const findings = await runCollector();
     const conflict = findings.find((f) => f.id === 'ontology_conflicts');
     expect(conflict).toBeTruthy();
     expect(conflict!.severity).toBe('warn');
   });
 
   test('no findings on a clean brain', async () => {
-    const findings = await collectChronicle.collect(ctx());
+    const findings = await runCollector();
     expect(findings).toHaveLength(0);
   });
 });
