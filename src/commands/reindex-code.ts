@@ -28,7 +28,7 @@ import type { BrainEngine } from '../core/engine.ts';
 import { loadConfig, type GBrainConfig } from '../core/config.ts';
 import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
 import { runWithAiGateway } from './ai-gateway-runtime.ts';
-import { importCodeFile } from '../core/import-file.ts';
+import { importCodeFile, makeGbrainImportLayerFromEngine } from '../core/import-file.ts';
 import { estimateTokens } from '../core/chunkers/code.ts';
 import { getEmbeddingModelName, estimateEmbeddingCostUsd } from '../core/embedding.ts';
 import { errorFor, serializeError } from '../core/errors.ts';
@@ -276,11 +276,11 @@ export const reindexCode = Effect.fn('ReindexCode.run')(
         return;
       }
 
-      yield* importCodeFile(engine, relativePath, row.compiled_truth, {
+      yield* importCodeFile(relativePath, row.compiled_truth, {
         noEmbed: opts.noEmbed,
         force: opts.force,
         sourceId: opts.sourceId,
-      }).pipe(
+      }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))).pipe(
         Effect.tap((result) => Effect.sync(() => {
           if (result.status === 'imported') reindexed++;
           else if (result.status === 'skipped') skipped++;

@@ -14,8 +14,9 @@ import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { setupDB, teardownDB, hasDatabase, getEngine } from './helpers.ts';
 import { chunkText } from '../../src/core/chunkers/recursive.ts';
 import { TAKES_FENCE_BEGIN, TAKES_FENCE_END } from '../../src/core/takes-fence.ts';
-import { importFromContent } from '../../src/core/import-file.ts';
+import { importFromContent, makeGbrainImportLayerFromEngine } from '../../src/core/import-file.ts';
 import { runGatewayTest } from '../helpers/ai-gateway.ts';
+import { Effect } from 'effect';
 
 const RUN = hasDatabase();
 const d = RUN ? describe : describe.skip;
@@ -78,7 +79,7 @@ d('chunker strip end-to-end via importFromContent', () => {
     const engine = getEngine();
     // Front-matter the body so parseMarkdown classifies it correctly
     const fmBody = `---\ntitle: Alice Strip Test\ntype: person\n---\n\n${PAGE_BODY}`;
-    await runGatewayTest(importFromContent(engine, 'people/alice-strip-test', fmBody, { noEmbed: true }));
+    await runGatewayTest(importFromContent('people/alice-strip-test', fmBody, { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
 
     // Read chunks back from DB
     const rows = await engine.executeRaw<{ chunk_text: string }>(

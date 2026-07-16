@@ -3,7 +3,7 @@ import { writeFileSync, mkdirSync, rmSync, symlinkSync, readdirSync, readFileSyn
 import { join } from 'path';
 import { Effect, Layer } from 'effect';
 import { AiGateway } from '../src/core/ai/gateway.ts';
-import { importFile, importFromContent } from '../src/core/import-file.ts';
+import { importFile, importFromContent, makeGbrainImportLayerFromEngine } from '../src/core/import-file.ts';
 import type { BrainEngine } from '../src/core/engine.ts';
 import { MARKDOWN_CHUNKER_VERSION } from '../src/core/chunkers/recursive.ts';
 
@@ -74,7 +74,7 @@ This is the compiled truth.
 `);
 
     const engine = mockEngine();
-    const result = await runImport(importFile(engine, filePath, 'concepts/test-page.md', { noEmbed: true }));
+    const result = await runImport(importFile(filePath, 'concepts/test-page.md', { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
 
     expect(result.status).toBe('imported');
     expect(result.slug).toBe('concepts/test-page');
@@ -101,7 +101,7 @@ This is the compiled truth.
     writeFileSync(filePath, bigContent);
 
     const engine = mockEngine();
-    const result = await runImport(importFile(engine, filePath, 'big-file.md', { noEmbed: true }));
+    const result = await runImport(importFile(filePath, 'big-file.md', { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
 
     expect(result.status).toBe('skipped');
     expect(result.error).toContain('too large');
@@ -123,7 +123,7 @@ Poisoned content that would overwrite people/elon.
 `);
 
     const engine = mockEngine();
-    const result = await runImport(importFile(engine, filePath, 'notes/random.md', { noEmbed: true }));
+    const result = await runImport(importFile(filePath, 'notes/random.md', { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
 
     expect(result.status).toBe('skipped');
     expect(result.error).toContain('people/elon');
@@ -146,7 +146,7 @@ Legit content.
 `);
 
     const engine = mockEngine();
-    const result = await runImport(importFile(engine, filePath, 'people/alice-smith.md', { noEmbed: true }));
+    const result = await runImport(importFile(filePath, 'people/alice-smith.md', { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
 
     expect(result.status).toBe('imported');
     expect(result.slug).toBe('people/alice-smith');
@@ -164,7 +164,7 @@ Content.
 `);
 
     const engine = mockEngine();
-    const result = await runImport(importFile(engine, filePath, 'concepts/from-path.md', { noEmbed: true }));
+    const result = await runImport(importFile(filePath, 'concepts/from-path.md', { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
 
     expect(result.status).toBe('imported');
     expect(result.slug).toBe('concepts/from-path');
@@ -186,7 +186,7 @@ Content.
     symlinkSync(realFile, linkPath);
 
     const engine = mockEngine();
-    const result = await runImport(importFile(engine, linkPath, 'symlink-file.md', { noEmbed: true }));
+    const result = await runImport(importFile(linkPath, 'symlink-file.md', { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
 
     expect(result.status).toBe('skipped');
     expect(result.error).toContain('symlink');
@@ -229,7 +229,7 @@ Same content.
       getPage: () => Promise.resolve({ content_hash: hash }),
     });
 
-    const result = await runImport(importFile(engine, filePath, 'concepts/unchanged.md', { noEmbed: true }));
+    const result = await runImport(importFile(filePath, 'concepts/unchanged.md', { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
     expect(result.status).toBe('skipped');
 
     const calls = (engine as any)._calls;
@@ -257,7 +257,7 @@ Content here.
       getPage: () => Promise.resolve(null),
     });
 
-    await runImport(importFile(engine, filePath, 'concepts/retag.md', { noEmbed: true }));
+    await runImport(importFile(filePath, 'concepts/retag.md', { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
 
     const calls = (engine as any)._calls;
     const removeCalls = calls.filter((c: any) => c.method === 'removeTag');
@@ -285,7 +285,7 @@ This is compiled truth content that should be chunked as compiled_truth source.
 `);
 
     const engine = mockEngine();
-    const result = await runImport(importFile(engine, filePath, 'concepts/chunked.md', { noEmbed: true }));
+    const result = await runImport(importFile(filePath, 'concepts/chunked.md', { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
 
     expect(result.status).toBe('imported');
     expect(result.chunks).toBeGreaterThanOrEqual(2);
@@ -311,7 +311,7 @@ One line.
 `);
 
     const engine = mockEngine();
-    const result = await runImport(importFile(engine, filePath, 'concepts/minimal.md', { noEmbed: true }));
+    const result = await runImport(importFile(filePath, 'concepts/minimal.md', { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
 
     expect(result.status).toBe('imported');
     expect(result.chunks).toBeGreaterThanOrEqual(1);
@@ -328,7 +328,7 @@ Just compiled truth, no timeline separator.
 `);
 
     const engine = mockEngine();
-    const result = await runImport(importFile(engine, filePath, 'concepts/empty-tl.md', { noEmbed: true }));
+    const result = await runImport(importFile(filePath, 'concepts/empty-tl.md', { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
 
     expect(result.status).toBe('imported');
 
@@ -352,7 +352,7 @@ Content to chunk but not embed.
 `);
 
     const engine = mockEngine();
-    const result = await runImport(importFile(engine, filePath, 'concepts/no-embed.md', { noEmbed: true }));
+    const result = await runImport(importFile(filePath, 'concepts/no-embed.md', { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
 
     expect(result.status).toBe('imported');
     const calls = (engine as any)._calls;
@@ -373,7 +373,7 @@ Content to chunk but not embed.
     const bigContent = '---\ntitle: Big\n---\n' + 'x'.repeat(5_100_000);
 
     const engine = mockEngine();
-    const result = await runImport(importFromContent(engine, 'big-slug', bigContent, { noEmbed: true }));
+    const result = await runImport(importFromContent('big-slug', bigContent, { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
 
     expect(result.status).toBe('skipped');
     expect(result.error).toContain('too large');
@@ -389,7 +389,7 @@ Content to chunk but not embed.
     const bigContent = fourByteChar.repeat(2_600_000);
 
     const engine = mockEngine();
-    const result = await runImport(importFromContent(engine, 'emoji-slug', bigContent, { noEmbed: true }));
+    const result = await runImport(importFromContent('emoji-slug', bigContent, { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
 
     expect(result.status).toBe('skipped');
     expect(result.error).toContain('too large');
@@ -402,7 +402,7 @@ Content to chunk but not embed.
     const content = '---\ntitle: Borderline\n---\n' + 'x'.repeat(4_900_000);
 
     const engine = mockEngine();
-    const result = await runImport(importFromContent(engine, 'borderline-slug', content, { noEmbed: true }));
+    const result = await runImport(importFromContent('borderline-slug', content, { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
 
     expect(result.status).toBe('imported');
   });
@@ -423,7 +423,7 @@ ${longText}
 `);
 
     const engine = mockEngine();
-    await runImport(importFile(engine, filePath, 'concepts/indexed.md', { noEmbed: true }));
+    await runImport(importFile(filePath, 'concepts/indexed.md', { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
 
     const calls = (engine as any)._calls;
     const chunkCall = calls.find((c: any) => c.method === 'upsertChunks');
@@ -449,7 +449,7 @@ title: Xiaomi
 Body text.
 `);
     const engine = mockEngine();
-    const result = await runImport(importFile(engine, filePath, '小米.md', { noEmbed: true }));
+    const result = await runImport(importFile(filePath, '小米.md', { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
     expect(result.status).toBe('imported');
     expect(result.slug).toBe('小米');
     const putCall = (engine as any)._calls.find((c: any) => c.method === 'putPage');
@@ -470,7 +470,7 @@ slug: projects/launch
 Lifting off.
 `);
     const engine = mockEngine();
-    const result = await runImport(importFile(engine, filePath, '🚀.md', { noEmbed: true }));
+    const result = await runImport(importFile(filePath, '🚀.md', { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
     expect(result.status).toBe('imported');
     expect(result.slug).toBe('projects/launch');
     const putCall = (engine as any)._calls.find((c: any) => c.method === 'putPage');
@@ -487,7 +487,7 @@ Lifting off.
 just content.
 `);
     const engine = mockEngine();
-    const result = await runImport(importFile(engine, filePath, '🌟🚀.md', { noEmbed: true }));
+    const result = await runImport(importFile(filePath, '🌟🚀.md', { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
     expect(result.status).toBe('skipped');
     expect(result.error).toContain('no usable slug');
     expect(result.error).toContain('ASCII / Chinese / Japanese / Korean');
@@ -508,7 +508,7 @@ slug: people/elon
 Hijack.
 `);
     const engine = mockEngine();
-    const result = await runImport(importFile(engine, filePath, 'notes/antispoof-cjk-wave.md', { noEmbed: true }));
+    const result = await runImport(importFile(filePath, 'notes/antispoof-cjk-wave.md', { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
     expect(result.status).toBe('skipped');
     expect(result.error).toContain('does not match');
     expect((engine as any)._calls.length).toBe(0);
@@ -524,7 +524,7 @@ title: Has source path
 Content.
 `);
     const engine = mockEngine();
-    await runImport(importFile(engine, filePath, 'concepts/cjk-source-path.md', { noEmbed: true }));
+    await runImport(importFile(filePath, 'concepts/cjk-source-path.md', { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
     const putCall = (engine as any)._calls.find((c: any) => c.method === 'putPage');
     expect(putCall).toBeTruthy();
     expect(putCall.args[1].chunker_version).toBe(MARKDOWN_CHUNKER_VERSION);
@@ -580,7 +580,7 @@ remember to follow up
         return Promise.resolve(null);
       },
     });
-    const r1 = await runImport(importFromContent(engine1, 'inbox/test', content1, { noEmbed: true }));
+    const r1 = await runImport(importFromContent('inbox/test', content1, { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine1))));
     firstStatus = r1.status;
     expect(firstStatus).toBe('imported');
     expect(firstHash).toBeTruthy();
@@ -594,7 +594,7 @@ remember to follow up
         return Promise.resolve(null);
       },
     });
-    const r2 = await runImport(importFromContent(engine2, 'inbox/test', content2, { noEmbed: true }));
+    const r2 = await runImport(importFromContent('inbox/test', content2, { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine2))));
     secondStatus = r2.status;
     expect(secondStatus).toBe('skipped'); // hash matched
     expect(secondHash).toBeUndefined(); // putPage NOT called (short-circuited)
@@ -627,7 +627,7 @@ edited body
         return Promise.resolve(null);
       },
     });
-    await runImport(importFromContent(engine1, 'inbox/test', content1, { noEmbed: true }));
+    await runImport(importFromContent('inbox/test', content1, { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine1))));
 
     const engine2 = mockEngine({
       getPage: () => Promise.resolve({ content_hash: firstHash } as any),
@@ -636,7 +636,7 @@ edited body
         return Promise.resolve(null);
       },
     });
-    const r2 = await runImport(importFromContent(engine2, 'inbox/test', content2, { noEmbed: true }));
+    const r2 = await runImport(importFromContent('inbox/test', content2, { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine2))));
     expect(r2.status).toBe('imported'); // body changed, hash differs, re-imported
     expect(secondHash).toBeTruthy();
     expect(secondHash).not.toBe(firstHash);
@@ -671,7 +671,7 @@ body
         return Promise.resolve(null);
       },
     });
-    await runImport(importFromContent(engine1, 'concepts/x', content1, { noEmbed: true }));
+    await runImport(importFromContent('concepts/x', content1, { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine1))));
 
     const engine2 = mockEngine({
       getPage: () => Promise.resolve({ content_hash: firstHash } as any),
@@ -680,7 +680,7 @@ body
         return Promise.resolve(null);
       },
     });
-    const r2 = await runImport(importFromContent(engine2, 'concepts/x', content2, { noEmbed: true }));
+    const r2 = await runImport(importFromContent('concepts/x', content2, { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine2))));
     expect(r2.status).toBe('imported'); // tags changed, hash differs
     expect(secondHash).not.toBe(firstHash);
   });
@@ -714,7 +714,7 @@ body unchanged
         return Promise.resolve(null);
       },
     });
-    await runImport(importFromContent(engine1, 'inbox/y', content1, { noEmbed: true }));
+    await runImport(importFromContent('inbox/y', content1, { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine1))));
 
     const engine2 = mockEngine({
       getPage: () => Promise.resolve({ content_hash: firstHash } as any),
@@ -723,7 +723,7 @@ body unchanged
         return Promise.resolve(null);
       },
     });
-    const r2 = await runImport(importFromContent(engine2, 'inbox/y', content2, { noEmbed: true }));
+    const r2 = await runImport(importFromContent('inbox/y', content2, { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine2))));
     shortCircuited = r2.status === 'skipped';
     expect(shortCircuited).toBe(true);
   });

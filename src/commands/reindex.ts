@@ -27,7 +27,7 @@ import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
 import { runWithAiGateway } from './ai-gateway-runtime.ts';
 import { setCliExitVerdict } from '../core/cli-force-exit.ts';
 import { MARKDOWN_CHUNKER_VERSION } from '../core/chunkers/recursive.ts';
-import { importFromContent, importFromFile } from '../core/import-file.ts';
+import { importFromContent, importFromFile, makeGbrainImportLayerFromEngine } from '../core/import-file.ts';
 import { serializeMarkdown } from '../core/markdown.ts';
 import { createProgress } from '../core/progress.ts';
 import { getCliOptions, cliOptsToProgressOptions } from '../core/cli-options.ts';
@@ -36,6 +36,7 @@ import { resolve } from 'path';
 // v0.41.15.0 (T10, D9): per-batch parallel workers.
 import { runSlidingPool } from '../core/worker-pool.ts';
 import { resolveWorkersWithClamp } from '../core/sync-concurrency.ts';
+import { Effect } from 'effect';
 
 interface ReindexOpts {
   /** Cap total pages reindexed. Useful for triage runs on huge brains. */
@@ -215,12 +216,12 @@ export async function runReindex(engine: BrainEngine, args: string[]): Promise<R
           if (row.source_path && repoPath) {
             const absPath = resolve(repoPath, row.source_path);
             if (existsSync(absPath)) {
-              await runWithAiGateway(buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }), importFromFile(engine, absPath, row.source_path, {
+              await runWithAiGateway(buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }), importFromFile(absPath, row.source_path, {
                 noEmbed: !!opts.noEmbed,
                 sourceId: row.source_id,
                 inferFrontmatter: false,
                 forceRechunk: true,
-              }));
+              }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
               reindexed++;
               return;
             }
@@ -242,11 +243,11 @@ export async function runReindex(engine: BrainEngine, args: string[]): Promise<R
             page.timeline ?? '',
             { type: page.type, title: page.title, tags },
           );
-          await runWithAiGateway(buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }), importFromContent(engine, row.slug, fullMarkdown, {
+          await runWithAiGateway(buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }), importFromContent(row.slug, fullMarkdown, {
             sourceId: row.source_id,
             noEmbed: !!opts.noEmbed,
             forceRechunk: true,
-          }));
+          }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
           reindexed++;
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);

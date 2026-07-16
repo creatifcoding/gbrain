@@ -8,9 +8,10 @@ import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:tes
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { resetPgliteState } from '../helpers/reset-pglite.ts';
 import { applyAliasHop } from '../../src/core/search/hybrid.ts';
-import { importFromContent } from '../../src/core/import-file.ts';
+import { importFromContent, makeGbrainImportLayerFromEngine } from '../../src/core/import-file.ts';
 import type { SearchResult } from '../../src/core/types.ts';
 import { runGatewayTest } from '../helpers/ai-gateway.ts';
+import { Effect } from 'effect';
 
 let engine: PGLiteEngine;
 
@@ -40,12 +41,7 @@ describe('pre-migration (no page_aliases table) fail-open', () => {
 
   test('importFromContent with frontmatter aliases does not throw (projection swallows table-missing)', async () => {
     const md = `---\ntype: note\ntitle: X\naliases: [Hall of Light]\n---\nbody`;
-    const res = await runGatewayTest(importFromContent(
-      engine,
-      'p/x',
-      md,
-      { sourceId: 'default', noEmbed: true },
-    ));
+    const res = await runGatewayTest(importFromContent('p/x', md, { sourceId: 'default', noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
     expect(res.status).toBe('imported'); // page write succeeded despite no alias table
   });
 

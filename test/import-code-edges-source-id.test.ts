@@ -18,9 +18,10 @@
 
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
-import { importCodeFile } from '../src/core/import-file.ts';
+import { importCodeFile, makeGbrainImportLayerFromEngine } from '../src/core/import-file.ts';
 import { runSources } from '../src/commands/sources.ts';
 import { runGatewayTest } from './helpers/ai-gateway.ts';
+import { Effect } from 'effect';
 
 let engine: PGLiteEngine;
 
@@ -33,18 +34,8 @@ beforeAll(async () => {
   // Same fixture shape as cathedral-ii-brainbench: runner() calls helper(),
   // Layer 5 edge extraction captures the unresolved 'calls' edge — but here
   // the import is pinned to a non-default source.
-  await runGatewayTest(importCodeFile(
-    engine,
-    'src/a.ts',
-    'export function runner() { return helper(); }\n',
-    { noEmbed: true, sourceId: 'testsrc' },
-  ));
-  await runGatewayTest(importCodeFile(
-    engine,
-    'src/b.ts',
-    'export function helper() { return 42; }\n',
-    { noEmbed: true, sourceId: 'testsrc' },
-  ));
+  await runGatewayTest(importCodeFile('src/a.ts', 'export function runner() { return helper(); }\n', { noEmbed: true, sourceId: 'testsrc' }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
+  await runGatewayTest(importCodeFile('src/b.ts', 'export function helper() { return 42; }\n', { noEmbed: true, sourceId: 'testsrc' }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
 }, 60_000);
 
 afterAll(async () => {
@@ -85,18 +76,8 @@ describe('importCodeFile — source_id stamped on extracted call-graph edges', (
     // If its edges were stamped NULL, the matching scoped query
     // getCallersOf(sym, { sourceId: 'default' }) — a worktree pinned to
     // default, --source default, GBRAIN_SOURCE=default — would miss them.
-    await runGatewayTest(importCodeFile(
-      engine,
-      'src/c.ts',
-      'export function unscopedRunner() { return unscopedHelper(); }\n',
-      { noEmbed: true },
-    ));
-    await runGatewayTest(importCodeFile(
-      engine,
-      'src/d.ts',
-      'export function unscopedHelper() { return 7; }\n',
-      { noEmbed: true },
-    ));
+    await runGatewayTest(importCodeFile('src/c.ts', 'export function unscopedRunner() { return unscopedHelper(); }\n', { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
+    await runGatewayTest(importCodeFile('src/d.ts', 'export function unscopedHelper() { return 7; }\n', { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
 
     const rows = await engine.executeRaw<{ source_id: string | null }>(
       `SELECT source_id FROM code_edges_symbol WHERE from_symbol_qualified = $1`,

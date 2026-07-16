@@ -26,9 +26,10 @@
 
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
-import { importFromContent } from '../../src/core/import-file.ts';
+import { importFromContent, makeGbrainImportLayerFromEngine } from '../../src/core/import-file.ts';
 import { runGatewayTest } from '../helpers/ai-gateway.ts';
 import { MARKDOWN_CHUNKER_VERSION } from '../../src/core/chunkers/recursive.ts';
+import { Effect } from 'effect';
 
 const STUB_DIMS = 1280;
 
@@ -41,7 +42,7 @@ const embedderInputs: string[][] = [];
 
 function importContent(slug: string, content: string) {
   return runGatewayTest(
-    importFromContent(engine, slug, content, { sourceId: 'default' }),
+    importFromContent(slug, content, { sourceId: 'default' }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))),
     {
       config: {
         embedding_model: 'openai:text-embedding-3-large',

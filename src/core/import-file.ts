@@ -2,7 +2,7 @@ import { readFileSync, statSync, lstatSync } from 'fs';
 import { basename, extname } from 'path';
 import { createHash } from 'crypto';
 import { marked } from 'marked';
-import { Effect, Schema, Semaphore } from 'effect';
+import { Context, Effect, Layer, Schema, Semaphore } from 'effect';
 import type { BrainEngine, FileSpec } from './engine.ts';
 import { parseMarkdown } from './markdown.ts';
 import { chunkText } from './chunkers/recursive.ts';
@@ -1694,27 +1694,89 @@ const importFailure = (operation: string, cause: unknown) =>
     message: cause instanceof Error ? cause.message : 'import operation failed',
   });
 
-/**
- * Effect-native import API. Each operation crosses the raw engine/filesystem
- * boundary once, preserving the original per-page transaction as an atomic
- * unit while making interruption and failure visible to upstream workflows.
- */
-export const importFromContent = importFromContentUnsafe;
+type WithoutEngine<Args extends ReadonlyArray<unknown>> =
+  Args extends readonly [BrainEngine, ...infer Rest] ? Rest : never;
 
-export const importFromFile = importFromFileUnsafe;
+export interface GbrainImportService {
+  readonly importFromContent: (
+    ...args: WithoutEngine<Parameters<typeof importFromContentUnsafe>>
+  ) => ReturnType<typeof importFromContentUnsafe>;
+  readonly importFromFile: (
+    ...args: WithoutEngine<Parameters<typeof importFromFileUnsafe>>
+  ) => ReturnType<typeof importFromFileUnsafe>;
+  readonly importCodeFile: (
+    ...args: WithoutEngine<Parameters<typeof importCodeFileUnsafe>>
+  ) => ReturnType<typeof importCodeFileUnsafe>;
+  readonly importImageFile: (
+    ...args: WithoutEngine<Parameters<typeof importImageFileUnsafe>>
+  ) => ReturnType<typeof importImageFileUnsafe>;
+  readonly withImportTransaction: (
+    ...args: WithoutEngine<Parameters<typeof withImportTransactionUnsafe>>
+  ) => Effect.Effect<void, ImportFileError>;
+}
+
+export class GbrainImport extends Context.Service<GbrainImport, GbrainImportService>()(
+  '@gbrain/core/import/GbrainImport',
+) {}
+
+/**
+ * Foreign adapter for the legacy database driver. Domain callers consume
+ * GbrainImport; only runtime composition and tests may supply a raw engine.
+ */
+export function makeGbrainImport(engine: BrainEngine): GbrainImportService {
+  return GbrainImport.of({
+    importFromContent: (...args) => importFromContentUnsafe(engine, ...args),
+    importFromFile: (...args) => importFromFileUnsafe(engine, ...args),
+    importCodeFile: (...args) => importCodeFileUnsafe(engine, ...args),
+    importImageFile: (...args) => importImageFileUnsafe(engine, ...args),
+    withImportTransaction: (...args) =>
+      Effect.tryPromise({
+        try: () => withImportTransactionUnsafe(engine, ...args),
+        catch: (cause) => importFailure('withImportTransaction', cause),
+      }),
+  });
+}
+
+export function makeGbrainImportLayerFromEngine(
+  engine: BrainEngine,
+): Layer.Layer<GbrainImport> {
+  return Layer.succeed(GbrainImport, makeGbrainImport(engine));
+}
+
+export const importFromContent = Effect.fn('GbrainImport.importFromContent')(
+  function*(...args: WithoutEngine<Parameters<typeof importFromContentUnsafe>>) {
+    const service = yield* GbrainImport;
+    return yield* service.importFromContent(...args);
+  },
+);
+
+export const importFromFile = Effect.fn('GbrainImport.importFromFile')(
+  function*(...args: WithoutEngine<Parameters<typeof importFromFileUnsafe>>) {
+    const service = yield* GbrainImport;
+    return yield* service.importFromFile(...args);
+  },
+);
 
 export const importFile = importFromFile;
 
-export const importCodeFile = importCodeFileUnsafe;
+export const importCodeFile = Effect.fn('GbrainImport.importCodeFile')(
+  function*(...args: WithoutEngine<Parameters<typeof importCodeFileUnsafe>>) {
+    const service = yield* GbrainImport;
+    return yield* service.importCodeFile(...args);
+  },
+);
 
-export const importImageFile = importImageFileUnsafe;
+export const importImageFile = Effect.fn('GbrainImport.importImageFile')(
+  function*(...args: WithoutEngine<Parameters<typeof importImageFileUnsafe>>) {
+    const service = yield* GbrainImport;
+    return yield* service.importImageFile(...args);
+  },
+);
 
 export const withImportTransaction = Effect.fn('GbrainImport.withImportTransaction')(
-  function*(...args: Parameters<typeof withImportTransactionUnsafe>) {
-    return yield* Effect.tryPromise({
-      try: () => withImportTransactionUnsafe(...args),
-      catch: (cause) => importFailure('withImportTransaction', cause),
-    });
+  function*(...args: WithoutEngine<Parameters<typeof withImportTransactionUnsafe>>) {
+    const service = yield* GbrainImport;
+    return yield* service.withImportTransaction(...args);
   },
 );
 

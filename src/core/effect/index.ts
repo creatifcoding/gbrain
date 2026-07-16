@@ -56,6 +56,12 @@ export { makeBrainStorageLayer } from './storage-layer.ts';
 export { makeBrainLiveQuery, makeBrainLiveQueryLayer } from './live-query.ts';
 export { makeBrainStore, makeBrainStoreLayer } from './store.ts';
 export {
+  GbrainImport,
+  makeGbrainImport,
+  makeGbrainImportLayerFromEngine,
+} from '../import-file.ts';
+export type { GbrainImportService } from '../import-file.ts';
+export {
   makeBrainReservedSessionLayer,
   makeBrainSqlLayer,
   makeBrainStorageSqlLayer,

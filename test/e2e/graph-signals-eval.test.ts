@@ -35,10 +35,11 @@ import {
   resetTables,
 } from '../../src/eval/longmemeval/harness.ts';
 import { haystackToPages, type LongMemEvalQuestion } from '../../src/eval/longmemeval/adapter.ts';
-import { importFromContent } from '../../src/core/import-file.ts';
+import { importFromContent, makeGbrainImportLayerFromEngine } from '../../src/core/import-file.ts';
 import { hybridSearch } from '../../src/core/search/hybrid.ts';
 import type { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { runGatewayTest } from '../helpers/ai-gateway.ts';
+import { Effect } from 'effect';
 
 const FIXTURE_PATH = join(import.meta.dir, '..', 'fixtures', 'longmemeval-mini.jsonl');
 const TOP_K = 5;
@@ -72,7 +73,7 @@ async function runQuestion(
   await runGatewayTest(resetTables(engine));
   const pages = haystackToPages(q);
   for (const p of pages) {
-    await runGatewayTest(importFromContent(engine, p.slug, p.content, { noEmbed: true }));
+    await runGatewayTest(importFromContent(p.slug, p.content, { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
   }
   // Keyword-only path is most stable on tiny fixtures with no embedder.
   // Use hybridSearch which honors per-call graph_signals override

@@ -34,7 +34,7 @@ import type { EffectMinionHandler } from '../types.ts';
 import type { BrainEngine } from '../../engine.ts';
 import type { IngestionEvent } from '../../ingestion/types.ts';
 import { validateIngestionEvent } from '../../ingestion/types.ts';
-import { importFromContent } from '../../import-file.ts';
+import { importFromContent, makeGbrainImportLayerFromEngine } from '../../import-file.ts';
 
 export interface IngestCaptureResult {
   slug: string;
@@ -114,7 +114,7 @@ export function makeIngestCaptureHandler(engine: BrainEngine): EffectMinionHandl
     // by passing { noEmbed: false } in job.data.
     const noEmbed = (data as { noEmbed?: unknown }).noEmbed !== false;
 
-    const result = yield* importFromContent(engine, slug, event.content, { noEmbed });
+    const result = yield* importFromContent(slug, event.content, { noEmbed }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine)));
     return {
       slug,
       status: result.status === 'imported' || result.status === 'skipped'

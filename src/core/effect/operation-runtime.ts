@@ -4,6 +4,7 @@ import { makeBudgetTrackerLayer } from '../budget/budget-tracker.ts';
 import { buildGatewayConfig } from '../ai/build-gateway-config.ts';
 import { makeAiGatewayLiveLayer } from '../ai/provider-adapter-live.ts';
 import type { BrainEngine } from '../engine.ts';
+import { GbrainImport, makeGbrainImport } from '../import-file.ts';
 import type {
   Operation,
   OperationContext,
@@ -11,8 +12,10 @@ import type {
   OperationServices,
 } from '../operations.ts';
 import { makeBrainStore } from './store.ts';
+import { makeBrainProductionMigrations } from './production-migrations.ts';
 import {
   BrainEngineResource,
+  BrainMigrations,
   BrainReservedSession,
   BrainSql,
   BrainStore,
@@ -35,7 +38,7 @@ export function makeOperationServices(engine: BrainEngine): Context.Context<Oper
     withReserved: (body) => withReserved(engine, body),
   };
 
-  return Context.add(
+  const storage = Context.add(
     Context.add(
       Context.add(
         Context.add(
@@ -51,6 +54,12 @@ export function makeOperationServices(engine: BrainEngine): Context.Context<Oper
     ),
     BrainReservedSession,
     reservedSession,
+  );
+  const withImport = Context.add(storage, GbrainImport, makeGbrainImport(engine));
+  return Context.add(
+    withImport,
+    BrainMigrations,
+    makeBrainProductionMigrations(engine, reservedSession),
   );
 }
 

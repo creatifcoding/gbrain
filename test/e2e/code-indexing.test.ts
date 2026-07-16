@@ -16,10 +16,11 @@
 
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
-import { importCodeFile } from '../../src/core/import-file.ts';
+import { importCodeFile, makeGbrainImportLayerFromEngine } from '../../src/core/import-file.ts';
 import { runGatewayTest } from '../helpers/ai-gateway.ts';
 import { findCodeDef } from '../../src/commands/code-def.ts';
 import { findCodeRefs } from '../../src/commands/code-refs.ts';
+import { Effect } from 'effect';
 
 let engine: PGLiteEngine;
 
@@ -228,11 +229,11 @@ beforeAll(async () => {
   // signal is the same shape at 25 as at 50.
   const names = ['Auth', 'Cache', 'Queue', 'Router', 'Store'];
   for (const n of names) {
-    await runGatewayTest(importCodeFile(engine, `src/${n.toLowerCase()}.ts`, generateTsFile(n), { noEmbed: true }));
-    await runGatewayTest(importCodeFile(engine, `python/${n.toLowerCase()}.py`, generatePyFile(n), { noEmbed: true }));
-    await runGatewayTest(importCodeFile(engine, `go/${n.toLowerCase()}.go`, generateGoFile(n), { noEmbed: true }));
-    await runGatewayTest(importCodeFile(engine, `rust/${n.toLowerCase()}.rs`, generateRustFile(n), { noEmbed: true }));
-    await runGatewayTest(importCodeFile(engine, `java/${n}.java`, generateJavaFile(n), { noEmbed: true }));
+    await runGatewayTest(importCodeFile(`src/${n.toLowerCase()}.ts`, generateTsFile(n), { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
+    await runGatewayTest(importCodeFile(`python/${n.toLowerCase()}.py`, generatePyFile(n), { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
+    await runGatewayTest(importCodeFile(`go/${n.toLowerCase()}.go`, generateGoFile(n), { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
+    await runGatewayTest(importCodeFile(`rust/${n.toLowerCase()}.rs`, generateRustFile(n), { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
+    await runGatewayTest(importCodeFile(`java/${n}.java`, generateJavaFile(n), { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
   }
   // v0.41 D2 wave: 92-migration replay + SQL grammar load can push the
   // default 5s beforeAll budget on slower CI runners; bump explicitly.
@@ -332,7 +333,7 @@ describe('BrainBench code — edge cases', () => {
     const firstResult = await findCodeDef(engine, 'AuthService', { language: 'typescript' });
     const count1 = firstResult.length;
     // Re-import — content_hash matches, so should skip.
-    await runGatewayTest(importCodeFile(engine, 'src/auth.ts', generateTsFile('Auth'), { noEmbed: true }));
+    await runGatewayTest(importCodeFile('src/auth.ts', generateTsFile('Auth'), { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
     const secondResult = await findCodeDef(engine, 'AuthService', { language: 'typescript' });
     // Same symbol count — no duplication.
     expect(secondResult.length).toBe(count1);
@@ -393,7 +394,7 @@ CREATE VIEW active_users_dashboard_summary_view_long_enough_to_split AS
 `;
 
   test('SQL import produces page with type=code + page_kind=code', async () => {
-    await runGatewayTest(importCodeFile(engine, 'migrations/001_users.sql', SQL_FIXTURE, { noEmbed: true }));
+    await runGatewayTest(importCodeFile('migrations/001_users.sql', SQL_FIXTURE, { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
     const rows = await engine.executeRaw<{ type: string; page_kind: string }>(
       `SELECT type, page_kind FROM pages WHERE slug = $1`,
       ['migrations-001_users-sql'],
@@ -472,7 +473,7 @@ CREATE TRIGGER users_long_audit_trigger_for_role_changes
   WHEN (OLD.email IS DISTINCT FROM NEW.email)
   EXECUTE FUNCTION log_email_change_long_function_name();
 `;
-    await runGatewayTest(importCodeFile(engine, 'migrations/002_audit.sql', sql, { noEmbed: true }));
+    await runGatewayTest(importCodeFile('migrations/002_audit.sql', sql, { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
     const typeRows = await engine.executeRaw<{ symbol_type: string }>(
       `SELECT symbol_type FROM content_chunks
        WHERE page_id = (SELECT id FROM pages WHERE slug = $1)
@@ -509,7 +510,7 @@ SELECT u.id, u.email FROM users u WHERE u.deleted_at IS NULL ORDER BY u.created_
 INSERT INTO audit_log (event_type, user_id, payload) VALUES ('login', 42, '{"ip":"1.2.3.4"}'::jsonb);
 UPDATE users SET last_login_at = NOW() WHERE id = 42 AND deleted_at IS NULL;
 `;
-    await runGatewayTest(importCodeFile(engine, 'queries/lib.sql', dmlOnly, { noEmbed: true }));
+    await runGatewayTest(importCodeFile('queries/lib.sql', dmlOnly, { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
     const pageRow = await engine.executeRaw<{ type: string; page_kind: string }>(
       `SELECT type, page_kind FROM pages WHERE slug = 'queries-lib-sql'`,
     );
@@ -526,11 +527,11 @@ UPDATE users SET last_login_at = NOW() WHERE id = 42 AND deleted_at IS NULL;
 
   test('Re-importing same SQL file is idempotent (content_hash short-circuit)', async () => {
     const sql = 'CREATE TABLE idempotent_test_table_long_name_for_no_merge (id INT, name TEXT, value TEXT, created TIMESTAMP);';
-    await runGatewayTest(importCodeFile(engine, 'migrations/003_idem.sql', sql, { noEmbed: true }));
+    await runGatewayTest(importCodeFile('migrations/003_idem.sql', sql, { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
     const before = await findCodeDef(engine, 'idempotent_test_table_long_name_for_no_merge', { language: 'sql' });
     const count1 = before.length;
     // Re-import: content_hash unchanged → should not duplicate chunks.
-    await runGatewayTest(importCodeFile(engine, 'migrations/003_idem.sql', sql, { noEmbed: true }));
+    await runGatewayTest(importCodeFile('migrations/003_idem.sql', sql, { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
     const after = await findCodeDef(engine, 'idempotent_test_table_long_name_for_no_merge', { language: 'sql' });
     expect(after.length).toBe(count1);
   });

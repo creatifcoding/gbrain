@@ -12,8 +12,9 @@
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { resetPgliteState } from './helpers/reset-pglite.ts';
-import { importFromContent } from '../src/core/import-file.ts';
+import { importFromContent, makeGbrainImportLayerFromEngine } from '../src/core/import-file.ts';
 import { runGatewayTest } from './helpers/ai-gateway.ts';
+import { Effect } from 'effect';
 
 let engine: PGLiteEngine;
 
@@ -36,29 +37,29 @@ const page = (tags: string[]) =>
 
 describe('#1621 add-only tag reconciliation', () => {
   test('re-import (reindex) preserves DB-side enrichment tags', async () => {
-    await runGatewayTest(importFromContent(engine, 'people/xavi', page(['founder', 'yc']), { forceRechunk: true, noEmbed: true }));
+    await runGatewayTest(importFromContent('people/xavi', page(['founder', 'yc']), { forceRechunk: true, noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
     // Simulate DB-side enrichment writing a tag not present in frontmatter.
     await engine.addTag('people/xavi', 'enrichment-tag');
 
     // Re-import the same content (what reindex --markdown does).
-    await runGatewayTest(importFromContent(engine, 'people/xavi', page(['founder', 'yc']), { forceRechunk: true, noEmbed: true }));
+    await runGatewayTest(importFromContent('people/xavi', page(['founder', 'yc']), { forceRechunk: true, noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
 
     const tags = await engine.getTags('people/xavi');
     expect(tags.sort()).toEqual(['enrichment-tag', 'founder', 'yc']);
   });
 
   test('frontmatter tags are still added on import', async () => {
-    await runGatewayTest(importFromContent(engine, 'people/xavi', page(['founder', 'yc']), { forceRechunk: true, noEmbed: true }));
+    await runGatewayTest(importFromContent('people/xavi', page(['founder', 'yc']), { forceRechunk: true, noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
     const tags = await engine.getTags('people/xavi');
     expect(tags.sort()).toEqual(['founder', 'yc']);
   });
 
   test('add-only: removing a frontmatter tag does NOT remove it (accepted trade-off)', async () => {
-    await runGatewayTest(importFromContent(engine, 'people/xavi', page(['founder', 'yc']), { forceRechunk: true, noEmbed: true }));
+    await runGatewayTest(importFromContent('people/xavi', page(['founder', 'yc']), { forceRechunk: true, noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
     await engine.addTag('people/xavi', 'enrichment-tag');
 
     // User removes "yc" from frontmatter and re-imports.
-    await runGatewayTest(importFromContent(engine, 'people/xavi', page(['founder']), { forceRechunk: true, noEmbed: true }));
+    await runGatewayTest(importFromContent('people/xavi', page(['founder']), { forceRechunk: true, noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
 
     const tags = await engine.getTags('people/xavi');
     // "yc" lingers (add-only); enrichment-tag preserved; founder present.
@@ -66,9 +67,9 @@ describe('#1621 add-only tag reconciliation', () => {
   });
 
   test('adding a new frontmatter tag on re-import works (idempotent add)', async () => {
-    await runGatewayTest(importFromContent(engine, 'people/xavi', page(['founder']), { forceRechunk: true, noEmbed: true }));
+    await runGatewayTest(importFromContent('people/xavi', page(['founder']), { forceRechunk: true, noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
     await engine.addTag('people/xavi', 'enrichment-tag');
-    await runGatewayTest(importFromContent(engine, 'people/xavi', page(['founder', 'growth']), { forceRechunk: true, noEmbed: true }));
+    await runGatewayTest(importFromContent('people/xavi', page(['founder', 'growth']), { forceRechunk: true, noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
 
     const tags = await engine.getTags('people/xavi');
     expect(tags.sort()).toEqual(['enrichment-tag', 'founder', 'growth']);

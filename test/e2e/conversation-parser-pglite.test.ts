@@ -23,9 +23,10 @@ import {
   parseConversation,
 } from '../../src/core/conversation-parser/parse.ts';
 import { BUILTIN_PATTERNS } from '../../src/core/conversation-parser/builtins.ts';
-import { importFromContent } from '../../src/core/import-file.ts';
+import { importFromContent, makeGbrainImportLayerFromEngine } from '../../src/core/import-file.ts';
 import { runGatewayTest } from '../helpers/ai-gateway.ts';
 import type { Page } from '../../src/core/types.ts';
+import { Effect } from 'effect';
 
 let engine: PGLiteEngine;
 
@@ -81,10 +82,10 @@ describe('E2E: parser ↔ engine integration for every built-in', () => {
       const fullBody = `---\n${Object.entries(frontmatter)
         .map(([k, v]) => `${k}: ${typeof v === 'string' ? v : JSON.stringify(v)}`)
         .join('\n')}\n---\n\n${body}`;
-      await runGatewayTest(importFromContent(engine, slug, fullBody, {
+      await runGatewayTest(importFromContent(slug, fullBody, {
         sourceId: 'default',
         noEmbed: true,
-      }));
+      }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
 
       // Read the page back and parse it through the orchestrator
       // (mirrors what extract-conversation-facts.ts does in production).
@@ -118,10 +119,10 @@ describe('E2E: parser handles unparseable bodies cleanly', () => {
   test('non-chat content returns no_match without crashing', async () => {
     const slug = 'conversations/test/not-a-chat';
     const fullBody = `---\ntype: conversation\ndate: 2024-03-15\n---\n\nThis is just prose. It has no chat structure at all. Just words that flow.`;
-    await runGatewayTest(importFromContent(engine, slug, fullBody, {
+    await runGatewayTest(importFromContent(slug, fullBody, {
       sourceId: 'default',
       noEmbed: true,
-    }));
+    }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
     const page = (await engine.getPage(slug)) as Page;
     const bodyToParse = `${page.compiled_truth ?? ''}\n${page.timeline ?? ''}`.trim();
     const result = parseConversation(bodyToParse, { page });
@@ -132,10 +133,10 @@ describe('E2E: parser handles unparseable bodies cleanly', () => {
   test('empty body returns no_match', async () => {
     const slug = 'conversations/test/empty';
     const fullBody = `---\ntype: conversation\ndate: 2024-03-15\n---\n\n`;
-    await runGatewayTest(importFromContent(engine, slug, fullBody, {
+    await runGatewayTest(importFromContent(slug, fullBody, {
       sourceId: 'default',
       noEmbed: true,
-    }));
+    }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
     const page = (await engine.getPage(slug)) as Page;
     const result = parseConversation(`${page.compiled_truth ?? ''}\n${page.timeline ?? ''}`.trim(), { page });
     expect(result.phase).toBe('no_match');
@@ -148,10 +149,10 @@ describe('E2E: D8 date derivation chain through Page', () => {
     const slug = 'conversations/test/date-derive';
     const body = '**[18:37] 👤 Alice:** hi';
     const fullBody = `---\ntype: conversation\ndate: 2026-05-24\ntimezone: America/Los_Angeles\n---\n\n${body}`;
-    await runGatewayTest(importFromContent(engine, slug, fullBody, {
+    await runGatewayTest(importFromContent(slug, fullBody, {
       sourceId: 'default',
       noEmbed: true,
-    }));
+    }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
     const page = (await engine.getPage(slug)) as Page;
     const result = parseConversation(
       `${page.compiled_truth ?? ''}\n${page.timeline ?? ''}`.trim(),

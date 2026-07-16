@@ -29,7 +29,7 @@ import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
 import { runWithAiGateway } from './ai-gateway-runtime.ts';
 import { StructuredAgentError } from '../core/errors.ts';
 import { serializeMarkdown } from '../core/markdown.ts';
-import { importFromContent } from '../core/import-file.ts';
+import { importFromContent, makeGbrainImportLayerFromEngine } from '../core/import-file.ts';
 import { writePageThrough, type WriteThroughResult } from '../core/write-through.ts';
 import { makeAiGatewayLiveLayer } from '../core/ai/provider-adapter-live.ts';
 import { makeBudgetTrackerLayer } from '../core/budget/budget-tracker.ts';
@@ -369,13 +369,13 @@ export const persistSavedIdea = Effect.fn('Brainstorm.persistSavedIdea')(
     const gatewayConfig = buildGatewayConfig(loadConfig() ?? { engine: 'pglite' });
     const budget = makeBudgetTrackerLayer({ label: 'brainstorm.persist-saved-idea' });
     const gateway = makeAiGatewayLiveLayer(gatewayConfig).pipe(Layer.provide(budget));
-    const { dbSaved, dbError } = yield* importFromContent(engine, args.slug, args.content, {
+    const { dbSaved, dbError } = yield* importFromContent(args.slug, args.content, {
       noEmbed: true,
       sourceId,
       sourcePath: `${args.slug}.md`,
       source_kind: args.provenanceVia,
       ingested_via: args.provenanceVia,
-    }).pipe(
+    }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))).pipe(
       Effect.provide(Layer.merge(gateway, budget)),
       Effect.map(() => ({ dbSaved: true as const, dbError: undefined })),
       Effect.catch((error) => Effect.succeed({

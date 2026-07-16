@@ -18,9 +18,10 @@ import {
 } from './helpers.ts';
 import { operationsByName, operations } from '../../src/core/operations.ts';
 import type { OperationContext } from '../../src/core/operations.ts';
-import { importFromContent } from '../../src/core/import-file.ts';
+import { importFromContent, makeGbrainImportLayerFromEngine } from '../../src/core/import-file.ts';
 import { runOp } from '../helpers/operations.ts';
 import { runGatewayTest } from '../helpers/ai-gateway.ts';
+import { Effect } from 'effect';
 
 // Skip all E2E tests if no database is configured
 const skip = !hasDatabase();
@@ -104,7 +105,7 @@ describeE2E('E2E: Page CRUD', () => {
       .replace('Stanford CS', 'MIT CS');
     // Use importFromContent directly with noEmbed to avoid OpenAI timeout
     const engine = getEngine();
-    const result = await runGatewayTest(importFromContent(engine, 'people/sarah-chen', updated, { noEmbed: true }));
+    const result = await runGatewayTest(importFromContent('people/sarah-chen', updated, { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
     expect(result.status).toBe('imported');
     const page = await callOp('get_page', { slug: 'people/sarah-chen' }) as any;
     expect(page.compiled_truth).toContain('MIT CS');
@@ -436,7 +437,7 @@ describeE2E('E2E: Versions', () => {
     const modified = readFileSync(join(FIXTURES_PATH, 'people/sarah-chen.md'), 'utf-8')
       .replace('Sarah Chen', 'Sarah Chen (Modified)');
     const engine = getEngine();
-    await runGatewayTest(importFromContent(engine, 'people/sarah-chen', modified, { noEmbed: true }));
+    await runGatewayTest(importFromContent('people/sarah-chen', modified, { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
 
     // Check versions exist
     const versions = await callOp('get_versions', { slug: 'people/sarah-chen' }) as any[];
@@ -696,14 +697,14 @@ describeE2E('E2E: Idempotency', () => {
     const modified = readFileSync(join(FIXTURES_PATH, 'people/sarah-chen.md'), 'utf-8')
       .replace('Stanford CS', 'MIT CS');
 
-    const result = await runGatewayTest(importFromContent(engine, 'people/sarah-chen', modified, { noEmbed: true }));
+    const result = await runGatewayTest(importFromContent('people/sarah-chen', modified, { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
     expect(result.status).toBe('imported');
 
     // Other pages should have been skipped if reimported
     const content = readFileSync(join(FIXTURES_PATH, 'people/marcus-reid.md'), 'utf-8');
     const { parseMarkdown } = await import('../../src/core/markdown.ts');
     const parsed = parseMarkdown(content, 'people/marcus-reid.md');
-    const result2 = await runGatewayTest(importFromContent(engine, parsed.slug, content, { noEmbed: true }));
+    const result2 = await runGatewayTest(importFromContent(parsed.slug, content, { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
     expect(result2.status).toBe('skipped');
   });
 });

@@ -11,13 +11,15 @@
  * which also runs stampContentFlags, so the content_flag contract holds there.
  */
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
+import { Effect } from 'effect';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { resetPgliteState } from '../helpers/reset-pglite.ts';
 import { withEnv } from '../helpers/with-env.ts';
 import { mkdtempSync, rmSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
-import { importFromContent } from '../../src/core/import-file.ts';
+import { importFromContent, makeGbrainImportLayerFromEngine } from '../../src/core/import-file.ts';
+import type { BrainEngine } from '../../src/core/engine.ts';
 import { hybridSearch } from '../../src/core/search/hybrid.ts';
 import { isQuarantined } from '../../src/core/quarantine.ts';
 import { operations } from '../../src/core/operations.ts';
@@ -32,9 +34,12 @@ type GatedImportResult = {
 };
 
 async function importContentAtTestEdge(
+  engine: BrainEngine,
   ...args: Parameters<typeof importFromContent>
 ): Promise<GatedImportResult> {
-  return (await runGatewayTest(importFromContent(...args))) as GatedImportResult;
+  return (await runGatewayTest(
+    importFromContent(...args).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))),
+  )) as GatedImportResult;
 }
 
 

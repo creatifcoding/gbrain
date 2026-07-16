@@ -27,7 +27,7 @@ import type { GBrainConfig } from './config.ts';
 import type { RemediationStep } from './remediation-step.ts';
 import { computeRemediationPlan, runRemediation } from './remediation/index.ts';
 import type { PageType } from './types.ts';
-import { importFromContent, type ImportResult } from './import-file.ts';
+import { GbrainImport, importFromContent, type ImportResult } from './import-file.ts';
 import { writePageThrough, type WriteThroughResult } from './write-through.ts';
 import { hybridSearch, hybridSearchCached, stampContentFlags } from './search/hybrid.ts';
 import { expandQuery } from './search/expansion.ts';
@@ -47,7 +47,6 @@ import { stampEvidence } from './search/evidence.ts';
 import type { SearchResult } from './types.ts';
 import { CJK_SLUG_CHARS } from './cjk.ts';
 import * as db from './db.ts';
-import { VERSION } from '../version.ts';
 import { isCacheFresh, readUpdateCache } from './self-upgrade.ts';
 import { createStorage } from './storage.ts';
 import type { StorageConfig } from './storage.ts';
@@ -128,7 +127,9 @@ export type OperationServices =
   | BrainStore
   | BrainSql
   | BrainTransactor
-  | BrainReservedSession;
+  | BrainReservedSession
+  | BrainMigrations
+  | GbrainImport;
 
 // --- Upload validators (Fix 1 / B5 / H5 / M4) ---
 
@@ -901,7 +902,7 @@ const put_page: Operation = {
       }
       attachAdmittedTimestamp(importOpts, admittedTimestamp);
     }
-    const result = (yield* importFromContent(engine, slug, p.content as string, importOpts).pipe(
+    const result = (yield* importFromContent(slug, p.content as string, importOpts).pipe(
       Effect.mapError((error) =>
         new OperationError(
           error.reason === 'content_rejected' ? 'invalid_params' : 'storage_error',

@@ -12,8 +12,9 @@
 
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
-import { importFromContent } from '../../src/core/import-file.ts';
+import { importFromContent, makeGbrainImportLayerFromEngine } from '../../src/core/import-file.ts';
 import { runGatewayTest } from '../helpers/ai-gateway.ts';
+import { Effect } from 'effect';
 
 let engine: PGLiteEngine;
 
@@ -41,7 +42,7 @@ title: Chinese essay
 
 这是一个测试文档。测试内容很重要。我们再次测试一下系统。`;
 
-    const result = await runGatewayTest(importFromContent(engine, 'originals/chinese-roundtrip', md, { noEmbed: true }));
+    const result = await runGatewayTest(importFromContent('originals/chinese-roundtrip', md, { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
     expect(result.status).toBe('imported');
     expect(result.chunks).toBeGreaterThan(0);
 
@@ -58,7 +59,7 @@ title: Japanese essay
 
 今日は晴れです。明日は雨です。明後日は曇りです。`;
 
-    const result = await runGatewayTest(importFromContent(engine, 'originals/japanese-roundtrip', md, { noEmbed: true }));
+    const result = await runGatewayTest(importFromContent('originals/japanese-roundtrip', md, { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
     expect(result.status).toBe('imported');
     expect(result.chunks).toBeGreaterThan(0);
 
@@ -75,7 +76,7 @@ title: Korean essay
 
 한글 테스트 문서 입니다. 또 한번 한글 테스트.`;
 
-    const result = await runGatewayTest(importFromContent(engine, 'originals/korean-roundtrip', md, { noEmbed: true }));
+    const result = await runGatewayTest(importFromContent('originals/korean-roundtrip', md, { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
     expect(result.status).toBe('imported');
 
     const hits = await engine.searchKeyword('한글');
@@ -91,19 +92,19 @@ title: English essay
 
 NovaMind builds AI agents for enterprise automation. Real production deployments scale to thousands.`;
 
-    await runGatewayTest(importFromContent(engine, 'originals/english-roundtrip', md, { noEmbed: true }));
+    await runGatewayTest(importFromContent('originals/english-roundtrip', md, { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
     const hits = await engine.searchKeyword('NovaMind');
     expect(hits.length).toBeGreaterThan(0);
     expect(hits[0].slug).toBe('originals/english-roundtrip');
   });
 
   test('CJK + ASCII mixed query lands on the CJK page (LIKE branch)', async () => {
-    await runGatewayTest(importFromContent(engine, 'originals/mixed-roundtrip', `---
-type: note
-title: Mixed
----
+    await runGatewayTest(importFromContent('originals/mixed-roundtrip', `---
+    type: note
+    title: Mixed
+    ---
 
-The system uses 测试 framework for validation.`, { noEmbed: true }));
+    The system uses 测试 framework for validation.`, { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
     const hits = await engine.searchKeyword('测试');
     expect(hits.some(h => h.slug === 'originals/mixed-roundtrip')).toBe(true);
   });

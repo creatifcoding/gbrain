@@ -1,11 +1,13 @@
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
+import { Effect } from 'effect';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
+import type { BrainEngine } from '../src/core/engine.ts';
 import { resetPgliteState } from './helpers/reset-pglite.ts';
 import { withEnv } from './helpers/with-env.ts';
 import { mkdtempSync, rmSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
-import { importFromContent } from '../src/core/import-file.ts';
+import { importFromContent, makeGbrainImportLayerFromEngine } from '../src/core/import-file.ts';
 import { ContentSanityBlockError } from '../src/core/content-sanity.ts';
 import { isEmbedSkipped, EMBED_SKIP_KEY } from '../src/core/embed-skip.ts';
 import { isQuarantined, getContentFlag, CONTENT_FLAG_KEY } from '../src/core/quarantine.ts';
@@ -21,9 +23,12 @@ type GatedImportResult = {
 };
 
 async function importContentAtTestEdge(
+  engine: BrainEngine,
   ...args: Parameters<typeof importFromContent>
 ): Promise<GatedImportResult> {
-  return runGatewayTest(importFromContent(...args));
+  return runGatewayTest(
+    importFromContent(...args).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))),
+  );
 }
 
 let engine: PGLiteEngine;

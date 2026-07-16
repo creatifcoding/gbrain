@@ -13,9 +13,10 @@
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { resetPgliteState } from './helpers/reset-pglite.ts';
-import { importFromContent } from '../src/core/import-file.ts';
+import { importFromContent, makeGbrainImportLayerFromEngine } from '../src/core/import-file.ts';
 import { currentEmbeddingSignature } from '../src/core/embedding.ts';
 import { runGatewayTest, type GatewayTestLayerOptions } from './helpers/ai-gateway.ts';
+import { Effect } from 'effect';
 
 let engine: PGLiteEngine;
 let colDim: number;
@@ -63,7 +64,7 @@ async function signatureOf(slug: string): Promise<string | null> {
 describe('importFromContent embedding_signature stamping (F1)', () => {
   test('embeds inline → stamps the current signature', async () => {
     await runGatewayTest(
-      importFromContent(engine, 'concepts/stamped', '# Stamped\n\nsome body content to chunk and embed.', {}),
+      importFromContent('concepts/stamped', '# Stamped\n\nsome body content to chunk and embed.', {}).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))),
       gatewayOptions,
     );
     expect(await signatureOf('concepts/stamped')).toBe(
@@ -73,7 +74,7 @@ describe('importFromContent embedding_signature stamping (F1)', () => {
 
   test('--no-embed → leaves signature NULL (grandfathered, not stale)', async () => {
     await runGatewayTest(
-      importFromContent(engine, 'concepts/unstamped', '# Unstamped\n\nbody content.', { noEmbed: true }),
+      importFromContent('concepts/unstamped', '# Unstamped\n\nbody content.', { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))),
       gatewayOptions,
     );
     expect(await signatureOf('concepts/unstamped')).toBeNull();

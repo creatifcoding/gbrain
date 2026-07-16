@@ -11,7 +11,7 @@ import { readFileSync, existsSync, readdirSync, statSync } from 'fs';
 import { join, resolve, relative, dirname, basename, extname } from 'path';
 import { PostgresEngine } from '../../src/core/postgres-engine.ts';
 import * as db from '../../src/core/db.ts';
-import { importFromContent } from '../../src/core/import-file.ts';
+import { importFromContent, makeGbrainImportLayerFromEngine } from '../../src/core/import-file.ts';
 import { parseMarkdown } from '../../src/core/markdown.ts';
 import { Effect } from 'effect';
 import { makeGatewayTestLayer } from '../helpers/ai-gateway.ts';
@@ -153,7 +153,7 @@ export async function importFixtures() {
     const content = readFileSync(filePath, 'utf-8');
     const parsed = parseMarkdown(content, relPath);
     const result = await Effect.runPromise(
-      importFromContent(e, parsed.slug, content, { noEmbed: true }).pipe(
+      importFromContent(parsed.slug, content, { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(e))).pipe(
         Effect.provide(makeGatewayTestLayer()),
       ),
     );
@@ -175,7 +175,7 @@ export async function importFixture(relativePath: string) {
   const content = readFileSync(filePath, 'utf-8');
   const parsed = parseMarkdown(content, relativePath);
   return Effect.runPromise(
-    importFromContent(e, parsed.slug, content, { noEmbed: true }).pipe(
+    importFromContent(parsed.slug, content, { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(e))).pipe(
       Effect.provide(makeGatewayTestLayer()),
     ),
   );

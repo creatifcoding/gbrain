@@ -27,7 +27,7 @@ import {
 } from '../src/eval/longmemeval/harness.ts';
 import { haystackToPages, type LongMemEvalQuestion } from '../src/eval/longmemeval/adapter.ts';
 import { loadResumeSet } from '../src/commands/eval-longmemeval.ts';
-import { importFromContent } from '../src/core/import-file.ts';
+import { importFromContent, makeGbrainImportLayerFromEngine } from '../src/core/import-file.ts';
 import { DEFAULT_SOURCE_BOOSTS } from '../src/core/search/source-boost.ts';
 import { runGatewayTest } from './helpers/ai-gateway.ts';
 import type { PGLiteEngine } from '../src/core/pglite-engine.ts';
@@ -59,7 +59,7 @@ describe('harness lifecycle', () => {
         `---\ntype: note\nsession_id: lifecycle-${i}\n---\n\n` +
         `**user:** I bought a chocolate labrador puppy named Biscuit.\n\n` +
         `**assistant:** That's a great choice for a family dog.\n`;
-      await runGatewayTest(importFromContent(sharedEngine, slug, content, { noEmbed: true }));
+      await runGatewayTest(importFromContent(slug, content, { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(sharedEngine))));
     }
     const results = await sharedEngine.searchKeyword('chocolate labrador', { limit: 5 });
     expect(results.length).toBeGreaterThan(0);
@@ -77,7 +77,7 @@ describe('resetTables clears all tables', () => {
     for (let i = 0; i < 3; i++) {
       const slug = `chat/reset-${i}`;
       const content = `---\ntype: note\n---\n\n**user:** seed content reset-${i}\n`;
-      await runGatewayTest(importFromContent(sharedEngine, slug, content, { noEmbed: true }));
+      await runGatewayTest(importFromContent(slug, content, { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(sharedEngine))));
     }
     const beforeCount = await sharedEngine.executeRaw<{ c: number }>(
       `SELECT COUNT(*)::int AS c FROM pages`,
@@ -143,7 +143,7 @@ describe('warm-create speed gate', () => {
       for (let j = 0; j < 5; j++) {
         const slug = `chat/speed-${i}-${j}`;
         const content = `---\ntype: note\n---\n\n**user:** speed sample ${i}-${j} keyword apple\n`;
-        await runGatewayTest(importFromContent(sharedEngine, slug, content, { noEmbed: true }));
+        await runGatewayTest(importFromContent(slug, content, { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(sharedEngine))));
       }
       await sharedEngine.searchKeyword('apple', { limit: 5 });
       samples.push(performance.now() - t0);

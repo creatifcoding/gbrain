@@ -15,8 +15,9 @@ import {
   checkTimelineDedupIndex,
   repairTimelineDedupIndex,
 } from '../src/core/timeline-dedup-repair.ts';
-import { importFromContent } from '../src/core/import-file.ts';
+import { importFromContent, makeGbrainImportLayerFromEngine } from '../src/core/import-file.ts';
 import { runGatewayTest } from './helpers/ai-gateway.ts';
+import { Effect } from 'effect';
 
 let engine: PGLiteEngine;
 let pageId: string;
@@ -25,11 +26,11 @@ beforeAll(async () => {
   engine = new PGLiteEngine();
   await engine.connect({});
   await engine.initSchema();
-  await runGatewayTest(importFromContent(engine, 'people/alice-example', `---\ntitle: Alice\ntype: note\n---\n\n# Alice\n`, {
+  await runGatewayTest(importFromContent('people/alice-example', `---\ntitle: Alice\ntype: note\n---\n\n# Alice\n`, {
     noEmbed: true,
     sourceId: 'default',
     sourcePath: 'people/alice-example.md',
-  }));
+  }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
   const pid = await engine.executeRaw<{ id: string }>(
     `SELECT id::text AS id FROM pages WHERE slug = 'people/alice-example' AND source_id = 'default'`,
   );

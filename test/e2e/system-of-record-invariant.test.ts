@@ -38,12 +38,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
-import { importFromFile } from '../../src/core/import-file.ts';
+import { importFromFile, makeGbrainImportLayerFromEngine } from '../../src/core/import-file.ts';
 import { runGatewayTest } from '../helpers/ai-gateway.ts';
 import { runExtractCore } from '../../src/commands/extract.ts';
 import { extractTakes } from '../../src/core/cycle/extract-takes.ts';
 import { runExtractFacts } from '../../src/core/cycle/extract-facts.ts';
 import { stripFactsFence } from '../../src/core/facts-fence.ts';
+import { Effect } from 'effect';
 
 let engine: PGLiteEngine;
 let brainDir: string;
@@ -185,7 +186,7 @@ async function importAllFixtures(): Promise<void> {
   ];
   for (const f of fixtures) {
     const fp = writeFixture(f.rel, f.body);
-    await runGatewayTest(importFromFile(engine, fp, f.rel, { noEmbed: true, inferFrontmatter: true }));
+    await runGatewayTest(importFromFile(fp, f.rel, { noEmbed: true, inferFrontmatter: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
   }
 }
 

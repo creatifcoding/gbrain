@@ -15,10 +15,11 @@ import * as os from 'node:os';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { resetPgliteState } from './helpers/reset-pglite.ts';
 import { writePageThrough, type WriteThroughResult } from '../src/core/write-through.ts';
-import { importFromContent } from '../src/core/import-file.ts';
+import { importFromContent, makeGbrainImportLayerFromEngine } from '../src/core/import-file.ts';
 import { serializePageToMarkdown } from '../src/core/markdown.ts';
 import type { BrainEngine, TransactionOptions } from '../src/core/engine.ts';
 import { runGatewayTest } from './helpers/ai-gateway.ts';
+import { Effect } from 'effect';
 
 let engine: PGLiteEngine;
 let tmpRoot: string;
@@ -46,11 +47,11 @@ afterEach(() => {
 });
 
 async function seedPage(slug: string): Promise<void> {
-  await runGatewayTest(importFromContent(engine, slug, `---\ntitle: T\ntype: note\n---\n\n# Body ${slug}\n`, {
+  await runGatewayTest(importFromContent(slug, `---\ntitle: T\ntype: note\n---\n\n# Body ${slug}\n`, {
     noEmbed: true,
     sourceId: 'default',
     sourcePath: `${slug}.md`,
-  }));
+  }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
 }
 
 function walkFiles(dir: string): string[] {
@@ -155,11 +156,11 @@ describe('writePageThrough', () => {
     await engine.setConfig('sync.repo_path', globalDir);
 
     const slug = 'notes/alpha-thing';
-    await runGatewayTest(importFromContent(engine, slug, `---\ntitle: T\ntype: note\n---\n\n# Body\n`, {
+    await runGatewayTest(importFromContent(slug, `---\ntitle: T\ntype: note\n---\n\n# Body\n`, {
       noEmbed: true,
       sourceId: 'alpha',
       sourcePath: `${slug}.md`,
-    }));
+    }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
 
     const res = await writePageThrough(engine, slug, { sourceId: 'alpha' });
     const expectedPath = path.join(alphaDir, `${slug}.md`);
@@ -222,16 +223,11 @@ describe('writePageThrough', () => {
       mutation = (async () => {
         mutationStaged.resolve();
         await releaseMutation.promise;
-        await runGatewayTest(importFromContent(
-          engine,
-          slug,
-          '---\ntitle: Newer saved row\ntype: note\n---\n\nThe newer row must become canonical after the snapshot receipt.\n',
-          {
-            noEmbed: true,
-            sourceId: 'default',
-            sourcePath: `${slug}.md`,
-          },
-        ));
+        await runGatewayTest(importFromContent(slug, '---\ntitle: Newer saved row\ntype: note\n---\n\nThe newer row must become canonical after the snapshot receipt.\n', {
+          noEmbed: true,
+          sourceId: 'default',
+          sourcePath: `${slug}.md`,
+        }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
         mutationCompleted = true;
       })();
       await mutationStaged.promise;

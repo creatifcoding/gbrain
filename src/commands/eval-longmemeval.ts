@@ -15,7 +15,7 @@ import Anthropic from '@anthropic-ai/sdk';
 import { withBenchmarkBrain, resetTables } from '../eval/longmemeval/harness.ts';
 import { haystackToPages, type LongMemEvalQuestion } from '../eval/longmemeval/adapter.ts';
 import { renderChatBlock, type ChatSessionForPrompt } from '../eval/longmemeval/sanitize.ts';
-import { importFromContent } from '../core/import-file.ts';
+import { importFromContent, makeGbrainImportLayerFromEngine } from '../core/import-file.ts';
 import { loadConfig } from '../core/config.ts';
 import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
 import { runWithAiGateway } from './ai-gateway-runtime.ts';
@@ -657,7 +657,8 @@ const runOneQuestion = Effect.fn('LongMemEval.runOneQuestion')(function*(
     const p = adapterPages[i];
     const date = dates[i];
     pageMeta.push({ slug: p.slug, content: p.content, date });
-    yield* importFromContent(engine, p.slug, p.content, { noEmbed: opts.keywordOnly }).pipe(
+    yield* importFromContent(p.slug, p.content, { noEmbed: opts.keywordOnly }).pipe(
+      Effect.provide(makeGbrainImportLayerFromEngine(engine)),
       Effect.provide(Layer.merge(importGateway, importBudget)),
     );
     // v0.40.2.0 — inline Haiku extractor populates the facts table so

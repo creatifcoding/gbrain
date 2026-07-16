@@ -16,9 +16,10 @@
 
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
-import { importFromContent } from '../src/core/import-file.ts';
+import { importFromContent, makeGbrainImportLayerFromEngine } from '../src/core/import-file.ts';
 import { runGatewayTest } from './helpers/ai-gateway.ts';
 import type { TimelineBatchInput } from '../src/core/engine.ts';
+import { Effect } from 'effect';
 
 let engine: PGLiteEngine;
 
@@ -26,11 +27,11 @@ beforeAll(async () => {
   engine = new PGLiteEngine();
   await engine.connect({});
   await engine.initSchema();
-  await runGatewayTest(importFromContent(engine, 'people/alice-example', `---\ntitle: Alice\ntype: note\n---\n\n# Alice\n`, {
+  await runGatewayTest(importFromContent('people/alice-example', `---\ntitle: Alice\ntype: note\n---\n\n# Alice\n`, {
     noEmbed: true,
     sourceId: 'default',
     sourcePath: 'people/alice-example.md',
-  }));
+  }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))));
 });
 
 afterAll(async () => {

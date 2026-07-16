@@ -9,6 +9,7 @@ import {
   BrainReservedSession,
   BrainSql,
   BrainTransactor,
+  type BrainMigrationsService,
   type BrainMigrationRunResult,
   type BrainMigrationTryResult,
   type BrainReservedSessionService,
@@ -306,6 +307,20 @@ function tryRunPending(
   );
 }
 
+/** Constructs the migration service over an already-owned engine and session boundary. */
+export function makeBrainMigrations(
+  options: BrainMigrationPlanOptions,
+  engine: BrainEngine,
+  reservedSession: BrainReservedSessionService,
+): BrainMigrationsService {
+  const plan = options.plan;
+  return BrainMigrations.of({
+    hasPending: () => hasPending(engine, plan),
+    runPending: () => runPending(engine, reservedSession, plan),
+    tryRunPending: () => tryRunPending(engine, reservedSession, plan),
+  });
+}
+
 /**
  * Builds the migration service over the already-composed storage graph. No
  * engine resource is allocated here: all engine access comes from
@@ -328,11 +343,7 @@ export function makeBrainMigrationsLayer(
       yield* BrainTransactor;
       const reservedSession = yield* BrainReservedSession;
 
-      return BrainMigrations.of({
-        hasPending: () => hasPending(engine, plan),
-        runPending: () => runPending(engine, reservedSession, plan),
-        tryRunPending: () => tryRunPending(engine, reservedSession, plan),
-      });
+      return makeBrainMigrations({ plan }, engine, reservedSession);
     }),
   );
 }

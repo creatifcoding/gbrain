@@ -5,7 +5,7 @@ import { Effect, Fiber, Schedule, Schema, Stream } from 'effect';
 import type { BrainEngine } from '../core/engine.ts';
 import { makeMinionQueueService } from '../core/minions/effect-services.ts';
 import { DELETE_BATCH_SIZE } from '../core/engine-constants.ts';
-import { importFile } from '../core/import-file.ts';
+import { importFile, makeGbrainImportLayerFromEngine } from '../core/import-file.ts';
 import { collectSyncableFiles } from './import.ts';
 import { createInterface } from 'readline';
 import {
@@ -1480,8 +1480,11 @@ function buildPartialResult(opts: {
 }
 
 async function performSyncInner(engine: BrainEngine, opts: SyncOpts, gateway: AiGatewayService): Promise<SyncResult> {
-  const runImportFile = (...args: Parameters<typeof importFile>) =>
-    Effect.runPromise(importFile(...args).pipe(Effect.provideService(AiGateway, gateway)));
+  const runImportFile = (importEngine: BrainEngine, ...args: Parameters<typeof importFile>) =>
+    Effect.runPromise(importFile(...args).pipe(
+      Effect.provide(makeGbrainImportLayerFromEngine(importEngine)),
+      Effect.provideService(AiGateway, gateway),
+    ));
   // v0.41.8.0 (D9 / #1342): phase breadcrumbs. The #1342 reporter saw
   // ZERO stderr output before their sync hang, which made the bug
   // impossible to triage. Mirror the existing `[gbrain phase] sync.git_pull`

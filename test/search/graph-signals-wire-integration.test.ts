@@ -22,7 +22,7 @@ import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { Effect } from 'effect';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { hybridSearch } from '../../src/core/search/hybrid.ts';
-import { importFromContent } from '../../src/core/import-file.ts';
+import { importFromContent, makeGbrainImportLayerFromEngine } from '../../src/core/import-file.ts';
 import { makeGatewayTestLayer } from '../helpers/ai-gateway.ts';
 
 let engine: PGLiteEngine;
@@ -37,7 +37,7 @@ function runSearch(query: string, options: Parameters<typeof hybridSearch>[2]) {
 
 function importFixture(slug: string, content: string) {
   return Effect.runPromise(
-    importFromContent(engine, slug, content, { noEmbed: true }).pipe(
+    importFromContent(slug, content, { noEmbed: true }).pipe(Effect.provide(makeGbrainImportLayerFromEngine(engine))).pipe(
       Effect.provide(makeGatewayTestLayer()),
     ),
   );
