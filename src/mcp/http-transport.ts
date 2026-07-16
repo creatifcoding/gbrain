@@ -25,6 +25,7 @@
  * client registration (see SECURITY.md).
  */
 
+import { Effect } from 'effect';
 import { createHash } from 'crypto';
 import type { BrainEngine } from '../core/engine.ts';
 import { buildToolDefs } from './tool-defs.ts';
@@ -136,8 +137,9 @@ function resolveClientIp(req: Request, server: { requestIP: (r: Request) => { ad
   return sock?.address || 'unknown';
 }
 
-export async function startHttpTransport(opts: HttpTransportOptions) {
-  const { port, engine } = opts;
+export const startHttpTransport = Effect.fn('Mcp.startHttpTransport')(
+  function*(opts: HttpTransportOptions) {
+    const { port, engine } = opts;
 
   // Engine-aware: route SQL through the active BrainEngine. Both Postgres
   // and PGLite carry access_tokens + mcp_request_log in their schemas
@@ -379,14 +381,14 @@ export async function startHttpTransport(opts: HttpTransportOptions) {
         // takes_search / query (when it returns takes) can server-side filter.
         // v0.34.1 (#861): thread source-isolation scope. Legacy access_tokens
         // path defaults to 'default' per AuthResult.sourceId above.
-        const result = await dispatchToolCall(engine, toolName, args, {
+        const result = await Effect.runPromise(dispatchToolCall(engine, toolName, args, {
           remote: true,
           takesHoldersAllowList: auth.takesHoldersAllowList,
           sourceId: auth.sourceId,
           // #1336: thread the token's federated_read grant so read ops scope
           // to the operator-granted sources via sourceScopeOpts.
           auth: auth.auth,
-        });
+        }));
         const status = result.isError ? 'error' : 'success';
         logRequest(auth.tokenName!, `tools/call:${toolName}`, status, Date.now() - startedMs);
         return Response.json(
@@ -416,5 +418,6 @@ export async function startHttpTransport(opts: HttpTransportOptions) {
   console.error('⚠️  Do NOT use open OAuth registration for remote MCP access.');
   console.error('   Tokens are managed via: gbrain auth create/list/revoke');
 
-  return server;
-}
+    return server;
+  },
+);

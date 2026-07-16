@@ -15,6 +15,7 @@
  * graceful no-op → put_page succeeds regardless of sibling pollution.
  */
 
+import { Effect } from 'effect';
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { dispatchToolCall } from '../src/mcp/dispatch.ts';
@@ -59,10 +60,10 @@ describe('anti-loop dream_generated marker', () => {
   });
 
   test('put_page backstop skips on dream_generated:true', async () => {
-    const result = await dispatchToolCall(engine, 'put_page', {
+    const result = await Effect.runPromise(dispatchToolCall(engine, 'put_page', {
       slug: 'note/anti-loop-dream',
       content: `---\ntype: note\ntitle: Dream\ndream_generated: true\n---\n${'real-looking content. '.repeat(20)}`,
-    }, { remote: false, sourceId: 'default' });
+    }, { remote: false, sourceId: 'default' }));
     const payload = JSON.parse(result.content[0].text);
     // Diagnostic: if facts_backstop is missing, the handler likely threw
     // and dispatchToolCall wrapped the error as `{error: 'internal_error'}`.
@@ -74,10 +75,10 @@ describe('anti-loop dream_generated marker', () => {
   });
 
   test('put_page backstop does NOT skip on dream_generated:false / absent', async () => {
-    const result = await dispatchToolCall(engine, 'put_page', {
+    const result = await Effect.runPromise(dispatchToolCall(engine, 'put_page', {
       slug: 'note/anti-loop-real',
       content: `---\ntype: note\ntitle: Real\n---\n${'real-looking content with claims. '.repeat(15)}`,
-    }, { remote: false, sourceId: 'default' });
+    }, { remote: false, sourceId: 'default' }));
     const payload = JSON.parse(result.content[0].text);
     if (!payload.facts_backstop) {
       throw new Error(`put_page returned no facts_backstop. Full payload: ${JSON.stringify(payload, null, 2)}. isError=${(result as { isError?: boolean }).isError}`);

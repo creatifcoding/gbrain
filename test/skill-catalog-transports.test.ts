@@ -10,6 +10,7 @@
  * config set` writes and the plane the gate reads first. GBRAIN_HOME is pinned
  * to a tmp dir so loadConfig()'s file plane can't leak the dev's real config in.
  */
+import { Effect } from 'effect';
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
 import { join } from 'path';
 import { mkdtempSync, rmSync } from 'fs';
@@ -56,7 +57,7 @@ async function call(
   params: Record<string, unknown>,
   opts: { remote: boolean; auth?: AuthInfo },
 ) {
-  return unpack(await dispatchToolCall(engine, name, params, opts));
+  return unpack(await Effect.runPromise(dispatchToolCall(engine, name, params, opts)));
 }
 
 describe('list_skills over dispatch', () => {

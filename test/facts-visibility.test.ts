@@ -5,6 +5,7 @@
  * world-only when the recall op enforces the filter. Local CLI sees all.
  */
 
+import { Effect } from 'effect';
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { dispatchToolCall } from '../src/mcp/dispatch.ts';
@@ -58,10 +59,10 @@ describe('visibility column', () => {
 
 describe('recall op visibility enforcement', () => {
   test('remote=true → only world facts in payload', async () => {
-    const result = await dispatchToolCall(engine, 'recall', { entity: 'vis-test' }, {
+    const result = await Effect.runPromise(dispatchToolCall(engine, 'recall', { entity: 'vis-test' }, {
       remote: true,
       sourceId: 'default',
-    });
+    }));
     expect(result.isError).toBeFalsy();
     const payload = JSON.parse(result.content[0].text);
     expect(payload.facts.length).toBe(1);
@@ -69,10 +70,10 @@ describe('recall op visibility enforcement', () => {
   });
 
   test('remote=false → all visibility tiers in payload', async () => {
-    const result = await dispatchToolCall(engine, 'recall', { entity: 'vis-test' }, {
+    const result = await Effect.runPromise(dispatchToolCall(engine, 'recall', { entity: 'vis-test' }, {
       remote: false,
       sourceId: 'default',
-    });
+    }));
     expect(result.isError).toBeFalsy();
     const payload = JSON.parse(result.content[0].text);
     expect(payload.facts.length).toBe(2);

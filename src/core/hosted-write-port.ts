@@ -1,3 +1,4 @@
+import { Effect } from 'effect';
 import type { BrainEngine } from './engine.ts';
 import type {
   HostedWritePort,
@@ -86,13 +87,13 @@ export function createHostedWritePort(
         ingestedVia,
       }, ingestedAt);
 
-      const result = await runHandler(services, operation, context, {
+      const result = await Effect.runPromise(runHandler(services, operation, context, {
         slug: request.slug,
         content: request.content,
         source_kind: sourceKind,
         ...(sourceUri ? { source_uri: sourceUri } : {}),
         ingested_via: ingestedVia,
-      });
+      }));
       if (
         !result ||
         typeof result !== 'object' ||

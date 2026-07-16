@@ -2,6 +2,7 @@
  * v0.31 E2E — `gbrain forget <id>` end-to-end against real Postgres.
  */
 
+import { Effect } from 'effect';
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { setupDB, teardownDB, hasDatabase, getEngine } from './helpers.ts';
 import { dispatchToolCall } from '../../src/mcp/dispatch.ts';
@@ -19,16 +20,16 @@ d('forget_fact (Postgres)', () => {
       { fact: 'forget me', kind: 'fact', source: 'test' },
       { source_id: 'default' },
     );
-    const r1 = await dispatchToolCall(engine, 'forget_fact', { id: inserted.id }, {
+    const r1 = await Effect.runPromise(dispatchToolCall(engine, 'forget_fact', { id: inserted.id }, {
       remote: false, sourceId: 'default',
-    });
+    }));
     expect(r1.isError).toBeFalsy();
     const payload1 = JSON.parse(r1.content[0].text);
     expect(payload1.expired).toBe(true);
 
-    const r2 = await dispatchToolCall(engine, 'forget_fact', { id: inserted.id }, {
+    const r2 = await Effect.runPromise(dispatchToolCall(engine, 'forget_fact', { id: inserted.id }, {
       remote: false, sourceId: 'default',
-    });
+    }));
     expect(r2.isError).toBe(true);
     const payload2 = JSON.parse(r2.content[0].text);
     // v0.32.2: more precise discriminator. The first call expires the fact;

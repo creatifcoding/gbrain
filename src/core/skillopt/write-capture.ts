@@ -86,9 +86,12 @@ export function buildWriteCaptureRegistry(engine: BrainEngine): WriteCaptureRegi
     });
     baseHandlers.set(toolName, {
       idempotent: true,
-      execute: (input: unknown) => Effect.tryPromise(() =>
-        runHandler(services, op, ctx, (input as Record<string, unknown>) ?? {}),
-      ),
+      execute: (input: unknown) => {
+        const params = input !== null && typeof input === 'object' && !Array.isArray(input)
+          ? Object.fromEntries(Object.entries(input))
+          : {};
+        return runHandler(services, op, ctx, params);
+      },
     });
   }
 

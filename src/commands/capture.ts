@@ -30,6 +30,7 @@
  *   - --json: structured response for agents.
  */
 
+import { Effect } from 'effect';
 import { readFileSync } from 'node:fs';
 import matter from 'gray-matter';
 import type { BrainEngine } from '../core/engine.ts';
@@ -591,13 +592,13 @@ export async function runCapture(engine: BrainEngine | null, args: string[]): Pr
       : parsed.stdin
         ? 'stdin'
         : 'cli-positional';
-    const result = (await runHandler(operationServicesFor(engine), putPageOp, ctx, {
+    const result = (await Effect.runPromise(runHandler(operationServicesFor(engine), putPageOp, ctx, {
       slug,
       content: fullContent,
       source_kind: 'capture-cli',
       source_uri: sourceUri,
       ingested_via: 'capture-cli',
-    })) as {
+    }))) as {
       slug: string;
       status?: string;
       chunks?: number;

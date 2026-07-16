@@ -371,10 +371,7 @@ const enrichOneLocked = Effect.fn('GbrainEnrich.enrichOneLocked')(
       remote: false,
       sourceId,
     };
-    yield* Effect.tryPromise({
-      try: () => runHandler(operationServicesFor(engine), putPageOp, opCtx, { slug, content }),
-      catch: (error) => error,
-    });
+    yield* runHandler(operationServicesFor(engine), putPageOp, opCtx, { slug, content });
     ctx.result.pages_enriched++;
     ctx.done.add(completedKey(sourceId, slug));
   },

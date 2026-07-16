@@ -6,6 +6,7 @@
  * + missing-context bugs; this module exists to prevent that recurring.
  */
 
+import { Cause, Effect, Exit } from 'effect';
 import type { BrainEngine } from '../core/engine.ts';
 import { operations, OperationError } from '../core/operations.ts';
 import type { Operation, OperationContext, AuthInfo } from '../core/operations.ts';
@@ -66,7 +67,7 @@ export interface DispatchOpts {
   metaHook?: (
     name: string,
     ctx: OperationContext,
-  ) => Promise<Record<string, unknown> | undefined>;
+  ) => Effect.Effect<Record<string, unknown> | undefined, unknown>;
   /**
    * OAuth auth info threaded through from the HTTP MCP transport. Set so
    * the whoami op (and any future scope-aware op handlers) can introspect
@@ -226,75 +227,67 @@ export function buildOperationContext(
  * Returns a `ToolResult` with the same shape both MCP transports need:
  * `{ content: [{ type: 'text', text }], isError?: boolean }`.
  */
-export async function dispatchToolCall(
-  engine: BrainEngine,
-  name: string,
-  params: Record<string, unknown> | undefined,
-  opts: DispatchOpts = {},
-): Promise<ToolResult> {
-  const op = operations.find(o => o.name === name);
-  if (!op) {
-    // Always return JSON-shaped error content. v0.31 e2e tests
-    // (sources-remote-mcp.test.ts) parse content via JSON.parse so a
-    // plain `Error: ...` string here breaks the contract on every
-    // unknown-op path and the resulting test failure looked like a
-    // transport bug.
-    return {
-      content: [{ type: 'text', text: JSON.stringify({ error: 'unknown_tool', message: `Unknown tool: ${name}` }, null, 2) }],
-      isError: true,
-    };
-  }
+export const dispatchToolCall = Effect.fn('Mcp.dispatchToolCall')(
+  function*(engine: BrainEngine, name: string, params: Record<string, unknown> | undefined, opts: DispatchOpts = {}) {
+    const op = operations.find(o => o.name === name);
+    if (!op) {
+      // Always return JSON-shaped error content. v0.31 e2e tests
+      // (sources-remote-mcp.test.ts) parse content via JSON.parse so a
+      // plain `Error: ...` string here breaks the contract.
+      return {
+        content: [{ type: 'text', text: JSON.stringify({ error: 'unknown_tool', message: `Unknown tool: ${name}` }, null, 2) }],
+        isError: true,
+      } satisfies ToolResult;
+    }
 
-  if (opts.hostedAdmissionOnly && (opts.remote ?? true) && op.mutating) {
-    const message = name === 'put_page'
-      ? 'put_page is unavailable on the hosted admission-only path'
-      : `${name} is unavailable on the hosted admission-only path`;
-    return {
-      content: [{ type: 'text', text: JSON.stringify({ error: 'permission_denied', message }, null, 2) }],
-      isError: true,
-    };
-  }
+    if (opts.hostedAdmissionOnly && (opts.remote ?? true) && op.mutating) {
+      const message = name === 'put_page'
+        ? 'put_page is unavailable on the hosted admission-only path'
+        : `${name} is unavailable on the hosted admission-only path`;
+      return {
+        content: [{ type: 'text', text: JSON.stringify({ error: 'permission_denied', message }, null, 2) }],
+        isError: true,
+      } satisfies ToolResult;
+    }
 
-  const safeParams = params || {};
-  const validationError = validateParams(op, safeParams);
-  if (validationError) {
-    return {
-      content: [{ type: 'text', text: JSON.stringify({ error: 'invalid_params', message: validationError }, null, 2) }],
-      isError: true,
-    };
-  }
+    const safeParams = params || {};
+    const validationError = validateParams(op, safeParams);
+    if (validationError) {
+      return {
+        content: [{ type: 'text', text: JSON.stringify({ error: 'invalid_params', message: validationError }, null, 2) }],
+        isError: true,
+      } satisfies ToolResult;
+    }
 
-  const ctx = buildOperationContext(engine, safeParams, opts);
+    const ctx = buildOperationContext(engine, safeParams, opts);
+    const exit = yield* Effect.exit(runHandler(operationServicesFor(engine), op, ctx, safeParams));
+    if (Exit.isFailure(exit)) {
+      const error = Cause.squash(exit.cause);
+      if (error instanceof OperationError) {
+        return {
+          content: [{ type: 'text', text: JSON.stringify(error.toJSON(), null, 2) }],
+          isError: true,
+        } satisfies ToolResult;
+      }
+      const msg = error instanceof Error ? error.message : String(error);
+      return {
+        content: [{ type: 'text', text: JSON.stringify({ error: 'internal_error', message: msg }, null, 2) }],
+        isError: true,
+      } satisfies ToolResult;
+    }
 
-  try {
-    const result = await runHandler(operationServicesFor(engine), op, ctx, safeParams);
-    const out: ToolResult = { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
-    // v0.31 (eD3 + eE4): best-effort _meta.brain_hot_memory injection.
-    // The hook is wrapped in its own try/catch — any DB blip / cache miss /
-    // helper crash degrades to no `_meta` rather than flipping the whole
-    // tool call to error.
+    const out: ToolResult = { content: [{ type: 'text', text: JSON.stringify(exit.value, null, 2) }] };
     if (opts.metaHook) {
-      try {
-        const meta = await opts.metaHook(name, ctx);
+      const metaExit = yield* Effect.exit(opts.metaHook(name, ctx));
+      if (Exit.isSuccess(metaExit)) {
+        const meta = metaExit.value;
         if (meta && Object.keys(meta).length > 0) out._meta = meta;
-      } catch (metaErr) {
-        const msg = metaErr instanceof Error ? metaErr.message : String(metaErr);
+      } else {
+        const error = Cause.squash(metaExit.cause);
+        const msg = error instanceof Error ? error.message : String(error);
         ctx.logger.warn(`[mcp] _meta hook failed for ${name}: ${msg}; degrading to no-_meta`);
       }
     }
     return out;
-  } catch (e: unknown) {
-    if (e instanceof OperationError) {
-      return { content: [{ type: 'text', text: JSON.stringify(e.toJSON(), null, 2) }], isError: true };
-    }
-    // Non-OperationError (uncaught throws) — wrap in the same shape so
-    // every error response is JSON-parseable. The pre-v0.31 path emitted
-    // plain `Error: ${msg}` strings here, which broke any caller that
-    // tried JSON.parse(content).
-    const msg = e instanceof Error ? e.message : String(e);
-    return {
-      content: [{ type: 'text', text: JSON.stringify({ error: 'internal_error', message: msg }, null, 2) }],
-      isError: true,
-    };
-  }
-}
+  },
+);

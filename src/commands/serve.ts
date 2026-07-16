@@ -3,6 +3,7 @@ import { Effect } from 'effect';
 import type { BrainEngine } from '../core/engine.ts';
 import { startMcpServer } from '../mcp/server.ts';
 import type { McpServerFailure, McpServerHandle } from '../mcp/server.ts';
+import { runServeHttp } from './serve-http.ts';
 
 // Maximum time the stdio path will wait for engine.disconnect() (PGLite
 // close + advisory lock release) before forcing exit. Keeps a wedged
@@ -68,7 +69,16 @@ export interface ServeOptions {
   mcpStdio?: boolean;
 }
 
-export async function runServe(
+export const runServe = Effect.fn('ServeCommand.run')(
+  function*(engine: BrainEngine, args: string[] = [], opts: ServeOptions = {}) {
+    return yield* Effect.tryPromise({
+      try: () => runServePromise(engine, args, opts),
+      catch: (cause) => cause,
+    });
+  },
+);
+
+async function runServePromise(
   engine: BrainEngine,
   args: string[] = [],
   opts: ServeOptions = {},
@@ -121,8 +131,7 @@ export async function runServe(
     // restart.
     const suppressBootstrapToken = args.includes('--suppress-bootstrap-token');
 
-    const { runServeHttp } = await import('./serve-http.ts');
-    await runServeHttp(engine, { port, tokenTtl, enableDcr, enableDcrInsecure, publicUrl, logFullParams, bind, suppressBootstrapToken });
+    await Effect.runPromise(runServeHttp(engine, { port, tokenTtl, enableDcr, enableDcrInsecure, publicUrl, logFullParams, bind, suppressBootstrapToken }));
     return;
   }
 

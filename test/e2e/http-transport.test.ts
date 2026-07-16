@@ -9,6 +9,7 @@
  * Run: DATABASE_URL=... bun test test/e2e/http-transport.test.ts
  */
 
+import { Effect } from 'effect';
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { createHash, randomBytes } from 'crypto';
 import { startHttpTransport } from '../../src/mcp/http-transport.ts';
@@ -36,10 +37,10 @@ function hashToken(token: string): string {
 
 async function startServer(): Promise<ServerHandle> {
   const engine = getEngine();
-  const server = await startHttpTransport({ port: 0, engine: engine as any });
+  const server = await Effect.runPromise(startHttpTransport({ port: 0, engine }));
   return {
-    port: (server as any).port,
-    stop: async () => { (server as any).stop(true); },
+    port: server.port,
+    stop: async () => { server.stop(true); },
   };
 }
 

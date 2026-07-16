@@ -12,6 +12,7 @@
  *
  * This test exercises step 3-5 directly through dispatchToolCall.
  */
+import { Effect } from 'effect';
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { withoutAnthropicKey } from './helpers/no-anthropic-key.ts';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
@@ -48,19 +49,19 @@ function parseResult(result: { content: Array<{ text: string }>; isError?: boole
 
 describe('per-token takes-holder allow-list — takes_list', () => {
   test('default (no allow-list, local CLI) returns all holders', async () => {
-    const result = await dispatchToolCall(engine, 'takes_list', { page_slug: 'people/alice-example' }, {
+    const result = await Effect.runPromise(dispatchToolCall(engine, 'takes_list', { page_slug: 'people/alice-example' }, {
       remote: false, // Local CLI: no allow-list applied.
-    });
+    }));
     const takes = parseResult(result) as Array<{ holder: string; claim: string }>;
     const holders = takes.map(t => t.holder).sort();
     expect(holders).toEqual(['brain', 'garry', 'world']);
   });
 
   test('allow-list ["world"] (default-deny token) returns ONLY world holders', async () => {
-    const result = await dispatchToolCall(engine, 'takes_list', { page_slug: 'people/alice-example' }, {
+    const result = await Effect.runPromise(dispatchToolCall(engine, 'takes_list', { page_slug: 'people/alice-example' }, {
       remote: true,
       takesHoldersAllowList: ['world'],
-    });
+    }));
     const takes = parseResult(result) as Array<{ holder: string; claim: string }>;
     expect(takes).toHaveLength(1);
     expect(takes[0].holder).toBe('world');
@@ -68,20 +69,20 @@ describe('per-token takes-holder allow-list — takes_list', () => {
   });
 
   test('allow-list ["world", "garry"] returns world + garry, hides brain hunches', async () => {
-    const result = await dispatchToolCall(engine, 'takes_list', { page_slug: 'people/alice-example' }, {
+    const result = await Effect.runPromise(dispatchToolCall(engine, 'takes_list', { page_slug: 'people/alice-example' }, {
       remote: true,
       takesHoldersAllowList: ['world', 'garry'],
-    });
+    }));
     const takes = parseResult(result) as Array<{ holder: string }>;
     const holders = takes.map(t => t.holder).sort();
     expect(holders).toEqual(['garry', 'world']);
   });
 
   test('allow-list with no overlap returns empty (no fallback to default)', async () => {
-    const result = await dispatchToolCall(engine, 'takes_list', { page_slug: 'people/alice-example' }, {
+    const result = await Effect.runPromise(dispatchToolCall(engine, 'takes_list', { page_slug: 'people/alice-example' }, {
       remote: true,
       takesHoldersAllowList: ['nonexistent-holder'],
-    });
+    }));
     const takes = parseResult(result) as unknown[];
     expect(takes).toHaveLength(0);
   });
@@ -89,18 +90,18 @@ describe('per-token takes-holder allow-list — takes_list', () => {
 
 describe('per-token takes-holder allow-list — takes_search', () => {
   test('allow-list ["world"] filters search hits to public claims only', async () => {
-    const result = await dispatchToolCall(engine, 'takes_search', { query: 'founder' }, {
+    const result = await Effect.runPromise(dispatchToolCall(engine, 'takes_search', { query: 'founder' }, {
       remote: true,
       takesHoldersAllowList: ['world'],
-    });
+    }));
     const hits = parseResult(result) as Array<{ holder: string; claim: string }>;
     expect(hits.every(h => h.holder === 'world')).toBe(true);
   });
 
   test('no allow-list (local) sees all holders in search', async () => {
-    const result = await dispatchToolCall(engine, 'takes_search', { query: 'founder' }, {
+    const result = await Effect.runPromise(dispatchToolCall(engine, 'takes_search', { query: 'founder' }, {
       remote: false,
-    });
+    }));
     const hits = parseResult(result) as Array<{ holder: string }>;
     // 'Strong technical founder' (garry) should match
     expect(hits.some(h => h.holder === 'garry')).toBe(true);
@@ -134,10 +135,10 @@ describe('per-token takes-holder allow-list — get_page body channel', () => {
   });
 
   test('remote token with allow-list strips fence from compiled_truth', async () => {
-    const result = await dispatchToolCall(engine, 'get_page', { slug: SLUG }, {
+    const result = await Effect.runPromise(dispatchToolCall(engine, 'get_page', { slug: SLUG }, {
       remote: true,
       takesHoldersAllowList: ['world'],
-    });
+    }));
     const page = parseResult(result) as { compiled_truth: string };
     expect(page.compiled_truth).not.toContain(TAKES_FENCE_BEGIN);
     expect(page.compiled_truth).not.toContain(TAKES_FENCE_END);
@@ -150,19 +151,19 @@ describe('per-token takes-holder allow-list — get_page body channel', () => {
   });
 
   test('local CLI (no allow-list) preserves the fence — backwards compatibility', async () => {
-    const result = await dispatchToolCall(engine, 'get_page', { slug: SLUG }, {
+    const result = await Effect.runPromise(dispatchToolCall(engine, 'get_page', { slug: SLUG }, {
       remote: false,
-    });
+    }));
     const page = parseResult(result) as { compiled_truth: string };
     expect(page.compiled_truth).toContain(TAKES_FENCE_BEGIN);
     expect(page.compiled_truth).toContain('Seemed burned out');
   });
 
   test('fuzzy resolution path also strips for remote token', async () => {
-    const result = await dispatchToolCall(engine, 'get_page', { slug: 'people/bob-example', fuzzy: true }, {
+    const result = await Effect.runPromise(dispatchToolCall(engine, 'get_page', { slug: 'people/bob-example', fuzzy: true }, {
       remote: true,
       takesHoldersAllowList: ['world', 'garry'],
-    });
+    }));
     const page = parseResult(result) as { compiled_truth: string };
     // Allow-list does not yet re-render filtered rows; whole fence is stripped.
     // Pinned so future re-rendering work is an additive change, not a silent
@@ -183,10 +184,10 @@ describe('per-token takes-holder allow-list — get_versions body channel', () =
   });
 
   test('remote token with allow-list strips fence from every snapshot', async () => {
-    const result = await dispatchToolCall(engine, 'get_versions', { slug: SLUG }, {
+    const result = await Effect.runPromise(dispatchToolCall(engine, 'get_versions', { slug: SLUG }, {
       remote: true,
       takesHoldersAllowList: ['world'],
-    });
+    }));
     const versions = parseResult(result) as Array<{ compiled_truth: string }>;
     expect(versions.length).toBeGreaterThan(0);
     for (const v of versions) {
@@ -196,9 +197,9 @@ describe('per-token takes-holder allow-list — get_versions body channel', () =
   });
 
   test('local CLI sees historical takes in snapshots', async () => {
-    const result = await dispatchToolCall(engine, 'get_versions', { slug: SLUG }, {
+    const result = await Effect.runPromise(dispatchToolCall(engine, 'get_versions', { slug: SLUG }, {
       remote: false,
-    });
+    }));
     const versions = parseResult(result) as Array<{ compiled_truth: string }>;
     expect(versions.some(v => v.compiled_truth.includes('private hunch'))).toBe(true);
   });
@@ -209,10 +210,10 @@ describe('think op — read-only on remote callers (Lane D landed)', () => {
     // Hermetic no-key: neutralize BOTH env var AND ~/.gbrain config key, else a
     // configured machine fires a real LLM call and the warning flips to
     // LLM_OUTPUT_NOT_JSON. runThink then returns gather-only + NO_ANTHROPIC_API_KEY.
-    const result = await withoutAnthropicKey(() => dispatchToolCall(engine, 'think', { question: 'q', save: true, take: true }, {
+    const result = await withoutAnthropicKey(() => Effect.runPromise(dispatchToolCall(engine, 'think', { question: 'q', save: true, take: true }, {
       remote: true,
       takesHoldersAllowList: ['world', 'garry', 'brain'],
-    }));
+    })));
     const env = parseResult(result) as {
       remote_persisted_blocked: boolean;
       saved_slug: string | null;
@@ -226,9 +227,9 @@ describe('think op — read-only on remote callers (Lane D landed)', () => {
   });
 
   test('local-CLI think runs full pipeline (gather-only without API key)', async () => {
-    const result = await withoutAnthropicKey(() => dispatchToolCall(engine, 'think', { question: 'q', save: true }, {
+    const result = await withoutAnthropicKey(() => Effect.runPromise(dispatchToolCall(engine, 'think', { question: 'q', save: true }, {
       remote: false,
-    }));
+    })));
     const env = parseResult(result) as {
       warnings: string[];
       remote_persisted_blocked: boolean;

@@ -7,6 +7,7 @@
  * test exercises that path against real Postgres without booting the
  * full Bun.serve transport (the auth probe is the load-bearing piece).
  */
+import { Effect } from 'effect';
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { createHash, randomBytes } from 'node:crypto';
 import { setupDB, teardownDB, hasDatabase, getEngine } from './helpers.ts';
@@ -79,10 +80,10 @@ d('access_tokens.permissions.takes_holders end-to-end', () => {
     expect(allowList).toEqual(['world', 'garry']);
 
     // Now dispatch with that allow-list, verify SQL filter applies
-    const result = await dispatchToolCall(engine, 'takes_list', { page_slug: 'people/alice-example' }, {
+    const result = await Effect.runPromise(dispatchToolCall(engine, 'takes_list', { page_slug: 'people/alice-example' }, {
       remote: true,
       takesHoldersAllowList: allowList,
-    });
+    }));
     expect(result.isError).toBeFalsy();
     const takes = JSON.parse(result.content[0].text) as Array<{ holder: string }>;
     const holders = new Set(takes.map(t => t.holder));
@@ -99,10 +100,10 @@ d('access_tokens.permissions.takes_holders end-to-end', () => {
       `INSERT INTO access_tokens (name, token_hash, permissions) VALUES ($1, $2, $3)`,
       [`tok-w-${Date.now()}`, hash, { takes_holders: ['world'] }],
     );
-    const result = await dispatchToolCall(engine, 'takes_search', { query: 'founder' }, {
+    const result = await Effect.runPromise(dispatchToolCall(engine, 'takes_search', { query: 'founder' }, {
       remote: true,
       takesHoldersAllowList: ['world'],
-    });
+    }));
     const hits = JSON.parse(result.content[0].text) as Array<{ holder: string }>;
     expect(hits.every(h => h.holder === 'world')).toBe(true);
   });

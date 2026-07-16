@@ -13,9 +13,11 @@
  * round-trip lives in test/e2e/http-transport.test.ts.
  */
 
+import { Effect } from 'effect';
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { createHash } from 'crypto';
 import { startHttpTransport } from '../src/mcp/http-transport.ts';
+import type { BrainEngine } from '../src/core/engine.ts';
 import { RateLimiter } from '../src/mcp/rate-limit.ts';
 
 type SqlResult = unknown[] | unknown;
@@ -167,14 +169,17 @@ async function startTest(cfg: FakeEngineConfig & { lruCap?: number; ipLimit?: nu
     { limit: cfg.tokenLimit ?? 1000, windowMs: 60_000, lruCap: cfg.lruCap ?? 10000 },
     clock,
   );
-  const server = await startHttpTransport({
+  // This transport-only fake implements exactly the SQL capability exercised
+  // by the adapter; the real engine surface is intentionally absent in unit tests.
+  const transportEngine = engine as unknown as BrainEngine;
+  const server = await Effect.runPromise(startHttpTransport({
     port: 0,
-    engine: engine as any,
+    engine: transportEngine,
     limiters: { ip: ipLimiter, token: tokenLimiter },
-  });
+  }));
   return {
-    url: `http://localhost:${(server as any).port}`,
-    stop: () => (server as any).stop(true),
+    url: `http://localhost:${server.port}`,
+    stop: () => server.stop(true),
     engine,
     ipLimiter,
     tokenLimiter,

@@ -14,6 +14,7 @@
  * so the felt-memory feature works on every transport.
  */
 
+import { Effect } from 'effect';
 import type { OperationContext } from './../operations.ts';
 import type { FactRow } from './../engine.ts';
 import { effectiveConfidence } from './decay.ts';
@@ -36,77 +37,72 @@ const _cache = new Map<string, CacheEntry>();
  * try/catch in dispatch.ts, so this function is allowed to throw — but it
  * should fail cleanly rather than throw on the happy path.
  */
-export async function getBrainHotMemoryMeta(
-  name: string,
-  ctx: OperationContext,
-  opts: { topK?: number; ttlMs?: number } = {},
-): Promise<Record<string, unknown> | undefined> {
-  // Don't inject on tool calls that themselves manipulate hot memory —
-  // the agent doesn't need the brain's hot memory wrapped around its own
-  // recall response.
-  if (name === 'recall' || name === 'extract_facts' || name === 'forget_fact') return undefined;
+export const getBrainHotMemoryMeta = Effect.fn('Facts.getBrainHotMemoryMeta')(
+  function*(name: string, ctx: OperationContext, opts: { topK?: number; ttlMs?: number } = {}) {
+    // Don't inject on tool calls that themselves manipulate hot memory —
+    // the agent doesn't need the brain's hot memory wrapped around its own
+    // recall response.
+    if (name === 'recall' || name === 'extract_facts' || name === 'forget_fact') return undefined;
 
-  const sourceId = ctx.sourceId ?? 'default';
-  const sessionId = (ctx as { source_session?: string }).source_session
-    ?? null;
-  const allowListHash = hashAllowList(ctx.takesHoldersAllowList);
-  const cacheKey = `${sourceId}::${sessionId ?? '_'}::${allowListHash}`;
+    const sourceId = ctx.sourceId ?? 'default';
+    const sessionId = 'source_session' in ctx && typeof ctx.source_session === 'string'
+      ? ctx.source_session
+      : null;
+    const allowListHash = hashAllowList(ctx.takesHoldersAllowList);
+    const cacheKey = `${sourceId}::${sessionId ?? '_'}::${allowListHash}`;
 
-  const ttl = Math.max(1000, opts.ttlMs ?? DEFAULT_TTL_MS);
-  const topK = Math.max(1, Math.min(opts.topK ?? DEFAULT_TOP_K, 25));
+    const ttl = Math.max(1000, opts.ttlMs ?? DEFAULT_TTL_MS);
+    const topK = Math.max(1, Math.min(opts.topK ?? DEFAULT_TOP_K, 25));
 
-  // Cache hit?
-  const cached = _cache.get(cacheKey);
-  if (cached && cached.expiresAt > Date.now()) {
-    return cached.payload;
-  }
+    const cached = _cache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) return cached.payload;
 
-  // Build a fresh payload. Visibility tier: remote → world-only;
-  // local → all rows.
-  const visibility = ctx.remote === false ? undefined : ['world'] as ('world' | 'private')[];
+    const visibility = ctx.remote === false ? undefined : ['world'] as ('world' | 'private')[];
+    let rows: FactRow[] = [];
+    if (sessionId) {
+      rows = yield* Effect.tryPromise({
+        try: () => ctx.engine.listFactsBySession(sourceId, sessionId, {
+          activeOnly: true, limit: topK, visibility,
+        }),
+        catch: (cause) => cause,
+      });
+    }
+    if (rows.length === 0) {
+      rows = yield* Effect.tryPromise({
+        try: () => ctx.engine.listFactsSince(sourceId, new Date(Date.now() - 24 * 60 * 60 * 1000), {
+          activeOnly: true, limit: topK, visibility,
+        }),
+        catch: (cause) => cause,
+      });
+    }
+    if (rows.length === 0) {
+      _cache.set(cacheKey, { expiresAt: Date.now() + ttl, payload: undefined });
+      return undefined;
+    }
 
-  let rows: FactRow[] = [];
-  if (sessionId) {
-    rows = await ctx.engine.listFactsBySession(sourceId, sessionId, {
-      activeOnly: true, limit: topK, visibility,
-    });
-  }
-  // If no session-scoped rows, fall back to recent across the source.
-  if (rows.length === 0) {
-    rows = await ctx.engine.listFactsSince(sourceId, new Date(Date.now() - 24 * 60 * 60 * 1000), {
-      activeOnly: true, limit: topK, visibility,
-    });
-  }
-  if (rows.length === 0) {
-    _cache.set(cacheKey, { expiresAt: Date.now() + ttl, payload: undefined });
-    return undefined;
-  }
+    const now = new Date();
+    rows.sort((a, b) => effectiveConfidence(b, now) - effectiveConfidence(a, now));
+    rows = rows.slice(0, topK);
 
-  // Sort by effective confidence (decayed) before truncating.
-  const now = new Date();
-  rows.sort((a, b) => effectiveConfidence(b, now) - effectiveConfidence(a, now));
-  rows = rows.slice(0, topK);
-
-  const payload = {
-    brain_hot_memory: {
-      source_id: sourceId,
-      session_id: sessionId,
-      facts: rows.map(r => ({
-        id: r.id,
-        fact: r.fact,
-        kind: r.kind,
-        // v0.31.2: surface notability so connected agents can filter or
-        // weight HIGH-tier facts in their context budget.
-        notability: r.notability,
-        entity_slug: r.entity_slug,
-        valid_from: r.valid_from.toISOString(),
-        confidence: Number(effectiveConfidence(r, now).toFixed(3)),
-      })),
-    },
-  };
-  _cache.set(cacheKey, { expiresAt: Date.now() + ttl, payload });
-  return payload;
-}
+    const payload = {
+      brain_hot_memory: {
+        source_id: sourceId,
+        session_id: sessionId,
+        facts: rows.map(r => ({
+          id: r.id,
+          fact: r.fact,
+          kind: r.kind,
+          notability: r.notability,
+          entity_slug: r.entity_slug,
+          valid_from: r.valid_from.toISOString(),
+          confidence: Number(effectiveConfidence(r, now).toFixed(3)),
+        })),
+      },
+    };
+    _cache.set(cacheKey, { expiresAt: Date.now() + ttl, payload });
+    return payload;
+  },
+);
 
 /** Invalidate the cache for a (source_id, session_id) pair after extraction. */
 export function bumpHotMemoryCache(sourceId: string, sessionId: string | null): void {

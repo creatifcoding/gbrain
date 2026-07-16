@@ -429,7 +429,7 @@ async function main() {
     if (op.scope === 'read') {
       try {
         rawResult = await withTimeout(
-          runHandler(operationServicesFor(engine), op, ctx, params),
+          Effect.runPromise(runHandler(operationServicesFor(engine), op, ctx, params)),
           wallclockMs,
           `gbrain ${command}`,
         );
@@ -441,7 +441,7 @@ async function main() {
         throw e;
       }
     } else {
-      rawResult = await runHandler(operationServicesFor(engine), op, ctx, params);
+      rawResult = await Effect.runPromise(runHandler(operationServicesFor(engine), op, ctx, params));
     }
     // ENG-2 (renderer parity by data shape): JSON-round-trip the local-engine
     // path's return value so renderers see the same shape they'd see on the
@@ -1607,7 +1607,7 @@ async function handleCliOnly(command: string, args: string[]) {
         // when files failed (e.g. content-sanity hard-block throws,
         // size-cap throws, parse errors). Surface non-zero on errors > 0
         // so wrappers (sync, CI scripts, `&& gbrain doctor`) propagate.
-        const importResult = await runImport(engine, args);
+        const importResult = await Effect.runPromise(runImport(engine, args));
         if (importResult.errors > 0) {
           setCliExitVerdict(1);
         }
@@ -1634,7 +1634,7 @@ async function handleCliOnly(command: string, args: string[]) {
       case 'serve': {
         const { runServe } = await import('./commands/serve.ts');
         if (args.includes('--http')) {
-          await runServe(engine, args);
+          await Effect.runPromise(runServe(engine, args));
           return; // serve-http owns the foreign HTTP/OAuth runner lifecycle.
         }
 
@@ -1644,7 +1644,7 @@ async function handleCliOnly(command: string, args: string[]) {
         const runtime = makeManagedServeRuntime(engine, buildGatewayConfig(serveConfig));
         try {
           const scopedEngine = await runtime.runPromise(runtime.engine);
-          await runServe(scopedEngine, args, { closeEffect: runtime.close });
+          await Effect.runPromise(runServe(scopedEngine, args, { closeEffect: runtime.close }));
         } catch (error) {
           await runtime.runPromise(runtime.close);
           throw error;
@@ -1653,7 +1653,7 @@ async function handleCliOnly(command: string, args: string[]) {
       }
       case 'call': {
         const { runCall } = await import('./commands/call.ts');
-        await runCall(engine, args);
+        await Effect.runPromise(runCall(engine, args));
         break;
       }
       case 'config': {

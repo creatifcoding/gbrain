@@ -1,21 +1,11 @@
+import { Effect } from 'effect';
 import type { BrainEngine } from '../../src/core/engine.ts';
 import {
   operationsByName,
   type Operation,
   type OperationContext,
 } from '../../src/core/operations.ts';
-
-const OPERATION_RUNTIME_MODULE_PATH = '../../src/core/effect/operation-runtime.ts';
-
-interface OperationRuntime {
-  readonly operationServicesFor: (engine: BrainEngine) => unknown;
-  readonly runHandler: (
-    services: unknown,
-    operation: Operation,
-    context: OperationContext,
-    params: Record<string, unknown>,
-  ) => Promise<unknown>;
-}
+import { operationServicesFor, runHandler } from '../../src/core/effect/operation-runtime.ts';
 
 /**
  * Runs an operation through the temporary G4.2 Effect boundary while retaining
@@ -34,11 +24,10 @@ export async function runOp(
     throw new Error(`Unknown operation: ${operation}`);
   }
 
-  const runtime = await import(OPERATION_RUNTIME_MODULE_PATH) as unknown as OperationRuntime;
-  return runtime.runHandler(
-    runtime.operationServicesFor(engine),
+  return Effect.runPromise(runHandler(
+    operationServicesFor(engine),
     resolved,
     context,
     params,
-  );
+  ));
 }

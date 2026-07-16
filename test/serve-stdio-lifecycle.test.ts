@@ -149,7 +149,7 @@ async function startInBackground(
   args: string[],
   opts: ServeOptions,
 ): Promise<void> {
-  await runServe(engine as unknown as BrainEngine, args, opts);
+  await Effect.runPromise(runServe(engine as unknown as BrainEngine, args, opts));
 }
 
 describe('runServe stdio lifecycle', () => {
@@ -420,7 +420,7 @@ describe('runServe stdio lifecycle', () => {
     // operator sees the mistake immediately.
     const h = makeHarness();
     expect(
-      runServe(h.engine as unknown as BrainEngine, ['--stdio-idle-timeout', bad], h.opts),
+      Effect.runPromise(runServe(h.engine as unknown as BrainEngine, ['--stdio-idle-timeout', bad], h.opts)),
     ).rejects.toThrow(msgRe);
   });
 
@@ -428,7 +428,7 @@ describe('runServe stdio lifecycle', () => {
     const h = makeHarness();
     // Flag at end of args — no value to consume.
     expect(
-      runServe(h.engine as unknown as BrainEngine, ['--stdio-idle-timeout'], h.opts),
+      Effect.runPromise(runServe(h.engine as unknown as BrainEngine, ['--stdio-idle-timeout'], h.opts)),
     ).rejects.toThrow(/missing value/);
   });
 

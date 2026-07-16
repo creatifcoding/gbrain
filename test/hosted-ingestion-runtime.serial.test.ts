@@ -1,3 +1,4 @@
+import { Effect } from "effect";
 import { describe, expect, spyOn, test } from "bun:test";
 import type { Subprocess } from "bun";
 import { once } from "node:events";
@@ -55,16 +56,14 @@ async function startHost(
   if (!client.clientSecret)
     throw new Error("test OAuth client was unexpectedly public");
 
-  const rawHandle = (await runServeHttp(
-    engine,
-    createServeHttpOptions({
-      port: 0,
-      bind: "127.0.0.1",
-      suppressBootstrapToken: true,
-      hostedRuntimeFactory,
-      registerHostedRoutes,
-    }),
-  )) as ServeHttpHandle | undefined;
+  const rawHandle = (await Effect.runPromise(runServeHttp(engine,
+  createServeHttpOptions({
+    port: 0,
+    bind: "127.0.0.1",
+    suppressBootstrapToken: true,
+    hostedRuntimeFactory,
+    registerHostedRoutes,
+  }),))) as ServeHttpHandle | undefined;
   if (!rawHandle) {
     throw new Error(
       "runServeHttp must return a closeable ServeHttpHandle after starting the listener",
@@ -121,7 +120,7 @@ async function postIngest(
 }
 
 async function closeHost(host: RunningHost | undefined): Promise<void> {
-  if (host) await host.handle.close();
+  if (host) await Effect.runPromise(host.handle.close);
 }
 
 function watchChildStdout(child: Subprocess): {
@@ -424,7 +423,7 @@ describe("hosted ingestion runtime host seam", () => {
           // reach hosted admission, regardless of its byte contents.
           expect(submitCalls).toBe(deliveredCount);
 
-          await hostedHost.handle.close();
+          await Effect.runPromise(hostedHost.handle.close);
           expect(runtimeCloseCalls).toBe(1);
           expect(hostedHost.handle.server.listening).toBe(false);
           hostedHost = undefined;
@@ -456,7 +455,7 @@ describe("hosted ingestion runtime host seam", () => {
               `SELECT count(*)::int AS n FROM minion_jobs WHERE name = 'ingest_capture'`,
             );
             expect(Number(legacyJobs[0]!.n)).toBe(1);
-            await legacyHost.handle.close();
+            await Effect.runPromise(legacyHost.handle.close);
             expect(legacyHost.handle.server.listening).toBe(false);
             legacyHost = undefined;
             legacyEngine = undefined;
@@ -711,6 +710,7 @@ describe("hosted ingestion runtime host seam", () => {
 import { once } from 'node:events';
 import * as fs from 'node:fs';
 import { PGLiteEngine } from ${JSON.stringify(new URL("../src/core/pglite-engine.ts", import.meta.url).href)};
+import { Effect } from 'effect';
 import { createServeHttpOptions, runServeHttp } from ${JSON.stringify(new URL("../src/commands/serve-http.ts", import.meta.url).href)};
 
 const [databasePath, eventsPath] = process.argv.slice(2);
@@ -728,7 +728,7 @@ class RecordingEngine extends PGLiteEngine {
 const engine = new RecordingEngine();
 await engine.connect({ database_path: databasePath, liveQueries: true });
 await engine.initSchema();
-const handle = await runServeHttp(
+const handle = await Effect.runPromise(runServeHttp(
   engine,
   createServeHttpOptions({
     port: 0,
@@ -739,7 +739,7 @@ const handle = await runServeHttp(
       close: async () => { record('runtime-close'); },
     }),
   }),
-);
+));
 handle.server.once('close', () => record('listener-stopped'));
 if (!handle.server.listening) await once(handle.server, 'listening');
 const address = handle.server.address();
@@ -864,7 +864,7 @@ console.log('GBRAIN_READY:' + address.port);
         const response = postIngest(host, "# active hosted request");
         await submitStarted.promise;
 
-        handleClose = host.handle.close();
+        handleClose = Effect.runPromise(host.handle.close);
         // `close()` must not synchronously begin either owned-resource teardown
         // while the only active admission is still waiting for its decision.
         expect(events).toEqual(["submit-started"]);
@@ -894,7 +894,7 @@ console.log('GBRAIN_READY:' + address.port);
       if (handleClose) {
         await handleClose.catch(() => undefined);
       } else if (host) {
-        await host.handle.close().catch(() => undefined);
+        await Effect.runPromise(host.handle.close).catch(() => undefined);
       } else if (engine) {
         await engine.disconnect().catch(() => undefined);
       }
@@ -922,6 +922,7 @@ console.log('GBRAIN_READY:' + address.port);
 import { once } from 'node:events';
 import * as fs from 'node:fs';
 import { PGLiteEngine } from ${JSON.stringify(new URL("../src/core/pglite-engine.ts", import.meta.url).href)};
+import { Effect } from 'effect';
 import { createServeHttpOptions, runServeHttp } from ${JSON.stringify(new URL("../src/commands/serve-http.ts", import.meta.url).href)};
 
 const [databasePath, eventsPath, canary] = process.argv.slice(2);
@@ -939,7 +940,7 @@ class RecordingEngine extends PGLiteEngine {
 const engine = new RecordingEngine();
 await engine.connect({ database_path: databasePath, liveQueries: true });
 await engine.initSchema();
-const handle = await runServeHttp(
+const handle = await Effect.runPromise(runServeHttp(
   engine,
   createServeHttpOptions({
     port: 0,
@@ -953,7 +954,7 @@ const handle = await runServeHttp(
       },
     }),
   }),
-);
+));
 handle.server.once('close', () => record('listener-stopped'));
 if (!handle.server.listening) await once(handle.server, 'listening');
 const address = handle.server.address();
@@ -1064,6 +1065,7 @@ console.log('GBRAIN_READY:' + address.port);
 import { once } from 'node:events';
 import * as fs from 'node:fs';
 import { PGLiteEngine } from ${JSON.stringify(new URL("../src/core/pglite-engine.ts", import.meta.url).href)};
+import { Effect } from 'effect';
 import { createServeHttpOptions, runServeHttp } from ${JSON.stringify(new URL("../src/commands/serve-http.ts", import.meta.url).href)};
 
 const [databasePath, eventsPath, canary] = process.argv.slice(2);
@@ -1082,7 +1084,7 @@ const engine = new RecordingEngine();
 await engine.connect({ database_path: databasePath, liveQueries: true });
 await engine.initSchema();
 let closeCalls = 0;
-const handle = await runServeHttp(
+const handle = await Effect.runPromise(runServeHttp(
   engine,
   createServeHttpOptions({
     port: 0,
@@ -1101,7 +1103,7 @@ const handle = await runServeHttp(
       },
     }),
   }),
-);
+));
 handle.server.once('close', () => record('listener-stopped'));
 if (!handle.server.listening) await once(handle.server, 'listening');
 const address = handle.server.address();
@@ -1293,13 +1295,13 @@ console.log('GBRAIN_READY:' + address.port);
           expect(emitted).not.toContain(key);
         }
 
-        await host.handle.close();
+        await Effect.runPromise(host.handle.close);
         host = undefined;
         engine = undefined;
       });
     } finally {
       for (const spy of logSpies) spy.mockRestore();
-      if (host) await host.handle.close().catch(() => undefined);
+      if (host) await Effect.runPromise(host.handle.close).catch(() => undefined);
       else if (engine) await engine.disconnect().catch(() => undefined);
       fs.rmSync(home, { recursive: true, force: true });
     }
@@ -1337,14 +1339,14 @@ console.log('GBRAIN_READY:' + address.port);
         host = await startHost(engine, async () => runtimeWithoutClose);
 
         closeAttempted = true;
-        await expect(host.handle.close()).resolves.toBeUndefined();
+        await expect(Effect.runPromise(host.handle.close)).resolves.toBeUndefined();
         expect(events).toEqual(["engine-disconnect"]);
         host = undefined;
         engine = undefined;
       });
     } finally {
       if (!closeAttempted && host) {
-        await host.handle.close().catch(() => undefined);
+        await Effect.runPromise(host.handle.close).catch(() => undefined);
       } else if (!closeAttempted && engine) {
         await engine.disconnect().catch(() => undefined);
       }

@@ -10,6 +10,7 @@
  * dispatch-level test pins the contract that the refactor preserves.
  */
 
+import { Effect } from 'effect';
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { setupDB, teardownDB, hasDatabase, getEngine } from './helpers.ts';
 import { dispatchToolCall } from '../../src/mcp/dispatch.ts';
@@ -37,24 +38,24 @@ d('serve-http dispatch parity (eE1)', () => {
     if (!RUN) return;
     __resetHotMemoryCacheForTests();
     // Mirror the exact opts shape serve-http.ts:801 passes:
-    const r = await dispatchToolCall(getEngine(), 'get_stats', {}, {
+    const r = await Effect.runPromise(dispatchToolCall(getEngine(), 'get_stats', {}, {
       remote: true,
       sourceId: 'default',
       takesHoldersAllowList: ['world'],
       metaHook: getBrainHotMemoryMeta,
-    });
+    }));
     expect(r.isError).toBeFalsy();
     expect(r._meta?.brain_hot_memory).toBeDefined();
   });
 
   test('error path: dispatch returns isError without throwing through serve-http', async () => {
     if (!RUN) return;
-    const r = await dispatchToolCall(getEngine(), 'unknown_op_name', {}, {
+    const r = await Effect.runPromise(dispatchToolCall(getEngine(), 'unknown_op_name', {}, {
       remote: true,
       sourceId: 'default',
       takesHoldersAllowList: ['world'],
       metaHook: getBrainHotMemoryMeta,
-    });
+    }));
     expect(r.isError).toBe(true);
   });
 });

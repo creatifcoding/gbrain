@@ -511,7 +511,7 @@ export async function runBookMirrorCmd(engine: BrainEngine, args: string[]): Pro
     throw new Error('internal: put_page operation not registered');
   }
 
-  await runHandler(
+  await Effect.runPromise(runHandler(
     operationServicesFor(engine),
     putPageOp,
     {
@@ -529,7 +529,7 @@ export async function runBookMirrorCmd(engine: BrainEngine, args: string[]): Pro
       slug: targetSlug,
       content: assembled,
     },
-  );
+  ));
 
   process.stderr.write(`\nwrote: ${targetSlug} (${chapters.length} chapter sections, ${assembled.length} bytes)\n`);
   process.stdout.write(JSON.stringify({

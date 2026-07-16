@@ -25,6 +25,7 @@
  * Serial test: shares engine state across cases, mutates module-level engine.
  */
 
+import { Effect } from 'effect';
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { dispatchToolCall } from '../src/mcp/dispatch.ts';
@@ -75,9 +76,9 @@ function parseResult(result: { content: Array<{ text: string }>; isError?: boole
 
 describe('C4: get_page takes-fence redaction (#728)', () => {
   test('local CLI caller (no allow-list) sees full fence', async () => {
-    const result = await dispatchToolCall(engine, 'get_page', { slug: PAGE_SLUG }, {
+    const result = await Effect.runPromise(dispatchToolCall(engine, 'get_page', { slug: PAGE_SLUG }, {
       remote: false,
-    });
+    }));
     const page = parseResult(result) as { compiled_truth: string };
     expect(page.compiled_truth).toContain(TAKES_FENCE_BEGIN);
     expect(page.compiled_truth).toContain(TAKES_FENCE_END);
@@ -85,10 +86,10 @@ describe('C4: get_page takes-fence redaction (#728)', () => {
   });
 
   test('MCP caller with narrow allow-list (["world"]) sees fence STRIPPED', async () => {
-    const result = await dispatchToolCall(engine, 'get_page', { slug: PAGE_SLUG }, {
+    const result = await Effect.runPromise(dispatchToolCall(engine, 'get_page', { slug: PAGE_SLUG }, {
       remote: true,
       takesHoldersAllowList: ['world'],
-    });
+    }));
     const page = parseResult(result) as { compiled_truth: string };
     expect(page.compiled_truth).not.toContain(TAKES_FENCE_BEGIN);
     expect(page.compiled_truth).not.toContain(TAKES_FENCE_END);
@@ -104,10 +105,10 @@ describe('C4: get_page takes-fence redaction (#728)', () => {
     // even ['world','garry','brain'] still strips, because takes_list /
     // takes_search are the typed surfaces for take inspection. get_page is
     // not an authorized take-reading channel.
-    const result = await dispatchToolCall(engine, 'get_page', { slug: PAGE_SLUG }, {
+    const result = await Effect.runPromise(dispatchToolCall(engine, 'get_page', { slug: PAGE_SLUG }, {
       remote: true,
       takesHoldersAllowList: ['world', 'garry', 'brain'],
-    });
+    }));
     const page = parseResult(result) as { compiled_truth: string };
     expect(page.compiled_truth).not.toContain(TAKES_FENCE_BEGIN);
     expect(page.compiled_truth).not.toContain('Seemed burned out');
@@ -128,10 +129,10 @@ describe('C4: get_versions takes-fence redaction (#728)', () => {
       [pageId, PAGE_BODY_WITH_FENCE],
     );
 
-    const result = await dispatchToolCall(engine, 'get_versions', { slug: PAGE_SLUG }, {
+    const result = await Effect.runPromise(dispatchToolCall(engine, 'get_versions', { slug: PAGE_SLUG }, {
       remote: true,
       takesHoldersAllowList: ['world'],
-    });
+    }));
     const versions = parseResult(result) as Array<{ compiled_truth: string }>;
     expect(versions.length).toBeGreaterThan(0);
     for (const v of versions) {
@@ -141,9 +142,9 @@ describe('C4: get_versions takes-fence redaction (#728)', () => {
   });
 
   test('local CLI caller (no allow-list) sees full fence on every version', async () => {
-    const result = await dispatchToolCall(engine, 'get_versions', { slug: PAGE_SLUG }, {
+    const result = await Effect.runPromise(dispatchToolCall(engine, 'get_versions', { slug: PAGE_SLUG }, {
       remote: false,
-    });
+    }));
     const versions = parseResult(result) as Array<{ compiled_truth: string }>;
     expect(versions.length).toBeGreaterThan(0);
     expect(versions[0].compiled_truth).toContain(TAKES_FENCE_BEGIN);

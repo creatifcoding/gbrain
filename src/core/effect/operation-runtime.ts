@@ -69,16 +69,20 @@ export function operationServicesFor(engine: BrainEngine): Context.Context<Opera
 /**
  * Invokes one Effect-native operation handler exactly once, supplying the
  * context-configured AI layer only to operations that declare it.
+ *
+ * The operation remains inside the caller's Effect runtime so interruption and
+ * failure cause propagate through every transport. Executables decide when to
+ * translate the returned Effect to a Promise.
  */
-export async function runHandler(
-  services: Context.Context<OperationServices>,
-  operation: Operation,
-  originalContext: OperationContext,
-  params: Record<string, unknown>,
-): Promise<unknown> {
-  const result = operation.handler(originalContext, params);
-  const program = operation.requiresAiGateway
-    ? result.pipe(
+export const runHandler = Effect.fn('OperationRuntime.runHandler')(
+  (
+    services: Context.Context<OperationServices>,
+    operation: Operation,
+    originalContext: OperationContext,
+    params: Record<string, unknown>,
+  ) => {
+    const result = operation.handler(originalContext, params);
+    return result.pipe(
       Effect.provide(services),
       Effect.provide(
         makeAiGatewayLiveLayer(buildGatewayConfig(originalContext.config)).pipe(
@@ -90,9 +94,6 @@ export async function runHandler(
           ),
         ),
       ),
-    )
-    : (result as Effect.Effect<unknown, OperationFailure, OperationServices>).pipe(Effect.provide(services));
-  const exit = await Effect.runPromiseExit(program);
-  if (Exit.isFailure(exit)) throw Cause.squash(exit.cause);
-  return exit.value;
-}
+    );
+  },
+);

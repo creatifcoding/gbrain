@@ -3,6 +3,7 @@
  * via dispatchToolCall (the same path stdio + HTTP transports use).
  */
 
+import { Effect } from 'effect';
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
 import { setupDB, teardownDB, hasDatabase, getEngine } from './helpers.ts';
 import { dispatchToolCall } from '../../src/mcp/dispatch.ts';
@@ -33,17 +34,17 @@ beforeEach(() => { if (RUN) __resetHotMemoryCacheForTests(); });
 
 d('_meta injection on Postgres', () => {
   test('successful op gets _meta.brain_hot_memory', async () => {
-    const r = await dispatchToolCall(getEngine(), 'get_stats', {}, {
+    const r = await Effect.runPromise(dispatchToolCall(getEngine(), 'get_stats', {}, {
       remote: false, sourceId: 'default', metaHook: getBrainHotMemoryMeta,
-    });
+    }));
     expect(r.isError).toBeFalsy();
     expect(r._meta?.brain_hot_memory).toBeDefined();
   });
 
   test('remote=true filters to world facts only', async () => {
-    const r = await dispatchToolCall(getEngine(), 'get_stats', {}, {
+    const r = await Effect.runPromise(dispatchToolCall(getEngine(), 'get_stats', {}, {
       remote: true, sourceId: 'default', metaHook: getBrainHotMemoryMeta,
-    });
+    }));
     expect(r.isError).toBeFalsy();
     const bhm = r._meta?.brain_hot_memory as { facts: { fact: string }[] } | undefined;
     expect(bhm?.facts.find(f => f.fact === 'private fact')).toBeUndefined();
@@ -51,20 +52,18 @@ d('_meta injection on Postgres', () => {
   });
 
   test('failing meta hook degrades to no-_meta, op still succeeds', async () => {
-    const failHook = async (): Promise<Record<string, unknown> | undefined> => {
-      throw new Error('boom');
-    };
-    const r = await dispatchToolCall(getEngine(), 'get_stats', {}, {
+    const failHook = () => Effect.fail(new Error('boom'));
+    const r = await Effect.runPromise(dispatchToolCall(getEngine(), 'get_stats', {}, {
       remote: true, sourceId: 'default', metaHook: failHook,
-    });
+    }));
     expect(r.isError).toBeFalsy();
     expect(r._meta).toBeUndefined();
   });
 
   test('recall op itself does NOT get _meta injection (anti-loop)', async () => {
-    const r = await dispatchToolCall(getEngine(), 'recall', { entity: 'meta-pg' }, {
+    const r = await Effect.runPromise(dispatchToolCall(getEngine(), 'recall', { entity: 'meta-pg' }, {
       remote: false, sourceId: 'default', metaHook: getBrainHotMemoryMeta,
-    });
+    }));
     expect(r.isError).toBeFalsy();
     expect(r._meta?.brain_hot_memory).toBeUndefined();
   });

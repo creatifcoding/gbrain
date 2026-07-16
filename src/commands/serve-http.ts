@@ -35,9 +35,9 @@ import { operations, OperationError } from '../core/operations.ts';
 import type { OperationContext, AuthInfo } from '../core/operations.ts';
 import { GBrainOAuthProvider, validateTokenEndpointAuthMethod, type BearerIdentity } from '../core/oauth-provider.ts';
 import type { SqlQuery } from '../core/oauth-provider.ts';
-import { Effect } from 'effect';
+import { Effect, Schema } from 'effect';
 import { hasScope, ALLOWED_SCOPES_LIST, normalizeScopesInput } from '../core/scope.ts';
-import { summarizeMcpParams, dispatchToolCall } from '../mcp/dispatch.ts';
+import { summarizeMcpParams, dispatchToolCall, type ToolResult } from '../mcp/dispatch.ts';
 import { paramDefToSchema } from '../mcp/tool-defs.ts';
 import { getBrainHotMemoryMeta } from '../core/facts/meta-hook.ts';
 import { loadConfig } from '../core/config.ts';
@@ -65,6 +65,13 @@ const HOSTED_SOURCE_SCOPE_DENIED = {
 } as const;
 const HOSTED_ACCEPTED_JOB_ID_PATTERN =
   /^job-[0-9a-f]{16}-[0-9a-f]{16}$/;
+
+export class ServeHttpFailure extends Schema.TaggedErrorClass<ServeHttpFailure>(
+  'gbrain/serve-http/ServeHttpFailure',
+)('ServeHttpFailure', {
+  operation: Schema.Literals(['agent_client_spend', 'startup', 'shutdown']),
+  message: Schema.String,
+}) {}
 
 /**
  * This is an HTTP-boundary projection, not an assertion about the hosted
@@ -485,7 +492,6 @@ export interface HostedRouteRegistrarContext {
   /** Read-only bearer verification for hosted read routes. */
   verifyBearer: (token: string) => Promise<BearerIdentity>;
 }
-
 export interface ServeHttpHandle {
   app: Application;
   server: HttpServer;
@@ -493,7 +499,7 @@ export interface ServeHttpHandle {
     runtime: HostedIngestionRuntime;
     liveQuery?: LiveQueryEngine;
   };
-  close(): Promise<void>;
+  readonly close: Effect.Effect<void, ServeHttpFailure>;
 }
 
 export function createServeHttpOptions(overrides: Partial<ServeHttpOptions> = {}): ServeHttpOptions {
@@ -534,49 +540,57 @@ export interface AgentClientSpend {
   inflight_count: number;
 }
 
-export async function queryAgentClientSpend(engine: BrainEngine): Promise<AgentClientSpend[]> {
-  const sql = sqlQueryForEngine(engine);
-  const rows = await sql`
-    SELECT
-      c.client_id,
-      c.client_name,
-      COALESCE(c.budget_usd_per_day, NULL) AS cap_usd_per_day,
-      COALESCE((
-        SELECT SUM(spend_cents)::text
-          FROM mcp_spend_log
-         WHERE client_id = c.client_id
-           AND created_at >= date_trunc('day', now() AT TIME ZONE 'UTC')
-      ), '0') AS spent_cents_today,
-      COALESCE((
-        SELECT SUM(estimated_cents)::text
-          FROM mcp_spend_reservations
-         WHERE client_id = c.client_id
-           AND status = 'pending'
-           AND expires_at > now()
-      ), '0') AS pending_cents,
-      COALESCE((
-        SELECT COUNT(*)::int
-          FROM minion_jobs
-         WHERE name = 'subagent'
-           AND status IN ('waiting', 'active', 'waiting-children')
-           AND data->>'__owner_client_id' = c.client_id
-      ), 0) AS inflight_count
-    FROM oauth_clients c
-    WHERE c.deleted_at IS NULL
-      AND ('agent' = ANY (string_to_array(c.scope, ' ')) OR c.bound_tools IS NOT NULL)
-    ORDER BY c.client_name ASC
-  `;
-  return rows.map(r => ({
-    client_id: String(r.client_id),
-    client_name: String(r.client_name ?? r.client_id),
-    cap_usd_per_day: r.cap_usd_per_day !== null && r.cap_usd_per_day !== undefined
-      ? parseFloat(String(r.cap_usd_per_day))
-      : null,
-    spent_cents_today: parseFloat(String(r.spent_cents_today ?? '0')),
-    pending_cents: parseFloat(String(r.pending_cents ?? '0')),
-    inflight_count: Number(r.inflight_count ?? 0),
-  }));
-}
+export const queryAgentClientSpend = Effect.fn('ServeHttp.queryAgentClientSpend')(
+  function*(engine: BrainEngine) {
+    const sql = sqlQueryForEngine(engine);
+    const rows = yield* Effect.tryPromise({
+      try: () => sql`
+        SELECT
+          c.client_id,
+          c.client_name,
+          COALESCE(c.budget_usd_per_day, NULL) AS cap_usd_per_day,
+          COALESCE((
+            SELECT SUM(spend_cents)::text
+              FROM mcp_spend_log
+             WHERE client_id = c.client_id
+               AND created_at >= date_trunc('day', now() AT TIME ZONE 'UTC')
+          ), '0') AS spent_cents_today,
+          COALESCE((
+            SELECT SUM(estimated_cents)::text
+              FROM mcp_spend_reservations
+             WHERE client_id = c.client_id
+               AND status = 'pending'
+               AND expires_at > now()
+          ), '0') AS pending_cents,
+          COALESCE((
+            SELECT COUNT(*)::int
+              FROM minion_jobs
+             WHERE name = 'subagent'
+               AND status IN ('waiting', 'active', 'waiting-children')
+               AND data->>'__owner_client_id' = c.client_id
+          ), 0) AS inflight_count
+        FROM oauth_clients c
+        WHERE c.deleted_at IS NULL
+          AND ('agent' = ANY (string_to_array(c.scope, ' ')) OR c.bound_tools IS NOT NULL)
+        ORDER BY c.client_name ASC
+      `,
+      catch: (cause) => new ServeHttpFailure({
+        operation: 'agent_client_spend',
+        message: cause instanceof Error ? cause.message : String(cause),
+      }),
+    });
+    return rows.map(r => ({
+      client_id: String(r.client_id),
+      client_name: String(r.client_name ?? r.client_id),
+      cap_usd_per_day: r.cap_usd_per_day !== null && r.cap_usd_per_day !== undefined
+        ? parseFloat(String(r.cap_usd_per_day))
+        : null,
+      spent_cents_today: parseFloat(String(r.spent_cents_today ?? '0')),
+      pending_cents: parseFloat(String(r.pending_cents ?? '0')),
+      inflight_count: Number(r.inflight_count ?? 0),
+    })) satisfies AgentClientSpend[];
+  },
+);
 
 /**
  * Skill-publishing status for the startup banner + operator nudge. When OFF,
@@ -599,7 +613,19 @@ export function skillPublishStatus(publishSkills: boolean): { bannerValue: strin
   };
 }
 
-export async function runServeHttp(
+export const runServeHttp = Effect.fn('ServeHttp.run')(
+  function*(engine: BrainEngine, options: ServeHttpOptions = createServeHttpOptions()) {
+    return yield* Effect.tryPromise({
+      try: () => runServeHttpPromise(engine, options),
+      catch: (cause) => new ServeHttpFailure({
+        operation: 'startup',
+        message: cause instanceof Error ? cause.message : String(cause),
+      }),
+    });
+  },
+);
+
+async function runServeHttpPromise(
   engine: BrainEngine,
   options: ServeHttpOptions = createServeHttpOptions(),
 ): Promise<ServeHttpHandle> {
@@ -1343,7 +1369,6 @@ export async function runServeHttp(
       res.status(503).json({ error: 'service_unavailable' });
     }
   });
-
   // v0.38 Slice 4 — per-OAuth-client agent spend viewer. Pre-computes today's
   // spend (committed + pending reservations) per client so the Agents tab
   // can render a "$X / $Y today" cell. Read-side endpoint only — no mutation.
@@ -1351,7 +1376,7 @@ export async function runServeHttp(
   // exists but agent dispatch hasn't recorded anything.
   app.get('/admin/api/agents/spend', requireAdmin, async (_req: Request, res: Response) => {
     try {
-      const rows = await queryAgentClientSpend(engine);
+      const rows = await Effect.runPromise(queryAgentClientSpend(engine));
       res.json(rows);
     } catch (e) {
       // Pre-v0.38 brains: tables may not exist yet. Return empty so the UI
@@ -1991,9 +2016,9 @@ export async function runServeHttp(
       // verifyAccessToken. The env-fallback is gone.
       const tokenSourceId = authInfo.sourceId ?? 'default';
 
-      let toolResult: Awaited<ReturnType<typeof dispatchToolCall>>;
+      let toolResult: ToolResult;
       try {
-        toolResult = await dispatchToolCall(engine, name, params as Record<string, unknown> | undefined, {
+        toolResult = await Effect.runPromise(dispatchToolCall(engine, name, params as Record<string, unknown> | undefined, {
           remote: true,
           hostedAdmissionOnly: hostedRuntime !== undefined,
           takesHoldersAllowList: tokenAllowList,
@@ -2010,7 +2035,7 @@ export async function runServeHttp(
             warn: (msg: string) => console.error(`[WARN] ${msg}`),
             error: (msg: string) => console.error(`[ERROR] ${msg}`),
           },
-        });
+        }));
       } catch (e) {
         // dispatchToolCall absorbs OperationError + Error and returns
         // isError:true; only an unexpected throw lands here. Treat as the
@@ -2665,7 +2690,13 @@ ${suppressBootstrapPrint
           },
         }
       : {}),
-    close,
+    close: Effect.tryPromise({
+      try: close,
+      catch: (cause) => new ServeHttpFailure({
+        operation: 'shutdown',
+        message: cause instanceof Error ? cause.message : String(cause),
+      }),
+    }),
   };
   } catch (error) {
     try {

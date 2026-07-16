@@ -12,6 +12,7 @@
  * - extractTakes phase populates the table
  * - MCP dispatch with per-token allow-list (defense-in-depth Codex P0 #3)
  */
+import { Effect } from 'effect';
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { setupDB, teardownDB, hasDatabase, getEngine } from './helpers.ts';
 import { extractTakesFromDb } from '../../src/core/cycle/extract-takes.ts';
@@ -187,10 +188,10 @@ ${TAKES_FENCE_END}
 d('v0.28 MCP allow-list — Postgres dispatch', () => {
   test('takes_list returns only world holders when allow-list = ["world"]', async () => {
     const engine = getEngine();
-    const result = await dispatchToolCall(engine, 'takes_list', { page_slug: 'people/alice-example' }, {
+    const result = await Effect.runPromise(dispatchToolCall(engine, 'takes_list', { page_slug: 'people/alice-example' }, {
       remote: true,
       takesHoldersAllowList: ['world'],
-    });
+    }));
     expect(result.isError).toBeFalsy();
     const takes = JSON.parse(result.content[0].text);
     expect(Array.isArray(takes)).toBe(true);
@@ -199,9 +200,9 @@ d('v0.28 MCP allow-list — Postgres dispatch', () => {
 
   test('takes_list returns all holders when no allow-list (local CLI)', async () => {
     const engine = getEngine();
-    const result = await dispatchToolCall(engine, 'takes_list', { page_slug: 'people/alice-example' }, {
+    const result = await Effect.runPromise(dispatchToolCall(engine, 'takes_list', { page_slug: 'people/alice-example' }, {
       remote: false,
-    });
+    }));
     const takes = JSON.parse(result.content[0].text) as Array<{ holder: string }>;
     const holders = new Set(takes.map(t => t.holder));
     // Multiple holders present (we seeded world + garry)
@@ -210,19 +211,19 @@ d('v0.28 MCP allow-list — Postgres dispatch', () => {
 
   test('takes_search honors allow-list', async () => {
     const engine = getEngine();
-    const result = await dispatchToolCall(engine, 'takes_search', { query: 'technical' }, {
+    const result = await Effect.runPromise(dispatchToolCall(engine, 'takes_search', { query: 'technical' }, {
       remote: true,
       takesHoldersAllowList: ['world'],
-    });
+    }));
     const hits = JSON.parse(result.content[0].text) as Array<{ holder: string }>;
     expect(hits.every(h => h.holder === 'world')).toBe(true);
   });
 
   test('think op rejects save/take from remote callers', async () => {
     const engine = getEngine();
-    const result = await dispatchToolCall(engine, 'think', { question: 'q', save: true, take: true }, {
+    const result = await Effect.runPromise(dispatchToolCall(engine, 'think', { question: 'q', save: true, take: true }, {
       remote: true,
-    });
+    }));
     const env = JSON.parse(result.content[0].text);
     // Remote with save/take → safe path forces them off, runs gather-only
     expect(env.remote_persisted_blocked).toBe(true);
@@ -358,10 +359,10 @@ d('v0.30.0 scorecard + calibration on real Postgres', () => {
 d('v0.30.0 MCP dispatch — Postgres', () => {
   test('takes_scorecard via MCP returns correct counts with allow-list', async () => {
     const engine = getEngine();
-    const result = await dispatchToolCall(engine, 'takes_scorecard', { holder: 'garry' }, {
+    const result = await Effect.runPromise(dispatchToolCall(engine, 'takes_scorecard', { holder: 'garry' }, {
       remote: true,
       takesHoldersAllowList: ['garry'],
-    });
+    }));
     expect(result.isError).toBeFalsy();
     const card = JSON.parse(result.content[0].text);
     expect(card).toHaveProperty('correct');
@@ -373,10 +374,10 @@ d('v0.30.0 MCP dispatch — Postgres', () => {
 
   test('takes_calibration via MCP returns bucket array with allow-list', async () => {
     const engine = getEngine();
-    const result = await dispatchToolCall(engine, 'takes_calibration', { holder: 'garry', bucket_size: 0.1 }, {
+    const result = await Effect.runPromise(dispatchToolCall(engine, 'takes_calibration', { holder: 'garry', bucket_size: 0.1 }, {
       remote: true,
       takesHoldersAllowList: ['garry'],
-    });
+    }));
     expect(result.isError).toBeFalsy();
     const buckets = JSON.parse(result.content[0].text);
     expect(Array.isArray(buckets)).toBe(true);
@@ -393,10 +394,10 @@ d('v0.30.0 MCP dispatch — Postgres', () => {
     const engine = getEngine();
     // 'world' has only fact-kind takes in the seed; bets are garry-only.
     // Scorecard scoped to world should report zero resolved.
-    const result = await dispatchToolCall(engine, 'takes_scorecard', {}, {
+    const result = await Effect.runPromise(dispatchToolCall(engine, 'takes_scorecard', {}, {
       remote: true,
       takesHoldersAllowList: ['world'],
-    });
+    }));
     const card = JSON.parse(result.content[0].text);
     // No resolved bets exist with holder='world' in our seed.
     expect(card.resolved).toBe(0);

@@ -1,3 +1,4 @@
+import { Effect } from 'effect';
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { resetPgliteState } from './helpers/reset-pglite.ts';
@@ -69,20 +70,20 @@ async function seedClient(opts: {
 
 describe('queryAgentClientSpend (v0.38 Slice 4 — /admin/api/agents/spend SQL)', () => {
   it('returns empty when no clients exist', async () => {
-    const rows = await queryAgentClientSpend(engine);
+    const rows = await Effect.runPromise(queryAgentClientSpend(engine));
     expect(rows).toEqual([]);
   });
 
   it('returns empty when no clients have scope=agent OR bindings', async () => {
     await seedClient({ id: 'plain-reader', scope: 'read' });
     await seedClient({ id: 'plain-writer', scope: 'read write' });
-    const rows = await queryAgentClientSpend(engine);
+    const rows = await Effect.runPromise(queryAgentClientSpend(engine));
     expect(rows).toEqual([]);
   });
 
   it('includes a client with scope=agent (even without bindings)', async () => {
     await seedClient({ id: 'agent-only', scope: 'read agent' });
-    const rows = await queryAgentClientSpend(engine);
+    const rows = await Effect.runPromise(queryAgentClientSpend(engine));
     expect(rows.length).toBe(1);
     expect(rows[0].client_id).toBe('agent-only');
   });
@@ -91,7 +92,7 @@ describe('queryAgentClientSpend (v0.38 Slice 4 — /admin/api/agents/spend SQL)'
     // Partial migration state: bindings copied over but scope not yet updated.
     // Spend viewer should still surface this client.
     await seedClient({ id: 'bound-no-scope', scope: 'admin', bound_tools: ['search'] });
-    const rows = await queryAgentClientSpend(engine);
+    const rows = await Effect.runPromise(queryAgentClientSpend(engine));
     expect(rows.length).toBe(1);
     expect(rows[0].client_id).toBe('bound-no-scope');
   });
@@ -99,26 +100,26 @@ describe('queryAgentClientSpend (v0.38 Slice 4 — /admin/api/agents/spend SQL)'
   it('excludes soft-deleted clients (deleted_at NOT NULL)', async () => {
     await seedClient({ id: 'live', scope: 'read agent' });
     await seedClient({ id: 'revoked', scope: 'read agent', deleted: true });
-    const rows = await queryAgentClientSpend(engine);
+    const rows = await Effect.runPromise(queryAgentClientSpend(engine));
     expect(rows.length).toBe(1);
     expect(rows[0].client_id).toBe('live');
   });
 
   it('returns null cap_usd_per_day when budget unset (not 0)', async () => {
     await seedClient({ id: 'no-cap', scope: 'read agent' });
-    const rows = await queryAgentClientSpend(engine);
+    const rows = await Effect.runPromise(queryAgentClientSpend(engine));
     expect(rows[0].cap_usd_per_day).toBe(null);
   });
 
   it('returns numeric cap_usd_per_day when budget set', async () => {
     await seedClient({ id: 'cap-5', scope: 'read agent', budget_usd_per_day: 5.00 });
-    const rows = await queryAgentClientSpend(engine);
+    const rows = await Effect.runPromise(queryAgentClientSpend(engine));
     expect(rows[0].cap_usd_per_day).toBe(5);
   });
 
   it('returns 0 for spent_cents_today when no spend rows exist', async () => {
     await seedClient({ id: 'fresh', scope: 'read agent' });
-    const rows = await queryAgentClientSpend(engine);
+    const rows = await Effect.runPromise(queryAgentClientSpend(engine));
     expect(rows[0].spent_cents_today).toBe(0);
   });
 
@@ -130,7 +131,7 @@ describe('queryAgentClientSpend (v0.38 Slice 4 — /admin/api/agents/spend SQL)'
        VALUES ('spent-some', 'subagent_loop', 25, now()),
               ('spent-some', 'subagent_loop', 75, now())`,
     );
-    const rows = await queryAgentClientSpend(engine);
+    const rows = await Effect.runPromise(queryAgentClientSpend(engine));
     expect(rows[0].spent_cents_today).toBe(100);
   });
 
@@ -146,7 +147,7 @@ describe('queryAgentClientSpend (v0.38 Slice 4 — /admin/api/agents/spend SQL)'
       `INSERT INTO mcp_spend_log (client_id, operation, spend_cents, created_at)
        VALUES ('mixed-days', 'subagent_loop', 50, now())`,
     );
-    const rows = await queryAgentClientSpend(engine);
+    const rows = await Effect.runPromise(queryAgentClientSpend(engine));
     expect(rows[0].spent_cents_today).toBe(50);
   });
 
@@ -158,7 +159,7 @@ describe('queryAgentClientSpend (v0.38 Slice 4 — /admin/api/agents/spend SQL)'
        VALUES ('alice', 'subagent_loop', 200, now()),
               ('bob', 'subagent_loop', 50, now())`,
     );
-    const rows = await queryAgentClientSpend(engine);
+    const rows = await Effect.runPromise(queryAgentClientSpend(engine));
     const alice = rows.find(r => r.client_id === 'alice')!;
     const bob = rows.find(r => r.client_id === 'bob')!;
     expect(alice.spent_cents_today).toBe(200);
@@ -175,7 +176,7 @@ describe('queryAgentClientSpend (v0.38 Slice 4 — /admin/api/agents/spend SQL)'
               ('00000000-0000-0000-0000-000000000002', 'in-flight', 40, 'm', 'p', 'pending', $1)`,
       [future],
     );
-    const rows = await queryAgentClientSpend(engine);
+    const rows = await Effect.runPromise(queryAgentClientSpend(engine));
     expect(rows[0].pending_cents).toBe(70);
   });
 
@@ -190,7 +191,7 @@ describe('queryAgentClientSpend (v0.38 Slice 4 — /admin/api/agents/spend SQL)'
               ('00000000-0000-0000-0000-000000000004', 'expired-pending', 11, 'm', 'p', 'pending', $2)`,
       [past, future],
     );
-    const rows = await queryAgentClientSpend(engine);
+    const rows = await Effect.runPromise(queryAgentClientSpend(engine));
     expect(rows[0].pending_cents).toBe(11); // only the non-expired one
   });
 
@@ -203,7 +204,7 @@ describe('queryAgentClientSpend (v0.38 Slice 4 — /admin/api/agents/spend SQL)'
        VALUES ('00000000-0000-0000-0000-000000000005', 'settled-only', 100, 95, 'm', 'p', 'settled', now(), $1)`,
       [future],
     );
-    const rows = await queryAgentClientSpend(engine);
+    const rows = await Effect.runPromise(queryAgentClientSpend(engine));
     expect(rows[0].pending_cents).toBe(0);
   });
 
@@ -217,7 +218,7 @@ describe('queryAgentClientSpend (v0.38 Slice 4 — /admin/api/agents/spend SQL)'
         [status, JSON.stringify({ prompt: 'x', __owner_client_id: 'busy-client' })],
       );
     }
-    const rows = await queryAgentClientSpend(engine);
+    const rows = await Effect.runPromise(queryAgentClientSpend(engine));
     expect(rows[0].inflight_count).toBe(3); // active + waiting + waiting-children
   });
 
@@ -228,7 +229,7 @@ describe('queryAgentClientSpend (v0.38 Slice 4 — /admin/api/agents/spend SQL)'
        VALUES ('shell', 'active', $1::jsonb, 'default', 0, now())`,
       [JSON.stringify({ cmd: 'echo', __owner_client_id: 'shell-too' })],
     );
-    const rows = await queryAgentClientSpend(engine);
+    const rows = await Effect.runPromise(queryAgentClientSpend(engine));
     expect(rows[0].inflight_count).toBe(0); // shell jobs don't count
   });
 
@@ -236,14 +237,14 @@ describe('queryAgentClientSpend (v0.38 Slice 4 — /admin/api/agents/spend SQL)'
     await seedClient({ id: 'z-client', name: 'Zulu', scope: 'read agent' });
     await seedClient({ id: 'a-client', name: 'Alpha', scope: 'read agent' });
     await seedClient({ id: 'm-client', name: 'Mike', scope: 'read agent' });
-    const rows = await queryAgentClientSpend(engine);
+    const rows = await Effect.runPromise(queryAgentClientSpend(engine));
     expect(rows.map(r => r.client_name)).toEqual(['Alpha', 'Mike', 'Zulu']);
   });
 
   it('multi-word scope handled by string_to_array (agent + others)', async () => {
     // Real-world clients have scopes like 'read write agent' (space-separated).
     await seedClient({ id: 'multi-scope', scope: 'read write agent' });
-    const rows = await queryAgentClientSpend(engine);
+    const rows = await Effect.runPromise(queryAgentClientSpend(engine));
     expect(rows.length).toBe(1);
   });
 
@@ -265,7 +266,7 @@ describe('queryAgentClientSpend (v0.38 Slice 4 — /admin/api/agents/spend SQL)'
        VALUES ('subagent', 'active', $1::jsonb, 'default', 0, now())`,
       [JSON.stringify({ prompt: 'x', __owner_client_id: 'full-data' })],
     );
-    const rows = await queryAgentClientSpend(engine);
+    const rows = await Effect.runPromise(queryAgentClientSpend(engine));
     expect(rows[0]).toEqual({
       client_id: 'full-data',
       client_name: 'full-data',

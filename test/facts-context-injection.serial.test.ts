@@ -11,6 +11,7 @@
  *   - Serial because the meta-hook cache is module-global.
  */
 
+import { Effect } from 'effect';
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { dispatchToolCall } from '../src/mcp/dispatch.ts';
@@ -45,21 +46,21 @@ beforeEach(() => {
 
 describe('_meta injection on dispatch', () => {
   test('successful op gains _meta.brain_hot_memory', async () => {
-    const r = await dispatchToolCall(engine, 'get_stats', {}, {
+    const r = await Effect.runPromise(dispatchToolCall(engine, 'get_stats', {}, {
       remote: false,
       sourceId: 'default',
       metaHook: getBrainHotMemoryMeta,
-    });
+    }));
     expect(r.isError).toBeFalsy();
     expect(r._meta?.brain_hot_memory).toBeDefined();
   });
 
   test('remote=true filters to world-only facts', async () => {
-    const r = await dispatchToolCall(engine, 'get_stats', {}, {
+    const r = await Effect.runPromise(dispatchToolCall(engine, 'get_stats', {}, {
       remote: true,
       sourceId: 'default',
       metaHook: getBrainHotMemoryMeta,
-    });
+    }));
     expect(r.isError).toBeFalsy();
     const bhm = r._meta?.brain_hot_memory as { facts: { fact: string }[] } | undefined;
     expect(bhm).toBeDefined();
@@ -69,11 +70,11 @@ describe('_meta injection on dispatch', () => {
   });
 
   test('remote=false includes private facts', async () => {
-    const r = await dispatchToolCall(engine, 'get_stats', {}, {
+    const r = await Effect.runPromise(dispatchToolCall(engine, 'get_stats', {}, {
       remote: false,
       sourceId: 'default',
       metaHook: getBrainHotMemoryMeta,
-    });
+    }));
     expect(r.isError).toBeFalsy();
     const bhm = r._meta?.brain_hot_memory as { facts: { fact: string }[] } | undefined;
     const facts = bhm?.facts ?? [];
@@ -84,11 +85,11 @@ describe('_meta injection on dispatch', () => {
   test('skipped on facts ops themselves (recall, extract_facts, forget_fact)', async () => {
     for (const opName of ['recall', 'extract_facts', 'forget_fact']) {
       __resetHotMemoryCacheForTests();
-      const r = await dispatchToolCall(engine, opName, opName === 'forget_fact' ? { id: 1 } : opName === 'extract_facts' ? { turn_text: 'x' } : {}, {
+      const r = await Effect.runPromise(dispatchToolCall(engine, opName, opName === 'forget_fact' ? { id: 1 } : opName === 'extract_facts' ? { turn_text: 'x' } : {}, {
         remote: false,
         sourceId: 'default',
         metaHook: getBrainHotMemoryMeta,
-      });
+      }));
       // Some of these will isError (e.g. forget_fact on unknown id) but
       // none should carry _meta.brain_hot_memory.
       if (!r.isError) {
@@ -98,14 +99,12 @@ describe('_meta injection on dispatch', () => {
   });
 
   test('failing metaHook degrades to no-_meta, op still succeeds', async () => {
-    const failHook = async (): Promise<Record<string, unknown> | undefined> => {
-      throw new Error('meta hook boom');
-    };
-    const r = await dispatchToolCall(engine, 'get_stats', {}, {
+    const failHook = () => Effect.fail(new Error('meta hook boom'));
+    const r = await Effect.runPromise(dispatchToolCall(engine, 'get_stats', {}, {
       remote: false,
       sourceId: 'default',
       metaHook: failHook,
-    });
+    }));
     expect(r.isError).toBeFalsy();
     expect(r._meta).toBeUndefined();
   });
@@ -113,13 +112,13 @@ describe('_meta injection on dispatch', () => {
   test('different allow-lists produce different _meta', async () => {
     // Two world-only facts: one for an allow-listed user, one for everyone.
     // Cache key includes hash(allowList) — distinct keys → distinct entries.
-    const noListResp = await dispatchToolCall(engine, 'get_stats', {}, {
+    const noListResp = await Effect.runPromise(dispatchToolCall(engine, 'get_stats', {}, {
       remote: true, sourceId: 'default', metaHook: getBrainHotMemoryMeta,
-    });
+    }));
     __resetHotMemoryCacheForTests();
-    const withListResp = await dispatchToolCall(engine, 'get_stats', {}, {
+    const withListResp = await Effect.runPromise(dispatchToolCall(engine, 'get_stats', {}, {
       remote: true, sourceId: 'default', takesHoldersAllowList: ['world', 'self'], metaHook: getBrainHotMemoryMeta,
-    });
+    }));
     // Both should compute _meta independently — we just confirm both
     // return without error and the _meta presence is consistent.
     expect(noListResp.isError).toBeFalsy();

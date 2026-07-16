@@ -1,3 +1,4 @@
+import { Effect } from 'effect';
 import type { BrainEngine } from '../core/engine.ts';
 import { handleToolCall } from '../mcp/server.ts';
 import { resolveSourceId } from '../core/source-resolver.ts';
@@ -11,7 +12,8 @@ import { resolveSourceId } from '../core/source-resolver.ts';
  * > brain default > 'default'). Without --source, the chain still resolves —
  * env / dotfile / path-match all work.
  */
-export async function runCall(engine: BrainEngine, args: string[]) {
+export const runCall = Effect.fn('CallCommand.run')(
+  function*(engine: BrainEngine, args: string[]) {
   // Parse --source <id> from anywhere in args (must come before tool/json
   // tokens to keep the existing `gbrain call <tool> <json>` shape readable,
   // but the parser is positional-tolerant for ergonomics).
@@ -47,7 +49,11 @@ export async function runCall(engine: BrainEngine, args: string[]) {
   const params = jsonStr ? JSON.parse(jsonStr) : {};
   // Resolve through the canonical 6-tier chain. resolveSourceId() throws if
   // an explicit/env/dotfile id refers to a non-registered source.
-  const sourceId = await resolveSourceId(engine, explicitSource);
-  const result = await handleToolCall(engine, tool, params, { sourceId });
+  const sourceId = yield* Effect.tryPromise({
+    try: () => resolveSourceId(engine, explicitSource),
+    catch: (cause) => cause,
+  });
+  const result = yield* handleToolCall(engine, tool, params, { sourceId });
   console.log(JSON.stringify(result, null, 2));
-}
+  },
+);

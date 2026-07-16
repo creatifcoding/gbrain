@@ -8,6 +8,7 @@
  * responses.
  */
 
+import { Effect } from 'effect';
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { dispatchToolCall } from '../src/mcp/dispatch.ts';
@@ -26,10 +27,10 @@ afterAll(async () => {
 });
 
 async function putAndReadBackstop(slug: string, content: string): Promise<{ queued: boolean } | { skipped: string } | undefined> {
-  const r = await dispatchToolCall(engine, 'put_page', { slug, content }, {
+  const r = await Effect.runPromise(dispatchToolCall(engine, 'put_page', { slug, content }, {
     remote: false,
     sourceId: 'default',
-  });
+  }));
   // Diagnostic: print the actual error content when the call fails, so CI
   // failures (which reproduce only on Linux CI, not local Mac) surface the
   // real cause instead of opaque `Received: true`. Cheap when isError is

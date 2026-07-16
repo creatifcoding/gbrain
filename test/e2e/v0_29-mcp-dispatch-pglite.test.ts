@@ -15,6 +15,7 @@
  * Runs against PGLite in-memory. No DATABASE_URL, no API keys.
  */
 
+import { Effect } from 'effect';
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { dispatchToolCall } from '../../src/mcp/dispatch.ts';
@@ -70,10 +71,10 @@ afterAll(async () => {
 
 describe('v0.29 E2E — dispatchToolCall for the three new ops', () => {
   test('get_recent_salience returns ranked rows via the MCP dispatch path', async () => {
-    const result = await dispatchToolCall(engine, 'get_recent_salience', {
+    const result = await Effect.runPromise(dispatchToolCall(engine, 'get_recent_salience', {
       days: 7,
       limit: 10,
-    }, { remote: true });
+    }, { remote: true }));
 
     expect(result.isError).toBeFalsy();
     expect(result.content[0].type).toBe('text');
@@ -86,10 +87,10 @@ describe('v0.29 E2E — dispatchToolCall for the three new ops', () => {
   });
 
   test('find_anomalies returns cohort outliers via the MCP dispatch path', async () => {
-    const result = await dispatchToolCall(engine, 'find_anomalies', {
+    const result = await Effect.runPromise(dispatchToolCall(engine, 'find_anomalies', {
       lookback_days: 30,
       sigma: 1.5, // lower threshold so the small fixture tips the cohort
-    }, { remote: true });
+    }, { remote: true }));
 
     expect(result.isError).toBeFalsy();
     const rows = JSON.parse(result.content[0].text);
@@ -113,9 +114,9 @@ describe('v0.29 E2E — dispatchToolCall for the three new ops', () => {
     // out of the MCP tool list, the in-handler ctx.remote check is the
     // last line. dispatchToolCall defaults remote=true, which is what
     // every MCP transport sets, so the reject must fire here.
-    const result = await dispatchToolCall(engine, 'get_recent_transcripts', {
+    const result = await Effect.runPromise(dispatchToolCall(engine, 'get_recent_transcripts', {
       days: 7,
-    }, { remote: true });
+    }, { remote: true }));
 
     expect(result.isError).toBe(true);
     const err = JSON.parse(result.content[0].text);
@@ -131,9 +132,9 @@ describe('v0.29 E2E — dispatchToolCall for the three new ops', () => {
     // The local-CLI path explicitly sets remote: false. Op should run
     // (returning [] is fine — no corpus dir is configured in this test
     // fixture; the test just asserts the trust gate didn't reject).
-    const result = await dispatchToolCall(engine, 'get_recent_transcripts', {
+    const result = await Effect.runPromise(dispatchToolCall(engine, 'get_recent_transcripts', {
       days: 7,
-    }, { remote: false });
+    }, { remote: false }));
 
     expect(result.isError).toBeFalsy();
     const rows = JSON.parse(result.content[0].text);
@@ -145,7 +146,7 @@ describe('v0.29 E2E — dispatchToolCall for the three new ops', () => {
   test('unknown tool returns Unknown tool error envelope (regression guard)', async () => {
     // Generic dispatch shape contract — protects against typos in op
     // names accidentally short-circuiting elsewhere in the dispatcher.
-    const result = await dispatchToolCall(engine, 'get_recent_definitely_not_a_real_op', {}, { remote: true });
+    const result = await Effect.runPromise(dispatchToolCall(engine, 'get_recent_definitely_not_a_real_op', {}, { remote: true }));
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toMatch(/Unknown tool/);
   });

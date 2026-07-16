@@ -7,6 +7,7 @@ import {
   expect,
   test,
 } from "bun:test";
+import { Effect } from "effect";
 import matter from "gray-matter";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
@@ -197,18 +198,16 @@ describe("hosted admitted write port", () => {
   });
   test("rejects direct remote put_page in admission-only mode before it can persist caller-supplied content", async () => {
     await withIsolatedHome(async () => {
-      const result = await dispatchToolCall(
-        engine,
-        "put_page",
-        {
-          slug: "meetings/forged-remote-write",
-          content: admittedMarkdown,
-          source_kind: "forged-client-provenance",
-          source_uri: "https://attacker.invalid/forged",
-          ingested_via: "forged-client-provenance",
-        },
-        { remote: true, hostedAdmissionOnly: true, sourceId: "default" },
-      );
+      const result = await Effect.runPromise(dispatchToolCall(engine,
+      "put_page",
+      {
+        slug: "meetings/forged-remote-write",
+        content: admittedMarkdown,
+        source_kind: "forged-client-provenance",
+        source_uri: "https://attacker.invalid/forged",
+        ingested_via: "forged-client-provenance",
+      },
+      { remote: true, hostedAdmissionOnly: true, sourceId: "default" },));
 
       expect(result.isError).toBe(true);
       expect(JSON.parse(result.content[0]!.text)).toEqual({
@@ -238,12 +237,10 @@ describe("hosted admitted write port", () => {
         { sourceId: "default" },
       );
 
-      const result = await dispatchToolCall(
-        engine,
-        "delete_page",
-        { slug },
-        { remote: true, hostedAdmissionOnly: true, sourceId: "default" },
-      );
+      const result = await Effect.runPromise(dispatchToolCall(engine,
+      "delete_page",
+      { slug },
+      { remote: true, hostedAdmissionOnly: true, sourceId: "default" },));
 
       expect(result.isError).toBe(true);
       expect(JSON.parse(result.content[0]!.text)).toMatchObject({
@@ -263,12 +260,10 @@ describe("hosted admitted write port", () => {
   ])(
     "rejects remote %s in admission-only mode before parameter validation or handler execution",
     async (name) => {
-      const result = await dispatchToolCall(
-        engine,
-        name,
-        {},
-        { remote: true, hostedAdmissionOnly: true, sourceId: "default" },
-      );
+      const result = await Effect.runPromise(dispatchToolCall(engine,
+      name,
+      {},
+      { remote: true, hostedAdmissionOnly: true, sourceId: "default" },));
 
       expect(result.isError).toBe(true);
       expect(JSON.parse(result.content[0]!.text)).toEqual({
@@ -551,18 +546,14 @@ ${TAKES_FENCE_END}
     );
     await engine.createVersion(slug, { sourceId: "default" });
 
-    const currentResult = await dispatchToolCall(
-      engine,
-      "get_page",
-      { slug },
-      { remote: true, takesHoldersAllowList: ["world"], sourceId: "default" },
-    );
-    const historyResult = await dispatchToolCall(
-      engine,
-      "get_versions",
-      { slug },
-      { remote: true, takesHoldersAllowList: ["world"], sourceId: "default" },
-    );
+    const currentResult = await Effect.runPromise(dispatchToolCall(engine,
+    "get_page",
+    { slug },
+    { remote: true, takesHoldersAllowList: ["world"], sourceId: "default" },));
+    const historyResult = await Effect.runPromise(dispatchToolCall(engine,
+    "get_versions",
+    { slug },
+    { remote: true, takesHoldersAllowList: ["world"], sourceId: "default" },));
     expect(currentResult.isError).toBeFalsy();
     expect(historyResult.isError).toBeFalsy();
     const current = JSON.parse(currentResult.content[0]!.text) as {

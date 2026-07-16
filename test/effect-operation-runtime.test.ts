@@ -35,7 +35,7 @@ interface RuntimeModules {
       operation: unknown,
       context: unknown,
       params: Record<string, unknown>,
-    ) => Promise<unknown>;
+    ) => EffectType.Effect<unknown, unknown, never>;
   };
   readonly legacy: {
     readonly legacyPromise: <A>(thunk: () => Promise<A>) => EffectType.Effect<A, unknown, never>;
@@ -165,12 +165,10 @@ describe('Effect operation runtime', () => {
     expect(modules.runtime.operationServicesFor(otherEngine)).not.toBe(memoized);
     expect(modules.runtime.makeOperationServices(engine)).not.toBeUndefined();
 
-    const result = await modules.runtime.runHandler(
-      memoized,
-      operation((receivedContext) => Effect.sync(() => hostedCapability.get(receivedContext) === true)),
-      context,
-      {},
-    );
+    const result = await Effect.runPromise(modules.runtime.runHandler(memoized,
+    operation((receivedContext) => Effect.sync(() => hostedCapability.get(receivedContext) === true)),
+    context,
+    {},));
 
     expect(result).toBe(true);
   });
@@ -183,26 +181,24 @@ describe('Effect operation runtime', () => {
         return null;
       },
     };
-    const failure = await rejectedBy(modules.runtime.runHandler(
-      modules.runtime.operationServicesFor(engine),
-      {
-        name: 'budgeted_gateway_operation',
-        description: 'Verifies the operation runtime owns the invocation budget.',
-        params: {},
-        requiresAiGateway: true,
-        handler: () => Effect.gen(function*() {
-          const budget = yield* BudgetTrackerService;
-          return yield* budget.reserve({
-            modelId: 'unpriced-model',
-            estimatedInputTokens: 1,
-            maxOutputTokens: 1,
-            kind: 'chat',
-          });
-        }),
-      } as unknown as Operation,
-      contextFor(engine),
-      { max_usd: 0.5 },
-    ));
+    const failure = await rejectedBy(Effect.runPromise(modules.runtime.runHandler(modules.runtime.operationServicesFor(engine),
+    {
+      name: 'budgeted_gateway_operation',
+      description: 'Verifies the operation runtime owns the invocation budget.',
+      params: {},
+      requiresAiGateway: true,
+      handler: () => Effect.gen(function*() {
+        const budget = yield* BudgetTrackerService;
+        return yield* budget.reserve({
+          modelId: 'unpriced-model',
+          estimatedInputTokens: 1,
+          maxOutputTokens: 1,
+          kind: 'chat',
+        });
+      }),
+    } as unknown as Operation,
+    contextFor(engine),
+    { max_usd: 0.5 },)));
 
     expect(failure).toBeInstanceOf(BudgetExhausted);
     expect(failure).toMatchObject({
@@ -222,15 +218,13 @@ describe('Effect operation runtime', () => {
     };
     const context = contextFor(engine);
     const services = modules.runtime.operationServicesFor(engine);
-    const effectResult = await modules.runtime.runHandler(
-      services,
-      operation(() => Effect.gen(function*() {
-        const store = yield* modules.services.BrainStore;
-        return store.getPage === undefined ? 'missing-store' : 'effect';
-      })),
-      context,
-      {},
-    );
+    const effectResult = await Effect.runPromise(modules.runtime.runHandler(services,
+    operation(() => Effect.gen(function*() {
+      const store = yield* modules.services.BrainStore;
+      return store.getPage === undefined ? 'missing-store' : 'effect';
+    })),
+    context,
+    {},));
 
     expect(effectResult).toBe('effect');
   });
@@ -258,12 +252,10 @@ describe('Effect operation runtime', () => {
       { name: 'GbrainError', effect: Effect.fail(gbrainError), expected: gbrainError },
       { name: 'defect', effect: Effect.die(defect), expected: defect },
     ]) {
-      const received = await rejectedBy(modules.runtime.runHandler(
-        services,
-        operation(() => fixture.effect),
-        context,
-        {},
-      ));
+      const received = await rejectedBy(Effect.runPromise(modules.runtime.runHandler(services,
+      operation(() => fixture.effect),
+      context,
+      {},)));
       expect(received).toBe(fixture.expected);
     }
   });
@@ -277,15 +269,13 @@ describe('Effect operation runtime', () => {
         throw new Error(rawMessage);
       },
     };
-    const failure = await rejectedBy(modules.runtime.runHandler(
-      modules.runtime.operationServicesFor(engine),
-      operation(() => Effect.gen(function*() {
-        const store = yield* modules.services.BrainStore;
-        return yield* store.getPage('private/page');
-      })),
-      contextFor(engine),
-      {},
-    ));
+    const failure = await rejectedBy(Effect.runPromise(modules.runtime.runHandler(modules.runtime.operationServicesFor(engine),
+    operation(() => Effect.gen(function*() {
+      const store = yield* modules.services.BrainStore;
+      return yield* store.getPage('private/page');
+    })),
+    contextFor(engine),
+    {},)));
 
     expect(failure).toMatchObject({
       _tag: 'BrainEngineError',

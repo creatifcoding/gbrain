@@ -12,6 +12,7 @@
  * subsequent reads).
  */
 
+import { Effect } from 'effect';
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { operations } from '../src/core/operations.ts';
@@ -61,9 +62,9 @@ describe('facts MCP ops registration + scope', () => {
 
 describe('forget_fact dispatch', () => {
   test('forget_fact errors with fact_not_found on unknown id', async () => {
-    const r = await dispatchToolCall(engine, 'forget_fact', { id: 99999 }, {
+    const r = await Effect.runPromise(dispatchToolCall(engine, 'forget_fact', { id: 99999 }, {
       remote: true, sourceId: 'default',
-    });
+    }));
     expect(r.isError).toBe(true);
     const payload = JSON.parse(r.content[0].text);
     expect(payload.error).toBe('fact_not_found');
@@ -74,14 +75,14 @@ describe('forget_fact dispatch', () => {
       { fact: 'will be forgotten', kind: 'fact', source: 'test' },
       { source_id: 'default' },
     );
-    const r1 = await dispatchToolCall(engine, 'forget_fact', { id: inserted.id }, {
+    const r1 = await Effect.runPromise(dispatchToolCall(engine, 'forget_fact', { id: inserted.id }, {
       remote: true, sourceId: 'default',
-    });
+    }));
     expect(r1.isError).toBeFalsy();
 
-    const r2 = await dispatchToolCall(engine, 'forget_fact', { id: inserted.id }, {
+    const r2 = await Effect.runPromise(dispatchToolCall(engine, 'forget_fact', { id: inserted.id }, {
       remote: true, sourceId: 'default',
-    });
+    }));
     expect(r2.isError).toBe(true);
     const payload = JSON.parse(r2.content[0].text);
     // v0.32.2: more precise discriminator. The first call expires the fact;
@@ -93,9 +94,9 @@ describe('forget_fact dispatch', () => {
 
 describe('extract_facts dispatch (no API key)', () => {
   test('returns inserted=0 / duplicate=0 / superseded=0 when chat gateway unavailable', async () => {
-    const r = await dispatchToolCall(engine, 'extract_facts', {
+    const r = await Effect.runPromise(dispatchToolCall(engine, 'extract_facts', {
       turn_text: 'I am flying to Tokyo Tuesday.',
-    }, { remote: true, sourceId: 'default' });
+    }, { remote: true, sourceId: 'default' }));
     expect(r.isError).toBeFalsy();
     const payload = JSON.parse(r.content[0].text);
     expect(payload.inserted).toBe(0);

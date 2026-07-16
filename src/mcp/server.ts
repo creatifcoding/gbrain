@@ -7,8 +7,7 @@ import type { BrainEngine } from '../core/engine.ts';
 import { operations } from '../core/operations.ts';
 import { VERSION } from '../version.ts';
 import { buildToolDefs } from './tool-defs.ts';
-import { dispatchToolCall, validateParams, buildOperationContext } from './dispatch.ts';
-import { operationServicesFor, runHandler } from '../core/effect/operation-runtime.ts';
+import { dispatchToolCall } from './dispatch.ts';
 import { getBrainHotMemoryMeta } from '../core/facts/meta-hook.ts';
 import { loadConfig } from '../core/config.ts';
 import {
@@ -24,6 +23,12 @@ export class McpServerFailure extends Schema.TaggedErrorClass<McpServerFailure>(
   operation: Schema.Literals(['connect', 'resolve_ipc']),
 }) {}
 
+
+export class McpToolCallFailure extends Schema.TaggedErrorClass<McpToolCallFailure>(
+  'gbrain/mcp/McpToolCallFailure',
+)('McpToolCallFailure', {
+  message: Schema.String,
+}) {}
 export interface McpServerHandle {
   readonly close: Effect.Effect<void, never>;
   readonly onClose: (listener: () => void) => void;
@@ -53,29 +58,37 @@ export const startMcpServer = Effect.fn('McpServer.start')(
   }));
 
   // Dispatch tool calls via shared dispatch.ts (parity with HTTP transport).
-  // MCP stdio callers are remote/untrusted; dispatch defaults remote=true.
-  // The MCP SDK's response type widened in 1.29 to allow a managed-task wrapper;
-  // gbrain ops are synchronous, so we return the legacy `{ content, isError? }`
-  // shape and cast through `any` (the SDK accepts it via the ServerResult union).
-  server.setRequestHandler(CallToolRequestSchema, async (request: any): Promise<any> => {
-    const { name, arguments: params } = request.params;
-    // v0.28: stdio MCP has no per-token auth (local pipe). Default the
-    // takes-holder allow-list to ['world'] so agent-facing callers don't
-    // see private hunches via takes_list / takes_search / query. Operators
-    // who want stdio to see everything should call ops directly via
-    // `gbrain call <op>` (sets remote=false in src/cli.ts).
-    return dispatchToolCall(engine, name, params, {
+  // gbrain operations return the legacy `{ content, isError? }` MCP result
+  // shape. The SDK callback is a foreign Promise boundary.
+  server.setRequestHandler(CallToolRequestSchema, async (request: unknown): Promise<unknown> => {
+    if (
+      request === null ||
+      typeof request !== 'object' ||
+      !('params' in request) ||
+      request.params === null ||
+      typeof request.params !== 'object' ||
+      !('name' in request.params) ||
+      typeof request.params.name !== 'string'
+    ) {
+      return {
+        content: [{ type: 'text', text: JSON.stringify({ error: 'invalid_request', message: 'MCP tool request is malformed' }) }],
+        isError: true,
+      };
+    }
+    const argumentsValue = 'arguments' in request.params ? request.params.arguments : undefined;
+    const params = argumentsValue !== undefined &&
+      argumentsValue !== null && typeof argumentsValue === 'object' &&
+      !Array.isArray(argumentsValue)
+      ? Object.fromEntries(Object.entries(argumentsValue))
+      : undefined;
+    // The MCP SDK invokes this callback outside Effect. This is the sole
+    // Promise translation for the stdio transport.
+    return Effect.runPromise(dispatchToolCall(engine, request.params.name, params, {
       remote: true,
       takesHoldersAllowList: ['world'],
-      // v0.31: source defaults to 'default' for stdio (no per-token scope).
-      // Operators who want a different source on stdio MCP should set
-      // GBRAIN_SOURCE in the env or use --source via `gbrain call`.
       sourceId: process.env.GBRAIN_SOURCE || 'default',
-      // v0.31 (eD3): _meta.brain_hot_memory injection so Claude Desktop /
-      // Code see the brain's relevant hot memory automatically alongside
-      // every tool-call response. Best-effort; absorbs errors.
       metaHook: getBrainHotMemoryMeta,
-    });
+    }));
   });
 
     const transport = new StdioServerTransport();
@@ -149,27 +162,24 @@ export const startMcpServer = Effect.fn('McpServer.start')(
   engine: BrainEngine,
 ) => Effect.Effect<McpServerHandle, McpServerFailure>;
 
-// Backward compat: used by `gbrain call` command (trusted local path).
-// v0.31.8 (D22): accept opts.sourceId so `gbrain call --source X <op> <json>`
-// can scope the op handler to that source. resolveSourceId() in call.ts is
-// the upstream resolver; this layer just passes the resolved id through.
-export async function handleToolCall(
-  engine: BrainEngine,
-  tool: string,
-  params: Record<string, unknown>,
-  opts?: { sourceId?: string },
-): Promise<unknown> {
-  const op = operations.find(o => o.name === tool);
-  if (!op) throw new Error(`Unknown tool: ${tool}`);
-
-  const validationError = validateParams(op, params);
-  if (validationError) throw new Error(validationError);
-
-  const ctx = buildOperationContext(engine, params, {
-    remote: false,
-    logger: { info: console.log, warn: console.warn, error: console.error },
-    ...(opts?.sourceId ? { sourceId: opts.sourceId } : {}),
-  });
-
-  return runHandler(operationServicesFor(engine), op, ctx, params);
-}
+// Trusted local callers use the same Effect pipeline as remote MCP traffic;
+// commands decide whether to run it at their executable boundary.
+export const handleToolCall = Effect.fn('Mcp.handleToolCall')(
+  function*(engine: BrainEngine, tool: string, params: Record<string, unknown>, opts?: { sourceId?: string }) {
+    const result = yield* dispatchToolCall(engine, tool, params, {
+      remote: false,
+      logger: { info: console.log, warn: console.warn, error: console.error },
+      ...(opts?.sourceId ? { sourceId: opts.sourceId } : {}),
+    });
+    if (result.isError) {
+      const content = result.content[0]?.text ?? 'MCP operation failed';
+      return yield* Effect.fail(new McpToolCallFailure({ message: content }));
+    }
+    return yield* Effect.try({
+      try: () => JSON.parse(result.content[0]?.text ?? 'null') as unknown,
+      catch: (cause) => new McpToolCallFailure({
+        message: cause instanceof Error ? cause.message : String(cause),
+      }),
+    });
+  },
+);
