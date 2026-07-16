@@ -12,6 +12,7 @@ import { tmpdir } from 'os';
 import { importFromContent } from '../src/core/import-file.ts';
 import { runQuarantine } from '../src/commands/quarantine.ts';
 import { isQuarantined, getContentFlag } from '../src/core/quarantine.ts';
+import { runGatewayTest } from './helpers/ai-gateway.ts';
 
 let engine: PGLiteEngine;
 
@@ -54,9 +55,9 @@ async function capture(fn: () => Promise<void>): Promise<string> {
 describe('gbrain quarantine list', () => {
   test('lists quarantined by default; --include-flagged adds content_flag pages', async () => {
     await withHome(async () => {
-      await importFromContent(engine, 'notes/junk', `---\ntitle: B\ntype: note\n---\n\nCloudflare Ray ID: x. body.`, { noEmbed: true });
+      await runGatewayTest(importFromContent(engine, 'notes/junk', `---\ntitle: B\ntype: note\n---\n\nCloudflare Ray ID: x. body.`, { noEmbed: true }));
       const navRow = '| [a](http://a) | [b](http://b) | [c](http://c) | [d](http://d) |\n';
-      await importFromContent(engine, 'notes/nav', `---\ntitle: N\ntype: note\n---\n\n${navRow.repeat(1200)}`, { noEmbed: true });
+      await runGatewayTest(importFromContent(engine, 'notes/nav', `---\ntitle: N\ntype: note\n---\n\n${navRow.repeat(1200)}`, { noEmbed: true }));
 
       const out1 = await capture(() => runQuarantine(engine, ['list', '--json']));
       const j1 = JSON.parse(out1);
@@ -75,7 +76,7 @@ describe('gbrain quarantine list', () => {
 describe('gbrain quarantine clear', () => {
   test('clear (no --force) on still-junk content re-quarantines (--json, no exit)', async () => {
     await withHome(async () => {
-      await importFromContent(engine, 'notes/jstill', `---\ntitle: B\ntype: note\n---\n\nCloudflare Ray ID: w. still junk.`, { noEmbed: true });
+      await runGatewayTest(importFromContent(engine, 'notes/jstill', `---\ntitle: B\ntype: note\n---\n\nCloudflare Ray ID: w. still junk.`, { noEmbed: true }));
       // --json path returns instead of process.exit, so it's test-safe.
       const out = await capture(() => runQuarantine(engine, ['clear', 'notes/jstill', '--json']));
       const j = JSON.parse(out);
@@ -88,7 +89,7 @@ describe('gbrain quarantine clear', () => {
 
   test('clear on an unmarked page is a no-op', async () => {
     await withHome(async () => {
-      await importFromContent(engine, 'notes/cleanp', `---\ntitle: C\ntype: note\n---\n\nplain clean prose.`, { noEmbed: true });
+      await runGatewayTest(importFromContent(engine, 'notes/cleanp', `---\ntitle: C\ntype: note\n---\n\nplain clean prose.`, { noEmbed: true }));
       const out = await capture(() => runQuarantine(engine, ['clear', 'notes/cleanp']));
       expect(out).toContain('no quarantine or content_flag marker');
     });
@@ -98,7 +99,7 @@ describe('gbrain quarantine clear', () => {
     await withHome(async () => {
       // Seed a quarantined page, then "fix" the source on disk-equivalent by
       // re-importing clean content via the CLI with --force.
-      await importFromContent(engine, 'notes/j', `---\ntitle: B\ntype: note\n---\n\nCloudflare Ray ID: y. body.`, { noEmbed: true });
+      await runGatewayTest(importFromContent(engine, 'notes/j', `---\ntitle: B\ntype: note\n---\n\nCloudflare Ray ID: y. body.`, { noEmbed: true }));
       let page = await engine.getPage('notes/j');
       expect(isQuarantined(page!.frontmatter as Record<string, unknown>)).toBe(true);
 
@@ -116,8 +117,8 @@ describe('engine.getContentFlagsByPageIds', () => {
   test('returns markers for flagged pages, skips clean, empty-input short-circuits', async () => {
     await withHome(async () => {
       const navRow = '| [a](http://a) | [b](http://b) | [c](http://c) | [d](http://d) |\n';
-      await importFromContent(engine, 'notes/flagged', `---\ntitle: N\ntype: note\n---\n\n${navRow.repeat(1200)}`, { noEmbed: true });
-      await importFromContent(engine, 'notes/clean', `---\ntitle: C\ntype: note\n---\n\nplain prose here.`, { noEmbed: true });
+      await runGatewayTest(importFromContent(engine, 'notes/flagged', `---\ntitle: N\ntype: note\n---\n\n${navRow.repeat(1200)}`, { noEmbed: true }));
+      await runGatewayTest(importFromContent(engine, 'notes/clean', `---\ntitle: C\ntype: note\n---\n\nplain prose here.`, { noEmbed: true }));
 
       // Empty input → empty map, no query.
       expect((await engine.getContentFlagsByPageIds([])).size).toBe(0);

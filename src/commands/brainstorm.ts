@@ -12,7 +12,7 @@
  * LSD_PROFILE config object.
  */
 
-import { Effect } from 'effect';
+import { Effect, Layer } from 'effect';
 import type { BrainEngine } from '../core/engine.ts';
 import { setCliExitVerdict } from '../core/cli-force-exit.ts';
 import {
@@ -31,6 +31,8 @@ import { StructuredAgentError } from '../core/errors.ts';
 import { serializeMarkdown } from '../core/markdown.ts';
 import { importFromContent } from '../core/import-file.ts';
 import { writePageThrough, type WriteThroughResult } from '../core/write-through.ts';
+import { makeAiGatewayLiveLayer } from '../core/ai/provider-adapter-live.ts';
+import { makeBudgetTrackerLayer } from '../core/budget/budget-tracker.ts';
 import { randomBytes } from 'crypto';
 
 export interface BrainstormCliArgs {
@@ -363,30 +365,31 @@ export interface SaveMessage {
  */
 export const persistSavedIdea = Effect.fn('Brainstorm.persistSavedIdea')(
   function*(engine: BrainEngine, args: { slug: string; content: string; sourceId?: string; provenanceVia: string }) {
-    return yield* Effect.tryPromise({
-      try: async () => {
-        const sourceId = args.sourceId ?? 'default';
-        let dbSaved = false;
-        let dbError: string | undefined;
-        try {
-          await runWithAiGateway(buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }), importFromContent(engine, args.slug, args.content, {
-            noEmbed: true,
-            sourceId,
-            sourcePath: `${args.slug}.md`,
-            source_kind: args.provenanceVia,
-            ingested_via: args.provenanceVia,
-          }));
-          dbSaved = true;
-        } catch (err) {
-          dbError = err instanceof Error ? err.message : String(err);
-        }
-        const writeThrough: WriteThroughResult = dbSaved
-          ? await writePageThrough(engine, args.slug, { sourceId })
-          : { written: false, skipped: 'page_not_found_after_write' };
-        return { dbSaved, dbError, writeThrough };
-      },
-      catch: (cause: unknown) => cause,
-    });
+    const sourceId = args.sourceId ?? 'default';
+    const gatewayConfig = buildGatewayConfig(loadConfig() ?? { engine: 'pglite' });
+    const budget = makeBudgetTrackerLayer({ label: 'brainstorm.persist-saved-idea' });
+    const gateway = makeAiGatewayLiveLayer(gatewayConfig).pipe(Layer.provide(budget));
+    const { dbSaved, dbError } = yield* importFromContent(engine, args.slug, args.content, {
+      noEmbed: true,
+      sourceId,
+      sourcePath: `${args.slug}.md`,
+      source_kind: args.provenanceVia,
+      ingested_via: args.provenanceVia,
+    }).pipe(
+      Effect.provide(Layer.merge(gateway, budget)),
+      Effect.map(() => ({ dbSaved: true as const, dbError: undefined })),
+      Effect.catch((error) => Effect.succeed({
+        dbSaved: false as const,
+        dbError: error instanceof Error ? error.message : String(error),
+      })),
+    );
+    const writeThrough: WriteThroughResult = dbSaved
+      ? yield* Effect.tryPromise({
+        try: () => writePageThrough(engine, args.slug, { sourceId }),
+        catch: (cause) => cause,
+      })
+      : { written: false, skipped: 'page_not_found_after_write' };
+    return { dbSaved, dbError, writeThrough };
   },
 );
 
