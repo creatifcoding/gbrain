@@ -8,6 +8,8 @@
   },
   "exports": {
     ".": "./src/core/index.ts",
+    "./effect": "./src/core/effect/index.ts",
+    "./effect/adapter": "./src/core/effect/storage-layer.ts",
     "./engine": "./src/core/engine.ts",
     "./types": "./src/core/types.ts",
     "./operations": "./src/core/operations.ts",

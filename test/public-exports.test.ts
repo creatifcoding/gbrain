@@ -34,6 +34,8 @@ interface ExpectedExport {
  */
 const EXPECTED_EXPORTS: ExpectedExport[] = [
   { subpath: 'gbrain', canary: [] }, // root "." export; no single canary — just require import success
+  { subpath: 'gbrain/effect', canary: ['BrainStore', 'BrainSql', 'makeBrainStorageLayer'] },
+  { subpath: 'gbrain/effect/adapter', canary: ['makeBrainStorageLayerFromEngine'] },
   { subpath: 'gbrain/engine', canary: ['clampSearchLimit', 'MAX_SEARCH_LIMIT'] },
   { subpath: 'gbrain/types', canary: ['GBrainError'] },
   { subpath: 'gbrain/operations', canary: ['operations', 'OperationError'] },
@@ -49,7 +51,7 @@ const EXPECTED_EXPORTS: ExpectedExport[] = [
   { subpath: 'gbrain/backoff', canary: [] },
   { subpath: 'gbrain/search/hybrid', canary: ['hybridSearch', 'rrfFusion'] },
   { subpath: 'gbrain/search/expansion', canary: ['expandQuery'] },
-  { subpath: 'gbrain/ai/gateway', canary: ['configureGateway', 'embed'] },
+  { subpath: 'gbrain/ai/gateway', canary: ['AiGateway', 'makeAiGatewayLayer'] },
   { subpath: 'gbrain/extract', canary: [] },
   { subpath: 'gbrain/ingestion', canary: ['INGESTION_SOURCE_API_VERSION', 'validateIngestionEvent', 'computeContentHash'] },
   { subpath: 'gbrain/ingestion/test-harness', canary: ['IngestionTestHarness', 'expectEvent'] },
@@ -66,13 +68,13 @@ function readPackageExports(): Record<string, string> {
 }
 
 describe('public exports — package.json exports map', () => {
-  test('has the expected number of subpaths (v0.21.0 locks the surface)', () => {
+  test('has the expected number of subpaths (Effect storage cutover)', () => {
     const exports = readPackageExports();
     const count = Object.keys(exports).length;
     // Adding new exports: increment this + add to EXPECTED_EXPORTS below.
     // Removing exports: see CLAUDE.md "Removing any of these is a
     // breaking change going forward" — bump minor and update this count.
-    expect(count).toBe(24);
+    expect(count).toBe(26);
   });
 
   test('EXPECTED_EXPORTS list matches the exports map exactly (no drift)', () => {

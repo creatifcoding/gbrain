@@ -52,6 +52,7 @@ export type {
 
 export { makeBrainEngineResourceLayer } from './engine-layers.ts';
 export type { BrainEngineFactory } from './engine-layers.ts';
+export { makeBrainStorageLayer } from './storage-layer.ts';
 export { makeBrainLiveQuery, makeBrainLiveQueryLayer } from './live-query.ts';
 export { makeBrainStore, makeBrainStoreLayer } from './store.ts';
 export {
