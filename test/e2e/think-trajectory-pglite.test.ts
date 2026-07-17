@@ -28,7 +28,7 @@ import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:tes
 import { Effect } from 'effect';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { runThink, type ThinkLLMClient } from '../../src/core/think/index.ts';
-import { runGatewayTest } from '../helpers/ai-gateway.ts';
+import { runGatewayStorageTest } from '../helpers/ai-gateway.ts';
 
 let engine: PGLiteEngine;
 
@@ -141,7 +141,7 @@ describe('e2e/think-trajectory: temporal intent end-to-end', () => {
     await seedFounder();
     const { client, captured } = captureClient();
 
-    const result = await runGatewayTest(runThink(engine, {
+    const result = await runGatewayStorageTest(engine, runThink(engine, {
       question: 'When did Marco last switch jobs?',
       client,
     }));
@@ -165,7 +165,7 @@ describe('e2e/think-trajectory: temporal intent end-to-end', () => {
     await seedFounder();
     const { client, captured } = captureClient();
 
-    await runGatewayTest(runThink(engine, {
+    await runGatewayStorageTest(engine, runThink(engine, {
       question: 'What is the current role for marco?',
       client,
     }));
@@ -183,7 +183,7 @@ describe('e2e/think-trajectory: other intent short-circuits', () => {
     await seedFounder();
     const { client, captured } = captureClient();
 
-    await runGatewayTest(runThink(engine, {
+    await runGatewayStorageTest(engine, runThink(engine, {
       question: 'Summarize the company',
       client,
     }));
@@ -202,7 +202,7 @@ describe('e2e/think-trajectory: kill switch via think.trajectory_enabled', () =>
     );
 
     const { client, captured } = captureClient();
-    await runGatewayTest(runThink(engine, {
+    await runGatewayStorageTest(engine, runThink(engine, {
       question: 'When did Marco last switch jobs?',
       client,
     }));
@@ -219,7 +219,7 @@ describe('e2e/think-trajectory: empty brain (no facts) graceful no-op', () => {
     // No seedFounder(); brain is empty of facts.
     const { client, captured } = captureClient();
 
-    const result = await runGatewayTest(runThink(engine, {
+    const result = await runGatewayStorageTest(engine, runThink(engine, {
       question: 'When did Marco last switch jobs?',
       client,
     }));
@@ -236,7 +236,7 @@ describe('e2e/think-trajectory: multi-entity ordering deterministic', () => {
     const { client, captured } = captureClient();
 
     // Question references both Marco and Acme — both have facts.
-    await runGatewayTest(runThink(engine, {
+    await runGatewayStorageTest(engine, runThink(engine, {
       question: 'when did marco at acme last change roles',
       client,
     }));
@@ -274,7 +274,7 @@ describe('e2e/think-trajectory: prompt sanitization end-to-end', () => {
     `);
 
     const { client, captured } = captureClient();
-    await runGatewayTest(runThink(engine, {
+    await runGatewayStorageTest(engine, runThink(engine, {
       question: 'When did I meet eve?',
       client,
     }));

@@ -15,6 +15,8 @@
  * to verify cross-mode writes don't collide.
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
+import { Effect } from 'effect';
+import { makeBrainSql } from '../src/core/effect/sql.ts';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { SemanticQueryCache, cacheRowId } from '../src/core/search/query-cache.ts';
 import type { SearchResult } from '../src/core/types.ts';
@@ -97,57 +99,57 @@ describe('cacheRowId is bifurcated by knobsHash', () => {
 
 describe('SemanticQueryCache cross-mode isolation (CDX-4 hotfix)', () => {
   test('tokenmax write does NOT contaminate conservative lookup', async () => {
-    const cache = new SemanticQueryCache(engine);
+    const cache = new SemanticQueryCache(makeBrainSql(engine));
     const emb = makeEmbedding(1);
     const tokenmaxResults = makeResults('tokenmax', 50);
 
     // Write under tokenmax knobs.
-    await cache.store('what is the meaning of life', emb, tokenmaxResults, {
+    await Effect.runPromise(cache.store('what is the meaning of life', emb, tokenmaxResults, {
       vector_enabled: true,
       detail_resolved: null,
       expansion_applied: true,
-    }, { knobsHash: tokenmaxHash });
+    }, { knobsHash: tokenmaxHash }));
 
     // Lookup under conservative knobs with the same embedding → MISS.
-    const conservativeHit = await cache.lookup(emb, { knobsHash: conservativeHash });
+    const conservativeHit = await Effect.runPromise(cache.lookup(emb, { knobsHash: conservativeHash }));
     expect(conservativeHit.hit).toBe(false);
 
     // Lookup under tokenmax knobs with the same embedding → HIT.
-    const tokenmaxHit = await cache.lookup(emb, { knobsHash: tokenmaxHash });
+    const tokenmaxHit = await Effect.runPromise(cache.lookup(emb, { knobsHash: tokenmaxHash }));
     expect(tokenmaxHit.hit).toBe(true);
     expect(tokenmaxHit.results?.length).toBe(50);
     expect(tokenmaxHit.results?.[0].slug).toBe('tokenmax/result-0');
   });
 
   test('three modes coexist as distinct rows for the same query', async () => {
-    const cache = new SemanticQueryCache(engine);
+    const cache = new SemanticQueryCache(makeBrainSql(engine));
     const emb = makeEmbedding(2);
 
-    await cache.store('q', emb, makeResults('conservative', 10), {
+    await Effect.runPromise(cache.store('q', emb, makeResults('conservative', 10), {
       vector_enabled: true, detail_resolved: null, expansion_applied: false,
-    }, { knobsHash: conservativeHash });
-    await cache.store('q', emb, makeResults('balanced', 25), {
+    }, { knobsHash: conservativeHash }));
+    await Effect.runPromise(cache.store('q', emb, makeResults('balanced', 25), {
       vector_enabled: true, detail_resolved: null, expansion_applied: false,
-    }, { knobsHash: balancedHash });
-    await cache.store('q', emb, makeResults('tokenmax', 50), {
+    }, { knobsHash: balancedHash }));
+    await Effect.runPromise(cache.store('q', emb, makeResults('tokenmax', 50), {
       vector_enabled: true, detail_resolved: null, expansion_applied: true,
-    }, { knobsHash: tokenmaxHash });
+    }, { knobsHash: tokenmaxHash }));
 
     const rows = await engine.executeRaw<{ n: number }>(
       `SELECT COUNT(*)::int AS n FROM query_cache WHERE query_text = 'q'`,
     );
     expect(rows[0].n).toBe(3);
 
-    const cHit = await cache.lookup(emb, { knobsHash: conservativeHash });
+    const cHit = await Effect.runPromise(cache.lookup(emb, { knobsHash: conservativeHash }));
     expect(cHit.hit).toBe(true);
     expect(cHit.results?.length).toBe(10);
     expect(cHit.results?.[0].slug).toBe('conservative/result-0');
 
-    const bHit = await cache.lookup(emb, { knobsHash: balancedHash });
+    const bHit = await Effect.runPromise(cache.lookup(emb, { knobsHash: balancedHash }));
     expect(bHit.hit).toBe(true);
     expect(bHit.results?.length).toBe(25);
 
-    const tHit = await cache.lookup(emb, { knobsHash: tokenmaxHash });
+    const tHit = await Effect.runPromise(cache.lookup(emb, { knobsHash: tokenmaxHash }));
     expect(tHit.hit).toBe(true);
     expect(tHit.results?.length).toBe(50);
   });
@@ -169,51 +171,51 @@ describe('SemanticQueryCache cross-mode isolation (CDX-4 hotfix)', () => {
       ],
     );
 
-    const cache = new SemanticQueryCache(engine);
+    const cache = new SemanticQueryCache(makeBrainSql(engine));
     // Any mode's lookup → MISS (NULL row is excluded by the knobs_hash filter).
-    expect((await cache.lookup(emb, { knobsHash: conservativeHash })).hit).toBe(false);
-    expect((await cache.lookup(emb, { knobsHash: balancedHash })).hit).toBe(false);
-    expect((await cache.lookup(emb, { knobsHash: tokenmaxHash })).hit).toBe(false);
+    expect((await Effect.runPromise(cache.lookup(emb, { knobsHash: conservativeHash }))).hit).toBe(false);
+    expect((await Effect.runPromise(cache.lookup(emb, { knobsHash: balancedHash }))).hit).toBe(false);
+    expect((await Effect.runPromise(cache.lookup(emb, { knobsHash: tokenmaxHash }))).hit).toBe(false);
   });
 
   test('same mode written twice updates in place (no duplicate rows)', async () => {
-    const cache = new SemanticQueryCache(engine);
+    const cache = new SemanticQueryCache(makeBrainSql(engine));
     const emb = makeEmbedding(4);
 
-    await cache.store('q', emb, makeResults('first', 5), {
+    await Effect.runPromise(cache.store('q', emb, makeResults('first', 5), {
       vector_enabled: true, detail_resolved: null, expansion_applied: false,
-    }, { knobsHash: balancedHash });
+    }, { knobsHash: balancedHash }));
 
-    await cache.store('q', emb, makeResults('second', 7), {
+    await Effect.runPromise(cache.store('q', emb, makeResults('second', 7), {
       vector_enabled: true, detail_resolved: null, expansion_applied: false,
-    }, { knobsHash: balancedHash });
+    }, { knobsHash: balancedHash }));
 
     const rows = await engine.executeRaw<{ n: number }>(
       `SELECT COUNT(*)::int AS n FROM query_cache WHERE query_text = 'q'`,
     );
     expect(rows[0].n).toBe(1);
 
-    const hit = await cache.lookup(emb, { knobsHash: balancedHash });
+    const hit = await Effect.runPromise(cache.lookup(emb, { knobsHash: balancedHash }));
     expect(hit.hit).toBe(true);
     expect(hit.results?.length).toBe(7);
     expect(hit.results?.[0].slug).toBe('second/result-0');
   });
 
   test('empty knobsHash arg writes a row but does not collide with mode-hash rows', async () => {
-    const cache = new SemanticQueryCache(engine);
+    const cache = new SemanticQueryCache(makeBrainSql(engine));
     const emb = makeEmbedding(5);
 
-    await cache.store('q', emb, makeResults('no-mode', 3), {
+    await Effect.runPromise(cache.store('q', emb, makeResults('no-mode', 3), {
       vector_enabled: true, detail_resolved: null, expansion_applied: false,
-    });
+    }));
 
     // No-mode lookup hits its own row.
-    const noModeHit = await cache.lookup(emb);
+    const noModeHit = await Effect.runPromise(cache.lookup(emb));
     expect(noModeHit.hit).toBe(true);
     expect(noModeHit.results?.length).toBe(3);
 
     // Conservative-hash lookup misses (the no-mode row had empty hash).
-    const conservativeHit = await cache.lookup(emb, { knobsHash: conservativeHash });
+    const conservativeHit = await Effect.runPromise(cache.lookup(emb, { knobsHash: conservativeHash }));
     expect(conservativeHit.hit).toBe(false);
   });
 });

@@ -23,9 +23,11 @@
  * embedding similarity. See `[CDX-4]` in the plan.
  */
 
+import { Effect } from 'effect';
 import { createHash } from 'crypto';
 import { CR_MODES, type CRMode } from '../types.ts';
 import { getRecipe } from '../ai/recipes/index.ts';
+import type { BrainStoreService } from '../effect/services.ts';
 
 /**
  * Look up the `reranker.default_timeout_ms` declared by the resolved
@@ -1102,6 +1104,22 @@ export const SEARCH_MODE_KEY = 'search.mode';
  * config table predates v0.32.3 and may not exist on very old brains, so
  * silent fallback is the right shape.
  */
+function buildLoadedSearchModeConfig(
+  mode: string | undefined,
+  overrideValues: ReadonlyArray<string | undefined>,
+): ResolveSearchModeInput {
+  const configMap: Record<string, string | undefined> = {};
+  SEARCH_MODE_CONFIG_KEYS.forEach((key, index) => {
+    const value = overrideValues[index];
+    if (value !== undefined) configMap[key] = value;
+  });
+
+  return {
+    mode,
+    overrides: loadOverridesFromConfig(configMap),
+  };
+}
+
 export async function loadSearchModeConfig(
   engine: { getConfig(key: string): Promise<string | null> },
 ): Promise<ResolveSearchModeInput> {
@@ -1124,14 +1142,28 @@ export async function loadSearchModeConfig(
     ...SEARCH_MODE_CONFIG_KEYS.map(safeGet),
   ]);
 
-  const configMap: Record<string, string | undefined> = {};
-  SEARCH_MODE_CONFIG_KEYS.forEach((key, i) => {
-    if (overrideValues[i] !== undefined) configMap[key] = overrideValues[i];
-  });
-
-  return {
-    mode,
-    overrides: loadOverridesFromConfig(configMap),
-  };
+  return buildLoadedSearchModeConfig(mode, overrideValues);
 }
+
+/**
+ * Effect-native search-mode loader for package domain logic. Driver-backed
+ * Promise readers remain confined to `loadSearchModeConfig`; package callers
+ * consume the canonical BrainStore service.
+ */
+export const loadSearchModeConfigWithStore = Effect.fn(
+  'SearchMode.loadConfigWithStore',
+)(function* (store: Pick<BrainStoreService, 'getConfig'>) {
+  const safeGet = (key: string) =>
+    store.getConfig(key).pipe(
+      Effect.map((value) => typeof value === 'string' ? value : undefined),
+      Effect.catch(() => Effect.succeed(undefined)),
+    );
+
+  const [mode, ...overrideValues] = yield* Effect.all([
+    safeGet(SEARCH_MODE_KEY),
+    ...SEARCH_MODE_CONFIG_KEYS.map(safeGet),
+  ], { concurrency: 'unbounded' });
+
+  return buildLoadedSearchModeConfig(mode, overrideValues);
+});
 

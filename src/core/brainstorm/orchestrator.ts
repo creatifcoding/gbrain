@@ -31,6 +31,7 @@
 
 import { Effect } from 'effect';
 import type { BrainEngine } from '../engine.ts';
+import { BrainSql, BrainStore } from '../effect/services.ts';
 import { AiGateway, type AiGatewayService, type ChatResult, type ChatOpts } from '../ai/gateway.ts';
 import { hybridSearch, hybridSearchCached } from '../search/hybrid.ts';
 import { fetchFar, type CloseRef, type FarPage } from './domain-bank.ts';
@@ -307,22 +308,23 @@ export const previewCostAndWait = Effect.fn('Brainstorm.previewCostAndWait')(fun
  * The orchestrator stderr-warns when null so users know the judge ran unbiased.
  */
 export const loadCalibrationContext = Effect.fn('Brainstorm.loadCalibrationContext')(function*(
-  engine: BrainEngine,
   opts: { holder: string; sourceId?: string },
 ) {
+  const sql = yield* BrainSql;
   const sourceClause = opts.sourceId
     ? `AND source_id = '${opts.sourceId.replace(/'/g, "''")}'`
     : '';
-  const rows = yield* Effect.tryPromise(() =>
-    engine.executeRaw<{ active_bias_tags: string[]; pattern_statements: string[] }>(
-      `SELECT active_bias_tags, pattern_statements
-         FROM calibration_profiles
-         WHERE holder = $1 ${sourceClause}
-         ORDER BY generated_at DESC
-         LIMIT 1`,
-      [opts.holder],
-    ),
-  ).pipe(Effect.catch(() => Effect.succeed([])));
+  const rows = (yield* sql.query(
+    `SELECT active_bias_tags, pattern_statements
+       FROM calibration_profiles
+       WHERE holder = $1 ${sourceClause}
+       ORDER BY generated_at DESC
+       LIMIT 1`,
+    [opts.holder],
+  ).pipe(Effect.catch(() => Effect.succeed([])))) as ReadonlyArray<{
+    active_bias_tags: string[];
+    pattern_statements: string[];
+  }>;
   const row = rows[0];
   if (!row) return null;
   const tags = Array.isArray(row.active_bias_tags) ? row.active_bias_tags : [];
@@ -455,6 +457,8 @@ const runBrainstormImpl = Effect.fn('Brainstorm.runImpl')(function*(
   config: { embedding_model?: string; emotional_weight?: { user_holder?: string } },
   opts: BrainstormOptions,
 ) {
+  const store = yield* BrainStore;
+  const sql = yield* BrainSql;
   const tracker = yield* BudgetTrackerService;
   const profile = opts.profile ?? BRAINSTORM_PROFILE;
   const stderr = opts.stderrWrite ?? ((s: string) => { process.stderr.write(s); });
@@ -503,7 +507,7 @@ const runBrainstormImpl = Effect.fn('Brainstorm.runImpl')(function*(
     stderr(`[${profile.label}] WARN: question embedding failed (${error instanceof Error ? error.message : String(error)}); distance scores will be neutral.\n`);
   }
 
-  let closeResults = yield* hybridSearch(engine, opts.question, {
+  let closeResults = yield* hybridSearch({ sql, store }, opts.question, {
     limit: profile.k_close,
     sourceId: opts.sourceId,
     sourceIds: opts.sourceIds,
@@ -533,16 +537,16 @@ const runBrainstormImpl = Effect.fn('Brainstorm.runImpl')(function*(
   }
 
   const holder = opts.holderOverride ?? config.emotional_weight?.user_holder ?? 'garry';
-  const calibContext = yield* loadCalibrationContext(engine, { holder, sourceId: opts.sourceId });
+  const calibContext = yield* loadCalibrationContext({ holder, sourceId: opts.sourceId });
   const activeBiasTags = calibContext?.active_bias_tags ?? null;
   if (!activeBiasTags) stderr(`[${profile.label}] calibration cold-start, judging without bias context.\n`);
 
   const closeFull = yield* Effect.forEach(
     closeResults,
-    (result) => Effect.tryPromise(() => engine.getPage(
+    (result) => store.getPage(
       result.slug,
       opts.sourceId ? { sourceId: opts.sourceId } : undefined,
-    )).pipe(Effect.map((page) => ({
+    ).pipe(Effect.map((page) => ({
       slug: result.slug,
       title: page?.title ?? null,
       content: page?.compiled_truth ?? '',

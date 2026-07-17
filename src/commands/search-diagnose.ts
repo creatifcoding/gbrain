@@ -23,6 +23,7 @@ import { loadConfig, type GBrainConfig } from '../core/config.ts';
 import { runWithAiGateway } from './ai-gateway-runtime.ts';
 import type { BrainEngine } from '../core/engine.ts';
 import { hybridSearch } from '../core/search/hybrid.ts';
+import { makeHybridSearchServices } from '../core/search/engine-adapter.ts';
 import { normalizeAlias } from '../core/search/alias-normalize.ts';
 
 interface LayerProbe {
@@ -98,7 +99,7 @@ export async function runSearchDiagnose(engine: BrainEngine, args: string[]): Pr
   // Hybrid layer (the production path).
   const hy = await runWithAiGateway(
     buildGatewayConfig((loadConfig() ?? { engine: 'pglite' }) as GBrainConfig),
-    hybridSearch(engine, query, { limit, ...scope }),
+    hybridSearch(makeHybridSearchServices(engine), query, { limit, ...scope }),
   );
   const hyTarget = hy.find(r => r.slug === target);
   const hybrid = {

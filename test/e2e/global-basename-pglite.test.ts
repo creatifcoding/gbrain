@@ -28,9 +28,22 @@ import { join } from 'path';
 import { tmpdir } from 'os';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { runExtract } from '../../src/commands/extract.ts';
+import { runOp } from '../helpers/operations.ts';
+import type { OperationContext } from '../../src/core/operations.ts';
 
 let engine: PGLiteEngine;
 let brainDir: string;
+
+function makeContext(): OperationContext {
+  return {
+    engine,
+    config: { engine: 'pglite' } as never,
+    logger: { info: () => {}, warn: () => {}, error: () => {} },
+    dryRun: false,
+    remote: false,
+    sourceId: 'default',
+  };
+}
 
 beforeAll(async () => {
   engine = new PGLiteEngine();
@@ -217,13 +230,10 @@ describe('issue #972 — put_page auto-link', () => {
 
     const { operations } = await import('../../src/core/operations.ts');
     const putPage = operations.find(op => op.name === 'put_page')!;
-    await putPage.handler(
-      { engine, remote: false } as never,
-      {
-        slug: 'concepts/knowledge-graph',
-        content: PUT_PAGE_MARKDOWN_WITH_WIKILINK,
-      },
-    );
+    await runOp(engine, putPage, makeContext(), {
+      slug: 'concepts/knowledge-graph',
+      content: PUT_PAGE_MARKDOWN_WITH_WIKILINK,
+    });
 
     const outLinks = await engine.getLinks('concepts/knowledge-graph');
     const strk = outLinks.find(l => l.to_slug === 'projects/struktura');
@@ -241,13 +251,10 @@ describe('issue #972 — put_page auto-link', () => {
 
     const { operations } = await import('../../src/core/operations.ts');
     const putPage = operations.find(op => op.name === 'put_page')!;
-    await putPage.handler(
-      { engine, remote: false } as never,
-      {
-        slug: 'concepts/knowledge-graph',
-        content: PUT_PAGE_MARKDOWN_WITH_WIKILINK,
-      },
-    );
+    await runOp(engine, putPage, makeContext(), {
+      slug: 'concepts/knowledge-graph',
+      content: PUT_PAGE_MARKDOWN_WITH_WIKILINK,
+    });
 
     const outLinks = await engine.getLinks('concepts/knowledge-graph');
     expect(outLinks.find(l => l.to_slug === 'projects/struktura')).toBeUndefined();
@@ -265,14 +272,14 @@ describe('issue #972 — put_page auto-link', () => {
     const putPage = operations.find(op => op.name === 'put_page')!;
 
     // 1. Write the page WITH the wikilink → edge lands.
-    await putPage.handler({ engine, remote: false } as never, {
+    await runOp(engine, putPage, makeContext(), {
       slug: 'concepts/knowledge-graph', content: PUT_PAGE_MARKDOWN_WITH_WIKILINK,
     });
     let outLinks = await engine.getLinks('concepts/knowledge-graph');
     expect(outLinks.find(l => l.to_slug === 'projects/struktura')).toBeDefined();
 
     // 2. Re-write the page WITHOUT the wikilink → edge must be reconciled away.
-    await putPage.handler({ engine, remote: false } as never, {
+    await runOp(engine, putPage, makeContext(), {
       slug: 'concepts/knowledge-graph',
       content: '---\ntitle: Knowledge Graph\ntype: concept\n---\n\nNo links here anymore.\n',
     });

@@ -17,7 +17,7 @@ import { join } from 'path';
 import { execSync } from 'child_process';
 import { tmpdir } from 'os';
 import { hasDatabase, setupDB, teardownDB, getEngine, getConn } from './helpers.ts';
-import { runCyclePhase } from '../helpers/cycle-effect-runtime.ts';
+import { runCyclePhaseWithEngine } from '../helpers/cycle-effect-runtime.ts';
 
 // Mock embedBatch BEFORE importing runCycle so no real OpenAI calls happen
 // even when the full cycle's embed phase runs.
@@ -93,7 +93,7 @@ describeE2E('E2E: runCycle against real Postgres', () => {
       `SELECT value FROM config WHERE key = 'sync.last_commit'`,
     );
 
-    const report = await runCyclePhase(runCycle(getEngine(), {
+    const report = await runCyclePhaseWithEngine(getEngine(), runCycle(getEngine(), {
       brainDir: repo,
       dryRun: true,
       pull: false,
@@ -126,7 +126,7 @@ describeE2E('E2E: runCycle against real Postgres', () => {
   test('live cycle: pages get synced + chunks created + cycle lock cleaned up', async () => {
     const conn = getConn();
 
-    const report = await runCyclePhase(runCycle(getEngine(), {
+    const report = await runCyclePhaseWithEngine(getEngine(), runCycle(getEngine(), {
       brainDir: repo,
       dryRun: false,
       pull: false,
@@ -166,7 +166,7 @@ describeE2E('E2E: runCycle against real Postgres', () => {
     );
 
     try {
-      const report = await runCyclePhase(runCycle(getEngine(), {
+      const report = await runCyclePhaseWithEngine(getEngine(), runCycle(getEngine(), {
         brainDir: repo,
         dryRun: true,
         pull: false,
@@ -189,7 +189,7 @@ describeE2E('E2E: runCycle against real Postgres', () => {
        VALUES ('gbrain-cycle', 99999, 'crashed-host', NOW() - INTERVAL '2 hours', NOW() - INTERVAL '1 hour')`,
     );
 
-    const report = await runCyclePhase(runCycle(getEngine(), {
+    const report = await runCyclePhaseWithEngine(getEngine(), runCycle(getEngine(), {
       brainDir: repo,
       dryRun: true,
       pull: false,
@@ -213,7 +213,7 @@ describeE2E('E2E: runCycle against real Postgres', () => {
     );
 
     try {
-      const report = await runCyclePhase(runCycle(getEngine(), {
+      const report = await runCyclePhaseWithEngine(getEngine(), runCycle(getEngine(), {
         brainDir: repo,
         phases: ['orphans'],
         pull: false,

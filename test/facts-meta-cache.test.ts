@@ -12,6 +12,7 @@
  */
 
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
+import { Effect } from 'effect';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import {
   getBrainHotMemoryMeta,
@@ -20,6 +21,8 @@ import {
 } from '../src/core/facts/meta-hook.ts';
 import type { OperationContext } from '../src/core/operations.ts';
 import type { GBrainConfig } from '../src/core/config.ts';
+import { makeBrainStorageLayerFromEngine } from '../src/core/effect/storage-layer.ts';
+import { BrainSql, BrainStore } from '../src/core/effect/services.ts';
 
 let engine: PGLiteEngine;
 
@@ -49,6 +52,10 @@ function ctx(overrides: Partial<OperationContext> = {}): OperationContext {
   };
 }
 
+function runMeta<A, E>(effect: Effect.Effect<A, E, BrainSql | BrainStore>): Promise<A> {
+  return Effect.runPromise(effect.pipe(Effect.provide(makeBrainStorageLayerFromEngine(engine))));
+}
+
 describe('meta-hook cache', () => {
   test('cache hit returns the same payload without re-querying', async () => {
     await engine.insertFact(
@@ -56,7 +63,7 @@ describe('meta-hook cache', () => {
       { source_id: 'default' },
     );
 
-    const first = await getBrainHotMemoryMeta('get_stats', ctx());
+    const first = await runMeta(getBrainHotMemoryMeta('get_stats', ctx()));
     expect(first?.brain_hot_memory).toBeDefined();
     const firstFacts = (first!.brain_hot_memory as { facts: { id: number }[] }).facts;
     const firstCount = firstFacts.length;
@@ -67,7 +74,7 @@ describe('meta-hook cache', () => {
       { fact: 'second fact (post-cache)', kind: 'fact', entity_slug: 'cache-test', visibility: 'world', source: 'test' },
       { source_id: 'default' },
     );
-    const second = await getBrainHotMemoryMeta('get_stats', ctx());
+    const second = await runMeta(getBrainHotMemoryMeta('get_stats', ctx()));
     const secondFacts = (second!.brain_hot_memory as { facts: { id: number }[] }).facts;
     expect(secondFacts.length).toBe(firstCount);
   });
@@ -77,14 +84,14 @@ describe('meta-hook cache', () => {
       { fact: 'bump-test seed', kind: 'fact', entity_slug: 'bump', visibility: 'world', source: 'test' },
       { source_id: 'default' },
     );
-    const first = await getBrainHotMemoryMeta('get_stats', ctx());
+    const first = await runMeta(getBrainHotMemoryMeta('get_stats', ctx()));
     const firstCount = (first!.brain_hot_memory as { facts: unknown[] }).facts.length;
     await engine.insertFact(
       { fact: 'bump-test post-bump', kind: 'fact', entity_slug: 'bump', visibility: 'world', source: 'test' },
       { source_id: 'default' },
     );
     bumpHotMemoryCache('default', null);
-    const second = await getBrainHotMemoryMeta('get_stats', ctx());
+    const second = await runMeta(getBrainHotMemoryMeta('get_stats', ctx()));
     const secondCount = (second!.brain_hot_memory as { facts: unknown[] }).facts.length;
     expect(secondCount).toBeGreaterThan(firstCount);
   });
@@ -106,8 +113,8 @@ describe('meta-hook cache', () => {
     ctxA.source_session = 'sess-A';
     const ctxB = ctx({}) as OperationContext & { source_session?: string };
     ctxB.source_session = 'sess-B';
-    const a1 = await getBrainHotMemoryMeta('get_stats', ctxA);
-    const b1 = await getBrainHotMemoryMeta('get_stats', ctxB);
+    const a1 = await runMeta(getBrainHotMemoryMeta('get_stats', ctxA));
+    const b1 = await runMeta(getBrainHotMemoryMeta('get_stats', ctxB));
     const a1Count = (a1?.brain_hot_memory as { facts: unknown[] } | undefined)?.facts.length ?? 0;
     const b1Count = (b1?.brain_hot_memory as { facts: unknown[] } | undefined)?.facts.length ?? 0;
 
@@ -123,8 +130,8 @@ describe('meta-hook cache', () => {
       { fact: 'sess-B fact 2', kind: 'fact', entity_slug: 'multi-sess', visibility: 'world', source: 'test', source_session: 'sess-B' },
       { source_id: 'default' },
     );
-    const a2 = await getBrainHotMemoryMeta('get_stats', ctxA);
-    const b2 = await getBrainHotMemoryMeta('get_stats', ctxB);
+    const a2 = await runMeta(getBrainHotMemoryMeta('get_stats', ctxA));
+    const b2 = await runMeta(getBrainHotMemoryMeta('get_stats', ctxB));
     const a2Count = (a2?.brain_hot_memory as { facts: unknown[] } | undefined)?.facts.length ?? 0;
     const b2Count = (b2?.brain_hot_memory as { facts: unknown[] } | undefined)?.facts.length ?? 0;
 
@@ -135,9 +142,9 @@ describe('meta-hook cache', () => {
   });
 
   test('skipped on facts-self ops (recall, extract_facts, forget_fact)', async () => {
-    expect(await getBrainHotMemoryMeta('recall', ctx())).toBeUndefined();
-    expect(await getBrainHotMemoryMeta('extract_facts', ctx())).toBeUndefined();
-    expect(await getBrainHotMemoryMeta('forget_fact', ctx())).toBeUndefined();
+    expect(await runMeta(getBrainHotMemoryMeta('recall', ctx()))).toBeUndefined();
+    expect(await runMeta(getBrainHotMemoryMeta('extract_facts', ctx()))).toBeUndefined();
+    expect(await runMeta(getBrainHotMemoryMeta('forget_fact', ctx()))).toBeUndefined();
   });
 
   test('different allow-lists produce distinct cache entries', async () => {
@@ -147,8 +154,8 @@ describe('meta-hook cache', () => {
     );
     const ctxNoList = ctx();
     const ctxWithList = ctx({ takesHoldersAllowList: ['world', 'self'] });
-    const r1 = await getBrainHotMemoryMeta('get_stats', ctxNoList);
-    const r2 = await getBrainHotMemoryMeta('get_stats', ctxWithList);
+    const r1 = await runMeta(getBrainHotMemoryMeta('get_stats', ctxNoList));
+    const r2 = await runMeta(getBrainHotMemoryMeta('get_stats', ctxWithList));
     // Both compute their own entries — neither should error, both have
     // the same world-visible fact in this hermetic case.
     expect(r1?.brain_hot_memory).toBeDefined();

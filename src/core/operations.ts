@@ -14,7 +14,7 @@ import {
   BrainSql,
   BrainStore,
   type BrainReservedSession,
-  type BrainTransactor,
+  BrainTransactor,
 } from './effect/services.ts';
 import { runAdvisor } from './advisor/run.ts';
 import { VERSION } from '../version.ts';
@@ -30,6 +30,7 @@ import type { PageType } from './types.ts';
 import { GbrainImport, importFromContent, type ImportResult } from './import-file.ts';
 import { writePageThrough, type WriteThroughResult } from './write-through.ts';
 import { hybridSearch, hybridSearchCached, stampContentFlags } from './search/hybrid.ts';
+import { makeHybridSearchServices } from './search/engine-adapter.ts';
 import { expandQuery } from './search/expansion.ts';
 import { dedupResults } from './search/dedup.ts';
 import { captureEvalCandidate, isEvalCaptureEnabled, isEvalScrubEnabled } from './eval-capture.ts';
@@ -792,6 +793,7 @@ const put_page: Operation = {
   scope: 'write',
   handler: (ctx, p) => Effect.gen(function* () {
     const { engine } = yield* BrainEngineResource;
+    const store = yield* BrainStore;
     const slug = p.slug as string;
 
     const hostedPolicy = readHostedWritePolicy(ctx);
@@ -1011,42 +1013,37 @@ const put_page: Operation = {
       autoTimeline = { skipped: 'remote' };
     } else if (result.parsedPage) {
       const parsedPage = result.parsedPage;
-      try {
-        const enabled = yield* Effect.tryPromise(() => isAutoLinkEnabled(engine)).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
-        if (enabled) {
-          autoLinks = yield* Effect.tryPromise(() => runAutoLink(engine, slug, parsedPage, ctx.sourceId ? { sourceId: ctx.sourceId } : undefined)).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
-        }
-      } catch (e) {
-        autoLinks = { error: e instanceof Error ? e.message : String(e) };
-      }
+      autoLinks = yield* isAutoLinkEnabled().pipe(
+        Effect.flatMap((enabled) => enabled
+          ? runAutoLink(slug, parsedPage, ctx.sourceId ? { sourceId: ctx.sourceId } : undefined)
+          : Effect.succeed(undefined)),
+        Effect.catch((error) =>
+          Effect.succeed({ error: error instanceof Error ? error.message : String(error) })),
+      );
       // Timeline extraction mirrors auto-link: runs post-write, best-effort,
       // never blocks the write. ON CONFLICT DO NOTHING in
       // addTimelineEntriesBatch keeps it idempotent across re-writes, so a
       // page that's edited and re-written won't duplicate its own timeline.
-      try {
-        const enabled = yield* Effect.tryPromise(() => isAutoTimelineEnabled(engine)).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
-        if (enabled) {
+      autoTimeline = yield* isAutoTimelineEnabled().pipe(
+        Effect.flatMap((enabled) => {
+          if (!enabled) return Effect.succeed(undefined);
           const fullContent = parsedPage.compiled_truth + '\n' + parsedPage.timeline;
           const entries = parseTimelineEntries(fullContent);
-          if (entries.length > 0) {
-            const batch = entries.map(e => ({
-              slug,
-              date: e.date,
-              summary: e.summary,
-              detail: e.detail || '',
-            }));
-            // v0.41.18.0: engine self-retries on Supavisor circuit-breaker
-            // recovery. auditSite label routes the audit JSONL emission so
-            // operators can attribute losses to the agent-write path.
-            const created = yield* Effect.tryPromise(() => engine.addTimelineEntriesBatch(batch, { auditSite: 'mcp.put_page.autolink' })).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
-            autoTimeline = { created };
-          } else {
-            autoTimeline = { created: 0 };
-          }
-        }
-      } catch (e) {
-        autoTimeline = { error: e instanceof Error ? e.message : String(e) };
-      }
+          if (entries.length === 0) return Effect.succeed({ created: 0 });
+          const batch = entries.map(e => ({
+            slug,
+            date: e.date,
+            summary: e.summary,
+            detail: e.detail || '',
+          }));
+          return store.addTimelineEntriesBatch(
+            batch,
+            { auditSite: 'mcp.put_page.autolink' },
+          ).pipe(Effect.map((created) => ({ created })));
+        }),
+        Effect.catch((error) =>
+          Effect.succeed({ error: error instanceof Error ? error.message : String(error) })),
+      );
     }
 
     // v0.31 (D23): facts compliance backstop. When an agent writes a page
@@ -1185,19 +1182,14 @@ const put_page: Operation = {
  * counted; the overall function never throws (catch in put_page handler covers
  * extraction errors).
  */
-async function runAutoLink(
-  engine: BrainEngine,
+const runAutoLink = Effect.fn('Operations.runAutoLink')(function*(
   slug: string,
   parsed: { type: PageType; compiled_truth: string; timeline: string; frontmatter: Record<string, unknown> },
   opts?: { sourceId?: string },
-): Promise<{ created: number; removed: number; errors: number; unresolved: UnresolvedFrontmatterRef[] }> {
+) {
+  const store = yield* BrainStore;
+  const transactor = yield* BrainTransactor;
   const fullContent = parsed.compiled_truth + '\n' + parsed.timeline;
-  // v0.31.8 (codex OV-2): thread sourceId through every read + write inside
-  // reconcileLinks. Without this the FS walker reads cross-source links/slugs
-  // but writes scoped to one source — phantom stale-deletions and duplicate
-  // inserts. opts.sourceId is set when caller knows the source (put_page from
-  // a multi-source-aware handler); when omitted, every read returns the
-  // pre-v0.31.8 cross-source view (back-compat for any existing caller).
   const sourceOpts = opts?.sourceId ? { sourceId: opts.sourceId } : {};
   const linkSourceOpts = opts?.sourceId
     ? { fromSourceId: opts.sourceId, toSourceId: opts.sourceId, originSourceId: opts.sourceId }
@@ -1207,68 +1199,36 @@ async function runAutoLink(
     : {};
 
   // Live-mode resolver: per-put throwaway cache, pg_trgm + optional search.
-  // Issue #972 (codex [P1]): pass sourceId so basename resolution stays
-  // within this page's source — no cross-source basename edges.
-  const resolver = makeResolver(engine, { mode: 'live', sourceId: opts?.sourceId });
-  // Issue #972: opt-in bare-wikilink basename resolution. Off by default.
-  const globalBasename = await isGlobalBasenameEnabled(engine);
-  const { candidates, unresolved } = await extractPageLinks(
+  // The resolver consumes BrainStore, so the storage driver stays behind the
+  // Effect service boundary.
+  const resolver = makeResolver({ mode: 'live', sourceId: opts?.sourceId });
+  const globalBasename = yield* isGlobalBasenameEnabled();
+  const { candidates, unresolved } = yield* extractPageLinks(
     slug, fullContent, parsed.frontmatter, parsed.type, resolver,
     { globalBasename },
   );
 
-  // Resolve which targets exist (skip refs to non-existent pages to avoid FK
-  // violation churn in addLink). One getAllSlugs call upfront, O(1) lookup.
-  // v0.31.8 (D12): scoped to the source when opts.sourceId is set so wikilink
-  // resolution doesn't span unrelated sources.
-  const allSlugs = await engine.getAllSlugs(sourceOpts);
+  const allSlugs = yield* store.getAllSlugs(sourceOpts);
   const valid = candidates.filter(c =>
     allSlugs.has(c.targetSlug) && (!c.fromSlug || allSlugs.has(c.fromSlug))
   );
 
-  // Split candidates by direction. Outgoing (fromSlug === slug or unset) are
-  // this page's own edges, reconciled against getLinks(slug). Incoming
-  // (fromSlug !== slug — frontmatter with `direction: incoming`) are edges
-  // where this page is the TO side; reconciled against getBacklinks(slug)
-  // but SCOPED to the frontmatter edges this page authored via
-  // (link_source='frontmatter' AND origin_slug = slug). We never touch
-  // frontmatter edges authored by OTHER pages.
   const out = valid.filter(c => !c.fromSlug || c.fromSlug === slug);
   const inc = valid.filter(c => c.fromSlug && c.fromSlug !== slug);
 
-  // Run getLinks + addLink/removeLink loops inside a single transaction so that
-  // concurrent put_page calls on the same slug can't race the reconciliation:
-  // without this, two simultaneous writes both read stale `existingKeys` and
-  // re-create links the other side just removed (lost-update).
-  //
-  // Row-level locks alone aren't enough: both writers can read the same
-  // `existingKeys` set BEFORE either mutates a row, so the union-of-writes
-  // race survives. A transaction-scoped advisory lock keyed on the slug
-  // hash serializes the entire reconciliation across processes. Falls
-  // through on engines that don't support pg_advisory_xact_lock (PGLite is
-  // single-process so there's no cross-process concern there anyway).
-  const result = await engine.transaction(async (tx) => {
-    try {
-      await tx.executeRaw(`SELECT pg_advisory_xact_lock(hashtext($1)::bigint)`, [`auto_link:${slug}`]);
-    } catch {
-      // engine doesn't support advisory locks — fall through
-    }
-    const existingOut = await tx.getLinks(slug, sourceOpts);
-    // Incoming: we only look at frontmatter edges WE authored (origin_slug=slug).
-    // Non-frontmatter and other-page frontmatter edges survive untouched.
-    const existingInRaw = await tx.getBacklinks(slug, sourceOpts);
+  const result = yield* transactor.withTransaction(Effect.gen(function*() {
+    const txStore = yield* BrainStore;
+    const sql = yield* BrainSql;
+    yield* sql.query(
+      'SELECT pg_advisory_xact_lock(hashtext($1)::bigint)',
+      [`auto_link:${slug}`],
+    ).pipe(Effect.catch(() => Effect.void));
+
+    const existingOut = yield* txStore.getLinks(slug, sourceOpts);
+    const existingInRaw = yield* txStore.getBacklinks(slug, sourceOpts);
     const existingIn = existingInRaw.filter(
       l => l.link_source === 'frontmatter' && l.origin_slug === slug,
     );
-
-    // Reconcilable outgoing edges: markdown + our own frontmatter edges +
-    // basename-resolved wikilinks (issue #972). Manual edges
-    // (link_source='manual') are NEVER touched by reconciliation.
-    // 'wikilink-resolved' MUST be reconcilable (codex outside-voice [P1]):
-    // auto-link writes these; if it weren't here, a basename edge would
-    // survive after the wikilink is deleted from the page OR the
-    // link_resolution.global_basename flag is turned off (out no longer
-    // includes it, so the stale-removal loop below must be allowed to drop it).
     const reconcilableOut = existingOut.filter(
       l => l.link_source === 'markdown' || l.link_source == null ||
            l.link_source === 'wikilink-resolved' ||
@@ -1282,75 +1242,83 @@ async function runAutoLink(
       `${c.fromSlug}\u0000${c.linkType}`
     ));
 
-    let created = 0, removed = 0, errors = 0;
+    let created = 0;
+    let removed = 0;
+    let errors = 0;
 
-    // Add outgoing edges.
     for (const c of out) {
-      try {
-        await tx.addLink(
-          slug, c.targetSlug, c.context, c.linkType,
-          c.linkSource, c.originSlug, c.originField,
-          linkSourceOpts,
-        );
-        const existKey = `${c.targetSlug}\u0000${c.linkType}\u0000${c.linkSource ?? 'markdown'}`;
-        const exists = reconcilableOut.some(l =>
-          `${l.to_slug}\u0000${l.link_type}\u0000${l.link_source ?? 'markdown'}` === existKey
-        );
-        if (!exists) created++;
-      } catch {
+      const added = yield* txStore.addLink(
+        slug, c.targetSlug, c.context, c.linkType,
+        c.linkSource, c.originSlug, c.originField,
+        linkSourceOpts,
+      ).pipe(
+        Effect.as(true),
+        Effect.catch(() => Effect.succeed(false)),
+      );
+      if (!added) {
         errors++;
+        continue;
       }
+      const existKey = `${c.targetSlug}\u0000${c.linkType}\u0000${c.linkSource ?? 'markdown'}`;
+      const exists = reconcilableOut.some(l =>
+        `${l.to_slug}\u0000${l.link_type}\u0000${l.link_source ?? 'markdown'}` === existKey
+      );
+      if (!exists) created++;
     }
 
-    // Add incoming edges (other page → slug).
     for (const c of inc) {
-      try {
-        await tx.addLink(
-          c.fromSlug!, c.targetSlug, c.context, c.linkType,
-          'frontmatter', c.originSlug, c.originField,
-          linkSourceOpts,
-        );
-        const existKey = `${c.fromSlug}\u0000${c.linkType}`;
-        const exists = existingIn.some(l =>
-          `${l.from_slug}\u0000${l.link_type}` === existKey
-        );
-        if (!exists) created++;
-      } catch {
+      const added = yield* txStore.addLink(
+        c.fromSlug!, c.targetSlug, c.context, c.linkType,
+        'frontmatter', c.originSlug, c.originField,
+        linkSourceOpts,
+      ).pipe(
+        Effect.as(true),
+        Effect.catch(() => Effect.succeed(false)),
+      );
+      if (!added) {
         errors++;
+        continue;
       }
+      const existKey = `${c.fromSlug}\u0000${c.linkType}`;
+      const exists = existingIn.some(l =>
+        `${l.from_slug}\u0000${l.link_type}` === existKey
+      );
+      if (!exists) created++;
     }
 
-    // Remove stale outgoing (markdown or our-frontmatter, not in desired set).
     for (const l of reconcilableOut) {
       const key = `${l.to_slug}\u0000${l.link_type}\u0000${l.link_source ?? 'markdown'}`;
       if (!outKeys.has(key)) {
-        try {
-          await tx.removeLink(slug, l.to_slug, l.link_type, l.link_source ?? undefined, removeSourceOpts);
-          removed++;
-        } catch {
-          errors++;
-        }
+        const removedLink = yield* txStore.removeLink(
+          slug, l.to_slug, l.link_type, l.link_source ?? undefined, removeSourceOpts,
+        ).pipe(
+          Effect.as(true),
+          Effect.catch(() => Effect.succeed(false)),
+        );
+        if (removedLink) removed++;
+        else errors++;
       }
     }
 
-    // Remove stale incoming (our frontmatter → slug, not in desired set).
     for (const l of existingIn) {
       const key = `${l.from_slug}\u0000${l.link_type}`;
       if (!incKeys.has(key)) {
-        try {
-          await tx.removeLink(l.from_slug, slug, l.link_type, 'frontmatter', removeSourceOpts);
-          removed++;
-        } catch {
-          errors++;
-        }
+        const removedLink = yield* txStore.removeLink(
+          l.from_slug, slug, l.link_type, 'frontmatter', removeSourceOpts,
+        ).pipe(
+          Effect.as(true),
+          Effect.catch(() => Effect.succeed(false)),
+        );
+        if (removedLink) removed++;
+        else errors++;
       }
     }
 
     return { created, removed, errors };
-  });
+  }));
 
   return { ...result, unresolved };
-}
+});
 
 const delete_page: Operation = {
   name: 'delete_page',
@@ -1529,7 +1497,7 @@ const search: Operation = {
       // #1699: the keyword-only opt-out must STILL surface the content_flag
       // agent-warning channel (hybridSearch stamps it; this branch bypasses
       // hybridSearch, so stamp explicitly). Fail-open inside the helper.
-      yield* Effect.tryPromise(() => stampContentFlags(engine, results)).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
+      yield* stampContentFlags(store, results);
       bumpLastRetrievedAt(engine, results.map((r) => r.page_id));
       maybeCaptureSearch(ctx, queryText, results, Date.now() - startedAt, false);
       return results;
@@ -1538,7 +1506,7 @@ const search: Operation = {
     // Cheap-hybrid (D4/D15): full vector+keyword+RRF+pool+title+alias, but
     // expansion OFF (no per-call LLM cost). `query` op is the full-control variant.
     let capturedMeta: HybridSearchMeta | null = null;
-    const results = yield* hybridSearchCached(engine, queryText, {
+    const results = yield* hybridSearchCached(makeHybridSearchServices(engine), queryText, {
       limit,
       offset,
       expansion: false,
@@ -1726,7 +1694,7 @@ const query: Operation = {
     // v0.32.x search-lite: route the query op through hybridSearchCached so
     // semantic cache + token budget + intent weighting fire automatically.
     // Plain hybridSearch remains the bare API for callers that opt out.
-    const results = yield* hybridSearchCached(engine, queryText, {
+    const results = yield* hybridSearchCached(makeHybridSearchServices(engine), queryText, {
       limit: (p.limit as number) || 20,
       offset: (p.offset as number) || 0,
       expansion: expand,
@@ -1979,7 +1947,7 @@ const think: Operation = {
     let savedSlug: string | undefined;
     let evidenceInserted = 0;
     if (safeSave) {
-      const persisted = yield* persistSynthesis(engine, result).pipe(
+      const persisted = yield* persistSynthesis(result).pipe(
         Effect.mapError((error) => new OperationError(
           'storage_error',
           `Think persistence failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -4635,7 +4603,13 @@ const search_by_image: Operation = {
     if (clientId) {
       const budgetUsd = yield* Effect.tryPromise(() => getDailyImageBudgetUsd(engine)).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
       const { checkBudget } = yield* Effect.tryPromise(() => import('./spend-log.ts')).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
-      yield* Effect.tryPromise(() => checkBudget(engine, clientId, Math.round(budgetUsd * 100))).pipe(Effect.catch((error) => error instanceof OperationError ? Effect.fail(error) : Effect.die(error)));
+      yield* Effect.tryPromise({
+        try: () => checkBudget(engine, clientId, Math.round(budgetUsd * 100)),
+        catch: (error) => new OperationError(
+          'rate_limited',
+          error instanceof Error ? error.message : String(error),
+        ),
+      });
     }
 
     // Resolve image bytes via the SSRF-defended loader. For remote callers,

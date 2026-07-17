@@ -60,7 +60,7 @@ export const startMcpServer = Effect.fn('McpServer.start')(
   // Dispatch tool calls via shared dispatch.ts (parity with HTTP transport).
   // gbrain operations return the legacy `{ content, isError? }` MCP result
   // shape. The SDK callback is a foreign Promise boundary.
-  server.setRequestHandler(CallToolRequestSchema, async (request: unknown): Promise<unknown> => {
+  server.setRequestHandler(CallToolRequestSchema, async (request) => {
     if (
       request === null ||
       typeof request !== 'object' ||

@@ -20,7 +20,8 @@ import { join } from 'path';
 import { tmpdir } from 'os';
 import { importFromContent, makeGbrainImportLayerFromEngine } from '../../src/core/import-file.ts';
 import type { BrainEngine } from '../../src/core/engine.ts';
-import { hybridSearch } from '../../src/core/search/hybrid.ts';
+import { hybridSearch, type HybridSearchServices } from '../../src/core/search/hybrid.ts';
+import { makeHybridSearchServices } from '../../src/core/search/engine-adapter.ts';
 import { isQuarantined } from '../../src/core/quarantine.ts';
 import { operations } from '../../src/core/operations.ts';
 import type { OperationContext } from '../../src/core/operations.ts';
@@ -44,11 +45,13 @@ async function importContentAtTestEdge(
 
 
 let engine: PGLiteEngine;
+let services: HybridSearchServices;
 
 beforeAll(async () => {
   engine = new PGLiteEngine();
   await engine.connect({});
   await engine.initSchema();
+  services = makeHybridSearchServices(engine);
 });
 
 afterAll(async () => {
@@ -103,7 +106,7 @@ describe('quarantine search exclusion (Q1=A)', () => {
       expect(fres.flagged).toBe(true);
       expect(fres.flag_reason).toBe('markup_heavy');
 
-      const results = await runGatewayTest(hybridSearch(engine, KW, { limit: 20 }), { config: { credentials: {} } });
+      const results = await runGatewayTest(hybridSearch(services, KW, { limit: 20 }), { config: { credentials: {} } });
       const slugs = results.map((r) => r.slug);
 
       // Quarantined page is hidden (zero chunks + visibility clause).
@@ -152,7 +155,7 @@ describe('quarantine search exclusion (Q1=A)', () => {
         { noEmbed: true },
       );
       expect(q.quarantined).toBe(true);
-      let slugs = (await runGatewayTest(hybridSearch(engine, KW, { limit: 20 }), { config: { credentials: {} } })).map((r) => r.slug);
+      let slugs = (await runGatewayTest(hybridSearch(services, KW, { limit: 20 }), { config: { credentials: {} } })).map((r) => r.slug);
       expect(slugs).not.toContain('notes/junk2');
 
       // Operator force-clears: re-import the SAME slug with clean content
@@ -167,7 +170,7 @@ describe('quarantine search exclusion (Q1=A)', () => {
       const page = await engine.getPage('notes/junk2');
       expect(isQuarantined(page!.frontmatter as Record<string, unknown>)).toBe(false);
 
-      slugs = (await runGatewayTest(hybridSearch(engine, KW, { limit: 20 }), { config: { credentials: {} } })).map((r) => r.slug);
+      slugs = (await runGatewayTest(hybridSearch(services, KW, { limit: 20 }), { config: { credentials: {} } })).map((r) => r.slug);
       expect(slugs).toContain('notes/junk2');
     });
   });

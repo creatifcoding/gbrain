@@ -15,13 +15,14 @@
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
 import { Effect } from 'effect';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
+import { makeBrainStorageLayerFromEngine } from '../src/core/effect/storage-layer.ts';
 import {
   runPhaseExtractAtoms,
   discoverExtractablePages,
 } from '../src/core/cycle/extract-atoms.ts';
 import { resetPgliteState } from './helpers/reset-pglite.ts';
 import type { ChatOpts, ChatResult } from '../src/core/ai/gateway.ts';
-import { runGatewayRuntimeTest } from './helpers/ai-gateway.ts';
+import { runCyclePhaseWithEngine } from './helpers/cycle-effect-runtime.ts';
 
 let engine: PGLiteEngine;
 
@@ -117,7 +118,7 @@ describe('v0.41.2.1: discoverExtractablePages SQL contract', () => {
     // Add a non-extractable page that should NOT appear
     await seedPage({ slug: 'notes/skip-me', type: 'note' });
 
-    const discovered = await Effect.runPromise(discoverExtractablePages(engine, 'default'));
+    const discovered = await Effect.runPromise(discoverExtractablePages('default').pipe(Effect.provide(makeBrainStorageLayerFromEngine(engine))));
     const slugs = discovered.map((d) => d.slug).sort();
     expect(slugs).toEqual([
       'article/x',
@@ -148,7 +149,7 @@ describe('v0.41.2.1: discoverExtractablePages SQL contract', () => {
       { sourceId: 'default' },
     );
 
-    const discovered = await Effect.runPromise(discoverExtractablePages(engine, 'default'));
+    const discovered = await Effect.runPromise(discoverExtractablePages('default').pipe(Effect.provide(makeBrainStorageLayerFromEngine(engine))));
     expect(discovered.map((d) => d.slug)).toEqual(['meeting/new']);
   });
 
@@ -160,7 +161,7 @@ describe('v0.41.2.1: discoverExtractablePages SQL contract', () => {
       frontmatter: { imported_from: 'markdown-greenfield' },
     });
 
-    const discovered = await Effect.runPromise(discoverExtractablePages(engine, 'default'));
+    const discovered = await Effect.runPromise(discoverExtractablePages('default').pipe(Effect.provide(makeBrainStorageLayerFromEngine(engine))));
     expect(discovered.map((d) => d.slug)).toEqual(['meeting/normal']);
   });
 
@@ -172,7 +173,7 @@ describe('v0.41.2.1: discoverExtractablePages SQL contract', () => {
       frontmatter: { dream_generated: true },
     });
 
-    const discovered = await Effect.runPromise(discoverExtractablePages(engine, 'default'));
+    const discovered = await Effect.runPromise(discoverExtractablePages('default').pipe(Effect.provide(makeBrainStorageLayerFromEngine(engine))));
     expect(discovered.map((d) => d.slug)).toEqual(['original/normal']);
   });
 
@@ -180,7 +181,7 @@ describe('v0.41.2.1: discoverExtractablePages SQL contract', () => {
     await seedPage({ slug: 'meeting/with-hash', type: 'meeting' });
     await seedPage({ slug: 'meeting/no-hash', type: 'meeting', content_hash: null });
 
-    const discovered = await Effect.runPromise(discoverExtractablePages(engine, 'default'));
+    const discovered = await Effect.runPromise(discoverExtractablePages('default').pipe(Effect.provide(makeBrainStorageLayerFromEngine(engine))));
     expect(discovered.map((d) => d.slug)).toEqual(['meeting/with-hash']);
     // .slice(0, 16) on hash would crash for null; the filter prevents that
     expect(() => discovered[0].contentHash.slice(0, 16)).not.toThrow();
@@ -190,7 +191,7 @@ describe('v0.41.2.1: discoverExtractablePages SQL contract', () => {
     await seedPage({ slug: 'meeting/long', type: 'meeting', compiled_truth: 'a'.repeat(600) });
     await seedPage({ slug: 'meeting/short', type: 'meeting', compiled_truth: 'short' });
 
-    const discovered = await Effect.runPromise(discoverExtractablePages(engine, 'default'));
+    const discovered = await Effect.runPromise(discoverExtractablePages('default').pipe(Effect.provide(makeBrainStorageLayerFromEngine(engine))));
     expect(discovered.map((d) => d.slug)).toEqual(['meeting/long']);
   });
 
@@ -201,9 +202,9 @@ describe('v0.41.2.1: discoverExtractablePages SQL contract', () => {
     await seedPage({ slug: 'meeting/a-default', type: 'meeting' });
     await seedPage({ slug: 'meeting/a-dept-x', type: 'meeting', source_id: 'dept-x' });
 
-    const discoveredDefault = await Effect.runPromise(discoverExtractablePages(engine, 'default'));
+    const discoveredDefault = await Effect.runPromise(discoverExtractablePages('default').pipe(Effect.provide(makeBrainStorageLayerFromEngine(engine))));
     expect(discoveredDefault.map((d) => d.slug)).toEqual(['meeting/a-default']);
-    const discoveredDept = await Effect.runPromise(discoverExtractablePages(engine, 'dept-x'));
+    const discoveredDept = await Effect.runPromise(discoverExtractablePages('dept-x').pipe(Effect.provide(makeBrainStorageLayerFromEngine(engine))));
     expect(discoveredDept.map((d) => d.slug)).toEqual(['meeting/a-dept-x']);
   });
 
@@ -212,7 +213,7 @@ describe('v0.41.2.1: discoverExtractablePages SQL contract', () => {
     await seedPage({ slug: 'meeting/b', type: 'meeting' });
     await seedPage({ slug: 'meeting/c', type: 'meeting' });
 
-    const discovered = await Effect.runPromise(discoverExtractablePages(engine, 'default', ['meeting/a', 'meeting/c']));
+    const discovered = await Effect.runPromise(discoverExtractablePages('default', ['meeting/a', 'meeting/c']).pipe(Effect.provide(makeBrainStorageLayerFromEngine(engine))));
     expect(discovered.map((d) => d.slug).sort()).toEqual(['meeting/a', 'meeting/c']);
   });
 
@@ -223,7 +224,7 @@ describe('v0.41.2.1: discoverExtractablePages SQL contract', () => {
     (engine as unknown as { executeRaw: typeof engine.executeRaw }).executeRaw =
       async () => { throw new Error('synthetic discovery failure'); };
     try {
-      const discovered = await Effect.runPromise(discoverExtractablePages(engine, 'default'));
+      const discovered = await Effect.runPromise(discoverExtractablePages('default').pipe(Effect.provide(makeBrainStorageLayerFromEngine(engine))));
       expect(discovered).toEqual([]);
     } finally {
       (engine as unknown as { executeRaw: typeof engine.executeRaw }).executeRaw = realExecute;
@@ -234,7 +235,7 @@ describe('v0.41.2.1: discoverExtractablePages SQL contract', () => {
 describe('v0.41.2.1: runPhaseExtractAtoms — dual-source merge + idempotency', () => {
   test('dual-source merge: transcripts win on contentHash collision', async () => {
     const chat = stubChat(`[{"title":"x","atom_type":"insight","body":"b"}]`);
-    const result = await runGatewayRuntimeTest(runPhaseExtractAtoms(engine, {
+    const result = await runCyclePhaseWithEngine(engine, runPhaseExtractAtoms(engine, {
       _transcripts: [
         { filePath: '/transcript-A.txt', content: 'shared content', contentHash: 'sharedhash1234' },
       ],
@@ -256,7 +257,7 @@ describe('v0.41.2.1: runPhaseExtractAtoms — dual-source merge + idempotency', 
     // Use stubChatUnique so the two work-items write to distinct slugs;
     // a constant title would upsert into one slug and mask one origin.
     const chat = stubChatUnique();
-    await runGatewayRuntimeTest(runPhaseExtractAtoms(engine, {
+    await runCyclePhaseWithEngine(engine, runPhaseExtractAtoms(engine, {
       _transcripts: [{ filePath: '/T.txt', content: 'tc', contentHash: 'tchash1234567890ab' }],
       _pages: [{ slug: 'meeting/P', content: 'pc', contentHash: 'pchash1234567890ab' }],
       _chat: chat,
@@ -280,7 +281,7 @@ describe('v0.41.2.1: runPhaseExtractAtoms — dual-source merge + idempotency', 
       `INSERT INTO sources (id, name) VALUES ('dept-x', 'dept-x') ON CONFLICT DO NOTHING`,
     );
     const chat = stubChat(`[{"title":"x","atom_type":"insight","body":"b"}]`);
-    await runGatewayRuntimeTest(runPhaseExtractAtoms(engine, {
+    await runCyclePhaseWithEngine(engine, runPhaseExtractAtoms(engine, {
       sourceId: 'dept-x',
       _transcripts: [{ filePath: '/T.txt', content: 'tc', contentHash: 'tchash1234567890ab' }],
       _pages: [],
@@ -296,13 +297,13 @@ describe('v0.41.2.1: runPhaseExtractAtoms — dual-source merge + idempotency', 
   test('transcript-side idempotency: re-discovered same-hash transcript skipped (closes pre-existing bug)', async () => {
     const chat = stubChatUnique();
     // First run writes the atom
-    await runGatewayRuntimeTest(runPhaseExtractAtoms(engine, {
+    await runCyclePhaseWithEngine(engine, runPhaseExtractAtoms(engine, {
       _transcripts: [{ filePath: '/T.txt', content: 'c', contentHash: 'dedup1234567890abcd' }],
       _pages: [],
       _chat: chat,
     }));
     // Second run on same content_hash should skip (no second atom written)
-    const result2 = await runGatewayRuntimeTest(runPhaseExtractAtoms(engine, {
+    const result2 = await runCyclePhaseWithEngine(engine, runPhaseExtractAtoms(engine, {
       _transcripts: [{ filePath: '/T.txt', content: 'c', contentHash: 'dedup1234567890abcd' }],
       _pages: [],
       _chat: chat,
@@ -318,7 +319,7 @@ describe('v0.41.2.1: runPhaseExtractAtoms — dual-source merge + idempotency', 
   test('idempotency: full re-run on same brain produces zero new atoms', async () => {
     const chat = stubChatUnique();
     await seedPage({ slug: 'meeting/M', type: 'meeting', content_hash: 'mhash1234567890ab' });
-    await runGatewayRuntimeTest(runPhaseExtractAtoms(engine, {
+    await runCyclePhaseWithEngine(engine, runPhaseExtractAtoms(engine, {
       _transcripts: [{ filePath: '/T.txt', content: 'tc', contentHash: 'thash1234567890ab' }],
       _chat: chat,
     }));
@@ -328,7 +329,7 @@ describe('v0.41.2.1: runPhaseExtractAtoms — dual-source merge + idempotency', 
     expect(before[0].count).toBe(2); // 1 transcript-atom + 1 page-atom
 
     // Second invocation — no work expected; both dedup paths fire
-    const result2 = await runGatewayRuntimeTest(runPhaseExtractAtoms(engine, {
+    const result2 = await runCyclePhaseWithEngine(engine, runPhaseExtractAtoms(engine, {
       _transcripts: [{ filePath: '/T.txt', content: 'tc', contentHash: 'thash1234567890ab' }],
       _chat: chat,
     }));
@@ -343,7 +344,7 @@ describe('v0.41.2.1: runPhaseExtractAtoms — dual-source merge + idempotency', 
 
   test('PhaseResult.details has additive page fields populated', async () => {
     const chat = stubChat(`[{"title":"x","atom_type":"insight","body":"b"}]`);
-    const result = await runGatewayRuntimeTest(runPhaseExtractAtoms(engine, {
+    const result = await runCyclePhaseWithEngine(engine, runPhaseExtractAtoms(engine, {
       _transcripts: [],
       _pages: [
         { slug: 'meeting/a', content: 'a', contentHash: 'a1234567890abcde' },
@@ -360,7 +361,7 @@ describe('v0.41.2.1: runPhaseExtractAtoms — dual-source merge + idempotency', 
 
   test('dry-run skips putPage for atoms', async () => {
     const chat = stubChat(`[{"title":"x","atom_type":"insight","body":"b"}]`);
-    const result = await runGatewayRuntimeTest(runPhaseExtractAtoms(engine, {
+    const result = await runCyclePhaseWithEngine(engine, runPhaseExtractAtoms(engine, {
       _transcripts: [{ filePath: '/T.txt', content: 'tc', contentHash: 'th1234567890abcde' }],
       _pages: [{ slug: 'meeting/M', content: 'mc', contentHash: 'mh1234567890abcde' }],
       _chat: chat,
@@ -379,7 +380,7 @@ describe('v0.41.2.1: runPhaseExtractAtoms — dual-source merge + idempotency', 
     const chat = stubChat(`[{"title":"x","atom_type":"insight","body":"b"}]`);
 
     // _pages explicitly [] → no page work
-    const suppressed = await runGatewayRuntimeTest(runPhaseExtractAtoms(engine, {
+    const suppressed = await runCyclePhaseWithEngine(engine, runPhaseExtractAtoms(engine, {
       _transcripts: [],
       _pages: [],
       _chat: chat,
@@ -387,7 +388,7 @@ describe('v0.41.2.1: runPhaseExtractAtoms — dual-source merge + idempotency', 
     expect(suppressed.details?.pages_total).toBe(0);
 
     // _pages undefined → discovery fires
-    const discovered = await runGatewayRuntimeTest(runPhaseExtractAtoms(engine, {
+    const discovered = await runCyclePhaseWithEngine(engine, runPhaseExtractAtoms(engine, {
       _transcripts: [],
       _chat: chat,
     }));

@@ -25,12 +25,11 @@
  */
 
 import { Effect } from 'effect';
-import type { BrainEngine } from '../engine.ts';
+import { BrainSql } from '../effect/services.ts';
 import { estimateUpperBoundCost } from './cost-tracker.ts';
 import { PROMPT_VERSION } from './types.ts';
 
 export interface CostPromptOpts {
-  engine: BrainEngine;
   queryCount: number;
   topK: number;
   judgeModel: string;
@@ -48,13 +47,13 @@ export type CostPromptResult =
   | { kind: 'proceed'; reason: 'env_skip' | 'yes_override' | 'no_version_change' | 'non_tty_auto' | 'tty_proceed' }
   | { kind: 'abort'; reason: 'tty_ctrl_c' };
 
-const readLastPromptVersion = Effect.fn('EvalContradictions.readLastPromptVersion')(function*(engine: BrainEngine) {
-  const rows = yield* Effect.tryPromise(() => engine.executeRaw<{ prompt_version: string }>(
+const readLastPromptVersion = Effect.fn('EvalContradictions.readLastPromptVersion')(function*() {
+  const sql = yield* BrainSql;
+  const rows = yield* sql.query(
     `SELECT prompt_version FROM eval_contradictions_runs ORDER BY ran_at DESC LIMIT 1`,
-  )).pipe(Effect.catch(() => Effect.succeed([])));
-  return rows.length > 0 && typeof rows[0]?.prompt_version === 'string'
-    ? rows[0].prompt_version
-    : null;
+  ).pipe(Effect.catch(() => Effect.succeed([])));
+  const promptVersion = rows[0]?.prompt_version;
+  return typeof promptVersion === 'string' ? promptVersion : null;
 });
 
 const defaultWaitFn = (graceSeconds: number): Effect.Effect<'proceed' | 'abort'> =>
@@ -83,7 +82,7 @@ export const maybePromptForCostBeforeProbe = Effect.fn('EvalContradictions.maybe
   if (opts.yesOverride) return { kind: 'proceed', reason: 'yes_override' } as const;
   if (process.env.GBRAIN_NO_PROBE_PROMPT === '1') return { kind: 'proceed', reason: 'env_skip' } as const;
 
-  const lastVersion = yield* readLastPromptVersion(opts.engine);
+  const lastVersion = yield* readLastPromptVersion();
   if (lastVersion === PROMPT_VERSION) return { kind: 'proceed', reason: 'no_version_change' } as const;
 
   const stderr = opts.stderrWriter ?? ((text: string) => process.stderr.write(text));

@@ -33,6 +33,7 @@ import { importFromContent, makeGbrainImportLayerFromEngine } from '../core/impo
 import { writePageThrough, type WriteThroughResult } from '../core/write-through.ts';
 import { makeAiGatewayLiveLayer } from '../core/ai/provider-adapter-live.ts';
 import { makeBudgetTrackerLayer } from '../core/budget/budget-tracker.ts';
+import { makeBrainStorageLayerFromEngine } from '../core/effect/storage-layer.ts';
 import { randomBytes } from 'crypto';
 
 export interface BrainstormCliArgs {
@@ -285,7 +286,7 @@ async function runBrainstormCli(
         maxIdeasPerJudgeCall: parsed.maxIdeasPerJudgeCall,
         resumeRunId: parsed.resume,
         forceResume: parsed.forceResume,
-      }),
+      }).pipe(Effect.provide(makeBrainStorageLayerFromEngine(engine))),
     );
   } catch (err) {
     if (err instanceof StructuredAgentError) {

@@ -1,4 +1,4 @@
-import { Cause, Context, Effect, Exit, Layer } from 'effect';
+import { Effect, Layer } from 'effect';
 
 import { makeBudgetTrackerLayer } from '../budget/budget-tracker.ts';
 import { buildGatewayConfig } from '../ai/build-gateway-config.ts';
@@ -8,7 +8,6 @@ import { GbrainImport, makeGbrainImport } from '../import-file.ts';
 import type {
   Operation,
   OperationContext,
-  OperationFailure,
   OperationServices,
 } from '../operations.ts';
 import { makeBrainStore } from './store.ts';
@@ -26,11 +25,13 @@ import {
 import { makeBrainSql, withReserved, withTransaction } from './sql.ts';
 
 /**
- * Creates the stable storage capabilities shared by every operation handler.
- * Per-invocation capabilities whose configuration comes from OperationContext
- * (such as AiGateway) are supplied in runHandler below.
+ * Builds the stable Effect capability graph shared by operation handlers.
+ * The caller retains engine lifecycle ownership; every domain capability is
+ * still supplied through Layer rather than a hand-built Context.
  */
-export function makeOperationServices(engine: BrainEngine): Context.Context<OperationServices> {
+export function makeOperationServicesLayer(
+  engine: BrainEngine,
+): Layer.Layer<OperationServices> {
   const transactor: BrainTransactorService = {
     withTransaction: (body, options) => withTransaction(engine, body, options),
   };
@@ -38,41 +39,35 @@ export function makeOperationServices(engine: BrainEngine): Context.Context<Oper
     withReserved: (body) => withReserved(engine, body),
   };
 
-  const storage = Context.add(
-    Context.add(
-      Context.add(
-        Context.add(
-          Context.add(Context.empty(), BrainEngineResource, { engine }),
-          BrainStore,
-          makeBrainStore(engine),
-        ),
-        BrainSql,
-        makeBrainSql(engine),
-      ),
-      BrainTransactor,
-      transactor,
+  return Layer.mergeAll(
+    Layer.succeed(BrainEngineResource, { engine }),
+    Layer.succeed(BrainStore, makeBrainStore(engine)),
+    Layer.succeed(BrainSql, makeBrainSql(engine)),
+    Layer.succeed(BrainTransactor, transactor),
+    Layer.succeed(BrainReservedSession, reservedSession),
+    Layer.succeed(GbrainImport, makeGbrainImport(engine)),
+    Layer.succeed(
+      BrainMigrations,
+      makeBrainProductionMigrations(engine, reservedSession),
     ),
-    BrainReservedSession,
-    reservedSession,
-  );
-  const withImport = Context.add(storage, GbrainImport, makeGbrainImport(engine));
-  return Context.add(
-    withImport,
-    BrainMigrations,
-    makeBrainProductionMigrations(engine, reservedSession),
   );
 }
 
-const contextsByEngine = new WeakMap<BrainEngine, Context.Context<OperationServices>>();
+const layersByEngine = new WeakMap<
+  BrainEngine,
+  Layer.Layer<OperationServices>
+>();
 
-/** Returns the stable operation capability context associated with an engine. */
-export function operationServicesFor(engine: BrainEngine): Context.Context<OperationServices> {
-  const existing = contextsByEngine.get(engine);
+/** Returns the stable operation capability layer associated with an engine. */
+export function operationServicesLayerFor(
+  engine: BrainEngine,
+): Layer.Layer<OperationServices> {
+  const existing = layersByEngine.get(engine);
   if (existing !== undefined) return existing;
 
-  const services = makeOperationServices(engine);
-  contextsByEngine.set(engine, services);
-  return services;
+  const layer = makeOperationServicesLayer(engine);
+  layersByEngine.set(engine, layer);
+  return layer;
 }
 
 /**
@@ -85,14 +80,12 @@ export function operationServicesFor(engine: BrainEngine): Context.Context<Opera
  */
 export const runHandler = Effect.fn('OperationRuntime.runHandler')(
   (
-    services: Context.Context<OperationServices>,
     operation: Operation,
     originalContext: OperationContext,
     params: Record<string, unknown>,
   ) => {
     const result = operation.handler(originalContext, params);
     return result.pipe(
-      Effect.provide(services),
       Effect.provide(
         makeAiGatewayLiveLayer(buildGatewayConfig(originalContext.config)).pipe(
           Layer.provideMerge(

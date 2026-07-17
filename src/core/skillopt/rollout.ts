@@ -27,7 +27,7 @@ import type { OperationContext } from '../operations.ts';
 import { loadConfig } from '../config.ts';
 import type { BrainEngine } from '../engine.ts';
 import { buildWriteCaptureRegistry } from './write-capture.ts';
-import { operationServicesFor, runHandler } from '../effect/operation-runtime.ts';
+import { operationServicesLayerFor, runHandler } from '../effect/operation-runtime.ts'
 import type { BenchmarkTask, Trajectory } from './types.ts';
 
 /**
@@ -199,7 +199,7 @@ function buildReadOnlyToolRegistry(ctx: OperationContext): ToolRegistry {
         const params = input !== null && typeof input === 'object' && !Array.isArray(input)
           ? Object.fromEntries(Object.entries(input))
           : {};
-        return runHandler(operationServicesFor(ctx.engine), op, ctx, params);
+        return runHandler(op, ctx, params).pipe(Effect.provide(operationServicesLayerFor(ctx.engine)));
       },
     });
   }

@@ -6,6 +6,8 @@
 import { Effect, Layer } from 'effect';
 import { MinionError } from '../core/effect/errors.ts';
 import type { BrainEngine } from '../core/engine.ts';
+import { makeBrainStore } from '../core/effect/store.ts';
+import { makeBrainSql } from '../core/effect/sql.ts';
 import type { GBrainConfig } from '../core/config.ts';
 import { makeMinionQueueService } from '../core/minions/effect-services.ts';
 import { makeMinionWorkerService, type MinionWorkerEffectService } from '../core/minions/worker-effect.ts';
@@ -1641,9 +1643,11 @@ export const registerBuiltinHandlers = (
   // `gbrain jobs get <id>` shows the full structured report. Does NOT
   // throw on partial: a flaky phase must not block every future cycle.
   register('autopilot-cycle', (job) => Effect.gen(function*() {
+    const store = makeBrainStore(engine);
+    const sql = makeBrainSql(engine);
     const repoPath = typeof job.data.repoPath === 'string'
       ? job.data.repoPath
-      : yield* Effect.tryPromise(() => engine.getConfig('sync.repo_path')).pipe(
+      : yield* store.getConfig('sync.repo_path').pipe(
           Effect.map((value) => value ?? null),
         );
     const rawSourceId = job.data.source_id;
@@ -1657,12 +1661,10 @@ export const registerBuiltinHandlers = (
           retryable: false,
         }));
       }
-      const rows = yield* Effect.tryPromise(() =>
-        engine.executeRaw<{ archived: boolean | null; local_path: string | null }>(
-          'SELECT archived, local_path FROM sources WHERE id = $1',
-          [rawSourceId],
-        ),
-      );
+      const rows = (yield* sql.query(
+        'SELECT archived, local_path FROM sources WHERE id = $1',
+        [rawSourceId],
+      )) as ReadonlyArray<{ archived: boolean | null; local_path: string | null }>;
       const source = rows[0];
       if (!source || source.archived === true) {
         return {
@@ -1710,9 +1712,10 @@ export const registerBuiltinHandlers = (
   // No source_id → uses the legacy global cycle lock; stamps autopilot.last_global_at
   // on success so the dispatch gate backs off.
   register('autopilot-global-maintenance', (job) => Effect.gen(function*() {
+    const store = makeBrainStore(engine);
     const repoPath = typeof job.data.repoPath === 'string'
       ? job.data.repoPath
-      : yield* Effect.tryPromise(() => engine.getConfig('sync.repo_path')).pipe(
+      : yield* store.getConfig('sync.repo_path').pipe(
           Effect.map((value) => value ?? null),
         );
     const requested = Array.isArray(job.data.phases)
@@ -1729,7 +1732,7 @@ export const registerBuiltinHandlers = (
       yieldBetweenPhases: () => Effect.yieldNow,
     });
     if (report.status === 'ok' || report.status === 'clean' || report.status === 'partial') {
-      yield* Effect.tryPromise(() => engine.setConfig(LAST_GLOBAL_AT_KEY, new Date().toISOString())).pipe(
+      yield* store.setConfig(LAST_GLOBAL_AT_KEY, new Date().toISOString()).pipe(
         Effect.catch(() => Effect.void),
       );
     }
@@ -1867,13 +1870,21 @@ export const registerBuiltinHandlers = (
   // Smaller diff than full standalone phase extraction; cycle.ts remains
   // the single source of truth for phase semantics.
   const makePhaseHandler = (phase: string): EffectMinionHandler => (job) => Effect.gen(function*() {
+    const store = makeBrainStore(engine);
     const { runCycle } = yield* Effect.promise(() => import('../core/cycle.ts'));
-    const repoPath = typeof job.data.repoPath === 'string'
-      ? job.data.repoPath
-      : (yield* Effect.tryPromise({
-        try: () => engine.getConfig('sync.repo_path'),
-        catch: () => new MinionError({ reason: 'sql_failure', operation: 'minion_phase_handler.repo_path', retryable: true }),
-      })) ?? null;
+    let repoPath: string | null;
+    if (typeof job.data.repoPath === 'string') {
+      repoPath = job.data.repoPath;
+    } else {
+      const configured = yield* store.getConfig('sync.repo_path').pipe(
+        Effect.mapError(() => new MinionError({
+          reason: 'sql_failure',
+          operation: 'minion_phase_handler.repo_path',
+          retryable: true,
+        })),
+      );
+      repoPath = configured ?? null;
+    }
     const report = yield* runCycle(engine, {
       brainDir: repoPath,
       phases: [phase as never],

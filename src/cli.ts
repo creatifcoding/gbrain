@@ -30,7 +30,7 @@ import { EmbeddingCredentialError, validateEmbeddingCreds } from './core/embed-p
 import { operations, OperationError } from './core/operations.ts';
 import { formatVolunteeredPage } from './core/context/volunteer.ts';
 import type { Operation, OperationContext } from './core/operations.ts';
-import { operationServicesFor, runHandler } from './core/effect/operation-runtime.ts';
+import { operationServicesLayerFor, runHandler } from './core/effect/operation-runtime.ts'
 import { shouldForceExitAfterMain, finishCliTeardown, flushThenExit, currentExitCode, setCliExitVerdict } from './core/cli-force-exit.ts';
 import { serializeMarkdown } from './core/markdown.ts';
 import { parseGlobalFlags, setCliOptions, getCliOptions } from './core/cli-options.ts';
@@ -429,7 +429,7 @@ async function main() {
     if (op.scope === 'read') {
       try {
         rawResult = await withTimeout(
-          Effect.runPromise(runHandler(operationServicesFor(engine), op, ctx, params)),
+          Effect.runPromise(runHandler(op, ctx, params).pipe(Effect.provide(operationServicesLayerFor(engine)))),
           wallclockMs,
           `gbrain ${command}`,
         );
@@ -441,7 +441,7 @@ async function main() {
         throw e;
       }
     } else {
-      rawResult = await Effect.runPromise(runHandler(operationServicesFor(engine), op, ctx, params));
+      rawResult = await Effect.runPromise(runHandler(op, ctx, params).pipe(Effect.provide(operationServicesLayerFor(engine))));
     }
     // ENG-2 (renderer parity by data shape): JSON-round-trip the local-engine
     // path's return value so renderers see the same shape they'd see on the

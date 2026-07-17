@@ -11,7 +11,7 @@ import {
   type BrainReservedSessionService,
   type BrainReservedSqlService,
   type BrainSqlOptions,
-  type BrainSqlRows,
+  type BrainSqlRow,
   type BrainSqlService,
   type BrainTransactorService,
 } from './services.ts';
@@ -100,18 +100,18 @@ function awaitSettlement(promise: Promise<unknown>): Effect.Effect<void> {
   return Effect.promise(() => promise.then(() => undefined, () => undefined));
 }
 
-function executeSql(
+function executeSql<Row = BrainSqlRow>(
   operation: 'query' | 'queryDirect' | 'executeRaw',
   execute: (
     statement: string,
     parameters?: unknown[],
     options?: { readonly signal?: AbortSignal },
-  ) => Promise<BrainSqlRows>,
+  ) => Promise<ReadonlyArray<Row>>,
   statement: string,
   parameters: ReadonlyArray<unknown> | undefined,
   options: BrainSqlOptions | undefined,
   boundarySignal?: AbortSignal,
-): Effect.Effect<BrainSqlRows, BrainEngineError> {
+): Effect.Effect<ReadonlyArray<Row>, BrainEngineError> {
   return Effect.callback((resume, fiberSignal) => {
     const abortBridge = composeAbortSignals(options?.signal, boundarySignal, fiberSignal);
     const signal = abortBridge.signal;
@@ -122,7 +122,7 @@ function executeSql(
       return;
     }
 
-    let pending: Promise<BrainSqlRows>;
+    let pending: Promise<ReadonlyArray<Row>>;
     try {
       pending = execute(statement, mutableParameters(parameters), { signal });
     } catch {
@@ -153,12 +153,27 @@ function executeSql(
 
 export function makeBrainSql(engine: BrainEngine, boundarySignal?: AbortSignal): BrainSqlService {
   return {
-    query: (statement, parameters, options) =>
-      executeSql('query', engine.executeRaw.bind(engine), statement, parameters, options, boundarySignal),
-    queryDirect: (statement, parameters, options) =>
-      executeSql(
+    query: <Row = BrainSqlRow>(
+      statement: string,
+      parameters?: ReadonlyArray<unknown>,
+      options?: BrainSqlOptions,
+    ) =>
+      executeSql<Row>(
+        'query',
+        (sql, values, executeOptions) => engine.executeRaw<Row>(sql, values, executeOptions),
+        statement,
+        parameters,
+        options,
+        boundarySignal,
+      ),
+    queryDirect: <Row = BrainSqlRow>(
+      statement: string,
+      parameters?: ReadonlyArray<unknown>,
+      options?: BrainSqlOptions,
+    ) =>
+      executeSql<Row>(
         'queryDirect',
-        engine.executeRawDirect.bind(engine),
+        (sql, values, executeOptions) => engine.executeRawDirect<Row>(sql, values, executeOptions),
         statement,
         parameters,
         options,
@@ -172,12 +187,27 @@ function makeReservedBrainSql(
   boundarySignal?: AbortSignal,
 ): BrainSqlService {
   return {
-    query: (statement, parameters, options) =>
-      executeSql('query', connection.executeRaw.bind(connection), statement, parameters, options, boundarySignal),
-    queryDirect: (statement, parameters, options) =>
-      executeSql(
+    query: <Row = BrainSqlRow>(
+      statement: string,
+      parameters?: ReadonlyArray<unknown>,
+      options?: BrainSqlOptions,
+    ) =>
+      executeSql<Row>(
+        'query',
+        (sql, values, executeOptions) => connection.executeRaw<Row>(sql, values, executeOptions),
+        statement,
+        parameters,
+        options,
+        boundarySignal,
+      ),
+    queryDirect: <Row = BrainSqlRow>(
+      statement: string,
+      parameters?: ReadonlyArray<unknown>,
+      options?: BrainSqlOptions,
+    ) =>
+      executeSql<Row>(
         'queryDirect',
-        connection.executeRaw.bind(connection),
+        (sql, values, executeOptions) => connection.executeRaw<Row>(sql, values, executeOptions),
         statement,
         parameters,
         options,
@@ -192,10 +222,14 @@ function makeBrainReservedSql(
   boundarySignal?: AbortSignal,
 ): BrainReservedSqlService {
   return {
-    executeRaw: (statement, parameters, options) =>
-      executeSql(
+    executeRaw: <Row = BrainSqlRow>(
+      statement: string,
+      parameters?: ReadonlyArray<unknown>,
+      options?: BrainSqlOptions,
+    ) =>
+      executeSql<Row>(
         'executeRaw',
-        connection.executeRaw.bind(connection),
+        (sql, values, executeOptions) => connection.executeRaw<Row>(sql, values, executeOptions),
         statement,
         parameters,
         options,

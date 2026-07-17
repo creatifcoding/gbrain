@@ -21,15 +21,17 @@
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { Effect } from 'effect';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
-import { hybridSearch } from '../../src/core/search/hybrid.ts';
+import { hybridSearch, type HybridSearchServices } from '../../src/core/search/hybrid.ts';
+import { makeHybridSearchServices } from '../../src/core/search/engine-adapter.ts';
 import { importFromContent, makeGbrainImportLayerFromEngine } from '../../src/core/import-file.ts';
 import { makeGatewayTestLayer } from '../helpers/ai-gateway.ts';
 
 let engine: PGLiteEngine;
+let services: HybridSearchServices;
 
 function runSearch(query: string, options: Parameters<typeof hybridSearch>[2]) {
   return Effect.runPromise(
-    hybridSearch(engine, query, options).pipe(
+    hybridSearch(services, query, options).pipe(
       Effect.provide(makeGatewayTestLayer()),
     ),
   );
@@ -62,6 +64,7 @@ beforeAll(async () => {
     { from_slug: 'people/bob', to_slug: 'companies/acme', link_type: 'works_at' },
     { from_slug: 'people/charlie', to_slug: 'companies/acme', link_type: 'works_at' },
   ]);
+  services = makeHybridSearchServices(engine);
 });
 
 afterAll(async () => {

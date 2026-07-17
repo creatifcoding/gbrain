@@ -28,11 +28,14 @@
  * pagination). FS-source preserves the original v0.10.1 walker behavior.
  */
 
+import { Effect } from 'effect';
 import { readFileSync, readdirSync, lstatSync, existsSync } from 'fs';
 import { setCliExitVerdict } from '../core/cli-force-exit.ts';
 import { join, relative, dirname } from 'path';
 import type { BrainEngine, LinkBatchInput, TimelineBatchInput } from '../core/engine.ts';
 import type { PageType } from '../core/types.ts';
+import { BrainStore } from '../core/effect/services.ts';
+import { makeBrainStore } from '../core/effect/store.ts';
 import { parseMarkdown } from '../core/markdown.ts';
 import {
   extractPageLinks, parseTimelineEntries, inferLinkType, makeResolver,
@@ -430,19 +433,21 @@ export async function extractLinksFromFile(
     // step 2 (dir-hint + slugify), backed by the Set of all known slugs.
     const slugify = (s: string) => s.toLowerCase().replace(/[^a-z0-9\s-]/g, '').trim().replace(/\s+/g, '-');
     const fsResolver = {
-      async resolve(name: string, dirHint?: string | string[]): Promise<string | null> {
-        if (!name) return null;
-        const trimmed = name.trim();
-        if (/^[a-z][a-z0-9-]*\/[a-z0-9][a-z0-9-]*$/.test(trimmed) && allSlugs.has(trimmed)) {
-          return trimmed;
-        }
-        const hints = Array.isArray(dirHint) ? dirHint : (dirHint ? [dirHint] : []);
-        for (const hint of hints) {
-          if (!hint) continue;
-          const candidate = `${hint}/${slugify(trimmed)}`;
-          if (allSlugs.has(candidate)) return candidate;
-        }
-        return null;
+      resolve(name: string, dirHint?: string | string[]) {
+        return Effect.sync(() => {
+          if (!name) return null;
+          const trimmed = name.trim();
+          if (/^[a-z][a-z0-9-]*\/[a-z0-9][a-z0-9-]*$/.test(trimmed) && allSlugs.has(trimmed)) {
+            return trimmed;
+          }
+          const hints = Array.isArray(dirHint) ? dirHint : (dirHint ? [dirHint] : []);
+          for (const hint of hints) {
+            if (!hint) continue;
+            const candidate = `${hint}/${slugify(trimmed)}`;
+            if (allSlugs.has(candidate)) return candidate;
+          }
+          return null;
+        });
       },
     };
     // Guess the page type from its directory for field-map filtering.
@@ -453,7 +458,7 @@ export async function extractLinksFromFile(
       : topDir === 'meetings' ? 'meeting'
       : 'concept';
     const fm = parseFrontmatterFromContent(content, relPath);
-    const fmLinks = await extractFrontmatterLinks(slug, pageType as never, fm, fsResolver);
+    const fmLinks = await Effect.runPromise(extractFrontmatterLinks(slug, pageType as never, fm, fsResolver));
     for (const c of fmLinks.candidates) {
       links.push({
         from_slug: c.fromSlug ?? slug,
@@ -969,7 +974,11 @@ async function extractForSlugs(
   let pagesProcessed = 0;
 
   // Issue #972: read the basename flag once per extract run.
-  const globalBasename = await isGlobalBasenameEnabled(engine);
+  const globalBasename = await Effect.runPromise(
+    isGlobalBasenameEnabled().pipe(
+      Effect.provideService(BrainStore, makeBrainStore(engine)),
+    ),
+  );
 
   const linkBatch: LinkBatchInput[] = [];
   const timelineBatch: TimelineBatchInput[] = [];
@@ -1082,7 +1091,11 @@ async function extractLinksFromDir(
   // Issue #972: read once before the walk so the per-file calls don't
   // re-query the DB. globalBasename = true emits one edge per basename
   // match for bare wikilinks like `[[struktura]]`.
-  const globalBasename = await isGlobalBasenameEnabled(engine);
+  const globalBasename = await Effect.runPromise(
+    isGlobalBasenameEnabled().pipe(
+      Effect.provideService(BrainStore, makeBrainStore(engine)),
+    ),
+  );
 
   // Progress stream on stderr (separate from the action-events --json writes
   // to stdout, which tests grep for). Rate-gated; respects global --quiet /
@@ -1236,7 +1249,11 @@ export async function extractLinksForSlugs(
     ? { fromSourceId: opts.sourceId, toSourceId: opts.sourceId, originSourceId: opts.sourceId }
     : undefined;
   // Issue #972: same flag as the standalone extract path.
-  const globalBasename = await isGlobalBasenameEnabled(engine);
+  const globalBasename = await Effect.runPromise(
+    isGlobalBasenameEnabled().pipe(
+      Effect.provideService(BrainStore, makeBrainStore(engine)),
+    ),
+  );
   let created = 0;
   for (const slug of slugs) {
     const filePath = join(repoPath, slug + '.md');
@@ -1308,11 +1325,14 @@ async function extractLinksFromDB(
   // one and let extractPageLinks's opts gate which pass actually runs.
   // Issue #972 (codex [P1]): scope basename resolution to the source being
   // extracted so bare wikilinks don't resolve across unrelated sources.
-  const resolver = makeResolver(engine, { mode: 'batch', sourceId: sourceIdFilter });
+  const resolver = makeResolver({ mode: 'batch', sourceId: sourceIdFilter });
+  const store = makeBrainStore(engine);
   const unresolved: UnresolvedFrontmatterRef[] = [];
   // Issue #972: opt-in global-basename wikilink resolution. Read once
   // per extract run; threaded into each extractPageLinks call.
-  const globalBasename = await isGlobalBasenameEnabled(engine);
+  const globalBasename = await Effect.runPromise(
+    isGlobalBasenameEnabled().pipe(Effect.provideService(BrainStore, store)),
+  );
   // v0.32.8: listAllPageRefs enumerates (slug, source_id) so we can thread
   // sourceId to getPage AND build a cross-source resolution map for link
   // disambiguation. Pre-fix used getAllSlugs() which collapsed
@@ -1391,9 +1411,11 @@ async function extractLinksFromDB(
     // user-invoked `gbrain extract links` stays outgoing-only.
     // Issue #972: globalBasename routes bare `[[name]]` wikilinks through
     // basename lookup; off by default for back-compat.
-    const extracted = await extractPageLinks(
-      slug, fullContent, page.frontmatter, page.type, resolver,
-      { skipFrontmatter: !includeFrontmatter, globalBasename },
+    const extracted = await Effect.runPromise(
+      extractPageLinks(
+        slug, fullContent, page.frontmatter, page.type, resolver,
+        { skipFrontmatter: !includeFrontmatter, globalBasename },
+      ).pipe(Effect.provideService(BrainStore, store)),
     );
     unresolved.push(...extracted.unresolved);
 
@@ -1616,9 +1638,10 @@ async function extractStaleFromDB(
   // Batch mode = pg_trgm + exact only, NO per-name search fallback. The
   // resolution map sees ALL sources so qualified cross-source wikilinks resolve
   // even when --source-id scopes the stale SCAN.
-  const resolver = makeResolver(engine, { mode: 'batch' });
-  const nullResolver = { resolve: async () => null as string | null };
+  const resolver = makeResolver({ mode: 'batch' });
+  const nullResolver = { resolve: () => Effect.succeed(null as string | null) };
   const activeResolver = includeFrontmatter ? resolver : nullResolver;
+  const store = makeBrainStore(engine);
   const allRefs = await engine.listAllPageRefs();
   const allSlugs = new Set<string>();
   const slugToSources = new Map<string, string[]>();
@@ -1649,8 +1672,10 @@ async function extractStaleFromDB(
 
     for (const page of rows) {
       const fullContent = page.compiled_truth + '\n' + page.timeline;
-      const extracted = await extractPageLinks(
-        page.slug, fullContent, page.frontmatter, page.type, activeResolver,
+      const extracted = await Effect.runPromise(
+        extractPageLinks(
+          page.slug, fullContent, page.frontmatter, page.type, activeResolver,
+        ).pipe(Effect.provideService(BrainStore, store)),
       );
       for (const c of extracted.candidates) {
         const r = resolveCandidateSources(c, page.slug, page.source_id, allSlugs, slugToSources);

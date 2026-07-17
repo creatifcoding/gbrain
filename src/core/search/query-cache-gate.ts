@@ -50,7 +50,8 @@
  * delivers correctly), NOT a MAX-style aggregate.
  */
 
-import type { BrainEngine } from '../engine.ts';
+import { Effect } from 'effect';
+import type { BrainSqlService } from '../effect/services.ts';
 
 /**
  * Snapshot of (pageId, generation) pairs plus the corpus-state MAX
@@ -85,35 +86,27 @@ export interface PageGenerationsSnapshot {
  *   but the bookmark still captures MAX(generation).
  * @returns PageGenerationsSnapshot suitable for INSERT into query_cache.
  */
-export async function buildPageGenerationsSnapshot(
-  engine: BrainEngine,
+export const buildPageGenerationsSnapshot = Effect.fn(
+  'Search.buildPageGenerationsSnapshot',
+)(function* (
+  sql: Pick<BrainSqlService, 'query'>,
   pageIds: number[],
-): Promise<PageGenerationsSnapshot> {
-  // Empty pageIds: just fetch MAX(generation) for the bookmark. Skip the
-  // per-page branch entirely (UNION ALL with an empty IN clause is a
-  // valid SQL but skipping saves one ARRAY[] construction).
-  const snapshot: PageGenerationsSnapshot = {
+) {
+  const empty: PageGenerationsSnapshot = {
     page_generations: {},
     max_generation_at_store: 0,
   };
-
-  try {
+  return yield* Effect.gen(function* () {
     if (pageIds.length === 0) {
-      // Empty-result query: only need the Layer 1 bookmark (clock value).
-      // Per D20, empty-result cache rows trust Layer 1 exclusively;
-      // bumping the clock on subsequent writes correctly invalidates them.
-      const rows = await engine.executeRaw<{ v: number }>(
+      const rows = yield* sql.query<{ v: number }>(
         `SELECT COALESCE((SELECT last_value FROM page_generation_clock_seq), 0)::bigint AS v`,
       );
-      snapshot.max_generation_at_store = Number(rows[0]?.v ?? 0);
-      return snapshot;
+      return {
+        page_generations: {},
+        max_generation_at_store: Number(rows[0]?.v ?? 0),
+      };
     }
-
-    // Combined query: per-page generation (Layer 2 substrate) + global
-    // clock value (Layer 1 bookmark). UNION ALL folds both into one
-    // round trip. The 'CLOCK' tag row is identified by `is_max = true`
-    // (field name preserved for back-compat at the call site).
-    const rows = await engine.executeRaw<{
+    const rows = yield* sql.query<{
       k: string;
       v: number;
       is_max: boolean;
@@ -126,26 +119,18 @@ export async function buildPageGenerationsSnapshot(
               TRUE AS is_max`,
       [pageIds],
     );
-
+    const snapshot: PageGenerationsSnapshot = {
+      page_generations: {},
+      max_generation_at_store: 0,
+    };
     for (const row of rows) {
-      const v = Number(row.v);
-      if (row.is_max) {
-        snapshot.max_generation_at_store = v;
-      } else {
-        snapshot.page_generations[row.k] = v;
-      }
+      const value = Number(row.v);
+      if (row.is_max) snapshot.max_generation_at_store = value;
+      else snapshot.page_generations[row.k] = value;
     }
     return snapshot;
-  } catch {
-    // Pre-sequence brain mid-upgrade (no `page_generation_clock_seq` yet).
-    // Return the empty snapshot with zero bookmark — every cache row will
-    // fall through to Layer 2 (which is stricter post-v0.41.19.0 and will
-    // invalidate empty snapshots). Acceptable upgrade-path one-time cache
-    // miss; migration v118 creates the sequence within the same initSchema()
-    // call so this branch is short-lived.
-    return snapshot;
-  }
-}
+  }).pipe(Effect.catch(() => Effect.succeed(empty)));
+});
 
 /**
  * The SQL fragment that lookup() embeds inside its WHERE clause to apply

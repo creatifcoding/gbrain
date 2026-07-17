@@ -13,6 +13,7 @@ import { Effect } from 'effect';
 import { AiGateway } from '../ai/gateway.ts';
 import type { BrainEngine } from '../engine.ts';
 import { hybridSearch } from './hybrid.ts';
+import { makeHybridSearchServices } from './engine-adapter.ts';
 import type { HybridSearchOpts } from './hybrid.ts';
 
 // ─────────────────────────────────────────────────────────────────
@@ -240,7 +241,7 @@ const runQuery = Effect.fn('Search.runEvalQuery')(function*(
     rrfK: config.rrf_k,
     dedupOpts,
   };
-  const results = yield* hybridSearch(engine, query, hybridOpts);
+  const results = yield* hybridSearch(makeHybridSearchServices(engine), query, hybridOpts);
   return results.map((result) => result.slug);
 });
 

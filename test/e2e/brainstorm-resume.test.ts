@@ -33,7 +33,9 @@ import {
 import {
   loadCheckpoint,
 } from '../../src/core/brainstorm/checkpoint.ts';
+import { Effect } from 'effect';
 import { runGatewayRuntimeTest } from '../helpers/ai-gateway.ts';
+import { makeBrainStorageLayerFromEngine } from '../../src/core/effect/storage-layer.ts';
 import type { ChatOpts, ChatResult } from '../../src/core/ai/gateway-contract.ts';
 
 let engine: PGLiteEngine;
@@ -189,7 +191,7 @@ function runBrainstormAtTestEdge(
   transport: ChatTransport,
   budgetCap: number,
 ) {
-  return runGatewayRuntimeTest(runBrainstorm(engine, {}, options), {
+  return runGatewayRuntimeTest(runBrainstorm(engine, {}, options).pipe(Effect.provide(makeBrainStorageLayerFromEngine(engine))), {
     config: {
       embedding_model: 'ollama:test-embedding',
       embedding_dimensions: 1280,

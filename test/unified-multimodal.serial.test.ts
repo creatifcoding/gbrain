@@ -13,13 +13,15 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:tes
 import { Effect } from 'effect';
 import type { AiProviderAdapterService, AiGateway } from '../src/core/ai/gateway.ts';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
-import { hybridSearch } from '../src/core/search/hybrid.ts';
+import { hybridSearch, type HybridSearchServices } from '../src/core/search/hybrid.ts';
+import { makeHybridSearchServices } from '../src/core/search/engine-adapter.ts';
 import { runReindexMultimodal } from '../src/commands/reindex-multimodal.ts';
 import { makeGatewayTestLayer } from './helpers/ai-gateway.ts';
 import { resetPgliteState } from './helpers/reset-pglite.ts';
 import { withEnv } from './helpers/with-env.ts';
 
 let engine: PGLiteEngine;
+let services: HybridSearchServices;
 
 const TEXT_COLUMN = {
   name: 'embedding',
@@ -60,6 +62,7 @@ beforeAll(async () => {
   engine = new PGLiteEngine();
   await engine.connect({});
   await engine.initSchema();
+  services = makeHybridSearchServices(engine);
 });
 
 afterAll(async () => {
@@ -121,7 +124,7 @@ describe('hybridSearch unified routing (Phase 3)', () => {
     let multimodalCalls = 0;
 
     await runGatewayTest(
-      hybridSearch(engine, 'totally text query', { limit: 5, embeddingColumn: TEXT_COLUMN }),
+      hybridSearch(services, 'totally text query', { limit: 5, embeddingColumn: TEXT_COLUMN }),
       {
         embedMultimodal: async () => {
           multimodalCalls += 1;
@@ -138,7 +141,7 @@ describe('hybridSearch unified routing (Phase 3)', () => {
     let textCalls = 0;
 
     const results = await runGatewayTest(
-      hybridSearch(engine, 'whatever', { limit: 5, embeddingColumn: TEXT_COLUMN }),
+      hybridSearch(services, 'whatever', { limit: 5, embeddingColumn: TEXT_COLUMN }),
       {
         embed: async () => {
           textCalls += 1;
@@ -157,7 +160,7 @@ describe('hybridSearch unified routing (Phase 3)', () => {
     let textCalls = 0;
 
     await runGatewayTest(
-      hybridSearch(engine, 'whatever', { limit: 5, embeddingColumn: TEXT_COLUMN }),
+      hybridSearch(services, 'whatever', { limit: 5, embeddingColumn: TEXT_COLUMN }),
       {
         embed: async () => {
           textCalls += 1;

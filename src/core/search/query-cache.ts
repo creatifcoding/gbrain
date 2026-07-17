@@ -30,7 +30,8 @@
  */
 
 import { createHash } from 'node:crypto';
-import type { BrainEngine } from '../engine.ts';
+import { Effect } from 'effect';
+import type { BrainSqlService } from '../effect/services.ts';
 import type { SearchResult, HybridSearchMeta } from '../types.ts';
 import { buildPageGenerationsSnapshot, CACHE_GATE_WHERE_CLAUSE } from './query-cache-gate.ts';
 
@@ -100,7 +101,7 @@ export class SemanticQueryCache {
   private enabled: boolean;
 
   constructor(
-    private engine: BrainEngine,
+    private sql: Pick<BrainSqlService, 'query'>,
     config?: QueryCacheConfig,
   ) {
     this.enabled = config?.enabled ?? true;
@@ -112,147 +113,103 @@ export class SemanticQueryCache {
     return this.enabled;
   }
 
-  /**
-   * Look up a cached result set by query embedding similarity. Returns a
-   * miss (hit=false) when:
-   *   - cache is disabled,
-   *   - embedding is null/empty,
-   *   - the table doesn't exist (pre-v51 brain),
-   *   - no row is within the similarity threshold,
-   *   - the matching row is past its TTL.
-   *
-   * All errors are swallowed and converted to a miss \u2014 the cache must
-   * never break the search hot path.
-   */
-  async lookup(
+  lookup(
     queryEmbedding: Float32Array | null,
     opts: { sourceId?: string; knobsHash?: string } = {},
-  ): Promise<CacheLookupResult> {
-    if (!this.enabled || !queryEmbedding || queryEmbedding.length === 0) {
-      return { hit: false };
-    }
-    const sourceId = opts.sourceId ?? 'default';
-    const knobsHash = opts.knobsHash ?? '';
-    const distanceThreshold = 1 - this.similarityThreshold;
-    const vec = embeddingToPgVector(queryEmbedding);
-
-    try {
-      // Find the closest cached query within the distance threshold and
-      // freshness window. The TTL check is done in-query (created_at +
-      // ttl_seconds > now) so we never return a stale row.
-      //
-      // v0.32.3 [CDX-4]: knobs_hash filter prevents cross-mode contamination.
-      // A tokenmax write (expansion=on, limit=50) and a conservative read
-      // (no expansion, limit=10) have distinct knobs hashes and miss each
-      // other. Rows with NULL knobs_hash (pre-v0.32.3) are excluded.
-      // v0.40.3.0: query_cache row aliased `qc` so the two-layer gate
-      // fragment in CACHE_GATE_WHERE_CLAUSE can reference qc.max_generation_at_store
-      // + qc.page_generations against the live pages table.
-      const rows = await this.engine.executeRaw<{
-        id: string;
-        results: unknown;
-        meta: unknown;
-        distance: number;
-        age_seconds: number;
-      }>(
-        `SELECT qc.id, qc.results, qc.meta,
-                qc.embedding <=> $1::vector AS distance,
-                EXTRACT(EPOCH FROM (now() - qc.created_at))::int AS age_seconds
-         FROM query_cache qc
-         WHERE qc.source_id = $2
-           AND qc.knobs_hash = $4
-           AND qc.embedding IS NOT NULL
-           AND qc.embedding <=> $1::vector < $3
-           AND qc.created_at + (qc.ttl_seconds || ' seconds')::interval > now()
-           AND ${CACHE_GATE_WHERE_CLAUSE}
-         ORDER BY qc.embedding <=> $1::vector
-         LIMIT 1`,
-        [vec, sourceId, distanceThreshold, knobsHash],
+  ): Effect.Effect<CacheLookupResult, never> {
+    const self = this;
+    return Effect.gen(function* () {
+      if (!self.enabled || !queryEmbedding || queryEmbedding.length === 0) {
+        return { hit: false } satisfies CacheLookupResult;
+      }
+      const sourceId = opts.sourceId ?? 'default';
+      const knobsHash = opts.knobsHash ?? '';
+      const distanceThreshold = 1 - self.similarityThreshold;
+      const vector = embeddingToPgVector(queryEmbedding);
+      return yield* Effect.gen(function* () {
+        const rows = yield* self.sql.query<{
+          id: string;
+          results: unknown;
+          meta: unknown;
+          distance: number;
+          age_seconds: number;
+        }>(
+          `SELECT qc.id, qc.results, qc.meta,
+                  qc.embedding <=> $1::vector AS distance,
+                  EXTRACT(EPOCH FROM (now() - qc.created_at))::int AS age_seconds
+           FROM query_cache qc
+           WHERE qc.source_id = $2
+             AND qc.knobs_hash = $4
+             AND qc.embedding IS NOT NULL
+             AND qc.embedding <=> $1::vector < $3
+             AND qc.created_at + (qc.ttl_seconds || ' seconds')::interval > now()
+             AND ${CACHE_GATE_WHERE_CLAUSE}
+           ORDER BY qc.embedding <=> $1::vector
+           LIMIT 1`,
+          [vector, sourceId, distanceThreshold, knobsHash],
+        );
+        const row = rows[0];
+        if (!row) return { hit: false } satisfies CacheLookupResult;
+        yield* self.bumpHit(row.id).pipe(
+          Effect.catch(() => Effect.succeed(undefined)),
+        );
+        return {
+          hit: true,
+          results: Array.isArray(row.results)
+            ? row.results as SearchResult[]
+            : safeJsonParse<SearchResult[]>(row.results, []),
+          meta: safeJsonParse<HybridSearchMeta | undefined>(row.meta, undefined),
+          similarity: 1 - row.distance,
+          ageSeconds: row.age_seconds,
+        } satisfies CacheLookupResult;
+      }).pipe(
+        Effect.catch(() =>
+          Effect.succeed({ hit: false } satisfies CacheLookupResult)
+        ),
       );
-
-      if (rows.length === 0) return { hit: false };
-
-      const row = rows[0];
-      const results = Array.isArray(row.results)
-        ? (row.results as SearchResult[])
-        : safeJsonParse<SearchResult[]>(row.results, []);
-      const meta = safeJsonParse<HybridSearchMeta | undefined>(row.meta, undefined);
-      const similarity = 1 - row.distance;
-
-      // Bump hit_count / last_hit_at \u2014 best-effort.
-      void this.bumpHit(row.id).catch(() => { /* swallow */ });
-
-      return {
-        hit: true,
-        results,
-        meta,
-        similarity,
-        ageSeconds: row.age_seconds,
-      };
-    } catch {
-      // Table missing, vector column missing, or any other failure: miss.
-      return { hit: false };
-    }
+    });
   }
 
-  /**
-   * Persist a fresh search result set into the cache. Idempotent on
-   * (query_text + source_id) \u2014 re-writes the row with a fresh
-   * created_at. Best-effort: errors are swallowed.
-   */
-  async store(
+  store(
     queryText: string,
     queryEmbedding: Float32Array | null,
     results: SearchResult[],
     meta: HybridSearchMeta,
     opts: { sourceId?: string; ttlSeconds?: number; knobsHash?: string } = {},
-  ): Promise<void> {
-    if (!this.enabled || !queryEmbedding || queryEmbedding.length === 0) return;
-    const sourceId = opts.sourceId ?? 'default';
-    const knobsHash = opts.knobsHash ?? '';
-    const ttl = clampTtl(opts.ttlSeconds ?? this.ttlSeconds);
-    const id = cacheRowId(queryText, sourceId, knobsHash);
-    const vec = embeddingToPgVector(queryEmbedding);
-
-    // v0.40.3.0: capture the per-page snapshot + corpus-state bookmark
-    // for the two-layer cache gate. Pure helper from query-cache-gate.ts
-    // handles the pre-v91 brain fallback (empty snapshot, zero bookmark
-    // \u2014 legacy compat preserved).
-    const pageIds = results
-      .map((r) => r.page_id)
-      .filter((id): id is number => typeof id === 'number' && Number.isFinite(id));
-    const snapshot = await buildPageGenerationsSnapshot(this.engine, pageIds);
-
-    try {
-      // v0.32.3 [CDX-4]: knobs_hash threaded into the row so concurrent
-      // tokenmax + conservative writes for the same query+source live as
-      // distinct rows. The PK is `id` (which already encodes the hash),
-      // so ON CONFLICT (id) DO UPDATE just refreshes the same-mode row.
-      //
-      // v0.40.3.0: page_generations JSONB + max_generation_at_store BIGINT
-      // stamped per D11 (cache invalidation gate). page_generations is
-      // sent as a JSON.stringify and cast to JSONB inside the SQL; pre-v91
-      // brains store an empty `{}` + zero bookmark (legacy compat per
-      // the v0.40.3.0 IRON-RULE).
-      await this.engine.executeRaw(
+  ) {
+    const self = this;
+    return Effect.gen(function* () {
+      if (!self.enabled || !queryEmbedding || queryEmbedding.length === 0) return;
+      const sourceId = opts.sourceId ?? 'default';
+      const knobsHash = opts.knobsHash ?? '';
+      const ttl = clampTtl(opts.ttlSeconds ?? self.ttlSeconds);
+      const id = cacheRowId(queryText, sourceId, knobsHash);
+      const vector = embeddingToPgVector(queryEmbedding);
+      const pageIds = results
+        .map((result) => result.page_id)
+        .filter((pageId): pageId is number => (
+          typeof pageId === 'number' && Number.isFinite(pageId)
+        ));
+      const snapshot = yield* buildPageGenerationsSnapshot(self.sql, pageIds);
+      yield* self.sql.query(
         `INSERT INTO query_cache (id, query_text, source_id, knobs_hash, embedding, results, meta, ttl_seconds, page_generations, max_generation_at_store, created_at)
          VALUES ($1, $2, $3, $4, $5::vector, $6::text::jsonb, $7::text::jsonb, $8, $9::text::jsonb, $10, now())
          ON CONFLICT (id) DO UPDATE SET
            query_text = EXCLUDED.query_text,
            knobs_hash = EXCLUDED.knobs_hash,
-           embedding  = EXCLUDED.embedding,
-           results    = EXCLUDED.results,
-           meta       = EXCLUDED.meta,
+           embedding = EXCLUDED.embedding,
+           results = EXCLUDED.results,
+           meta = EXCLUDED.meta,
            ttl_seconds = EXCLUDED.ttl_seconds,
            page_generations = EXCLUDED.page_generations,
            max_generation_at_store = EXCLUDED.max_generation_at_store,
-           created_at  = now()`,
+           created_at = now()`,
         [
           id,
           queryText,
           sourceId,
           knobsHash,
-          vec,
+          vector,
           JSON.stringify(results),
           JSON.stringify(meta),
           ttl,
@@ -260,78 +217,62 @@ export class SemanticQueryCache {
           snapshot.max_generation_at_store,
         ],
       );
-    } catch {
-      // swallow \u2014 cache write must never break the search hot path.
-    }
+    }).pipe(Effect.catch(() => Effect.succeed(undefined)));
   }
 
-  /** Clear ALL cache rows (optionally scoped by source). Returns rows deleted. */
-  async clear(opts: { sourceId?: string } = {}): Promise<number> {
-    try {
-      if (opts.sourceId) {
-        const rows = await this.engine.executeRaw<{ n: number }>(
-          `WITH deleted AS (DELETE FROM query_cache WHERE source_id = $1 RETURNING 1)
-           SELECT COUNT(*)::int AS n FROM deleted`,
+  clear(opts: { sourceId?: string } = {}) {
+    return (opts.sourceId
+      ? this.sql.query<{ n: number }>(
+          `WITH deleted AS (
+             DELETE FROM query_cache WHERE source_id = $1 RETURNING 1
+           ) SELECT COUNT(*)::int AS n FROM deleted`,
           [opts.sourceId],
-        );
-        return rows[0]?.n ?? 0;
-      }
-      const rows = await this.engine.executeRaw<{ n: number }>(
-        `WITH deleted AS (DELETE FROM query_cache RETURNING 1)
-         SELECT COUNT(*)::int AS n FROM deleted`,
-      );
-      return rows[0]?.n ?? 0;
-    } catch {
-      return 0;
-    }
+        )
+      : this.sql.query<{ n: number }>(
+          `WITH deleted AS (
+             DELETE FROM query_cache RETURNING 1
+           ) SELECT COUNT(*)::int AS n FROM deleted`,
+        )
+    ).pipe(
+      Effect.map((rows) => rows[0]?.n ?? 0),
+      Effect.catch(() => Effect.succeed(0)),
+    );
   }
 
-  /** Delete only stale (past-TTL) rows. Returns rows deleted. */
-  async prune(): Promise<number> {
-    try {
-      const rows = await this.engine.executeRaw<{ n: number }>(
-        `WITH deleted AS (
-           DELETE FROM query_cache
-           WHERE created_at + (ttl_seconds || ' seconds')::interval <= now()
-           RETURNING 1
-         )
-         SELECT COUNT(*)::int AS n FROM deleted`,
-      );
-      return rows[0]?.n ?? 0;
-    } catch {
-      return 0;
-    }
+  prune() {
+    return this.sql.query<{ n: number }>(
+      `WITH deleted AS (
+         DELETE FROM query_cache
+         WHERE created_at + (ttl_seconds || ' seconds')::interval <= now()
+         RETURNING 1
+       ) SELECT COUNT(*)::int AS n FROM deleted`,
+    ).pipe(
+      Effect.map((rows) => rows[0]?.n ?? 0),
+      Effect.catch(() => Effect.succeed(0)),
+    );
   }
 
-  /** Summary stats for `gbrain cache stats`. */
-  async stats(): Promise<CacheStats> {
-    try {
-      const rows = await this.engine.executeRaw<{
-        total_rows: number;
-        total_hits: number;
-        fresh_rows: number;
-        stale_rows: number;
-      }>(
-        `SELECT
-           COUNT(*)::int AS total_rows,
-           COALESCE(SUM(hit_count), 0)::int AS total_hits,
-           COUNT(*) FILTER (WHERE created_at + (ttl_seconds || ' seconds')::interval > now())::int AS fresh_rows,
-           COUNT(*) FILTER (WHERE created_at + (ttl_seconds || ' seconds')::interval <= now())::int AS stale_rows
-         FROM query_cache`,
-      );
-      return rows[0] ?? { total_rows: 0, total_hits: 0, fresh_rows: 0, stale_rows: 0 };
-    } catch {
-      return { total_rows: 0, total_hits: 0, fresh_rows: 0, stale_rows: 0 };
-    }
+  stats() {
+    return this.sql.query<CacheStats>(
+      `SELECT
+         COUNT(*)::int AS total_rows,
+         COALESCE(SUM(hit_count), 0)::int AS total_hits,
+         COUNT(*) FILTER (WHERE created_at + (ttl_seconds || ' seconds')::interval > now())::int AS fresh_rows,
+         COUNT(*) FILTER (WHERE created_at + (ttl_seconds || ' seconds')::interval <= now())::int AS stale_rows
+       FROM query_cache`,
+    ).pipe(
+      Effect.map((rows) => rows[0] ?? emptyCacheStats()),
+      Effect.catch(() => Effect.succeed(emptyCacheStats())),
+    );
   }
 
-  private async bumpHit(id: string): Promise<void> {
-    await this.engine.executeRaw(
+  private bumpHit(id: string) {
+    return this.sql.query(
       `UPDATE query_cache
-         SET hit_count = hit_count + 1, last_hit_at = now()
+       SET hit_count = hit_count + 1, last_hit_at = now()
        WHERE id = $1`,
       [id],
-    );
+    ).pipe(Effect.asVoid);
   }
 }
 
@@ -362,35 +303,35 @@ function safeJsonParse<T>(value: unknown, fallback: T): T {
  * other modules read runtime config (e.g. embedding_dimensions). All
  * three keys have sensible defaults; missing rows fall back to those.
  */
-export async function loadCacheConfig(engine: BrainEngine): Promise<QueryCacheConfig> {
-  const keys = [
-    'search.cache.enabled',
-    'search.cache.similarity_threshold',
-    'search.cache.ttl_seconds',
-  ];
+export const loadCacheConfig = Effect.fn('Search.loadCacheConfig')(function* (
+  sql: Pick<BrainSqlService, 'query'>,
+) {
   const config: QueryCacheConfig = {
     enabled: true,
     similarityThreshold: DEFAULT_SIMILARITY_THRESHOLD,
     ttlSeconds: DEFAULT_TTL_SECONDS,
   };
-  try {
-    const rows = await engine.executeRaw<{ key: string; value: string }>(
-      `SELECT key, value FROM config WHERE key = ANY($1)`,
-      [keys],
-    );
-    for (const row of rows) {
-      if (row.key === 'search.cache.enabled') {
-        config.enabled = row.value === '1' || row.value.toLowerCase() === 'true';
-      } else if (row.key === 'search.cache.similarity_threshold') {
-        const v = parseFloat(row.value);
-        if (Number.isFinite(v)) config.similarityThreshold = clampThreshold(v);
-      } else if (row.key === 'search.cache.ttl_seconds') {
-        const v = parseInt(row.value, 10);
-        if (Number.isFinite(v)) config.ttlSeconds = clampTtl(v);
-      }
+  const rows = yield* sql.query<{ key: string; value: string }>(
+    `SELECT key, value FROM config WHERE key = ANY($1)`,
+    [[
+      'search.cache.enabled',
+      'search.cache.similarity_threshold',
+      'search.cache.ttl_seconds',
+    ]],
+  ).pipe(Effect.catch(() => Effect.succeed([])));
+  for (const row of rows) {
+    if (row.key === 'search.cache.enabled') {
+      config.enabled = row.value === '1' || row.value.toLowerCase() === 'true';
+    } else if (row.key === 'search.cache.similarity_threshold') {
+      const value = Number.parseFloat(row.value);
+      if (Number.isFinite(value)) config.similarityThreshold = clampThreshold(value);
+    } else if (row.key === 'search.cache.ttl_seconds') {
+      const value = Number.parseInt(row.value, 10);
+      if (Number.isFinite(value)) config.ttlSeconds = clampTtl(value);
     }
-  } catch {
-    // Use defaults.
   }
   return config;
+});
+function emptyCacheStats(): CacheStats {
+  return { total_rows: 0, total_hits: 0, fresh_rows: 0, stale_rows: 0 };
 }

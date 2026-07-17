@@ -20,9 +20,10 @@ import type { JudgeOutput } from '../src/core/eval-contradictions/judge.ts';
 import type { SearchResult } from '../src/core/types.ts';
 
 import { runGatewayRuntimeTest } from './helpers/ai-gateway.ts';
+import { makeBrainStorageLayerFromEngine } from '../src/core/effect/storage-layer.ts';
 let engine: PGLiteEngine;
 const runProbe = (opts: Parameters<typeof runContradictionProbe>[0]) =>
-  runGatewayRuntimeTest(runContradictionProbe(opts), {
+  runGatewayRuntimeTest(runContradictionProbe(opts).pipe(Effect.provide(makeBrainStorageLayerFromEngine(engine))), {
     budget: {
       label: 'eval-contradictions-runner-test',
       auditPath: '/tmp/eval-contradictions-runner-test.jsonl',

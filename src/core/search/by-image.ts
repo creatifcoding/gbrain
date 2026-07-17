@@ -28,6 +28,7 @@
 
 import { Effect } from 'effect';
 import type { BrainEngine } from '../engine.ts';
+import { BrainStore } from '../effect/services.ts';
 import { embedQueryMultimodal, embedQueryMultimodalImage } from '../embedding.ts';
 import type { SearchOpts, SearchResult } from '../types.ts';
 import { effectiveRrfK } from './intent-weights.ts';
@@ -52,6 +53,7 @@ export const searchByImage = Effect.fn('Search.searchByImage')(function*(
   input: { base64: string; mime: string },
   opts: SearchByImageOpts = {},
 ) {
+  const store = yield* BrainStore;
   // Resolve mode bundle once at entry — picks up cross-modal RRF weights
   // (D13 image_query_text_refinement_weight / image_query_image_refinement_weight)
   // and the Phase 3 unified-multimodal flag.
@@ -83,7 +85,7 @@ export const searchByImage = Effect.fn('Search.searchByImage')(function*(
     mime: input.mime,
   });
   const imageOpts: SearchOpts = { ...baseSearchOpts, embeddingColumn: imageColumn };
-  const imageList = yield* Effect.tryPromise(() => engine.searchVector(imageEmbedding, imageOpts));
+  const imageList = yield* store.searchVector(imageEmbedding, imageOpts);
   // Tag rows with modality so downstream consumers can distinguish in 'both' results.
   for (const r of imageList) {
     r.modality = r.modality ?? 'image';
@@ -102,7 +104,7 @@ export const searchByImage = Effect.fn('Search.searchByImage')(function*(
     // in the SAME multimodal embedding space as the image vector
     // (embedQueryMultimodal returns a 1024d vector), so it's the right
     // space to query.
-    const textList = yield* Effect.tryPromise(() => engine.searchVector(textEmbedding, textOpts));
+    const textList = yield* store.searchVector(textEmbedding, textOpts);
     for (const r of textList) {
       r.modality = r.modality ?? 'image';
     }

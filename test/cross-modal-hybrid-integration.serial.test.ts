@@ -8,7 +8,8 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:tes
 import { Effect } from 'effect';
 import type { AiProviderAdapterService } from '../src/core/ai/gateway.ts';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
-import { hybridSearch, type HybridSearchOpts } from '../src/core/search/hybrid.ts';
+import { hybridSearch, type HybridSearchOpts, type HybridSearchServices } from '../src/core/search/hybrid.ts';
+import { makeHybridSearchServices } from '../src/core/search/engine-adapter.ts';
 import {
   makeGatewayTestLayer,
   type GatewayTestConfig,
@@ -16,6 +17,7 @@ import {
 import { resetPgliteState } from './helpers/reset-pglite.ts';
 
 let engine: PGLiteEngine;
+let services: HybridSearchServices;
 
 const BOTH_GATEWAY_CONFIG = {
   embedding_model: 'openai:text-embedding-3-large',
@@ -59,7 +61,7 @@ async function runHybrid(
     await engine.setConfig('embedding_multimodal_model', config.embedding_multimodal_model);
   }
   return Effect.runPromise(
-    hybridSearch(engine, query, { ...options, embeddingColumn: TEXT_COLUMN }).pipe(
+    hybridSearch(services, query, { ...options, embeddingColumn: TEXT_COLUMN }).pipe(
       Effect.provide(makeGatewayTestLayer({
         config,
         provider: { ...defaultProvider, ...provider },
@@ -72,6 +74,7 @@ beforeAll(async () => {
   engine = new PGLiteEngine();
   await engine.connect({});
   await engine.initSchema();
+  services = makeHybridSearchServices(engine);
 });
 
 afterAll(async () => {

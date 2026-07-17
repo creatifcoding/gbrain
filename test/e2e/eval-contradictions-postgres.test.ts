@@ -22,15 +22,16 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:tes
 import { Effect } from 'effect';
 import { PostgresEngine } from '../../src/core/postgres-engine.ts';
 import { writeRunRow, loadTrend } from '../../src/core/eval-contradictions/trends.ts';
+import { makeBrainStorageLayerFromEngine } from '../../src/core/effect/storage-layer.ts';
 import { JudgeCache, buildCacheKey } from '../../src/core/eval-contradictions/cache.ts';
 import type { ProbeReport } from '../../src/core/eval-contradictions/types.ts';
 import { operationsByName, type OperationContext } from '../../src/core/operations.ts';
 import { runOp } from '../helpers/operations.ts';
 
-const loadTrendTest = (...args: Parameters<typeof loadTrend>) =>
-  Effect.runPromise(loadTrend(...args));
-const writeRunRowTest = (...args: Parameters<typeof writeRunRow>) =>
-  Effect.runPromise(writeRunRow(...args));
+const loadTrendTest = (eng: PostgresEngine, ...args: Parameters<typeof loadTrend>) =>
+  Effect.runPromise(loadTrend(...args).pipe(Effect.provide(makeBrainStorageLayerFromEngine(eng))));
+const writeRunRowTest = (eng: PostgresEngine, ...args: Parameters<typeof writeRunRow>) =>
+  Effect.runPromise(writeRunRow(...args).pipe(Effect.provide(makeBrainStorageLayerFromEngine(eng))));
 
 const DATABASE_URL = process.env.DATABASE_URL;
 

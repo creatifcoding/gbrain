@@ -36,7 +36,8 @@ import {
 } from '../../src/eval/longmemeval/harness.ts';
 import { haystackToPages, type LongMemEvalQuestion } from '../../src/eval/longmemeval/adapter.ts';
 import { importFromContent, makeGbrainImportLayerFromEngine } from '../../src/core/import-file.ts';
-import { hybridSearch } from '../../src/core/search/hybrid.ts';
+import { hybridSearch, type HybridSearchServices } from '../../src/core/search/hybrid.ts';
+import { makeHybridSearchServices } from '../../src/core/search/engine-adapter.ts';
 import type { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { runGatewayTest } from '../helpers/ai-gateway.ts';
 import { Effect } from 'effect';
@@ -45,10 +46,12 @@ const FIXTURE_PATH = join(import.meta.dir, '..', 'fixtures', 'longmemeval-mini.j
 const TOP_K = 5;
 
 let engine: PGLiteEngine;
+let services: HybridSearchServices;
 
 beforeAll(async () => {
   if (!existsSync(FIXTURE_PATH)) return;
   engine = await runGatewayTest(createBenchmarkBrain());
+  services = makeHybridSearchServices(engine);
 }, 60_000);
 
 afterAll(async () => {
@@ -79,7 +82,7 @@ async function runQuestion(
   // Use hybridSearch which honors per-call graph_signals override
   // (v0.40.4 — typed field on SearchOpts, threaded into perCall in
   // hybrid.ts via resolveSearchMode chain).
-  const results = await runGatewayTest(hybridSearch(engine, q.question, {
+  const results = await runGatewayTest(hybridSearch(services, q.question, {
     limit: TOP_K,
     expansion: false,
     graph_signals: graphSignalsOn,

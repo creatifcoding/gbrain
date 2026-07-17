@@ -148,7 +148,7 @@ export const runPhaseAutoThink = Effect.fn('Cycle.runPhaseAutoThink')(
       const warnings = [...result.warnings];
       let slug: string | undefined;
       if (config.autoCommit) {
-        const persisted = yield* persistSynthesis(engine, result);
+        const persisted = yield* persistSynthesis(result);
         slug = persisted.slug || undefined;
         warnings.push(...persisted.warnings);
       }

@@ -1,13 +1,13 @@
 /**
  * eval-contradictions/trends — M5 time-series helpers.
  *
- * Thin orchestration over engine.writeContradictionsRun + loadContradictionsTrend.
+ * Thin orchestration over BrainStore contradiction-run persistence.
  * Render helpers produce the plain-text chart for `gbrain eval
  * suspected-contradictions trend`. Pure data structures — no LLM or filesystem.
  */
 
 import { Effect } from 'effect';
-import type { BrainEngine } from '../engine.ts';
+import { BrainStore } from '../effect/services.ts';
 import type { ProbeReport, SourceTierBreakdown } from './types.ts';
 export type { ProbeReport, SourceTierBreakdown } from './types.ts';
 
@@ -30,11 +30,11 @@ export interface TrendRow {
 
 /** Write one row per run. Returns true iff inserted (idempotent on run_id). */
 export const writeRunRow = Effect.fn('EvalContradictions.writeRunRow')(function*(
-  engine: BrainEngine,
   report: ProbeReport,
   durationMs: number,
 ) {
-  return yield* Effect.tryPromise(() => engine.writeContradictionsRun({
+  const store = yield* BrainStore;
+  return yield* store.writeContradictionsRun({
     run_id: report.run_id,
     judge_model: report.judge_model,
     prompt_version: report.prompt_version,
@@ -48,11 +48,12 @@ export const writeRunRow = Effect.fn('EvalContradictions.writeRunRow')(function*
     duration_ms: durationMs,
     source_tier_breakdown: report.source_tier_breakdown as unknown as Record<string, unknown>,
     report_json: report as unknown as Record<string, unknown>,
-  }));
+  });
 });
 
-export const loadTrend = Effect.fn('EvalContradictions.loadTrend')(function*(engine: BrainEngine, days: number) {
-  const rows = yield* Effect.tryPromise(() => engine.loadContradictionsTrend(days));
+export const loadTrend = Effect.fn('EvalContradictions.loadTrend')(function*(days: number) {
+  const store = yield* BrainStore;
+  const rows = yield* store.loadContradictionsTrend(days);
   return rows.map((row) => ({
     run_id: row.run_id,
     ran_at: row.ran_at,

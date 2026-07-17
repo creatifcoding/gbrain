@@ -22,6 +22,7 @@ import { runWithAiGateway } from './ai-gateway-runtime.ts';
 import { makeAiGatewayLiveLayer } from '../core/ai/provider-adapter-live.ts';
 import { makeBudgetTrackerLayer } from '../core/budget/budget-tracker.ts';
 import { hybridSearch } from '../core/search/hybrid.ts';
+import { makeHybridSearchServices } from '../core/search/engine-adapter.ts';
 import { expandQuery } from '../core/search/expansion.ts';
 import { resolveModel } from '../core/model-config.ts';
 import type { ThinkLLMClient } from '../core/think/index.ts';
@@ -694,7 +695,7 @@ const runOneQuestion = Effect.fn('LongMemEval.runOneQuestion')(function*(
         ),
       }
       : { limit: opts.topK, expansion: false };
-    results = yield* hybridSearch(engine, q.question, searchOpts);
+    results = yield* hybridSearch(makeHybridSearchServices(engine), q.question, searchOpts);
   }
 
   const retrievedSessionIds = uniqSessionIds(results);

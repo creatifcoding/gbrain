@@ -9,7 +9,7 @@ import { operations, OperationError } from './operations.ts';
 import type { Logger, OperationContext } from './operations.ts';
 import { loadConfig } from './config.ts';
 import { grantHostedWritePolicy } from './hosted-capability.ts';
-import { operationServicesFor, runHandler } from './effect/operation-runtime.ts';
+import { operationServicesLayerFor, runHandler } from './effect/operation-runtime.ts'
 
 const hostedLogger: Logger = {
   info: () => {},
@@ -55,7 +55,7 @@ export function createHostedWritePort(
   engine: BrainEngine,
   logger: Logger = hostedLogger,
 ): HostedWritePort {
-  const services = operationServicesFor(engine);
+  const operationLayer = operationServicesLayerFor(engine);
   const putPage = Effect.fn('HostedWritePort.putPage')(
     function*(request: HostedWriteRequest) {
       const operation = operations.find(
@@ -103,13 +103,13 @@ export function createHostedWritePort(
         ingestedVia: provenance.ingestedVia,
       }, provenance.ingestedAt);
 
-      const result = yield* runHandler(services, operation, context, {
+      const result = yield* runHandler(operation, context, {
         slug: request.slug,
         content: request.content,
         source_kind: provenance.sourceKind,
         ...(provenance.sourceUri ? { source_uri: provenance.sourceUri } : {}),
         ingested_via: provenance.ingestedVia,
-      });
+      }).pipe(Effect.provide(operationLayer));
       if (
         !result ||
         typeof result !== 'object' ||

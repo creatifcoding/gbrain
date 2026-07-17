@@ -13,6 +13,9 @@
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { expandAnchors, hydrateChunks } from '../src/core/search/two-pass.ts';
+import { Effect } from 'effect';
+import { makeBrainSql } from '../src/core/effect/sql.ts';
+import { makeBrainStore } from '../src/core/effect/store.ts';
 
 describe('Layer 7 (A2) — expandAnchors', () => {
   let engine: PGLiteEngine;
@@ -98,7 +101,7 @@ describe('Layer 7 (A2) — expandAnchors', () => {
       chunk_text: '', chunk_source: 'compiled_truth', chunk_id: chunkA,
       chunk_index: 0, score: 1.0, stale: false, source_id: 'default',
     } as never];
-    const expanded = await expandAnchors(engine, anchors, { walkDepth: 0 });
+    const expanded = await Effect.runPromise(expandAnchors({ sql: makeBrainSql(engine), store: makeBrainStore(engine) }, anchors, { walkDepth: 0 }));
     expect(expanded.length).toBe(1);
     expect(expanded[0]!.chunk_id).toBe(chunkA);
     expect(expanded[0]!.hop).toBe(0);
@@ -110,7 +113,7 @@ describe('Layer 7 (A2) — expandAnchors', () => {
       chunk_text: '', chunk_source: 'compiled_truth', chunk_id: chunkA,
       chunk_index: 0, score: 1.0, stale: false, source_id: 'default',
     } as never];
-    const expanded = await expandAnchors(engine, anchors, { walkDepth: 1 });
+    const expanded = await Effect.runPromise(expandAnchors({ sql: makeBrainSql(engine), store: makeBrainStore(engine) }, anchors, { walkDepth: 1 }));
     const ids = expanded.map(e => e.chunk_id);
     expect(ids).toContain(chunkA); // anchor
     expect(ids).toContain(chunkB); // 1-hop neighbor via calls edge
@@ -127,7 +130,7 @@ describe('Layer 7 (A2) — expandAnchors', () => {
       chunk_text: '', chunk_source: 'compiled_truth', chunk_id: chunkA,
       chunk_index: 0, score: 1.0, stale: false, source_id: 'default',
     } as never];
-    const expanded = await expandAnchors(engine, anchors, { walkDepth: 2 });
+    const expanded = await Effect.runPromise(expandAnchors({ sql: makeBrainSql(engine), store: makeBrainStore(engine) }, anchors, { walkDepth: 2 }));
     const ids = expanded.map(e => e.chunk_id);
     expect(ids).toContain(chunkC); // 2-hop
     const twoHop = expanded.find(e => e.chunk_id === chunkC);
@@ -140,23 +143,23 @@ describe('Layer 7 (A2) — expandAnchors', () => {
       chunk_text: '', chunk_source: 'compiled_truth', chunk_id: chunkA,
       chunk_index: 0, score: 1.0, stale: false, source_id: 'default',
     } as never];
-    const expanded = await expandAnchors(engine, anchors, { walkDepth: 5 });
+    const expanded = await Effect.runPromise(expandAnchors({ sql: makeBrainSql(engine), store: makeBrainStore(engine) }, anchors, { walkDepth: 5 }));
     const maxHop = Math.max(...expanded.map(e => e.hop));
     expect(maxHop).toBeLessThanOrEqual(2);
   });
 
   test('nearSymbol anchors chunks by qualified name', async () => {
-    const expanded = await expandAnchors(engine, [], {
+    const expanded = await Effect.runPromise(expandAnchors({ sql: makeBrainSql(engine), store: makeBrainStore(engine) }, [], {
       walkDepth: 1,
       nearSymbol: 'b',
-    });
+    }));
     const ids = expanded.map(e => e.chunk_id);
     expect(ids).toContain(chunkB); // anchored via nearSymbol
     expect(ids).toContain(chunkC); // 1-hop neighbor
   });
 
   test('hydrateChunks fetches SearchResult rows for chunk IDs', async () => {
-    const rows = await hydrateChunks(engine, [chunkB, chunkC]);
+    const rows = await Effect.runPromise(hydrateChunks(makeBrainSql(engine), [chunkB, chunkC]));
     expect(rows.length).toBe(2);
     const slugs = rows.map(r => r.slug);
     expect(slugs).toContain('src-b-ts');
@@ -164,7 +167,7 @@ describe('Layer 7 (A2) — expandAnchors', () => {
   });
 
   test('hydrateChunks with empty array returns []', async () => {
-    const rows = await hydrateChunks(engine, []);
+    const rows = await Effect.runPromise(hydrateChunks(makeBrainSql(engine), []));
     expect(rows).toEqual([]);
   });
 });

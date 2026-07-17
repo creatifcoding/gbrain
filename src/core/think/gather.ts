@@ -19,6 +19,7 @@ import { Effect } from 'effect';
 import type { AiGateway } from '../ai/gateway.ts';
 import type { BrainEngine, TakeHit, Take } from '../engine.ts';
 import { hybridSearch } from '../search/hybrid.ts';
+import { makeHybridSearchServices } from '../search/engine-adapter.ts';
 import type { SearchResult } from '../types.ts';
 import { sanitizeQueryForPrompt } from '../search/expansion.ts';
 
@@ -108,7 +109,7 @@ export const runGather = Effect.fn('Think.runGather')(function*(
     process.stderr.write(`[think.gather] ${label} stream failed: ${error instanceof Error ? error.message : String(error)}\n`);
     return Effect.succeed([] as A);
   };
-  const pagesEffect = hybridSearch(engine, opts.question, {
+  const pagesEffect = hybridSearch(makeHybridSearchServices(engine), opts.question, {
     limit: gatherLimit, expansion: false,
   }).pipe(Effect.catch(failOpen<SearchResult[]>('hybrid')));
   const takesKwEffect = Effect.tryPromise(() => engine.searchTakes(opts.question, {

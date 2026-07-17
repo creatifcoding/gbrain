@@ -18,11 +18,13 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { Effect } from 'effect';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
-import { hybridSearch } from '../../src/core/search/hybrid.ts';
+import { hybridSearch, type HybridSearchServices } from '../../src/core/search/hybrid.ts';
+import { makeHybridSearchServices } from '../../src/core/search/engine-adapter.ts';
 import type { PageInput, SearchOpts } from '../../src/core/types.ts';
 import type { RerankInput, RerankResult } from '../../src/core/ai/gateway.ts';
 import { makeGatewayTestLayer } from '../helpers/ai-gateway.ts';
 let engine: PGLiteEngine;
+let services: HybridSearchServices;
 
 const DIMS = 1280;
 const FAKE_EMB = Array.from({ length: DIMS }, (_, j) => (j === 0 ? 1 : 0.01));
@@ -46,6 +48,7 @@ beforeAll(async () => {
       { chunk_index: 0, chunk_text: chunkText, chunk_source: 'compiled_truth' },
     ]);
   }
+  services = makeHybridSearchServices(engine);
 
 });
 
@@ -72,7 +75,7 @@ function rerankerOpts(scores: number[]): SearchOpts['reranker'] {
 
 function runSearch(query: string, options: SearchOpts) {
   return Effect.runPromise(
-    hybridSearch(engine, query, { mode: 'balanced', autocut: true, ...options }).pipe(
+    hybridSearch(services, query, { mode: 'balanced', autocut: true, ...options }).pipe(
       Effect.provide(makeGatewayTestLayer({
         config: {
           embedding_model: 'openai:text-embedding-3-large',

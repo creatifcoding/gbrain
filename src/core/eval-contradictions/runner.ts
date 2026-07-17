@@ -9,7 +9,7 @@
  *   3. Generate pairs:
  *        - cross_slug_chunks across the top-K results
  *        - intra_page_chunk_take for each unique page's active takes
- *          (P1 batched via engine.listActiveTakesForPages)
+ *          (P1 batched through BrainStore)
  *   4. Apply the A1 date pre-filter; pairs that pass go to the cache (P2)
  *      or judge.
  *   5. Sort by combined retrieval score; deterministic vs score-first
@@ -27,7 +27,8 @@
 
 import { Effect } from 'effect';
 import type { BrainEngine } from '../engine.ts';
-import { hybridSearch } from '../search/hybrid.ts';
+import { BrainSql, BrainStore } from '../effect/services.ts';
+import { hybridSearch, type HybridSearchServices } from '../search/hybrid.ts';
 import type { SearchResult } from '../types.ts';
 import { BudgetTrackerService } from '../budget/budget-tracker.ts';
 import { buildCalibration } from './calibration.ts';
@@ -76,7 +77,7 @@ export interface RunnerOpts {
   noCache?: boolean;
   /** Test hooks: override the Effect-native judge and search functions. */
   judgeFn?: JudgeFn;
-  searchFn?: (engine: BrainEngine, query: string, opts: { limit: number }) => Effect.Effect<SearchResult[], unknown>;
+  searchFn?: (services: HybridSearchServices, query: string, opts: { limit: number }) => Effect.Effect<SearchResult[], unknown>;
   abortSignal?: AbortSignal;
 }
 
@@ -167,16 +168,16 @@ function generateCrossSlugPairs(results: SearchResult[]): ContradictionPair[] {
 
 /** Build intra-page pairs: for each result page, pair its chunks with the page's takes. */
 const generateIntraPagePairs = Effect.fn('EvalContradictions.generateIntraPagePairs')(function*(
-  engine: BrainEngine,
   results: SearchResult[],
 ) {
+  const store = yield* BrainStore;
   if (results.length === 0) return [];
   const pageIds = Array.from(
     new Set(
       results.map((result) => result.page_id).filter((id): id is number => typeof id === 'number' && Number.isFinite(id)),
     ),
   );
-  const takesByPage = yield* Effect.tryPromise(() => engine.listActiveTakesForPages(pageIds));
+  const takesByPage = yield* store.listActiveTakesForPages(pageIds);
   const pairs: ContradictionPair[] = [];
   for (const result of results) {
     if (typeof result.page_id !== 'number' || !Number.isFinite(result.page_id)) continue;
@@ -224,6 +225,8 @@ function sortPairs(
 export const runContradictionProbe = Effect.fn('EvalContradictions.runProbe')(function*(opts: RunnerOpts) {
   // Explicit dependency replaces the removed AsyncLocalStorage gateway scope.
   yield* BudgetTrackerService;
+  const sql = yield* BrainSql;
+  const store = yield* BrainStore;
   const startedAt = Date.now();
   const judgeModel = opts.judgeModel ?? DEFAULT_JUDGE_MODEL;
   const topK = Math.max(1, opts.topK ?? DEFAULT_TOP_K);
@@ -231,8 +234,8 @@ export const runContradictionProbe = Effect.fn('EvalContradictions.runProbe')(fu
   const budgetUsd = opts.budgetUsd ?? 5.0;
   const maxPairChars = opts.maxPairChars ?? DEFAULT_MAX_PAIR_CHARS;
   const judgeFn = opts.judgeFn ?? judgeContradiction;
-  const searchFn = opts.searchFn ?? ((engine, query, searchOpts) =>
-    hybridSearch(engine, query, { limit: searchOpts.limit }));
+  const searchFn = opts.searchFn ?? ((services, query, searchOpts) =>
+    hybridSearch(services, query, { limit: searchOpts.limit }));
 
   const errs = new JudgeErrorCollector();
   const tracker = new CostTracker({ capUsd: budgetUsd });
@@ -265,9 +268,9 @@ export const runContradictionProbe = Effect.fn('EvalContradictions.runProbe')(fu
       perQuery.push({ query, result_count: 0, contradictions: [], pairs_skipped_by_date: 0, pairs_cache_hit: 0, pairs_judged: 0 });
       continue;
     }
-    const results = yield* searchFn(opts.engine, query, { limit: topK });
+    const results = yield* searchFn({ sql, store }, query, { limit: topK });
     const cross = generateCrossSlugPairs(results);
-    const intra = yield* generateIntraPagePairs(opts.engine, results);
+    const intra = yield* generateIntraPagePairs(results);
     const allPairsForQuery = [...cross, ...intra];
     allPairs.push(...allPairsForQuery);
     const survivedDate: ContradictionPair[] = [];

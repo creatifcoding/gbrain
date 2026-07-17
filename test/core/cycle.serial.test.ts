@@ -12,7 +12,10 @@
 import { describe, test, expect, mock, beforeEach, beforeAll, afterAll, afterEach } from 'bun:test';
 import { Effect } from 'effect';
 import { existsSync, unlinkSync } from 'fs';
-import { runCyclePhase } from '../helpers/cycle-effect-runtime.ts';
+import {
+  runCyclePhaseWithEngine,
+  runCyclePhaseWithoutStorage,
+} from '../helpers/cycle-effect-runtime.ts';
 
 // ─── Mocks ──────────────────────────────────────────────────────────
 // Track what each phase was called with so tests can assert.
@@ -171,7 +174,7 @@ describe('runCycle — dryRun propagates to every phase', () => {
   });
 
   test('dryRun:true reaches lint, backlinks, sync, embed', async () => {
-    await runCyclePhase(runCycle(sharedEngine, { brainDir: '/tmp/brain', dryRun: true }));
+    await runCyclePhaseWithEngine(sharedEngine, runCycle(sharedEngine, { brainDir: '/tmp/brain', dryRun: true }));
 
     expect(lintCalls.at(-1)?.dryRun).toBe(true);
     expect(backlinksCalls.at(-1)?.dryRun).toBe(true);
@@ -180,7 +183,7 @@ describe('runCycle — dryRun propagates to every phase', () => {
   });
 
   test('dryRun:false does not let maintenance append generated backlinks to tracked pages', async () => {
-    await runCyclePhase(runCycle(sharedEngine, { brainDir: '/tmp/brain', dryRun: false }));
+    await runCyclePhaseWithEngine(sharedEngine, runCycle(sharedEngine, { brainDir: '/tmp/brain', dryRun: false }));
 
     expect(lintCalls.at(-1)?.dryRun).toBe(false);
     // Maintenance should audit backlink gaps but not run the legacy fixer that
@@ -195,7 +198,7 @@ describe('runCycle — dryRun propagates to every phase', () => {
   });
 
   test('dryRun skips extract phase (no dry-run support)', async () => {
-    const report = await runCyclePhase(runCycle(sharedEngine, { brainDir: '/tmp/brain', dryRun: true }));
+    const report = await runCyclePhaseWithEngine(sharedEngine, runCycle(sharedEngine, { brainDir: '/tmp/brain', dryRun: true }));
     expect(extractCalls.length).toBe(0);
     const extractPhase = report.phases.find(p => p.phase === 'extract');
     expect(extractPhase?.status).toBe('skipped');
@@ -211,12 +214,12 @@ describe('runCycle — phase selection', () => {
   });
 
   test('default: all 6 phases run in order', async () => {
-    const report = await runCyclePhase(runCycle(sharedEngine, { brainDir: '/tmp/brain' }));
+    const report = await runCyclePhaseWithEngine(sharedEngine, runCycle(sharedEngine, { brainDir: '/tmp/brain' }));
     expect(report.phases.map(p => p.phase)).toEqual(ALL_PHASES);
   });
 
   test('--phase lint only runs lint', async () => {
-    const report = await runCyclePhase(runCycle(sharedEngine, { brainDir: '/tmp/brain', phases: ['lint'] }));
+    const report = await runCyclePhaseWithEngine(sharedEngine, runCycle(sharedEngine, { brainDir: '/tmp/brain', phases: ['lint'] }));
     expect(report.phases.map(p => p.phase)).toEqual(['lint']);
     expect(lintCalls.length).toBe(1);
     expect(backlinksCalls.length).toBe(0);
@@ -224,7 +227,7 @@ describe('runCycle — phase selection', () => {
   });
 
   test('--phase orphans only runs orphans', async () => {
-    await runCyclePhase(runCycle(sharedEngine, { brainDir: '/tmp/brain', phases: ['orphans'] }));
+    await runCyclePhaseWithEngine(sharedEngine, runCycle(sharedEngine, { brainDir: '/tmp/brain', phases: ['orphans'] }));
     expect(orphansCalls).toBe(1);
     expect(syncCalls.length).toBe(0);
   });
@@ -242,20 +245,20 @@ describe('runCycle — cycle lock acquire/release semantics', () => {
     // never written to. Seeding a stale holder and verifying it survives
     // the run would also work, but a simpler assertion: no rows ever
     // existed for a read-only-only selection.
-    await runCyclePhase(runCycle(sharedEngine, { brainDir: '/tmp/brain', phases: ['orphans'] }));
+    await runCyclePhaseWithEngine(sharedEngine, runCycle(sharedEngine, { brainDir: '/tmp/brain', phases: ['orphans'] }));
     const { rows } = await (sharedEngine as any).db.query('SELECT COUNT(*)::int AS n FROM gbrain_cycle_locks');
     expect(rows[0].n).toBe(0);
   });
 
   test('phases including lint DOES acquire + release (table empty after run)', async () => {
-    await runCyclePhase(runCycle(sharedEngine, { brainDir: '/tmp/brain', phases: ['lint'] }));
+    await runCyclePhaseWithEngine(sharedEngine, runCycle(sharedEngine, { brainDir: '/tmp/brain', phases: ['lint'] }));
     // Lock is released in finally, so no rows survive the run.
     const { rows } = await (sharedEngine as any).db.query('SELECT COUNT(*)::int AS n FROM gbrain_cycle_locks');
     expect(rows[0].n).toBe(0);
   });
 
   test('phases including sync DOES acquire + release the lock', async () => {
-    await runCyclePhase(runCycle(sharedEngine, { brainDir: '/tmp/brain', phases: ['sync'] }));
+    await runCyclePhaseWithEngine(sharedEngine, runCycle(sharedEngine, { brainDir: '/tmp/brain', phases: ['sync'] }));
     const { rows } = await (sharedEngine as any).db.query('SELECT COUNT(*)::int AS n FROM gbrain_cycle_locks');
     expect(rows[0].n).toBe(0);
   });
@@ -275,7 +278,7 @@ describe('runCycle — cycle_already_running skip', () => {
        VALUES ('gbrain-cycle', 99999, 'other-host', NOW(), NOW() + INTERVAL '1 hour')`
     );
 
-    const report = await runCyclePhase(runCycle(sharedEngine, { brainDir: '/tmp/brain' }));
+    const report = await runCyclePhaseWithEngine(sharedEngine, runCycle(sharedEngine, { brainDir: '/tmp/brain' }));
 
     expect(report.status).toBe('skipped');
     expect(report.reason).toBe('cycle_already_running');
@@ -292,7 +295,7 @@ describe('runCycle — cycle_already_running skip', () => {
        VALUES ('gbrain-cycle', 99999, 'crashed-host', NOW() - INTERVAL '2 hours', NOW() - INTERVAL '1 hour')`
     );
 
-    const report = await runCyclePhase(runCycle(sharedEngine, { brainDir: '/tmp/brain' }));
+    const report = await runCyclePhaseWithEngine(sharedEngine, runCycle(sharedEngine, { brainDir: '/tmp/brain' }));
 
     expect(report.status).not.toBe('skipped');
     expect(syncCalls.length).toBe(1); // cycle ran
@@ -309,7 +312,7 @@ describe('runCycle — engine = null (filesystem-only mode)', () => {
   });
 
   test('filesystem phases still run when engine is null', async () => {
-    const report = await runCyclePhase(runCycle(null, { brainDir: '/tmp/brain' }));
+    const report = await runCyclePhaseWithoutStorage(runCycle(null, { brainDir: '/tmp/brain' }));
 
     // Lint and backlinks ran.
     expect(lintCalls.length).toBe(1);
@@ -336,7 +339,7 @@ describe('runCycle — engine = null (filesystem-only mode)', () => {
     mkdirSync(path.dirname(lockFile), { recursive: true });
     writeFileSync(lockFile, `1\n${new Date().toISOString()}\n`);
 
-    const report = await runCyclePhase(runCycle(null, { brainDir: '/tmp/brain' }));
+    const report = await runCyclePhaseWithoutStorage(runCycle(null, { brainDir: '/tmp/brain' }));
     expect(report.status).toBe('skipped');
     expect(report.reason).toBe('cycle_already_running');
     // None of the filesystem phases ran because the lock blocked entry.
@@ -353,7 +356,7 @@ describe('runCycle — status derivation', () => {
   });
 
   test('ok when work was done (non-dry-run)', async () => {
-    const report = await runCyclePhase(runCycle(sharedEngine, { brainDir: '/tmp/brain' }));
+    const report = await runCyclePhaseWithEngine(sharedEngine, runCycle(sharedEngine, { brainDir: '/tmp/brain' }));
     expect(['ok', 'partial']).toContain(report.status);
     // Non-dry-run fixtures produce work (fixes:2, added:4 etc.), so:
     expect(report.status).toBe('ok');
@@ -365,12 +368,12 @@ describe('runCycle — status derivation', () => {
   });
 
   test('schema_version is stable at "1"', async () => {
-    const report = await runCyclePhase(runCycle(sharedEngine, { brainDir: '/tmp/brain' }));
+    const report = await runCyclePhaseWithEngine(sharedEngine, runCycle(sharedEngine, { brainDir: '/tmp/brain' }));
     expect(report.schema_version).toBe('1');
   });
 
   test('CycleReport shape includes all required top-level fields', async () => {
-    const report = await runCyclePhase(runCycle(sharedEngine, { brainDir: '/tmp/brain' }));
+    const report = await runCyclePhaseWithEngine(sharedEngine, runCycle(sharedEngine, { brainDir: '/tmp/brain' }));
     expect(report).toHaveProperty('schema_version');
     expect(report).toHaveProperty('timestamp');
     expect(report).toHaveProperty('duration_ms');
@@ -390,7 +393,7 @@ describe('runCycle — yieldBetweenPhases hook', () => {
 
   test('hook is called between every phase', async () => {
     let hookCalls = 0;
-    await runCyclePhase(runCycle(sharedEngine, {
+    await runCyclePhaseWithEngine(sharedEngine, runCycle(sharedEngine, {
       brainDir: '/tmp/brain',
       yieldBetweenPhases: () => Effect.sync(() => {
         hookCalls++;
@@ -411,7 +414,7 @@ describe('runCycle — yieldBetweenPhases hook', () => {
   });
 
   test('hook exceptions do not abort the cycle', async () => {
-    const report = await runCyclePhase(runCycle(sharedEngine, {
+    const report = await runCyclePhaseWithEngine(sharedEngine, runCycle(sharedEngine, {
       brainDir: '/tmp/brain',
       yieldBetweenPhases: () => Effect.fail(new Error('synthetic hook error')),
     }));
@@ -438,7 +441,7 @@ describe('runCycle — incremental extract slug propagation (#417)', () => {
   test('cycle threads sync.pagesAffected into extract phase as the slugs argument', async () => {
     // performSync mock returns pagesAffected = ['a', 'b']. The extract phase
     // must receive those exact slugs, not undefined (which would trigger a full walk).
-    await runCyclePhase(runCycle(sharedEngine, { brainDir: '/tmp/brain' }));
+    await runCyclePhaseWithEngine(sharedEngine, runCycle(sharedEngine, { brainDir: '/tmp/brain' }));
 
     // Sync ran once
     expect(syncCalls.length).toBe(1);
@@ -450,7 +453,7 @@ describe('runCycle — incremental extract slug propagation (#417)', () => {
   test('extract phase falls back to full walk when sync was skipped (slugs undefined)', async () => {
     // Run only the extract phase — sync didn't run, so syncPagesAffected
     // is undefined and extract should walk the full directory (slugs:undefined).
-    await runCyclePhase(runCycle(sharedEngine, { brainDir: '/tmp/brain', phases: ['extract'] }));
+    await runCyclePhaseWithEngine(sharedEngine, runCycle(sharedEngine, { brainDir: '/tmp/brain', phases: ['extract'] }));
 
     expect(syncCalls.length).toBe(0);
     expect(extractCalls.length).toBe(1);
@@ -466,7 +469,7 @@ describe('runCycle — Codex F2: noExtract is gated on whether extract phase run
   });
 
   test('full cycle (sync + extract): noExtract=true so sync skips inline extraction (extract phase handles it)', async () => {
-    await runCyclePhase(runCycle(sharedEngine, { brainDir: '/tmp/brain', phases: ['sync', 'extract'] }));
+    await runCyclePhaseWithEngine(sharedEngine, runCycle(sharedEngine, { brainDir: '/tmp/brain', phases: ['sync', 'extract'] }));
 
     expect(syncCalls.length).toBe(1);
     expect(syncCalls[0].noExtract).toBe(true);  // dedupe enabled
@@ -474,7 +477,7 @@ describe('runCycle — Codex F2: noExtract is gated on whether extract phase run
   });
 
   test('phases:[sync] only: noExtract=false so sync runs inline extraction (no silent extract drop)', async () => {
-    await runCyclePhase(runCycle(sharedEngine, { brainDir: '/tmp/brain', phases: ['sync'] }));
+    await runCyclePhaseWithEngine(sharedEngine, runCycle(sharedEngine, { brainDir: '/tmp/brain', phases: ['sync'] }));
 
     expect(syncCalls.length).toBe(1);
     // Critical: noExtract must be false here. If it were true, the user just lost
@@ -506,12 +509,12 @@ describe('runCycle — sourceId resolution (regression #475)', () => {
       `INSERT INTO sources (id, name, local_path) VALUES ($1, $2, $3)`,
       ['default', 'default', '/tmp/brain-475-a'],
     );
-    await runCyclePhase(runCycle(sharedEngine, { brainDir: '/tmp/brain-475-a' }));
+    await runCyclePhaseWithEngine(sharedEngine, runCycle(sharedEngine, { brainDir: '/tmp/brain-475-a' }));
     expect(syncCalls.at(-1)?.sourceId).toBe('default');
   });
 
   test('no matching sources row → performSync receives sourceId=undefined', async () => {
-    await runCyclePhase(runCycle(sharedEngine, { brainDir: '/tmp/brain-475-b' }));
+    await runCyclePhaseWithEngine(sharedEngine, runCycle(sharedEngine, { brainDir: '/tmp/brain-475-b' }));
     expect(syncCalls.at(-1)?.sourceId).toBeUndefined();
   });
 
@@ -520,7 +523,7 @@ describe('runCycle — sourceId resolution (regression #475)', () => {
       `INSERT INTO sources (id, name, local_path) VALUES ($1, $2, $3)`,
       ['other', 'other', '/some/other/brain'],
     );
-    await runCyclePhase(runCycle(sharedEngine, { brainDir: '/tmp/brain-475-c' }));
+    await runCyclePhaseWithEngine(sharedEngine, runCycle(sharedEngine, { brainDir: '/tmp/brain-475-c' }));
     expect(syncCalls.at(-1)?.sourceId).toBeUndefined();
   });
 
@@ -535,7 +538,7 @@ describe('runCycle — sourceId resolution (regression #475)', () => {
     await fresh.initSchema();
     await (fresh as any).db.query('DROP TABLE IF EXISTS sources CASCADE');
     try {
-      await runCyclePhase(runCycle(fresh, { brainDir: '/tmp/brain-475-d' }));
+      await runCyclePhaseWithEngine(fresh, runCycle(fresh, { brainDir: '/tmp/brain-475-d' }));
       expect(syncCalls.at(-1)?.sourceId).toBeUndefined();
     } finally {
       await fresh.disconnect();
@@ -552,7 +555,7 @@ describe('runCycle — sourceId resolution (regression #475)', () => {
         ('first', 'first', '/tmp/brain-475-e'),
         ('second', 'second', '/tmp/brain-475-e')`,
     );
-    await runCyclePhase(runCycle(sharedEngine, { brainDir: '/tmp/brain-475-e' }));
+    await runCyclePhaseWithEngine(sharedEngine, runCycle(sharedEngine, { brainDir: '/tmp/brain-475-e' }));
     const sourceId = syncCalls.at(-1)?.sourceId;
     expect(sourceId).toBeDefined();
     expect(['first', 'second']).toContain(sourceId as string);
@@ -567,7 +570,7 @@ describe('runCycle — sourceId resolution (regression #475)', () => {
     await (sharedEngine as any).db.query(
       `INSERT INTO sources (id, name, local_path) VALUES ('', 'empty', '/tmp/brain-475-f')`,
     );
-    await runCyclePhase(runCycle(sharedEngine, { brainDir: '/tmp/brain-475-f' }));
+    await runCyclePhaseWithEngine(sharedEngine, runCycle(sharedEngine, { brainDir: '/tmp/brain-475-f' }));
     expect(syncCalls.at(-1)?.sourceId).toBe('');
   });
 });

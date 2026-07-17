@@ -49,7 +49,7 @@ import type { MinionJobInput, SubagentHandlerData } from '../core/minions/types.
 import { operations } from '../core/operations.ts';
 import { loadConfig } from '../core/config.ts';
 import { getCliOptions } from '../core/cli-options.ts';
-import { operationServicesFor, runHandler } from '../core/effect/operation-runtime.ts';
+import { operationServicesLayerFor, runHandler } from '../core/effect/operation-runtime.ts'
 
 const COST_PER_CHAPTER_OPUS = 0.30;     // rough; depends on chapter length
 const COST_PER_CHAPTER_SONNET = 0.06;
@@ -511,25 +511,20 @@ export async function runBookMirrorCmd(engine: BrainEngine, args: string[]): Pro
     throw new Error('internal: put_page operation not registered');
   }
 
-  await Effect.runPromise(runHandler(
-    operationServicesFor(engine),
-    putPageOp,
-    {
-      engine,
-      config: loadConfig() || { engine: 'postgres' },
-      logger: { info: console.log, warn: console.warn, error: console.error },
-      dryRun: false,
-      remote: false,             // local CLI caller — operator trust path
-      cliOpts: getCliOptions(),
-      sourceId: 'default',       // v0.34 D4: required field; book-mirror is single-source by design
-      // viaSubagent intentionally omitted — operator trust path.
-      // allowedSlugPrefixes intentionally omitted — operator can write anywhere.
-    },
-    {
-      slug: targetSlug,
-      content: assembled,
-    },
-  ));
+  await Effect.runPromise(runHandler(putPageOp, {
+    engine,
+    config: loadConfig() || { engine: 'postgres' },
+    logger: { info: console.log, warn: console.warn, error: console.error },
+    dryRun: false,
+    remote: false,             // local CLI caller — operator trust path
+    cliOpts: getCliOptions(),
+    sourceId: 'default',       // v0.34 D4: required field; book-mirror is single-source by design
+    // viaSubagent intentionally omitted — operator trust path.
+    // allowedSlugPrefixes intentionally omitted — operator can write anywhere.
+  }, {
+    slug: targetSlug,
+    content: assembled,
+  }).pipe(Effect.provide(operationServicesLayerFor(engine))));
 
   process.stderr.write(`\nwrote: ${targetSlug} (${chapters.length} chapter sections, ${assembled.length} bytes)\n`);
   process.stdout.write(JSON.stringify({

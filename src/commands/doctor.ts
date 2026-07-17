@@ -50,6 +50,9 @@ import { isSourceUnchangedSinceSync } from '../core/git-head.ts';
 import { lagFromContentMs } from '../core/source-health.ts';
 import { CHUNKER_VERSION } from '../core/chunkers/code.ts';
 import { LINK_EXTRACTOR_VERSION_TS } from '../core/link-extraction.ts';
+import { BrainStore, BrainSql } from '../core/effect/services.ts';
+import { makeBrainStore } from '../core/effect/store.ts';
+import { makeBrainSql } from '../core/effect/sql.ts';
 import { isUndefinedColumnError } from '../core/utils.ts';
 // issue #1777: hidden_by_search_policy — count chunked pages withheld from
 // default search by the hard-exclude prefix policy. Reuses the canonical
@@ -1105,7 +1108,7 @@ export async function checkLinkResolutionOpportunity(
 ): Promise<Check> {
   const name = 'link_resolution_opportunity';
   try {
-    if (await isGlobalBasenameEnabled(engine)) {
+    if (await Effect.runPromise(isGlobalBasenameEnabled().pipe(Effect.provideService(BrainStore, makeBrainStore(engine))))) {
       return { name, status: 'ok', message: 'global_basename mode already enabled' };
     }
     const allSlugs = await engine.getAllSlugs();
@@ -3186,7 +3189,7 @@ export async function computeExtractAtomsBacklogCheck(
   const approx = 'page backlog only; transcript corpus not counted';
   try {
     const { countExtractAtomsBacklog } = await import('../core/cycle/extract-atoms.ts');
-    const backlog = await Effect.runPromise(countExtractAtomsBacklog(engine)); // brain-wide
+    const backlog = await Effect.runPromise(countExtractAtomsBacklog().pipe(Effect.provideService(BrainSql, makeBrainSql(engine)))); // brain-wide
     if (backlog === null) {
       return { name, status: 'warn', message: 'backlog query failed (could not count eligible pages)' };
     }

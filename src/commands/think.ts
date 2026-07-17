@@ -5,10 +5,16 @@
  * so --save and --take are honored. Reads ANTHROPIC_API_KEY from the env;
  * degrades to gather-only output with a warning if missing.
  */
-import { Effect } from 'effect';
+import { Effect, Layer } from 'effect';
 import type { BrainEngine } from '../core/engine.ts';
+import { BrainEngineResource } from '../core/effect/services.ts';
+import { makeBrainStoreLayer } from '../core/effect/store.ts';
+import { makeBrainStorageSqlLayer } from '../core/effect/sql.ts';
+import { makeAiGatewayLiveLayer } from '../core/ai/provider-adapter-live.ts';
+import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
+import { makeBudgetTrackerLayer } from '../core/budget/budget-tracker.ts';
 import { runThink, persistSynthesis } from '../core/think/index.ts';
-import { loadConfig, isThinClient } from '../core/config.ts';
+import { loadConfig, isThinClient, type GBrainConfig } from '../core/config.ts';
 import { callRemoteTool, unpackToolResult } from '../core/mcp-client.ts';
 
 function flagValue(args: string[], name: string): string | undefined {
@@ -19,6 +25,21 @@ function flagValue(args: string[], name: string): string | undefined {
 
 function flagPresent(args: string[], name: string): boolean {
   return args.includes(name);
+}
+
+function makeThinkRuntimeLayer(engine: BrainEngine, config: GBrainConfig | null) {
+  const resource = Layer.succeed(BrainEngineResource, { engine });
+  const storageSql = makeBrainStorageSqlLayer().pipe(Layer.provide(resource));
+  const budget = makeBudgetTrackerLayer({ label: 'think' });
+  const gateway = makeAiGatewayLiveLayer(
+    buildGatewayConfig(config ?? { engine: 'pglite' }),
+  ).pipe(Layer.provide(budget));
+  return Layer.mergeAll(
+    makeBrainStoreLayer().pipe(Layer.provide(resource)),
+    storageSql,
+    gateway,
+    budget,
+  );
 }
 
 export async function runThinkCli(engine: BrainEngine, args: string[]): Promise<void> {
@@ -110,7 +131,8 @@ prints what would have been the input (exit 0).
     result = unpackToolResult<any>(raw);
   } else {
     try {
-      result = await runThink(engine, {
+      const storage = makeThinkRuntimeLayer(engine, cfg);
+      result = await Effect.runPromise(runThink(engine, {
         question, anchor, rounds, save, take, model, since, until,
         // #1698: explicit --model → hard error on an unresolvable model (no silent
         // degrade to the no-LLM stub). Omitting --model keeps the graceful default path.
@@ -120,11 +142,11 @@ prints what would have been the input (exit 0).
         withCalibration,
         ...(calibrationHolder ? { calibrationHolder } : {}),
         // Local CLI: no MCP allow-list filter — operator owns the brain.
-      });
+      }).pipe(Effect.provide(storage)));
 
       // Persist if --save (the runThink path doesn't auto-persist; CLI does it explicitly)
       if (save) {
-        const persisted = await Effect.runPromise(persistSynthesis(engine, result));
+        const persisted = await Effect.runPromise(persistSynthesis(result).pipe(Effect.provide(storage)));
         savedSlug = persisted.slug || undefined;  // '' = persist-skip signal (#10)
         evidenceInserted = persisted.evidenceInserted;
         for (const w of persisted.warnings) result.warnings.push(w);

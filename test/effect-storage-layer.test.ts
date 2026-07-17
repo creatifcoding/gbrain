@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { Effect } from 'effect';
 
 import type { BrainEngine } from '../src/core/engine.ts';
-import { BrainSql, BrainStore } from '../src/core/effect/services.ts';
+import { BrainLiveQuery, BrainSql, BrainStore } from '../src/core/effect/services.ts';
 import { makeBrainStorageLayerFromEngine } from '../src/core/effect/storage-layer.ts';
 
 
@@ -29,14 +29,17 @@ describe('canonical Effect storage layer', () => {
       Effect.gen(function* () {
         const store = yield* BrainStore;
         const sql = yield* BrainSql;
+        const liveQuery = yield* BrainLiveQuery;
+        const liveQuerySupported = yield* liveQuery.supported;
         const stored = yield* store.getPage('notes/effect-storage', { sourceId: 'default' });
         const rows = yield* sql.query('SELECT 1 AS count');
-        return { stored, rows };
+        return { stored, rows, liveQuerySupported };
       }).pipe(Effect.provide(makeBrainStorageLayerFromEngine(engine))),
     );
 
     expect(result.stored).toBeNull();
     expect(result.rows).toEqual([{ count: 1 }]);
+    expect(result.liveQuerySupported).toBe(false);
     expect(calls).toEqual([
       'getPage:notes/effect-storage',
       'query:SELECT 1 AS count',

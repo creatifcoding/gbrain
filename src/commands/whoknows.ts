@@ -38,6 +38,7 @@
 import type { BrainEngine } from '../core/engine.ts';
 import type { PageType, SearchResult } from '../core/types.ts';
 import { hybridSearch } from '../core/search/hybrid.ts';
+import { makeHybridSearchServices } from '../core/search/engine-adapter.ts';
 import { loadConfig, isThinClient } from '../core/config.ts';
 import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
 import { runWithAiGateway } from './ai-gateway-runtime.ts';
@@ -194,7 +195,7 @@ export async function findExperts(
   //    client only ranks experts within its accessible sources.
   const results: SearchResult[] = await runWithAiGateway(
     buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }),
-    hybridSearch(engine, opts.topic, {
+    hybridSearch(makeHybridSearchServices(engine), opts.topic, {
       types,
       limit: innerLimit,
       salience: 'off',

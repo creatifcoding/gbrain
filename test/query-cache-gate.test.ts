@@ -16,6 +16,8 @@
  */
 
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
+import { Effect } from 'effect';
+import { makeBrainSql } from '../src/core/effect/sql.ts';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { resetPgliteState } from './helpers/reset-pglite.ts';
 import {
@@ -166,7 +168,7 @@ describe('buildPageGenerationsSnapshot (PGLite-backed)', () => {
       timeline: '',
       frontmatter: {},
     });
-    const snap = await buildPageGenerationsSnapshot(engine, []);
+    const snap = await Effect.runPromise(buildPageGenerationsSnapshot(makeBrainSql(engine), []));
     expect(snap.page_generations).toEqual({});
     expect(snap.max_generation_at_store).toBeGreaterThan(0);
   });
@@ -186,7 +188,7 @@ describe('buildPageGenerationsSnapshot (PGLite-backed)', () => {
       timeline: '',
       frontmatter: {},
     });
-    const snap = await buildPageGenerationsSnapshot(engine, [p1.id, p2.id]);
+    const snap = await Effect.runPromise(buildPageGenerationsSnapshot(makeBrainSql(engine), [p1.id, p2.id]));
     expect(Object.keys(snap.page_generations).length).toBe(2);
     expect(snap.page_generations[String(p1.id)]).toBeGreaterThan(0);
     expect(snap.page_generations[String(p2.id)]).toBeGreaterThan(0);
@@ -203,7 +205,7 @@ describe('buildPageGenerationsSnapshot (PGLite-backed)', () => {
       timeline: '',
       frontmatter: {},
     });
-    const snap = await buildPageGenerationsSnapshot(engine, [p1.id]);
+    const snap = await Effect.runPromise(buildPageGenerationsSnapshot(makeBrainSql(engine), [p1.id]));
     const v = snap.page_generations[String(p1.id)];
     expect(typeof v).toBe('number');
     expect(Number.isInteger(v)).toBe(true);
@@ -220,7 +222,7 @@ describe('buildPageGenerationsSnapshot (PGLite-backed)', () => {
     // Pass two IDs: one valid, one that doesn't exist.
     const rows = await engine.executeRaw<{ id: number }>(`SELECT id FROM pages LIMIT 1`);
     const p1Id = rows[0].id;
-    const snap = await buildPageGenerationsSnapshot(engine, [p1Id, 999999]);
+    const snap = await Effect.runPromise(buildPageGenerationsSnapshot(makeBrainSql(engine), [p1Id, 999999]));
     expect(snap.page_generations[String(p1Id)]).toBeGreaterThan(0);
     expect(snap.page_generations['999999']).toBeUndefined();
   });
@@ -233,7 +235,7 @@ describe('buildPageGenerationsSnapshot (PGLite-backed)', () => {
       timeline: '',
       frontmatter: {},
     });
-    const before = await buildPageGenerationsSnapshot(engine, [p1.id]);
+    const before = await Effect.runPromise(buildPageGenerationsSnapshot(makeBrainSql(engine), [p1.id]));
     const beforeGen = before.page_generations[String(p1.id)];
 
     // Update compiled_truth (content allow-list column → trigger bumps).
@@ -245,7 +247,7 @@ describe('buildPageGenerationsSnapshot (PGLite-backed)', () => {
       frontmatter: {},
     });
 
-    const after = await buildPageGenerationsSnapshot(engine, [p1.id]);
+    const after = await Effect.runPromise(buildPageGenerationsSnapshot(makeBrainSql(engine), [p1.id]));
     const afterGen = after.page_generations[String(p1.id)];
     expect(afterGen).toBeGreaterThan(beforeGen);
   });

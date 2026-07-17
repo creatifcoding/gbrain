@@ -19,18 +19,20 @@
 
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
-import { hybridSearch } from '../../src/core/search/hybrid.ts';
+import { hybridSearch, type HybridSearchServices } from '../../src/core/search/hybrid.ts';
+import { makeHybridSearchServices } from '../../src/core/search/engine-adapter.ts';
 import type { PageInput, SearchOpts } from '../../src/core/types.ts';
 import type { RerankInput, RerankResult } from '../../src/core/ai/gateway.ts';
 import { runGatewayTest } from '../helpers/ai-gateway.ts';
 
 let engine: PGLiteEngine;
+let services: HybridSearchServices;
 
 const DIMS = 1536; // gateway default embedding dim
 const FAKE_EMB = Array.from({ length: DIMS }, (_, j) => (j === 0 ? 1 : 0.01));
 
 function runHybrid(query: string, opts?: SearchOpts) {
-  return runGatewayTest(hybridSearch(engine, query, opts), {
+  return runGatewayTest(hybridSearch(services, query, opts), {
     config: {
       embedding_model: 'openai:text-embedding-3-large',
       embedding_dimensions: DIMS,
@@ -38,7 +40,7 @@ function runHybrid(query: string, opts?: SearchOpts) {
     provider: {
       embed: async (_config, texts) => texts.map(() => Float32Array.from(FAKE_EMB)),
       rerank: async (_config, input) => {
-        if (opts?.reranker?.rerankerFn) return opts.reranker.rerankerFn(input);
+        if (opts?.reranker?.rerankerFn) return opts.reranker.rerankerFn({ ...input, documents: [...input.documents] });
         return [];
       },
     },
@@ -68,6 +70,7 @@ beforeAll(async () => {
       { chunk_index: 0, chunk_text: chunkText, chunk_source: 'compiled_truth' },
     ]);
   }
+  services = makeHybridSearchServices(engine);
 
   // The explicit provider layer yields deterministic embeddings. Chunks retain
   // NULL vectors, so the RRF path still reaches reranking through keyword
@@ -98,7 +101,7 @@ describe('hybridSearch — reranker disabled (pass-through)', () => {
 
 describe('hybridSearch — reranker enabled (reorder)', () => {
   test('rerankerFn receives a non-empty document list', async () => {
-    let receivedDocs: string[] = [];
+    let receivedDocs: readonly string[] = [];
     const opts: SearchOpts = {
       limit: 10,
       reranker: {

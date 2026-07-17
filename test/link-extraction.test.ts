@@ -1,4 +1,5 @@
 import { describe, test, expect } from 'bun:test';
+import { Effect } from 'effect';
 import {
   extractEntityRefs,
   extractPageLinks,
@@ -12,6 +13,30 @@ import {
   type SlugResolver,
 } from '../src/core/link-extraction.ts';
 import type { BrainEngine } from '../src/core/engine.ts';
+import { BrainStore } from '../src/core/effect/services.ts';
+import { makeBrainStore } from '../src/core/effect/store.ts';
+
+function runWithEngine<A, E>(
+  effect: Effect.Effect<A, E, BrainStore>,
+  engine: BrainEngine,
+): Promise<A> {
+  return Effect.runPromise(
+    effect.pipe(Effect.provideService(BrainStore, makeBrainStore(engine))),
+  );
+}
+
+function makePromiseResolver(
+  engine: BrainEngine,
+  opts: { mode: 'batch' | 'live'; sourceId?: string } = { mode: 'live' },
+) {
+  const resolver = makeResolver(opts);
+  return {
+    resolve: (name: string, dirHint?: string | string[]) =>
+      runWithEngine(resolver.resolve(name, dirHint), engine),
+    resolveBasenameMatches: (name: string) =>
+      runWithEngine(resolver.resolveBasenameMatches!(name), engine),
+  };
+}
 
 // v0.27.1 cherry-3: image-to-page path-proximity heuristic.
 describe('imageOfCandidates', () => {
@@ -202,26 +227,24 @@ describe('extractEntityRefs', () => {
 // Resolver that always returns whatever the caller asks for (pretend every
 // page exists). Used by tests that only want to exercise the non-resolver
 // paths (markdown + bare-slug + frontmatter.source).
-const allowAllResolver = {
-  resolve: async (name: string) => {
+const allowAllResolver: SlugResolver = {
+  resolve: (name: string) => Effect.sync(() => {
     if (/^[a-z][a-z0-9-]*\/[a-z0-9][a-z0-9-]*$/.test(name)) return name;
     return null;
-  },
+  }),
 };
 
 // Resolver that never resolves. Used to test that the non-frontmatter
 // paths still produce candidates even when no fuzzy matching is possible.
-const nullResolver = { resolve: async () => null };
+const nullResolver: SlugResolver = { resolve: () => Effect.succeed(null) };
 
 describe('extractPageLinks', () => {
   test('returns LinkCandidate[] with inferred types', async () => {
-    const { candidates } = await extractPageLinks(
-      'docs/x',
-      '[Alice](people/alice) is the CEO of Acme.',
-      {},
-      'concept',
-      allowAllResolver,
-    );
+    const { candidates } = await Effect.runPromise(extractPageLinks('docs/x',
+    '[Alice](people/alice) is the CEO of Acme.',
+    {},
+    'concept',
+    allowAllResolver,));
     expect(candidates.length).toBeGreaterThan(0);
     const aliceLink = candidates.find(c => c.targetSlug === 'people/alice');
     expect(aliceLink).toBeDefined();
@@ -247,7 +270,7 @@ describe('extractPageLinks', () => {
     const rawWindow = content.slice(Math.max(0, idx - half), idx + half);
     expect(rawWindow.isWellFormed()).toBe(false);
 
-    const { candidates } = await extractPageLinks('docs/x', content, {}, 'concept', allowAllResolver);
+    const { candidates } = await Effect.runPromise(extractPageLinks('docs/x', content, {}, 'concept', allowAllResolver));
     const alice = candidates.find(c => c.targetSlug === 'people/alice');
     expect(alice).toBeDefined();
     expect(alice!.context.isWellFormed()).toBe(true);
@@ -256,40 +279,32 @@ describe('extractPageLinks', () => {
 
   test('dedups multiple mentions of same entity (within-page dedup)', async () => {
     const content = '[Alice](people/alice) said this. Later, [Alice](people/alice) said that.';
-    const { candidates } = await extractPageLinks('docs/x', content, {}, 'concept', allowAllResolver);
+    const { candidates } = await Effect.runPromise(extractPageLinks('docs/x', content, {}, 'concept', allowAllResolver));
     const aliceLinks = candidates.filter(c => c.targetSlug === 'people/alice');
     expect(aliceLinks.length).toBe(1);
   });
 
   test('extracts frontmatter source as source-type link', async () => {
-    const { candidates } = await extractPageLinks(
-      'docs/x', 'Some content.', { source: 'meetings/2026-01-15' }, 'person', allowAllResolver,
-    );
+    const { candidates } = await Effect.runPromise(extractPageLinks('docs/x', 'Some content.', { source: 'meetings/2026-01-15' }, 'person', allowAllResolver,));
     const sourceLink = candidates.find(c => c.linkType === 'source');
     expect(sourceLink).toBeDefined();
     expect(sourceLink!.targetSlug).toBe('meetings/2026-01-15');
   });
 
   test('extracts bare slug references in text', async () => {
-    const { candidates } = await extractPageLinks(
-      'docs/x', 'See companies/acme for details.', {}, 'concept', nullResolver,
-    );
+    const { candidates } = await Effect.runPromise(extractPageLinks('docs/x', 'See companies/acme for details.', {}, 'concept', nullResolver,));
     const acme = candidates.find(c => c.targetSlug === 'companies/acme');
     expect(acme).toBeDefined();
   });
 
   test('returns empty when no refs found', async () => {
-    const { candidates } = await extractPageLinks(
-      'docs/x', 'Plain text with no links.', {}, 'concept', nullResolver,
-    );
+    const { candidates } = await Effect.runPromise(extractPageLinks('docs/x', 'Plain text with no links.', {}, 'concept', nullResolver,));
     expect(candidates).toEqual([]);
   });
 
   test('meeting page references default to attended type', async () => {
-    const { candidates } = await extractPageLinks(
-      'meetings/x', 'Attendees: [Alice](people/alice), [Bob](people/bob).',
-      {}, 'meeting' as never, nullResolver,
-    );
+    const { candidates } = await Effect.runPromise(extractPageLinks('meetings/x', 'Attendees: [Alice](people/alice), [Bob](people/bob).',
+    {}, 'meeting' as never, nullResolver,));
     const aliceLink = candidates.find(c => c.targetSlug === 'people/alice');
     expect(aliceLink!.linkType).toBe('attended');
   });
@@ -300,32 +315,31 @@ describe('extractPageLinks', () => {
     // Resolver that WOULD resolve, but we never reach it because the
     // flag is off — this is the back-compat invariant.
     const resolver: SlugResolver = {
-      resolve: async () => null,
-      resolveBasenameMatches: async () => ['projects/struktura'],
+      resolve: () => Effect.succeed(null),
+      resolveBasenameMatches: () => Effect.succeed(['projects/struktura']),
     };
-    const { candidates } = await extractPageLinks(
+    const { candidates } = await Effect.runPromise(extractPageLinks(
       'concepts/knowledge-graph',
       'This relates to [[struktura]].',
-      {}, 'concept', resolver,
+      {},
+      'concept',
+      resolver,
       // opts.globalBasename omitted (= false)
-    );
+    ));
     expect(candidates.find(c => c.targetSlug === 'projects/struktura')).toBeUndefined();
     expect(candidates).toEqual([]);
   });
 
   test('bare wikilink emits one candidate per basename match when flag ON', async () => {
     const resolver: SlugResolver = {
-      resolve: async () => null,
-      resolveBasenameMatches: async (name) => {
-        if (name === 'struktura') return ['projects/struktura', 'archive/struktura'];
-        return [];
-      },
+      resolve: () => Effect.succeed(null),
+      resolveBasenameMatches: (name) => Effect.succeed(
+        name === 'struktura' ? ['projects/struktura', 'archive/struktura'] : [],
+      ),
     };
-    const { candidates } = await extractPageLinks(
-      'concepts/knowledge-graph',
-      'This relates to [[struktura]].',
-      {}, 'concept', resolver, { globalBasename: true },
-    );
+    const { candidates } = await Effect.runPromise(extractPageLinks('concepts/knowledge-graph',
+    'This relates to [[struktura]].',
+    {}, 'concept', resolver, { globalBasename: true },));
     const targets = candidates.map(c => c.targetSlug).sort();
     expect(targets).toEqual(['archive/struktura', 'projects/struktura']);
     // Both edges stamped with the new edge type + provenance.
@@ -337,15 +351,14 @@ describe('extractPageLinks', () => {
 
   test('bare wikilink with single basename match emits one candidate', async () => {
     const resolver: SlugResolver = {
-      resolve: async () => null,
-      resolveBasenameMatches: async (name) =>
+      resolve: () => Effect.succeed(null),
+      resolveBasenameMatches: (name) => Effect.succeed(
         name === 'struktura' ? ['projects/struktura'] : [],
+      ),
     };
-    const { candidates } = await extractPageLinks(
-      'concepts/knowledge-graph',
-      'See [[struktura]] for details.',
-      {}, 'concept', resolver, { globalBasename: true },
-    );
+    const { candidates } = await Effect.runPromise(extractPageLinks('concepts/knowledge-graph',
+    'See [[struktura]] for details.',
+    {}, 'concept', resolver, { globalBasename: true },));
     expect(candidates.length).toBe(1);
     expect(candidates[0].targetSlug).toBe('projects/struktura');
     expect(candidates[0].linkType).toBe('wikilink_basename');
@@ -355,15 +368,14 @@ describe('extractPageLinks', () => {
     // `[[struktura]]` on the page concepts/struktura resolves back to itself —
     // the self-loop must be dropped.
     const resolver: SlugResolver = {
-      resolve: async () => null,
-      resolveBasenameMatches: async (name) =>
+      resolve: () => Effect.succeed(null),
+      resolveBasenameMatches: (name) => Effect.succeed(
         name === 'struktura' ? ['concepts/struktura', 'projects/struktura'] : [],
+      ),
     };
-    const { candidates } = await extractPageLinks(
-      'concepts/struktura',                      // the page being processed
-      'See [[struktura]].',
-      {}, 'concept', resolver, { globalBasename: true },
-    );
+    const { candidates } = await Effect.runPromise(extractPageLinks('concepts/struktura',                      // the page being processed
+    'See [[struktura]].',
+    {}, 'concept', resolver, { globalBasename: true },));
     // Only the OTHER match survives; no self-edge to concepts/struktura.
     expect(candidates.map(c => c.targetSlug)).toEqual(['projects/struktura']);
   });
@@ -374,17 +386,15 @@ describe('extractPageLinks', () => {
     // extractPageLinks resolved ref.name (display) instead of ref.slug.
     const seen: string[] = [];
     const resolver: SlugResolver = {
-      resolve: async () => null,
-      resolveBasenameMatches: async (name) => {
+      resolve: () => Effect.succeed(null),
+      resolveBasenameMatches: (name) => Effect.sync(() => {
         seen.push(name);
         return name === 'struktura' ? ['projects/struktura'] : [];
-      },
+      }),
     };
-    const { candidates } = await extractPageLinks(
-      'concepts/knowledge-graph',
-      'This relates to [[struktura|the project]].',
-      {}, 'concept', resolver, { globalBasename: true },
-    );
+    const { candidates } = await Effect.runPromise(extractPageLinks('concepts/knowledge-graph',
+    'This relates to [[struktura|the project]].',
+    {}, 'concept', resolver, { globalBasename: true },));
     expect(seen).toContain('struktura');
     expect(seen).not.toContain('the project');
     expect(candidates.map(c => c.targetSlug)).toEqual(['projects/struktura']);
@@ -392,13 +402,11 @@ describe('extractPageLinks', () => {
 
   test('bare wikilink with zero basename matches drops silently (no dangling row)', async () => {
     const resolver: SlugResolver = {
-      resolve: async () => null,
-      resolveBasenameMatches: async () => [],
+      resolve: () => Effect.succeed(null),
+      resolveBasenameMatches: () => Effect.succeed([]),
     };
-    const { candidates } = await extractPageLinks(
-      'concepts/x', 'Mention [[never-existed]].',
-      {}, 'concept', resolver, { globalBasename: true },
-    );
+    const { candidates } = await Effect.runPromise(extractPageLinks('concepts/x', 'Mention [[never-existed]].',
+    {}, 'concept', resolver, { globalBasename: true },));
     expect(candidates.find(c => c.targetSlug === 'never-existed')).toBeUndefined();
     expect(candidates).toEqual([]);
   });
@@ -407,15 +415,14 @@ describe('extractPageLinks', () => {
     // 2b refs (people/alice) take the verb-inferred type;
     // 2c refs (struktura) take wikilink_basename. Same call.
     const resolver: SlugResolver = {
-      resolve: async () => null,
-      resolveBasenameMatches: async (name) =>
+      resolve: () => Effect.succeed(null),
+      resolveBasenameMatches: (name) => Effect.succeed(
         name === 'struktura' ? ['projects/struktura'] : [],
+      ),
     };
-    const { candidates } = await extractPageLinks(
-      'concepts/x',
-      '[[people/alice]] is the lead. The work is [[struktura]].',
-      {}, 'concept', resolver, { globalBasename: true },
-    );
+    const { candidates } = await Effect.runPromise(extractPageLinks('concepts/x',
+    '[[people/alice]] is the lead. The work is [[struktura]].',
+    {}, 'concept', resolver, { globalBasename: true },));
     const alice = candidates.find(c => c.targetSlug === 'people/alice');
     const strk = candidates.find(c => c.targetSlug === 'projects/struktura');
     expect(alice).toBeDefined();
@@ -428,18 +435,15 @@ describe('extractPageLinks', () => {
     // Real resolver shape that WOULD resolve frontmatter source: too,
     // but skipFrontmatter blocks the path entirely.
     const resolver: SlugResolver = {
-      resolve: async (name) =>
+      resolve: (name) => Effect.succeed(
         name === 'meetings/2026-01-15' ? 'meetings/2026-01-15' : null,
+      ),
     };
     const fm = { source: 'meetings/2026-01-15' };
-    const withFm = await extractPageLinks(
-      'docs/x', 'plain content', fm, 'person', resolver,
-      { skipFrontmatter: false },
-    );
-    const withoutFm = await extractPageLinks(
-      'docs/x', 'plain content', fm, 'person', resolver,
-      { skipFrontmatter: true },
-    );
+    const withFm = await Effect.runPromise(extractPageLinks('docs/x', 'plain content', fm, 'person', resolver,
+    { skipFrontmatter: false },));
+    const withoutFm = await Effect.runPromise(extractPageLinks('docs/x', 'plain content', fm, 'person', resolver,
+    { skipFrontmatter: true },));
     expect(withFm.candidates.find(c => c.linkType === 'source')).toBeDefined();
     expect(withoutFm.candidates.find(c => c.linkType === 'source')).toBeUndefined();
     // Issue #972 (codex P2e): skipFrontmatter must return an empty unresolved
@@ -450,16 +454,12 @@ describe('extractPageLinks', () => {
   test('skipFrontmatter suppresses unresolved frontmatter refs too (codex P2e)', async () => {
     // A frontmatter field the resolver CANNOT resolve normally populates
     // `unresolved`; with skipFrontmatter the whole pass is gone so it's [].
-    const resolver: SlugResolver = { resolve: async () => null };
+    const resolver: SlugResolver = { resolve: () => Effect.succeed(null) };
     const fm = { key_people: ['Nobody Known'] };
-    const withFm = await extractPageLinks(
-      'companies/acme', 'plain content', fm, 'company', resolver,
-      { skipFrontmatter: false },
-    );
-    const withoutFm = await extractPageLinks(
-      'companies/acme', 'plain content', fm, 'company', resolver,
-      { skipFrontmatter: true },
-    );
+    const withFm = await Effect.runPromise(extractPageLinks('companies/acme', 'plain content', fm, 'company', resolver,
+    { skipFrontmatter: false },));
+    const withoutFm = await Effect.runPromise(extractPageLinks('companies/acme', 'plain content', fm, 'company', resolver,
+    { skipFrontmatter: true },));
     expect(withFm.unresolved.length).toBeGreaterThan(0);   // pass ran, ref unresolved
     expect(withoutFm.unresolved).toEqual([]);              // pass skipped
   });
@@ -467,11 +467,9 @@ describe('extractPageLinks', () => {
   test('globalBasename does nothing when resolver lacks resolveBasenameMatches', async () => {
     // The frontmatter-only synthetic resolver doesn't implement basename
     // lookup. Make sure we don't blow up — just drop the bare ref.
-    const resolver: SlugResolver = { resolve: async () => null };
-    const { candidates } = await extractPageLinks(
-      'concepts/x', 'See [[struktura]].',
-      {}, 'concept', resolver, { globalBasename: true },
-    );
+    const resolver: SlugResolver = { resolve: () => Effect.succeed(null) };
+    const { candidates } = await Effect.runPromise(extractPageLinks('concepts/x', 'See [[struktura]].',
+    {}, 'concept', resolver, { globalBasename: true },));
     expect(candidates).toEqual([]);
   });
 });
@@ -733,52 +731,52 @@ function makeFakeEngine(configMap: Map<string, string | null>): BrainEngine {
 describe('isAutoLinkEnabled', () => {
   test('null/undefined -> true (default on)', async () => {
     const engine = makeFakeEngine(new Map());
-    expect(await isAutoLinkEnabled(engine)).toBe(true);
+    expect(await runWithEngine(isAutoLinkEnabled(), engine)).toBe(true);
   });
 
   test('"false" -> false', async () => {
     const engine = makeFakeEngine(new Map([['auto_link', 'false']]));
-    expect(await isAutoLinkEnabled(engine)).toBe(false);
+    expect(await runWithEngine(isAutoLinkEnabled(), engine)).toBe(false);
   });
 
   test('"FALSE" (case-insensitive) -> false', async () => {
     const engine = makeFakeEngine(new Map([['auto_link', 'FALSE']]));
-    expect(await isAutoLinkEnabled(engine)).toBe(false);
+    expect(await runWithEngine(isAutoLinkEnabled(), engine)).toBe(false);
   });
 
   test('"0" -> false', async () => {
     const engine = makeFakeEngine(new Map([['auto_link', '0']]));
-    expect(await isAutoLinkEnabled(engine)).toBe(false);
+    expect(await runWithEngine(isAutoLinkEnabled(), engine)).toBe(false);
   });
 
   test('"no" -> false', async () => {
     const engine = makeFakeEngine(new Map([['auto_link', 'no']]));
-    expect(await isAutoLinkEnabled(engine)).toBe(false);
+    expect(await runWithEngine(isAutoLinkEnabled(), engine)).toBe(false);
   });
 
   test('"off" -> false', async () => {
     const engine = makeFakeEngine(new Map([['auto_link', 'off']]));
-    expect(await isAutoLinkEnabled(engine)).toBe(false);
+    expect(await runWithEngine(isAutoLinkEnabled(), engine)).toBe(false);
   });
 
   test('"true" -> true', async () => {
     const engine = makeFakeEngine(new Map([['auto_link', 'true']]));
-    expect(await isAutoLinkEnabled(engine)).toBe(true);
+    expect(await runWithEngine(isAutoLinkEnabled(), engine)).toBe(true);
   });
 
   test('"1" -> true', async () => {
     const engine = makeFakeEngine(new Map([['auto_link', '1']]));
-    expect(await isAutoLinkEnabled(engine)).toBe(true);
+    expect(await runWithEngine(isAutoLinkEnabled(), engine)).toBe(true);
   });
 
   test('whitespace and case: "  False  " -> false', async () => {
     const engine = makeFakeEngine(new Map([['auto_link', '  False  ']]));
-    expect(await isAutoLinkEnabled(engine)).toBe(false);
+    expect(await runWithEngine(isAutoLinkEnabled(), engine)).toBe(false);
   });
 
   test('garbage value -> true (fail-safe to default)', async () => {
     const engine = makeFakeEngine(new Map([['auto_link', 'garbage']]));
-    expect(await isAutoLinkEnabled(engine)).toBe(true);
+    expect(await runWithEngine(isAutoLinkEnabled(), engine)).toBe(true);
   });
 });
 
@@ -792,7 +790,7 @@ describe('isAutoLinkEnabled', () => {
  */
 function makeFixtureResolver(pages: Record<string, string>): SlugResolver {
   return {
-    async resolve(name: string, dirHint?: string | string[]) {
+    resolve: (name: string, dirHint?: string | string[]) => Effect.sync(() => {
       const hints = Array.isArray(dirHint) ? dirHint : (dirHint ? [dirHint] : []);
       // Already a slug — check if present.
       if (/^[a-z][a-z0-9-]*\/[a-z0-9][a-z0-9-]*$/.test(name)) {
@@ -805,7 +803,7 @@ function makeFixtureResolver(pages: Record<string, string>): SlugResolver {
         if (pages[candidate]) return candidate;
       }
       return null;
-    },
+    }),
   };
 }
 
@@ -824,9 +822,7 @@ describe('extractFrontmatterLinks — field-map coverage', () => {
   const resolver = makeFixtureResolver(pages);
 
   test('person.company → outgoing works_at', async () => {
-    const { candidates } = await extractFrontmatterLinks(
-      'people/pedro', 'person' as never, { company: 'Stripe' }, resolver,
-    );
+    const { candidates } = await Effect.runPromise(extractFrontmatterLinks('people/pedro', 'person' as never, { company: 'Stripe' }, resolver,));
     expect(candidates).toHaveLength(1);
     expect(candidates[0]).toMatchObject({
       fromSlug: 'people/pedro',
@@ -839,9 +835,7 @@ describe('extractFrontmatterLinks — field-map coverage', () => {
   });
 
   test('person.companies (array alias) → multiple works_at edges', async () => {
-    const { candidates } = await extractFrontmatterLinks(
-      'people/pedro', 'person' as never, { companies: ['Stripe', 'Brex'] }, resolver,
-    );
+    const { candidates } = await Effect.runPromise(extractFrontmatterLinks('people/pedro', 'person' as never, { companies: ['Stripe', 'Brex'] }, resolver,));
     expect(candidates).toHaveLength(2);
     for (const c of candidates) {
       expect(c.fromSlug).toBe('people/pedro');
@@ -851,9 +845,7 @@ describe('extractFrontmatterLinks — field-map coverage', () => {
   });
 
   test('company.key_people → INCOMING works_at (person → company)', async () => {
-    const { candidates } = await extractFrontmatterLinks(
-      'companies/stripe', 'company' as never, { key_people: ['Pedro', 'Garry'] }, resolver,
-    );
+    const { candidates } = await Effect.runPromise(extractFrontmatterLinks('companies/stripe', 'company' as never, { key_people: ['Pedro', 'Garry'] }, resolver,));
     expect(candidates).toHaveLength(2);
     for (const c of candidates) {
       // Incoming: from = resolved person, to = the page being written.
@@ -866,9 +858,7 @@ describe('extractFrontmatterLinks — field-map coverage', () => {
   });
 
   test('meeting.attendees → INCOMING attended (person → meeting)', async () => {
-    const { candidates } = await extractFrontmatterLinks(
-      'meetings/2026-04-03', 'meeting' as never, { attendees: ['Pedro', 'Garry'] }, resolver,
-    );
+    const { candidates } = await Effect.runPromise(extractFrontmatterLinks('meetings/2026-04-03', 'meeting' as never, { attendees: ['Pedro', 'Garry'] }, resolver,));
     expect(candidates).toHaveLength(2);
     for (const c of candidates) {
       expect(c.targetSlug).toBe('meetings/2026-04-03');
@@ -878,10 +868,8 @@ describe('extractFrontmatterLinks — field-map coverage', () => {
   });
 
   test('deal.investors (multi-dir hint) → INCOMING invested_in', async () => {
-    const { candidates } = await extractFrontmatterLinks(
-      'deal/riveter-seed', 'deal' as never,
-      { investors: ['Sequoia', 'Benchmark'] }, resolver,
-    );
+    const { candidates } = await Effect.runPromise(extractFrontmatterLinks('deal/riveter-seed', 'deal' as never,
+    { investors: ['Sequoia', 'Benchmark'] }, resolver,));
     expect(candidates).toHaveLength(2);
     for (const c of candidates) {
       expect(c.targetSlug).toBe('deal/riveter-seed');
@@ -891,9 +879,7 @@ describe('extractFrontmatterLinks — field-map coverage', () => {
   });
 
   test('source field → outgoing source edge', async () => {
-    const { candidates } = await extractFrontmatterLinks(
-      'people/pedro', 'person' as never, { source: 'meetings/2026-04-03' }, resolver,
-    );
+    const { candidates } = await Effect.runPromise(extractFrontmatterLinks('people/pedro', 'person' as never, { source: 'meetings/2026-04-03' }, resolver,));
     const src = candidates.find(c => c.linkType === 'source');
     expect(src).toBeDefined();
     expect(src!.fromSlug).toBe('people/pedro');
@@ -901,20 +887,16 @@ describe('extractFrontmatterLinks — field-map coverage', () => {
   });
 
   test('unresolvable name goes to unresolved list, not candidates', async () => {
-    const { candidates, unresolved } = await extractFrontmatterLinks(
-      'meetings/x', 'meeting' as never,
-      { attendees: ['Pedro', 'Unknown Person'] }, resolver,
-    );
+    const { candidates, unresolved } = await Effect.runPromise(extractFrontmatterLinks('meetings/x', 'meeting' as never,
+    { attendees: ['Pedro', 'Unknown Person'] }, resolver,));
     expect(candidates).toHaveLength(1);
     expect(unresolved).toHaveLength(1);
     expect(unresolved[0]).toEqual({ field: 'attendees', name: 'Unknown Person' });
   });
 
   test('bad types (number, null, empty) skipped silently', async () => {
-    const { candidates, unresolved } = await extractFrontmatterLinks(
-      'meetings/x', 'meeting' as never,
-      { attendees: [42, null, '', 'Pedro', { nothing: true }] }, resolver,
-    );
+    const { candidates, unresolved } = await Effect.runPromise(extractFrontmatterLinks('meetings/x', 'meeting' as never,
+    { attendees: [42, null, '', 'Pedro', { nothing: true }] }, resolver,));
     // Only 'Pedro' produces a candidate. 42/null/'' silently skipped.
     // Object without name/slug/title is skipped. No unresolved entry for skipped.
     expect(candidates).toHaveLength(1);
@@ -923,28 +905,22 @@ describe('extractFrontmatterLinks — field-map coverage', () => {
   });
 
   test('array of objects: uses .name, carries role into context', async () => {
-    const { candidates } = await extractFrontmatterLinks(
-      'deal/riveter-seed', 'deal' as never,
-      { investors: [{ name: 'Sequoia', role: 'lead' }] }, resolver,
-    );
+    const { candidates } = await Effect.runPromise(extractFrontmatterLinks('deal/riveter-seed', 'deal' as never,
+    { investors: [{ name: 'Sequoia', role: 'lead' }] }, resolver,));
     expect(candidates).toHaveLength(1);
     expect(candidates[0].context).toContain('Sequoia');
     expect(candidates[0].context).toContain('lead');
   });
 
   test('context enrichment — not bare field name', async () => {
-    const { candidates } = await extractFrontmatterLinks(
-      'companies/stripe', 'company' as never, { key_people: ['Pedro'] }, resolver,
-    );
+    const { candidates } = await Effect.runPromise(extractFrontmatterLinks('companies/stripe', 'company' as never, { key_people: ['Pedro'] }, resolver,));
     // Per plan Finding 7: context must include field + value, not bare 'frontmatter.key_people'.
     expect(candidates[0].context).toBe('frontmatter.key_people: Pedro');
   });
 
   test('pageType filter — field ignored on non-matching page', async () => {
     // `company` field only fires on person pages. On a concept page it's ignored.
-    const { candidates } = await extractFrontmatterLinks(
-      'concepts/x', 'concept' as never, { company: 'Stripe' }, resolver,
-    );
+    const { candidates } = await Effect.runPromise(extractFrontmatterLinks('concepts/x', 'concept' as never, { company: 'Stripe' }, resolver,));
     expect(candidates).toHaveLength(0);
   });
 });
@@ -979,13 +955,13 @@ describe('makeResolver — fallback chain', () => {
 
   test('step 1: slug passthrough', async () => {
     const engine = makeFakeEngine(['people/pedro']);
-    const r = makeResolver(engine);
+    const r = makePromiseResolver(engine);
     expect(await r.resolve('people/pedro')).toBe('people/pedro');
   });
 
   test('step 2: dir-hint construction', async () => {
     const engine = makeFakeEngine(['companies/stripe']);
-    const r = makeResolver(engine);
+    const r = makePromiseResolver(engine);
     expect(await r.resolve('Stripe', 'companies')).toBe('companies/stripe');
   });
 
@@ -994,13 +970,13 @@ describe('makeResolver — fallback chain', () => {
       ['companies/brex'],
       new Map([['Brex Inc', { slug: 'companies/brex', similarity: 0.8 }]]),
     );
-    const r = makeResolver(engine);
+    const r = makePromiseResolver(engine);
     expect(await r.resolve('Brex Inc', 'companies')).toBe('companies/brex');
   });
 
   test('batch mode NEVER calls searchKeyword (deterministic migration)', async () => {
     const engine = makeFakeEngine([]);
-    const r = makeResolver(engine, { mode: 'batch' });
+    const r = makePromiseResolver(engine, { mode: 'batch' });
     const result = await r.resolve('Unknown Name', 'companies');
     expect(result).toBeNull();
     const counts = (engine as any)._counts();
@@ -1009,7 +985,7 @@ describe('makeResolver — fallback chain', () => {
 
   test('cache: same name → single getPage call', async () => {
     const engine = makeFakeEngine(['people/pedro']);
-    const r = makeResolver(engine);
+    const r = makePromiseResolver(engine);
     await r.resolve('people/pedro');
     await r.resolve('people/pedro');
     await r.resolve('people/pedro');
@@ -1019,7 +995,7 @@ describe('makeResolver — fallback chain', () => {
 
   test('unresolvable → null (no dead link written)', async () => {
     const engine = makeFakeEngine([]);
-    const r = makeResolver(engine, { mode: 'batch' });
+    const r = makePromiseResolver(engine, { mode: 'batch' });
     expect(await r.resolve('Nonexistent Person', 'people')).toBeNull();
   });
 
@@ -1050,7 +1026,7 @@ describe('makeResolver — fallback chain', () => {
       'projects/struktura',
       'people/alice',
     ]);
-    const r = makeResolver(engine);
+    const r = makePromiseResolver(engine);
     expect(await r.resolveBasenameMatches!('struktura')).toEqual(['projects/struktura']);
   });
 
@@ -1060,9 +1036,9 @@ describe('makeResolver — fallback chain', () => {
       'archive/struktura',
       'notes/struktura',
     ]);
-    const r = makeResolver(engine);
+    const r = makePromiseResolver(engine);
     const out = await r.resolveBasenameMatches!('struktura');
-    expect(out.sort()).toEqual([
+    expect([...out].sort()).toEqual([
       'archive/struktura',
       'notes/struktura',
       'projects/struktura',
@@ -1071,7 +1047,7 @@ describe('makeResolver — fallback chain', () => {
 
   test('resolveBasenameMatches: case-insensitive fallback', async () => {
     const engine = makeFakeEngineWithSlugs(['companies/fast-weigh']);
-    const r = makeResolver(engine);
+    const r = makePromiseResolver(engine);
     // Raw `Fast-Weigh` does not match the lowercase tail, but the
     // lowercased+slugified key does — both should hit.
     expect(await r.resolveBasenameMatches!('fast-weigh')).toEqual(['companies/fast-weigh']);
@@ -1080,7 +1056,7 @@ describe('makeResolver — fallback chain', () => {
 
   test('resolveBasenameMatches: no matches returns []', async () => {
     const engine = makeFakeEngineWithSlugs(['projects/struktura']);
-    const r = makeResolver(engine);
+    const r = makePromiseResolver(engine);
     expect(await r.resolveBasenameMatches!('never-existed')).toEqual([]);
   });
 
@@ -1103,7 +1079,7 @@ describe('makeResolver — fallback chain', () => {
         return new Set(sid ? (bySource[sid] ?? []) : Object.values(bySource).flat());
       },
     } as unknown as BrainEngine;
-    const r = makeResolver(engine, { mode: 'batch', sourceId: 'src-a' });
+    const r = makePromiseResolver(engine, { mode: 'batch', sourceId: 'src-a' });
     const out = await r.resolveBasenameMatches!('struktura');
     expect(sawOpts).toEqual({ sourceId: 'src-a' });
     expect(out).toEqual(['projects/struktura']);          // src-a only
@@ -1121,15 +1097,15 @@ describe('makeResolver — fallback chain', () => {
         return new Set(['projects/struktura', 'archive/struktura']);
       },
     } as unknown as BrainEngine;
-    const r = makeResolver(engine, { mode: 'batch' });
+    const r = makePromiseResolver(engine, { mode: 'batch' });
     const out = await r.resolveBasenameMatches!('struktura');
     expect(sawOpts).toBeUndefined();                        // unscoped call
-    expect(out.sort()).toEqual(['archive/struktura', 'projects/struktura']);
+    expect([...out].sort()).toEqual(['archive/struktura', 'projects/struktura']);
   });
 
   test('resolveBasenameMatches: empty input returns []', async () => {
     const engine = makeFakeEngineWithSlugs(['projects/struktura']);
-    const r = makeResolver(engine);
+    const r = makePromiseResolver(engine);
     expect(await r.resolveBasenameMatches!('')).toEqual([]);
     expect(await r.resolveBasenameMatches!('   ')).toEqual([]);
   });
@@ -1139,7 +1115,7 @@ describe('makeResolver — fallback chain', () => {
       'projects/struktura',
       'archive/struktura',
     ]);
-    const r = makeResolver(engine);
+    const r = makePromiseResolver(engine);
     await r.resolveBasenameMatches!('struktura');
     await r.resolveBasenameMatches!('struktura');
     await r.resolveBasenameMatches!('struktura');
@@ -1154,16 +1130,16 @@ describe('makeResolver — fallback chain', () => {
       async findByTitleFuzzy() { return null; },
       async searchKeyword() { return []; },
     } as unknown as BrainEngine;
-    const r = makeResolver(engine);
+    const r = makePromiseResolver(engine);
     expect(await r.resolveBasenameMatches!('struktura')).toEqual([]);
   });
 
   test('resolveBasenameMatches: handles top-level slugs (no `/`)', async () => {
     const engine = makeFakeEngineWithSlugs(['struktura', 'notes/struktura']);
-    const r = makeResolver(engine);
+    const r = makePromiseResolver(engine);
     // Both should match because basename of `struktura` is `struktura`.
     const out = await r.resolveBasenameMatches!('struktura');
-    expect(out.sort()).toEqual(['notes/struktura', 'struktura']);
+    expect([...out].sort()).toEqual(['notes/struktura', 'struktura']);
   });
 });
 

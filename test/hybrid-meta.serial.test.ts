@@ -15,11 +15,13 @@
 
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
-import { hybridSearch } from '../src/core/search/hybrid.ts';
+import { hybridSearch, type HybridSearchServices } from '../src/core/search/hybrid.ts';
+import { makeHybridSearchServices } from '../src/core/search/engine-adapter.ts';
 import type { PageInput, HybridSearchMeta } from '../src/core/types.ts';
 import { runGatewayTest } from './helpers/ai-gateway.ts';
 
 let engine: PGLiteEngine;
+let services: HybridSearchServices;
 const savedKey = process.env.OPENAI_API_KEY;
 
 beforeAll(async () => {
@@ -32,6 +34,7 @@ beforeAll(async () => {
     compiled_truth: 'Alice Example is a test person for hybrid-meta tests.',
   };
   await engine.putPage('people/alice-example', page);
+  services = makeHybridSearchServices(engine);
 }, 30_000);
 
 afterAll(async () => {
@@ -42,7 +45,7 @@ afterAll(async () => {
 
 async function runWithMeta(query: string, opts: Parameters<typeof hybridSearch>[2] = {}): Promise<HybridSearchMeta | null> {
   let captured: HybridSearchMeta | null = null;
-  await runGatewayTest(hybridSearch(engine, query, { ...opts, onMeta: (meta) => { captured = meta; } }), {
+  await runGatewayTest(hybridSearch(services, query, { ...opts, onMeta: (meta) => { captured = meta; } }), {
     config: { credentials: {} },
   });
   return captured;
@@ -51,7 +54,7 @@ async function runWithMeta(query: string, opts: Parameters<typeof hybridSearch>[
 describe('hybridSearch return shape (v0.25.0 keeps SearchResult[])', () => {
   test('returns SearchResult[] (unchanged from Cathedral II contract)', async () => {
     delete process.env.OPENAI_API_KEY;
-    const out = await runGatewayTest(hybridSearch(engine, 'alice'), { config: { credentials: {} } });
+    const out = await runGatewayTest(hybridSearch(services, 'alice'), { config: { credentials: {} } });
     expect(Array.isArray(out)).toBe(true);
   });
 });
@@ -99,7 +102,7 @@ describe('hybridSearch onMeta callback — expansion_applied', () => {
 describe('onMeta callback omitted', () => {
   test('hybridSearch works without onMeta (existing Cathedral II callers unaffected)', async () => {
     delete process.env.OPENAI_API_KEY;
-    const out = await runGatewayTest(hybridSearch(engine, 'alice'), { config: { credentials: {} } });
+    const out = await runGatewayTest(hybridSearch(services, 'alice'), { config: { credentials: {} } });
     expect(Array.isArray(out)).toBe(true);
   });
 });

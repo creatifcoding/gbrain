@@ -6,12 +6,13 @@
  *   - src/commands/backlinks.ts           (filesystem walk, legacy)
  *   - src/core/operations.ts put_page     (auto-link post-hook)
  *
- * All functions are PURE (no DB access). The DB lives in the engine; these
- * utilities turn page content into candidates that callers persist via engine
- * methods. Auto-link config is the one impure helper (reads engine.getConfig).
+ * Pure parsing stays synchronous. Resolution and config reads are Effect
+ * operations backed by BrainStore; database drivers remain at adapter edges.
  */
 
-import type { BrainEngine } from './engine.ts';
+import { Effect } from 'effect';
+import type { BrainEngineError } from './effect/errors.ts';
+import { BrainStore } from './effect/services.ts';
 import type { PageType } from './types.ts';
 import { ensureWellFormed } from './text-safe.ts';
 
@@ -462,14 +463,14 @@ export interface PageLinksResult {
  * Within-page dedup: multiple mentions of the same (fromSlug, targetSlug,
  * linkType) tuple collapse to one candidate. First occurrence wins.
  */
-export async function extractPageLinks(
+export const extractPageLinks = Effect.fn('LinkExtraction.extractPageLinks')(function*<E, R>(
   slug: string,
   content: string,
   frontmatter: Record<string, unknown>,
   pageType: PageType,
-  resolver: SlugResolver,
+  resolver: SlugResolver<E, R>,
   opts: { globalBasename?: boolean; skipFrontmatter?: boolean } = {},
-): Promise<PageLinksResult> {
+) {
   const candidates: LinkCandidate[] = [];
 
   // 1. Markdown entity refs.
@@ -489,7 +490,7 @@ export async function extractPageLinks(
       // text inside `[[...]]` before any `|`), NOT the display alias
       // (ref.name = match[2]). `[[struktura|the project]]` must resolve
       // `struktura`, not "the project". The display text is for context only.
-      const matches = await resolver.resolveBasenameMatches(ref.slug);
+      const matches = yield* resolver.resolveBasenameMatches(ref.slug);
       if (matches.length === 0) continue;
       const idx = content.indexOf(ref.slug);
       const context = idx >= 0 ? excerpt(content, idx, 240) : ref.name;
@@ -552,7 +553,7 @@ export async function extractPageLinks(
   // path needed `resolveBasenameMatches` on the real resolver.
   let fmUnresolved: UnresolvedFrontmatterRef[] = [];
   if (!opts.skipFrontmatter) {
-    const fm = await extractFrontmatterLinks(slug, pageType, frontmatter, resolver);
+    const fm = yield* extractFrontmatterLinks(slug, pageType, frontmatter, resolver);
     candidates.push(...fm.candidates);
     fmUnresolved = fm.unresolved;
   }
@@ -574,7 +575,7 @@ export async function extractPageLinks(
     result.push(c);
   }
   return { candidates: result, unresolved: fmUnresolved };
-}
+});
 
 /**
  * Excerpt a window of `width` chars around `idx`, collapsed to one line.
@@ -798,14 +799,17 @@ export const FRONTMATTER_LINK_MAP: FrontmatterFieldMapping[] = [
 
 // ─── Slug resolver ──────────────────────────────────────────────
 
-export interface SlugResolver {
+export interface SlugResolver<E = never, R = never> {
   /**
    * Resolve a display name to a canonical slug.
    * Returns null when no match meets confidence threshold — callers should
    * skip (not write a dead link) and the unresolved name goes into the
    * extract/put_page summary so the user can see the gap.
    */
-  resolve(name: string, dirHint?: string | string[]): Promise<string | null>;
+  readonly resolve: (
+    name: string,
+    dirHint?: string | string[],
+  ) => Effect.Effect<string | null, E, R>;
   /**
    * Issue #972: return every slug whose basename (final `/`-segment, or
    * the whole slug if it has no `/`) matches `name`. Multi-match by
@@ -813,12 +817,13 @@ export interface SlugResolver {
    * `archive/struktura` returns both; the caller emits one graph edge
    * per result. Returns `[]` when no matches.
    *
-   * Optional so existing SlugResolver consumers (e.g. synthetic
-   * frontmatter-only resolvers) keep working without code changes.
+   * Optional so synthetic frontmatter-only resolvers remain small.
    * Implementations should make this cheap to call repeatedly within
    * a single extract run (build the index once, reuse it).
    */
-  resolveBasenameMatches?(name: string): Promise<string[]>;
+  readonly resolveBasenameMatches?: (
+    name: string,
+  ) => Effect.Effect<ReadonlyArray<string>, E, R>;
 }
 
 /**
@@ -885,120 +890,103 @@ export function queryBasenameIndex(idx: Map<string, string[]>, name: string): st
  * Callers never need to dedupe names themselves.
  */
 export function makeResolver(
-  engine: BrainEngine,
   opts: { mode: 'batch' | 'live'; sourceId?: string } = { mode: 'live' },
-): SlugResolver {
+): SlugResolver<BrainEngineError, BrainStore> {
   const cache = new Map<string, string | null>();
 
   const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9\s-]/g, '').trim().replace(/\s+/g, '-');
 
   // Issue #972: lazy-built basename → slug[] index for global-basename
   // resolution. Built on first call to `resolveBasenameMatches`; reused
-  // for the rest of the resolver instance's lifetime. Cost is bounded
-  // (one `engine.getAllSlugs()` call per extract run / put_page). The
-  // index keys BOTH the raw tail and the slugified-tail so a wikilink
-  // `[[Fast-Weigh]]` matches a page slugged `companies/fast-weigh` as
-  // well as `notes/Fast-Weigh`.
+  // for the rest of the resolver instance's lifetime.
   let basenameIndex: Map<string, string[]> | null = null;
-  async function ensureBasenameIndex(): Promise<Map<string, string[]>> {
+  const ensureBasenameIndex = Effect.fn('SlugResolver.ensureBasenameIndex')(function*() {
     if (basenameIndex !== null) return basenameIndex;
-    const idx = new Map<string, string[]>();
-    if (typeof engine.getAllSlugs !== 'function') {
-      basenameIndex = idx;
-      return idx;
-    }
-    try {
-      // Issue #972 (codex [P1]): scope the basename index to the resolver's
-      // source. getAllSlugs({sourceId}) keeps wikilink resolution from
-      // spanning unrelated sources — a bare [[name]] must NOT resolve to a
-      // same-tail page in a DIFFERENT source and create a cross-source edge.
-      // #972 is "global basename across folders," not "cross-source federation."
-      const all = await engine.getAllSlugs(opts.sourceId ? { sourceId: opts.sourceId } : undefined);
-      // Issue #972 (codex [P2] DRY): one shared index builder for all surfaces.
-      basenameIndex = buildBasenameIndex(all);
+    const store = yield* BrainStore;
+    if (typeof store.getAllSlugs !== 'function') {
+      basenameIndex = new Map();
       return basenameIndex;
-    } catch {
-      // Index build failed — empty map → resolveBasenameMatches finds
-      // nothing, resolver continues as if the flag was off. Never throw.
     }
-    basenameIndex = idx;
-    return idx;
-  }
+    const all = yield* store.getAllSlugs(
+      opts.sourceId ? { sourceId: opts.sourceId } : undefined,
+    ).pipe(Effect.catch(() => Effect.succeed(new Set<string>())));
+    basenameIndex = buildBasenameIndex(all);
+    return basenameIndex;
+  });
 
-  return {
-    async resolveBasenameMatches(name: string): Promise<string[]> {
-      // Issue #972 (codex [P2] DRY): shared query so resolver + FS + doctor
-      // return the same matches in the same stable order.
-      return queryBasenameIndex(await ensureBasenameIndex(), name);
+  const resolveBasenameMatches = Effect.fn('SlugResolver.resolveBasenameMatches')(
+    function*(name: string) {
+      return queryBasenameIndex(yield* ensureBasenameIndex(), name);
     },
+  );
 
-    async resolve(name: string, dirHint?: string | string[]): Promise<string | null> {
-      if (!name || typeof name !== 'string') return null;
-      const trimmed = name.trim();
-      if (!trimmed) return null;
+  const resolve = Effect.fn('SlugResolver.resolve')(function*(
+    name: string,
+    dirHint?: string | string[],
+  ) {
+    if (!name || typeof name !== 'string') return null;
+    const trimmed = name.trim();
+    if (!trimmed) return null;
 
-      const cacheKey = `${trimmed}\u0000${Array.isArray(dirHint) ? dirHint.join(',') : (dirHint || '')}`;
-      if (cache.has(cacheKey)) return cache.get(cacheKey)!;
+    const cacheKey = `${trimmed}\u0000${Array.isArray(dirHint) ? dirHint.join(',') : (dirHint || '')}`;
+    if (cache.has(cacheKey)) return cache.get(cacheKey)!;
 
-      const hints = Array.isArray(dirHint) ? dirHint : (dirHint ? [dirHint] : []);
+    const store = yield* BrainStore;
+    const hints = Array.isArray(dirHint) ? dirHint : (dirHint ? [dirHint] : []);
 
-      // Step 1: already a slug? (dir/name shape, lowercase, hyphenated)
-      if (/^[a-z][a-z0-9-]*\/[a-z0-9][a-z0-9-]*$/.test(trimmed)) {
-        const page = await engine.getPage(trimmed);
-        if (page) {
-          cache.set(cacheKey, trimmed);
-          return trimmed;
+    // Step 1: already a slug? (dir/name shape, lowercase, hyphenated)
+    if (/^[a-z][a-z0-9-]*\/[a-z0-9][a-z0-9-]*$/.test(trimmed)) {
+      const page = yield* store.getPage(trimmed);
+      if (page) {
+        cache.set(cacheKey, trimmed);
+        return trimmed;
+      }
+    }
+
+    // Step 2: dir-hint + slugify → exact getPage
+    const slugified = norm(trimmed);
+    for (const hint of hints) {
+      if (!hint) continue;
+      const candidate = `${hint}/${slugified}`;
+      const page = yield* store.getPage(candidate);
+      if (page) {
+        cache.set(cacheKey, candidate);
+        return candidate;
+      }
+    }
+
+    // Step 3: pg_trgm fuzzy title match — both modes.
+    const searchHints = hints.length > 0 ? hints : [undefined];
+    for (const hint of searchHints) {
+      const match = yield* store.findByTitleFuzzy(trimmed, hint, 0.55);
+      if (match) {
+        cache.set(cacheKey, match.slug);
+        return match.slug;
+      }
+    }
+
+    // Step 4: live-mode ONLY — fall back to keyword search. Search errors are
+    // deliberately fail-open because an unresolved link is a valid outcome.
+    if (opts.mode === 'live') {
+      const results = yield* store.searchKeyword(trimmed, { limit: 3 }).pipe(
+        Effect.catch(() => Effect.succeed([])),
+      );
+      if (results.length > 0 && results[0].score >= 0.8) {
+        const top = hints.length > 0
+          ? results.find(r => hints.some(h => r.slug.startsWith(`${h}/`)))
+          : results[0];
+        if (top) {
+          cache.set(cacheKey, top.slug);
+          return top.slug;
         }
       }
+    }
 
-      // Step 2: dir-hint + slugify → exact getPage
-      const slugified = norm(trimmed);
-      for (const hint of hints) {
-        if (!hint) continue;
-        const candidate = `${hint}/${slugified}`;
-        const page = await engine.getPage(candidate);
-        if (page) {
-          cache.set(cacheKey, candidate);
-          return candidate;
-        }
-      }
+    cache.set(cacheKey, null);
+    return null;
+  });
 
-      // Step 3: pg_trgm fuzzy title match — both modes. Tries each hint in
-      // order; first hint with a ≥0.55 similarity match wins. If no hints,
-      // try the whole pages table.
-      const searchHints = hints.length > 0 ? hints : [undefined];
-      for (const hint of searchHints) {
-        const match = await engine.findByTitleFuzzy(trimmed, hint, 0.55);
-        if (match) {
-          cache.set(cacheKey, match.slug);
-          return match.slug;
-        }
-      }
-
-      // Step 4: live-mode ONLY — fall back to hybrid search. expand: false
-      // is MANDATORY (see operations-query-hidden-haiku learning). Batch
-      // mode skips this step entirely to keep migration deterministic.
-      if (opts.mode === 'live') {
-        try {
-          const results = await engine.searchKeyword(trimmed, { limit: 3 });
-          if (results.length > 0 && results[0].score >= 0.8) {
-            // Filter by dir hint if provided.
-            const top = hints.length > 0
-              ? results.find(r => hints.some(h => r.slug.startsWith(`${h}/`)))
-              : results[0];
-            if (top) {
-              cache.set(cacheKey, top.slug);
-              return top.slug;
-            }
-          }
-        } catch { /* search errors are non-fatal; fall through to null */ }
-      }
-
-      // Null = unresolvable. Caller records for the unresolved report.
-      cache.set(cacheKey, null);
-      return null;
-    },
-  };
+  return { resolve, resolveBasenameMatches };
 }
 
 // ─── Frontmatter extractor ──────────────────────────────────────
@@ -1023,71 +1011,67 @@ export interface FrontmatterExtractResult {
  * Arrays of objects: uses the `name` or `slug` property (codex tension 6.3).
  * Non-string / non-object entries: silently skipped (log-only).
  */
-export async function extractFrontmatterLinks(
-  slug: string,
-  pageType: PageType,
-  frontmatter: Record<string, unknown>,
-  resolver: SlugResolver,
-): Promise<FrontmatterExtractResult> {
-  const candidates: LinkCandidate[] = [];
-  const unresolved: UnresolvedFrontmatterRef[] = [];
+export const extractFrontmatterLinks = Effect.fn('LinkExtraction.extractFrontmatterLinks')(
+  function*<E, R>(
+    slug: string,
+    pageType: PageType,
+    frontmatter: Record<string, unknown>,
+    resolver: SlugResolver<E, R>,
+  ) {
+    const candidates: LinkCandidate[] = [];
+    const unresolved: UnresolvedFrontmatterRef[] = [];
 
-  for (const mapping of FRONTMATTER_LINK_MAP) {
-    if (mapping.pageType && mapping.pageType !== pageType) continue;
-    for (const field of mapping.fields) {
-      const value = frontmatter[field];
-      if (value == null) continue;
-      const entries = Array.isArray(value) ? value : [value];
+    for (const mapping of FRONTMATTER_LINK_MAP) {
+      if (mapping.pageType && mapping.pageType !== pageType) continue;
+      for (const field of mapping.fields) {
+        const value = frontmatter[field];
+        if (value == null) continue;
+        const entries = Array.isArray(value) ? value : [value];
 
-      for (const entry of entries) {
-        // Extract the name to resolve. Strings pass through; objects use
-        // the `name` / `slug` / `title` field in that preference order.
-        let name: string | null = null;
-        let contextExtra = '';
-        if (typeof entry === 'string') {
-          name = entry;
-        } else if (entry && typeof entry === 'object') {
-          const obj = entry as Record<string, unknown>;
-          const n = obj.name ?? obj.slug ?? obj.title;
-          if (typeof n === 'string') {
-            name = n;
-            // Carry interesting object fields (role, title) into the context.
-            const extras: string[] = [];
-            if (typeof obj.role === 'string') extras.push(obj.role);
-            if (typeof obj.title === 'string' && obj.title !== n) extras.push(obj.title);
-            if (extras.length > 0) contextExtra = ` (${extras.join(', ')})`;
+        for (const entry of entries) {
+          let name: string | null = null;
+          let contextExtra = '';
+          if (typeof entry === 'string') {
+            name = entry;
+          } else if (entry && typeof entry === 'object') {
+            const obj = entry as Record<string, unknown>;
+            const n = obj.name ?? obj.slug ?? obj.title;
+            if (typeof n === 'string') {
+              name = n;
+              const extras: string[] = [];
+              if (typeof obj.role === 'string') extras.push(obj.role);
+              if (typeof obj.title === 'string' && obj.title !== n) extras.push(obj.title);
+              if (extras.length > 0) contextExtra = ` (${extras.join(', ')})`;
+            }
           }
+          if (!name) continue;
+
+          const resolved = yield* resolver.resolve(name, mapping.dirHint);
+          if (!resolved) {
+            unresolved.push({ field, name });
+            continue;
+          }
+
+          const fromSlug = mapping.direction === 'outgoing' ? slug : resolved;
+          const toSlug = mapping.direction === 'outgoing' ? resolved : slug;
+          const context = `frontmatter.${field}: ${name}${contextExtra}`;
+
+          candidates.push({
+            fromSlug,
+            targetSlug: toSlug,
+            linkType: mapping.type,
+            context,
+            linkSource: 'frontmatter',
+            originSlug: slug,
+            originField: field,
+          });
         }
-        if (!name) continue;   // skip numbers, nulls, malformed objects
-
-        const resolved = await resolver.resolve(name, mapping.dirHint);
-        if (!resolved) {
-          unresolved.push({ field, name });
-          continue;
-        }
-
-        // Outgoing: page → resolved. Incoming: resolved → page.
-        const fromSlug = mapping.direction === 'outgoing' ? slug : resolved;
-        const toSlug   = mapping.direction === 'outgoing' ? resolved : slug;
-        // Context enrichment (review Finding 7): readable in backlink panels
-        // and search snippets instead of bare `frontmatter.key_people`.
-        const context = `frontmatter.${field}: ${name}${contextExtra}`;
-
-        candidates.push({
-          fromSlug,
-          targetSlug: toSlug,
-          linkType: mapping.type,
-          context,
-          linkSource: 'frontmatter',
-          originSlug: slug,       // the page whose frontmatter created this edge
-          originField: field,
-        });
       }
     }
-  }
 
-  return { candidates, unresolved };
-}
+    return { candidates, unresolved };
+  },
+);
 
 // ─── Timeline parsing ───────────────────────────────────────────
 
@@ -1180,12 +1164,15 @@ function isValidDate(s: string): boolean {
  *
  * The config is stored as a string via engine.setConfig/getConfig.
  */
-export async function isAutoLinkEnabled(engine: BrainEngine): Promise<boolean> {
-  const val = await engine.getConfig('auto_link');
-  if (val == null) return true;
-  const normalized = val.trim().toLowerCase();
-  return !['false', '0', 'no', 'off'].includes(normalized);
-}
+export const isAutoLinkEnabled = Effect.fn('LinkExtraction.isAutoLinkEnabled')(
+  function*() {
+    const store = yield* BrainStore;
+    const val = yield* store.getConfig('auto_link');
+    if (val == null) return true;
+    const normalized = val.trim().toLowerCase();
+    return !['false', '0', 'no', 'off'].includes(normalized);
+  },
+);
 
 /**
  * Read the auto_timeline config flag. Defaults to TRUE (on by default).
@@ -1193,12 +1180,15 @@ export async function isAutoLinkEnabled(engine: BrainEngine): Promise<boolean> {
  * parses timeline entries from freshly-written content and inserts them
  * via addTimelineEntriesBatch.
  */
-export async function isAutoTimelineEnabled(engine: BrainEngine): Promise<boolean> {
-  const val = await engine.getConfig('auto_timeline');
-  if (val == null) return true;
-  const normalized = val.trim().toLowerCase();
-  return !['false', '0', 'no', 'off'].includes(normalized);
-}
+export const isAutoTimelineEnabled = Effect.fn('LinkExtraction.isAutoTimelineEnabled')(
+  function*() {
+    const store = yield* BrainStore;
+    const val = yield* store.getConfig('auto_timeline');
+    if (val == null) return true;
+    const normalized = val.trim().toLowerCase();
+    return !['false', '0', 'no', 'off'].includes(normalized);
+  },
+);
 
 /**
  * Read the `link_resolution.global_basename` config flag. Defaults to
@@ -1216,14 +1206,17 @@ export async function isAutoTimelineEnabled(engine: BrainEngine): Promise<boolea
  *
  * Closes https://github.com/garrytan/gbrain/issues/972.
  */
-export async function isGlobalBasenameEnabled(engine: BrainEngine): Promise<boolean> {
-  const envVal = process.env.GBRAIN_LINK_RESOLUTION_GLOBAL_BASENAME;
-  if (envVal != null) {
-    const normalized = envVal.trim().toLowerCase();
+export const isGlobalBasenameEnabled = Effect.fn('LinkExtraction.isGlobalBasenameEnabled')(
+  function*() {
+    const envVal = process.env.GBRAIN_LINK_RESOLUTION_GLOBAL_BASENAME;
+    if (envVal != null) {
+      const normalized = envVal.trim().toLowerCase();
+      return ['1', 'true', 'yes', 'on'].includes(normalized);
+    }
+    const store = yield* BrainStore;
+    const val = yield* store.getConfig('link_resolution.global_basename');
+    if (val == null) return false;
+    const normalized = val.trim().toLowerCase();
     return ['1', 'true', 'yes', 'on'].includes(normalized);
-  }
-  const val = await engine.getConfig('link_resolution.global_basename');
-  if (val == null) return false;
-  const normalized = val.trim().toLowerCase();
-  return ['1', 'true', 'yes', 'on'].includes(normalized);
-}
+  },
+);

@@ -1,12 +1,13 @@
 import { describe, expect, test } from 'bun:test';
 import { Effect } from 'effect';
-import type { Effect as EffectType } from 'effect';
+import type { Effect as EffectType, Layer as LayerType } from 'effect';
 
 import {
   OperationError,
   operationsByName,
   type Operation,
   type OperationContext,
+  type OperationServices,
 } from '../src/core/operations.ts';
 import { BudgetExhausted, BudgetTrackerService } from '../src/core/budget/budget-tracker.ts';
 
@@ -16,14 +17,13 @@ const EFFECT_SERVICES_MODULE_PATH = '../src/core/effect/services.ts';
 
 interface RuntimeModules {
   readonly runtime: {
-    readonly makeOperationServices: (engine: object) => unknown;
-    readonly operationServicesFor: (engine: object) => unknown;
+    readonly makeOperationServicesLayer: (engine: object) => LayerType.Layer<OperationServices>;
+    readonly operationServicesLayerFor: (engine: object) => LayerType.Layer<OperationServices>;
     readonly runHandler: (
-      services: unknown,
       operation: unknown,
       context: unknown,
       params: Record<string, unknown>,
-    ) => EffectType.Effect<unknown, unknown, never>;
+    ) => EffectType.Effect<unknown, unknown, OperationServices>;
   };
   readonly errors: {
     readonly BrainEngineError: new (input: {
@@ -106,7 +106,7 @@ describe('Effect operation runtime', () => {
     });
   });
 
-  test('memoizes operation services per engine while preserving the original context object through an Effect handler', async () => {
+  test('memoizes operation service Layers per engine while preserving the original context object through an Effect handler', async () => {
     const modules = await loadRuntimeModules();
     const engine = {
       kind: 'pglite' as const,
@@ -124,15 +124,20 @@ describe('Effect operation runtime', () => {
     const hostedCapability = new WeakMap<object, true>();
     hostedCapability.set(context, true);
 
-    const memoized = modules.runtime.operationServicesFor(engine);
-    expect(modules.runtime.operationServicesFor(engine)).toBe(memoized);
-    expect(modules.runtime.operationServicesFor(otherEngine)).not.toBe(memoized);
-    expect(modules.runtime.makeOperationServices(engine)).not.toBeUndefined();
+    const memoized = modules.runtime.operationServicesLayerFor(engine);
+    expect(modules.runtime.operationServicesLayerFor(engine)).toBe(memoized);
+    expect(modules.runtime.operationServicesLayerFor(otherEngine)).not.toBe(memoized);
+    expect(modules.runtime.makeOperationServicesLayer(engine)).not.toBeUndefined();
 
-    const result = await Effect.runPromise(modules.runtime.runHandler(memoized,
-    operation((receivedContext) => Effect.sync(() => hostedCapability.get(receivedContext) === true)),
-    context,
-    {},));
+    const result = await Effect.runPromise(
+      modules.runtime.runHandler(
+        operation((receivedContext) =>
+          Effect.sync(() => hostedCapability.get(receivedContext) === true)
+        ),
+        context,
+        {},
+      ).pipe(Effect.provide(memoized)),
+    );
 
     expect(result).toBe(true);
   });
@@ -145,24 +150,31 @@ describe('Effect operation runtime', () => {
         return null;
       },
     };
-    const failure = await rejectedBy(Effect.runPromise(modules.runtime.runHandler(modules.runtime.operationServicesFor(engine),
-    {
-      name: 'budgeted_gateway_operation',
-      description: 'Verifies the operation runtime owns the invocation budget.',
-      params: {},
-      requiresAiGateway: true,
-      handler: () => Effect.gen(function*() {
-        const budget = yield* BudgetTrackerService;
-        return yield* budget.reserve({
-          modelId: 'unpriced-model',
-          estimatedInputTokens: 1,
-          maxOutputTokens: 1,
-          kind: 'chat',
-        });
-      }),
-    } as unknown as Operation,
-    contextFor(engine),
-    { max_usd: 0.5 },)));
+    const operationLayer = modules.runtime.operationServicesLayerFor(engine);
+    const failure = await rejectedBy(
+      Effect.runPromise(
+        modules.runtime.runHandler(
+          {
+            name: 'budgeted_gateway_operation',
+            description: 'Verifies the operation runtime owns the invocation budget.',
+            params: {},
+            requiresAiGateway: true,
+            handler: () =>
+              Effect.gen(function*() {
+                const budget = yield* BudgetTrackerService;
+                return yield* budget.reserve({
+                  modelId: 'unpriced-model',
+                  estimatedInputTokens: 1,
+                  maxOutputTokens: 1,
+                  kind: 'chat',
+                });
+              }),
+          } as unknown as Operation,
+          contextFor(engine),
+          { max_usd: 0.5 },
+        ).pipe(Effect.provide(operationLayer)),
+      ),
+    );
 
     expect(failure).toBeInstanceOf(BudgetExhausted);
     expect(failure).toMatchObject({
@@ -172,7 +184,7 @@ describe('Effect operation runtime', () => {
     });
   });
 
-  test('executes an Effect handler against the operation service context', async () => {
+  test('executes an Effect handler against the operation service Layer', async () => {
     const modules = await loadRuntimeModules();
     const engine = {
       kind: 'postgres' as const,
@@ -181,14 +193,19 @@ describe('Effect operation runtime', () => {
       },
     };
     const context = contextFor(engine);
-    const services = modules.runtime.operationServicesFor(engine);
-    const effectResult = await Effect.runPromise(modules.runtime.runHandler(services,
-    operation(() => Effect.gen(function*() {
-      const store = yield* modules.services.BrainStore;
-      return store.getPage === undefined ? 'missing-store' : 'effect';
-    })),
-    context,
-    {},));
+    const operationLayer = modules.runtime.operationServicesLayerFor(engine);
+    const effectResult = await Effect.runPromise(
+      modules.runtime.runHandler(
+        operation(() =>
+          Effect.gen(function*() {
+            const store = yield* modules.services.BrainStore;
+            return store.getPage === undefined ? 'missing-store' : 'effect';
+          })
+        ),
+        context,
+        {},
+      ).pipe(Effect.provide(operationLayer)),
+    );
 
     expect(effectResult).toBe('effect');
   });
@@ -203,7 +220,7 @@ describe('Effect operation runtime', () => {
       },
     };
     const context = contextFor(engine);
-    const services = modules.runtime.operationServicesFor(engine);
+    const operationLayer = modules.runtime.operationServicesLayerFor(engine);
     const operationError = new OperationError('permission_denied', 'Denied.');
     const gbrainError = new modules.errors.BrainEngineError({
       reason: 'domain_method_failed',
@@ -217,10 +234,15 @@ describe('Effect operation runtime', () => {
       { name: 'GbrainError', effect: Effect.fail(gbrainError), expected: gbrainError },
       { name: 'defect', effect: Effect.die(defect), expected: defect },
     ]) {
-      const received = await rejectedBy(Effect.runPromise(modules.runtime.runHandler(services,
-      operation(() => fixture.effect),
-      context,
-      {},)));
+      const received = await rejectedBy(
+        Effect.runPromise(
+          modules.runtime.runHandler(
+            operation(() => fixture.effect),
+            context,
+            {},
+          ).pipe(Effect.provide(operationLayer)),
+        ),
+      );
       expect(received).toBe(fixture.expected);
     }
   });
@@ -246,14 +268,14 @@ describe('Effect operation runtime', () => {
         return 'false';
       },
     };
+    const operationLayer = modules.runtime.operationServicesLayerFor(engine);
 
     const result = await Effect.runPromise(
       modules.runtime.runHandler(
-        modules.runtime.operationServicesFor(engine),
         operationsByName.get_page,
         contextFor(engine),
         { slug: page.slug },
-      ),
+      ).pipe(Effect.provide(operationLayer)),
     );
 
     expect(result).toEqual({ ...page, tags: ['effect'] });
@@ -268,13 +290,21 @@ describe('Effect operation runtime', () => {
         throw new Error(rawMessage);
       },
     };
-    const failure = await rejectedBy(Effect.runPromise(modules.runtime.runHandler(modules.runtime.operationServicesFor(engine),
-    operation(() => Effect.gen(function*() {
-      const store = yield* modules.services.BrainStore;
-      return yield* store.getPage('private/page');
-    })),
-    contextFor(engine),
-    {},)));
+    const operationLayer = modules.runtime.operationServicesLayerFor(engine);
+    const failure = await rejectedBy(
+      Effect.runPromise(
+        modules.runtime.runHandler(
+          operation(() =>
+            Effect.gen(function*() {
+              const store = yield* modules.services.BrainStore;
+              return yield* store.getPage('private/page');
+            })
+          ),
+          contextFor(engine),
+          {},
+        ).pipe(Effect.provide(operationLayer)),
+      ),
+    );
 
     expect(failure).toMatchObject({
       _tag: 'BrainEngineError',

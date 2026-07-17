@@ -40,6 +40,7 @@ import { runWithAiGateway } from './ai-gateway-runtime.ts';
 import { runBrainstorm, BRAINSTORM_PROFILE } from '../core/brainstorm/orchestrator.ts';
 import type { GBrainConfig } from '../core/config.ts';
 import { loadConfig } from '../core/config.ts';
+import { makeBrainStorageLayerFromEngine } from '../core/effect/storage-layer.ts';
 
 export interface BrainstormEvalFixture {
   question: string;
@@ -348,7 +349,7 @@ export async function runEvalBrainstorm(engine: BrainEngine, args: string[]): Pr
           question: fix.question,
           profile: BRAINSTORM_PROFILE,
           skipCostPreview: true,
-        }),
+        }).pipe(Effect.provide(makeBrainStorageLayerFromEngine(engine))),
       );
       const summary = summarizeFixture(fix.question, result, realSlugs);
       perFixture.push(summary);

@@ -20,6 +20,7 @@
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { hybridSearch } from '../../src/core/search/hybrid.ts';
+import { makeHybridSearchServices } from '../../src/core/search/engine-adapter.ts';
 import {
   buildVectorCastFragment,
   EmbeddingColumnNotRegisteredError,
@@ -190,7 +191,7 @@ describe('hybridSearch + resolver — unknown column at entry (D11)', () => {
 
     let threw: Error | null = null;
     try {
-      await runGatewayTest(hybridSearch(engine, 'cats', {
+      await runGatewayTest(hybridSearch(makeHybridSearchServices(engine), 'cats', {
         embeddingColumn: 'nonexistent_column',
         limit: 5,
       }));

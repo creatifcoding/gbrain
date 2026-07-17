@@ -11,7 +11,7 @@ import type { BrainEngine } from '../core/engine.ts';
 import { operations, OperationError } from '../core/operations.ts';
 import type { Operation, OperationContext, AuthInfo } from '../core/operations.ts';
 import { loadConfig } from '../core/config.ts';
-import { operationServicesFor, runHandler } from '../core/effect/operation-runtime.ts';
+import { operationServicesLayerFor, runHandler } from '../core/effect/operation-runtime.ts'
 
 export interface ToolResult {
   content: { type: 'text'; text: string }[];
@@ -260,7 +260,7 @@ export const dispatchToolCall = Effect.fn('Mcp.dispatchToolCall')(
     }
 
     const ctx = buildOperationContext(engine, safeParams, opts);
-    const exit = yield* Effect.exit(runHandler(operationServicesFor(engine), op, ctx, safeParams));
+    const exit = yield* Effect.exit(runHandler(op, ctx, safeParams).pipe(Effect.provide(operationServicesLayerFor(engine))));
     if (Exit.isFailure(exit)) {
       const error = Cause.squash(exit.cause);
       if (error instanceof OperationError) {

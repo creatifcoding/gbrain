@@ -17,6 +17,7 @@
 import { Effect } from 'effect';
 import type { BrainEngine } from '../../core/engine.ts';
 import { hybridSearch } from '../../core/search/hybrid.ts';
+import { makeHybridSearchServices } from '../../core/search/engine-adapter.ts';
 import type { CodeQuestion, RetrievalStrategy } from './harness.ts';
 
 // ─────────────────────────────────────────────────────────────────
@@ -33,7 +34,7 @@ export class BaselineStrategy implements RetrievalStrategy {
     const sourceId = this.sourceId;
     return Effect.fn('CodeRetrieval.BaselineStrategy.retrieve')(function*() {
       const startedAt = Date.now();
-      const results = yield* hybridSearch(engine, question.query, {
+      const results = yield* hybridSearch(makeHybridSearchServices(engine), question.query, {
         limit: Math.max(k * 3, 10),
         expansion: false,
         sourceId,

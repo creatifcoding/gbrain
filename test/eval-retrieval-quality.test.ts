@@ -13,12 +13,14 @@ import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { readFileSync } from 'fs';
 import { join } from 'path';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
-import { hybridSearch } from '../src/core/search/hybrid.ts';
+import { hybridSearch, type HybridSearchServices } from '../src/core/search/hybrid.ts';
+import { makeHybridSearchServices } from '../src/core/search/engine-adapter.ts';
 import { parseQuestionsJsonl, runRetrievalQuality, evaluateGate, type SearchFn } from '../src/eval/retrieval-quality/harness.ts';
 import { runGatewayTest } from './helpers/ai-gateway.ts';
 import type { ChunkInput } from '../src/core/types.ts';
 
 let engine: PGLiteEngine;
+let services: HybridSearchServices;
 
 async function seedPage(slug: string, title: string, type: string, chunks: string[], aliases: string[] = []) {
   await engine.putPage(slug, { type: type as never, title, compiled_truth: chunks.join('\n') });
@@ -55,6 +57,7 @@ beforeAll(async () => {
     'person',
     ['Alice works on the civic feedback platform and gathers resident input.'],
   );
+  services = makeHybridSearchServices(engine);
 });
 
 afterAll(async () => {
@@ -68,7 +71,7 @@ describe('NamedThingBench gate (hermetic)', () => {
     );
     const searchFn: SearchFn = async (q) => {
       const rs = await runGatewayTest(
-        hybridSearch(engine, q, { limit: 10, sourceId: 'default' }),
+        hybridSearch(services, q, { limit: 10, sourceId: 'default' }),
         { provider: { embed: async () => { throw new Error('stub: no embed in NamedThingBench test'); } } },
       );
       return rs.map((r) => r.slug);
@@ -91,7 +94,7 @@ describe('NamedThingBench gate (hermetic)', () => {
 
   test('hard-negative: the named projects do NOT surface for an unrelated query', async () => {
     const rs = await runGatewayTest(
-      hybridSearch(engine, 'quarterly tax filing checklist', { limit: 10, sourceId: 'default' }),
+      hybridSearch(services, 'quarterly tax filing checklist', { limit: 10, sourceId: 'default' }),
       { provider: { embed: async () => { throw new Error('stub: no embed in NamedThingBench test'); } } },
     );
     const slugs = rs.map((r) => r.slug);

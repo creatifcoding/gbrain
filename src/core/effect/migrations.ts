@@ -15,11 +15,7 @@ import {
   type BrainReservedSessionService,
 } from './services.ts';
 
-/**
- * An explicitly supplied migration plan. The production registry stays in the
- * legacy migration module; this adapter owns only the Effect-facing execution
- * boundary and therefore accepts the plan from its composition root.
- */
+/** An explicitly supplied, Effect-native migration plan. */
 export interface BrainMigrationPlanStep {
   readonly version: number;
   readonly name: string;
@@ -68,41 +64,13 @@ const migrationFailure = (
   }
 };
 
-/**
- * Adapts one callback/Promise-shaped engine operation into an interruptible
- * Effect. The callback signal is the caller fiber's signal, so legacy engine
- * work can be cancelled without turning an abort into a database failure.
- */
-function legacyEffect<A>(
+/** Adapts the owned engine's async driver methods into interruptible Effects. */
+function enginePromiseEffect<A>(
   execute: (signal: AbortSignal) => Promise<A>,
 ): Effect.Effect<A, unknown> {
-  return Effect.callback((resume, signal) => {
-    if (signal.aborted) {
-      resume(Effect.interrupt);
-      return;
-    }
-
-    let pending: Promise<A>;
-    try {
-      pending = execute(signal);
-    } catch (error) {
-      resume(signal.aborted ? Effect.interrupt : Effect.fail(error));
-      return;
-    }
-
-    const onAbort = () => resume(Effect.interrupt);
-    signal.addEventListener('abort', onAbort, { once: true });
-    void pending.then(
-      (value) => {
-        signal.removeEventListener('abort', onAbort);
-        resume(Effect.succeed(value));
-      },
-      (error) => {
-        signal.removeEventListener('abort', onAbort);
-        resume(signal.aborted ? Effect.interrupt : Effect.uninterruptible(Effect.fail(error)));
-      },
-    );
-    return Effect.promise(() => pending.then(() => undefined, () => undefined));
+  return Effect.tryPromise({
+    try: execute,
+    catch: (error) => error,
   });
 }
 
@@ -110,10 +78,7 @@ function currentVersion(
   engine: BrainEngine,
   operation: 'hasPending' | 'runPending' | 'tryRunPending',
 ): Effect.Effect<number, BrainEngineError> {
-  return legacyEffect((signal) => {
-    if (signal.aborted) return Promise.reject(signal.reason);
-    return engine.getConfig('version');
-  }).pipe(
+  return enginePromiseEffect(() => engine.getConfig('version')).pipe(
     Effect.map((version) => {
       const parsed = Number.parseInt(version ?? '0', 10);
       return Number.isFinite(parsed) ? parsed : 0;
@@ -143,7 +108,7 @@ function executeTransactionalSql(
   migration: BrainMigrationPlanStep,
   sql: string,
 ): Effect.Effect<void, unknown> {
-  return legacyEffect(async (signal) => {
+  return enginePromiseEffect(async (signal) => {
     await engine.transaction(
       async (transaction) => transaction.runMigration(migration.version, sql),
       { signal },
@@ -160,7 +125,7 @@ function executeReservedSql(
   engine: BrainEngine,
   sql: string,
 ): Effect.Effect<void, unknown> {
-  return legacyEffect(async (signal) => {
+  return enginePromiseEffect(async (signal) => {
     await engine.withReservedConnection(async (connection) => {
       await connection.executeRaw("SET statement_timeout = '600000'", undefined, { signal });
       await connection.executeRaw(sql, undefined, { signal });
@@ -232,10 +197,9 @@ function runPending(
         );
       }
 
-      yield* legacyEffect((signal) => {
-        if (signal.aborted) return Promise.reject(signal.reason);
-        return engine.setConfig('version', String(migration.version));
-      }).pipe(
+      yield* enginePromiseEffect(() =>
+        engine.setConfig('version', String(migration.version))
+      ).pipe(
         Effect.catch((error) => Effect.fail(migrationFailure(error, 'runPending'))),
       );
     }
@@ -276,10 +240,7 @@ function tryRunPending(
   plan: BrainMigrationPlan,
   attempt = 1,
 ): Effect.Effect<BrainMigrationTryResult, BrainEngineError, unknown> {
-  return legacyEffect((signal) => {
-    if (signal.aborted) return Promise.reject(signal.reason);
-    return engine.initSchema();
-  }).pipe(
+  return enginePromiseEffect(() => engine.initSchema()).pipe(
     Effect.andThen(() => runPending(engine, reservedSession, plan)),
     Effect.map((result) => ({
       ...result,

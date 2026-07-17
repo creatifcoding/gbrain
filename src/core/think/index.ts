@@ -20,6 +20,7 @@
 import type Anthropic from '@anthropic-ai/sdk';
 import { Effect } from 'effect';
 import type { BrainEngine, SynthesisEvidenceInput } from '../engine.ts';
+import { BrainSql, BrainStore, type BrainStoreService } from '../effect/services.ts';
 import type { SearchResult } from '../types.ts';
 import { runGather, renderPagesBlock, takesHitToTakeForPrompt, type ThinkGatherResult } from './gather.ts';
 import { renderTakesBlock } from './sanitize.ts';
@@ -182,25 +183,27 @@ function tryParseJSON(text: string): unknown {
 
 /**
  * Persist citations into synthesis_evidence. Resolves slugs to page_ids
- * via the engine. Pages that don't exist in the brain are skipped + warn'd.
+ * through BrainSql. Pages that don't exist in the brain are skipped + warn'd.
  * Pages without a row_num are page-level citations and are NOT persisted
  * (synthesis_evidence is a take→synthesis FK; page-level citations live in
  * the answer body's [slug] markers only).
  */
 const persistCitations = Effect.fn('Think.persistCitations')(function*(
-  engine: BrainEngine,
   synthesisPageId: number,
   citations: ParsedCitation[],
 ) {
+  const sql = yield* BrainSql;
+  const store = yield* BrainStore;
   const warnings: string[] = [];
   const slugToPageId = new Map<string, number>();
   for (const citation of citations) {
     if (citation.row_num === null || slugToPageId.has(citation.page_slug)) continue;
-    const rows = yield* Effect.tryPromise(() => engine.executeRaw<{ id: number }>(
+    const rows = yield* sql.query(
       'SELECT id FROM pages WHERE slug = $1 LIMIT 1',
       [citation.page_slug],
-    ));
-    if (rows[0]) slugToPageId.set(citation.page_slug, rows[0].id);
+    );
+    const pageId = rows[0]?.id;
+    if (typeof pageId === 'number') slugToPageId.set(citation.page_slug, pageId);
   }
   const evidenceInputs: SynthesisEvidenceInput[] = [];
   for (const citation of citations) {
@@ -218,7 +221,7 @@ const persistCitations = Effect.fn('Think.persistCitations')(function*(
     });
   }
   if (evidenceInputs.length === 0) return { inserted: 0, warnings };
-  const inserted = yield* Effect.tryPromise(() => engine.addSynthesisEvidence(evidenceInputs));
+  const inserted = yield* store.addSynthesisEvidence(evidenceInputs);
   return { inserted, warnings };
 });
 
@@ -355,9 +358,9 @@ export const runThink = Effect.fn('Think.runThink')(function*(engine: BrainEngin
 });
 
 export const persistSynthesis = Effect.fn('Think.persistSynthesis')(function*(
-  engine: BrainEngine,
   result: ThinkResult,
 ) {
+  const store = yield* BrainStore;
   if (result.synthesisOk === false) {
     return { slug: '', evidenceInserted: 0, warnings: ['SYNTHESIS_EMPTY_NOT_PERSISTED'] };
   }
@@ -376,7 +379,7 @@ export const persistSynthesis = Effect.fn('Think.persistSynthesis')(function*(
     '',
     result.gaps.length > 0 ? `## Gaps\n\n${result.gaps.map((gap) => `- ${gap}`).join('\n')}` : '',
   ].filter(Boolean).join('\n');
-  const page = yield* Effect.tryPromise(() => engine.putPage(slug, {
+  const page = yield* store.putPage(slug, {
     title: result.question.slice(0, 200),
     type: 'synthesis',
     compiled_truth: body,
@@ -388,8 +391,8 @@ export const persistSynthesis = Effect.fn('Think.persistSynthesis')(function*(
       pages_gathered: result.pagesGathered,
       takes_gathered: result.takesGathered,
     },
-  }));
-  const persisted = yield* persistCitations(engine, page.id, result.citations);
+  });
+  const persisted = yield* persistCitations(page.id, result.citations);
   return { slug, evidenceInserted: persisted.inserted, warnings: persisted.warnings };
 });
 
@@ -454,6 +457,7 @@ const loadThinkOptionalContext = Effect.fn('Think.loadOptionalContext')(function
   opts: RunThinkOpts,
   retrievedSlugs: string[],
 ) {
+  const store = yield* BrainStore;
   const warnings: string[] = [];
   let calibration: { holder: string; patternStatements: string[]; activeBiasTags: string[]; brier?: number | null } | undefined;
   if (opts.withCalibration) {
@@ -473,7 +477,7 @@ const loadThinkOptionalContext = Effect.fn('Think.loadOptionalContext')(function
       warnings.push('NO_CALIBRATION_PROFILE');
     }
   }
-  const trajectoryEnabled = yield* Effect.tryPromise(() => readThinkTrajectoryEnabled(engine));
+  const trajectoryEnabled = yield* readThinkTrajectoryEnabled(store);
   if (opts.withTrajectory === false || !trajectoryEnabled) {
     return { calibration, trajectoryBlock: '', trajectoryPointsCount: 0, warnings };
   }
@@ -494,14 +498,14 @@ const loadThinkOptionalContext = Effect.fn('Think.loadOptionalContext')(function
     }
     const resolved = resolvedResult.success;
     if (!resolved || resolved.source === 'fallback_slugify' || seen.has(resolved.slug)) continue;
-    const pointsResult = yield* Effect.tryPromise(() => engine.findTrajectory({
+    const pointsResult = yield* store.findTrajectory({
       entitySlug: resolved.slug,
       ...(opts.sourceId !== undefined ? { sourceId: opts.sourceId } : {}),
       ...(opts.allowedSources !== undefined ? { sourceIds: opts.allowedSources } : {}),
       ...(opts.remote !== undefined ? { remote: opts.remote } : {}),
       kind: 'all',
       limit: 100,
-    })).pipe(Effect.result);
+    }).pipe(Effect.result);
     if (pointsResult._tag === 'Failure') {
       warnings.push(`TRAJECTORY_INJECTION_FAILED: ${errorMessage(pointsResult.failure)}`);
       continue;
@@ -514,14 +518,14 @@ const loadThinkOptionalContext = Effect.fn('Think.loadOptionalContext')(function
   return { calibration, trajectoryBlock: blocks.join('\n\n'), trajectoryPointsCount, warnings };
 });
 
-async function readThinkTrajectoryEnabled(engine: BrainEngine): Promise<boolean> {
-  try {
-    const value = await engine.getConfig('think.trajectory_enabled');
-    return value === null || value === undefined || !['false', '0', 'no', 'off'].includes(value.trim().toLowerCase());
-  } catch {
-    return true;
-  }
-}
+const readThinkTrajectoryEnabled = Effect.fn('Think.readTrajectoryEnabled')(function*(
+  store: BrainStoreService,
+) {
+  const valueResult = yield* store.getConfig('think.trajectory_enabled').pipe(Effect.result);
+  if (valueResult._tag === 'Failure') return true;
+  const value = valueResult.success;
+  return value === null || value === undefined || !['false', '0', 'no', 'off'].includes(value.trim().toLowerCase());
+});
 
 function chatResultToMessage(result: ChatResult, model: string): Anthropic.Message {
   return {

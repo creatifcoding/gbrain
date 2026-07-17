@@ -12,13 +12,14 @@ import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { resetPgliteState } from './helpers/reset-pglite.ts';
 import { operations, operationsByName, type OperationContext } from '../src/core/operations.ts';
 import { loadTrend, writeRunRow } from '../src/core/eval-contradictions/trends.ts';
+import { makeBrainStorageLayerFromEngine } from '../src/core/effect/storage-layer.ts';
 import type { ProbeReport } from '../src/core/eval-contradictions/types.ts';
 import { runOp } from './helpers/operations.ts';
 
-const loadTrendTest = (...args: Parameters<typeof loadTrend>) =>
-  Effect.runPromise(loadTrend(...args));
-const writeRunRowTest = (...args: Parameters<typeof writeRunRow>) =>
-  Effect.runPromise(writeRunRow(...args));
+const loadTrendTest = (eng: PGLiteEngine, ...args: Parameters<typeof loadTrend>) =>
+  Effect.runPromise(loadTrend(...args).pipe(Effect.provide(makeBrainStorageLayerFromEngine(eng))));
+const writeRunRowTest = (eng: PGLiteEngine, ...args: Parameters<typeof writeRunRow>) =>
+  Effect.runPromise(writeRunRow(...args).pipe(Effect.provide(makeBrainStorageLayerFromEngine(eng))));
 
 /** Minimal OperationContext for hermetic op-handler tests. */
 function mkCtx(): OperationContext {

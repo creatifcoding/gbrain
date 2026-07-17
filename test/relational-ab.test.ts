@@ -15,7 +15,8 @@
 
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
-import { hybridSearch } from '../src/core/search/hybrid.ts';
+import { hybridSearch, type HybridSearchServices } from '../src/core/search/hybrid.ts';
+import { makeHybridSearchServices } from '../src/core/search/engine-adapter.ts';
 import { runRetrievalQuality, parseQuestionsJsonl, type SearchFn } from '../src/eval/retrieval-quality/harness.ts';
 import { seedRelationalCorpus, RELATIONAL_QUESTIONS } from './fixtures/retrieval-quality/relational/corpus.ts';
 import { readFileSync } from 'fs';
@@ -23,19 +24,21 @@ import { join } from 'path';
 import { runGatewayTest } from './helpers/ai-gateway.ts';
 
 let eng: PGLiteEngine;
+let services: HybridSearchServices;
 
 beforeAll(async () => {
   eng = new PGLiteEngine();
   await eng.connect({});
   await eng.initSchema();
   await seedRelationalCorpus(eng);
+  services = makeHybridSearchServices(eng);
 }, 60_000);
 
 afterAll(async () => { await eng.disconnect(); });
 
 const searchFnWith = (relationalRetrieval: boolean): SearchFn => async (q) => {
   const results = await runGatewayTest(
-    hybridSearch(eng, q, { limit: 10, relationalRetrieval, expansion: false }),
+    hybridSearch(services, q, { limit: 10, relationalRetrieval, expansion: false }),
     { config: { credentials: {} } },
   );
   return results.map(r => r.slug);

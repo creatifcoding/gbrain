@@ -21,8 +21,9 @@
  * the RRF-deduped pipeline.
  */
 
-import type { BrainEngine } from '../engine.ts';
+import { Effect } from 'effect';
 import type { SearchResult } from '../types.ts';
+import type { BrainSqlService, BrainStoreService } from '../effect/services.ts';
 
 const MAX_WALK_DEPTH = 2;
 const NEIGHBOR_CAP_PER_HOP = 50;
@@ -34,6 +35,10 @@ export interface TwoPassOpts {
   nearSymbol?: string;
   /** Filter expansion to one source. When unset, crosses sources. */
   sourceId?: string;
+}
+export interface TwoPassServices {
+  readonly sql: Pick<BrainSqlService, 'query'>;
+  readonly store: Pick<BrainStoreService, 'getEdgesByChunk'>;
 }
 
 interface ChunkWithScore {
@@ -48,67 +53,64 @@ interface ChunkWithScore {
  * ID that lands in the walk window, keyed with a score that combines
  * the original anchor score with hop distance decay.
  */
-export async function expandAnchors(
-  engine: BrainEngine,
+export const expandAnchors = Effect.fn('Search.expandAnchors')(function* (
+  services: TwoPassServices,
   anchors: SearchResult[],
   opts: TwoPassOpts = {},
-): Promise<ChunkWithScore[]> {
+) {
   const depth = Math.min(Math.max(opts.walkDepth ?? 0, 0), MAX_WALK_DEPTH);
   if (depth === 0 && !opts.nearSymbol) {
-    return anchors.map(a => ({
-      chunk_id: a.chunk_id,
-      score: a.score,
+    return anchors.map((anchor) => ({
+      chunk_id: anchor.chunk_id,
+      score: anchor.score,
       hop: 0,
       source: 'anchor' as const,
     }));
   }
 
   const seen = new Map<number, ChunkWithScore>();
-  for (const a of anchors) {
-    seen.set(a.chunk_id, {
-      chunk_id: a.chunk_id,
-      score: a.score,
+  for (const anchor of anchors) {
+    seen.set(anchor.chunk_id, {
+      chunk_id: anchor.chunk_id,
+      score: anchor.score,
       hop: 0,
       source: 'anchor',
     });
   }
 
-  // --near-symbol: add chunks whose symbol_name_qualified matches as
-  // additional anchors. Best-effort — if none found, fall through.
-  //
-  // v0.34 (Codex finding #2): when opts.sourceId is set, scope the
-  // symbol lookup to that source. Pre-v0.34 this WAS unscoped despite the
-  // TwoPassOpts.sourceId field being declared — multi-source brains
-  // cross-contaminated structural retrieval. Now: opts.sourceId set →
-  // filter; undefined → cross-source (matches the documented contract).
   if (opts.nearSymbol) {
-    try {
-      const rows = opts.sourceId
-        ? await engine.executeRaw<{ id: number }>(
+    const symbolRows = yield* (
+      opts.sourceId
+        ? services.sql.query<{ id: number }>(
             `SELECT cc.id FROM content_chunks cc
              JOIN pages p ON p.id = cc.page_id
              WHERE cc.symbol_name_qualified = $1 AND p.source_id = $2
              LIMIT 50`,
             [opts.nearSymbol, opts.sourceId],
           )
-        : await engine.executeRaw<{ id: number }>(
-            `SELECT id FROM content_chunks WHERE symbol_name_qualified = $1 LIMIT 50`,
+        : services.sql.query<{ id: number }>(
+            `SELECT id FROM content_chunks
+             WHERE symbol_name_qualified = $1
+             LIMIT 50`,
             [opts.nearSymbol],
-          );
-      const baseScore = anchors.length > 0 ? anchors[0]!.score : 1.0;
-      for (const r of rows) {
-        if (!seen.has(r.id)) {
-          seen.set(r.id, { chunk_id: r.id, score: baseScore, hop: 0, source: 'anchor' });
-        }
+          )
+    ).pipe(Effect.catch(() => Effect.succeed([])));
+    const baseScore = anchors[0]?.score ?? 1.0;
+    for (const row of symbolRows) {
+      if (!seen.has(row.id)) {
+        seen.set(row.id, {
+          chunk_id: row.id,
+          score: baseScore,
+          hop: 0,
+          source: 'anchor',
+        });
       }
-    } catch {
-      // Ignore — execution continues without the near-symbol anchors.
     }
   }
 
-  // Walk N hops. Frontier advances each iteration; each expansion adds
-  // unseen chunks with decayed scores.
-  let frontier = Array.from(seen.values()).filter(c => c.hop === 0).map(c => c.chunk_id);
+  let frontier = Array.from(seen.values())
+    .filter((candidate) => candidate.hop === 0)
+    .map((candidate) => candidate.chunk_id);
   for (let hop = 1; hop <= depth; hop++) {
     if (frontier.length === 0) break;
     const nextFrontier = new Set<number>();
@@ -117,37 +119,24 @@ export async function expandAnchors(
     for (const chunkId of frontier) {
       const current = seen.get(chunkId);
       if (!current) continue;
+      const edges = yield* services.store.getEdgesByChunk(chunkId, {
+        direction: 'both',
+        limit: NEIGHBOR_CAP_PER_HOP,
+      }).pipe(Effect.catch(() => Effect.succeed([])));
 
-      let edges: import('../types.ts').CodeEdgeResult[] = [];
-      try {
-        edges = await engine.getEdgesByChunk(chunkId, {
-          direction: 'both',
-          limit: NEIGHBOR_CAP_PER_HOP,
-        });
-      } catch {
-        continue;
-      }
-
-      // Two kinds of neighbors to visit:
-      //   1. Resolved edges with to_chunk_id: direct chunk follow.
-      //   2. Unresolved edges (code_edges_symbol): resolve by
-      //      symbol_name_qualified = to_symbol_qualified, then follow.
       const directChunkIds: number[] = [];
       const unresolvedTargets: string[] = [];
-      for (const e of edges) {
-        if (e.to_chunk_id != null) directChunkIds.push(e.to_chunk_id);
-        else if (e.to_symbol_qualified) unresolvedTargets.push(e.to_symbol_qualified);
+      for (const edge of edges) {
+        if (edge.to_chunk_id != null) directChunkIds.push(edge.to_chunk_id);
+        else if (edge.to_symbol_qualified) {
+          unresolvedTargets.push(edge.to_symbol_qualified);
+        }
       }
-      // Resolve unresolved edges by looking up chunks whose
-      // symbol_name_qualified matches. One batch query per frontier node.
-      //
-      // v0.34 (Codex finding #2): scope by opts.sourceId when set. Pre-v0.34
-      // this lookup was unscoped, letting structural retrieval cross source
-      // boundaries silently in multi-source brains.
+
       if (unresolvedTargets.length > 0) {
-        try {
-          const resolved = opts.sourceId
-            ? await engine.executeRaw<{ id: number }>(
+        const resolved = yield* (
+          opts.sourceId
+            ? services.sql.query<{ id: number }>(
                 `SELECT cc.id FROM content_chunks cc
                  JOIN pages p ON p.id = cc.page_id
                  WHERE cc.symbol_name_qualified = ANY($1::text[])
@@ -155,29 +144,32 @@ export async function expandAnchors(
                  LIMIT ${NEIGHBOR_CAP_PER_HOP}`,
                 [unresolvedTargets, opts.sourceId],
               )
-            : await engine.executeRaw<{ id: number }>(
-                `SELECT id FROM content_chunks WHERE symbol_name_qualified = ANY($1::text[]) LIMIT ${NEIGHBOR_CAP_PER_HOP}`,
+            : services.sql.query<{ id: number }>(
+                `SELECT id FROM content_chunks
+                 WHERE symbol_name_qualified = ANY($1::text[])
+                 LIMIT ${NEIGHBOR_CAP_PER_HOP}`,
                 [unresolvedTargets],
-              );
-          for (const r of resolved) directChunkIds.push(r.id);
-        } catch {
-          // best-effort
-        }
+              )
+        ).pipe(Effect.catch(() => Effect.succeed([])));
+        for (const row of resolved) directChunkIds.push(row.id);
       }
 
-      for (const tid of directChunkIds) {
-        if (seen.has(tid)) continue;
-        const nbScore = current.score * decay;
-        seen.set(tid, { chunk_id: tid, score: nbScore, hop, source: 'neighbor' });
-        nextFrontier.add(tid);
+      for (const neighborId of directChunkIds) {
+        if (seen.has(neighborId)) continue;
+        seen.set(neighborId, {
+          chunk_id: neighborId,
+          score: current.score * decay,
+          hop,
+          source: 'neighbor',
+        });
+        nextFrontier.add(neighborId);
       }
     }
-
     frontier = Array.from(nextFrontier);
   }
 
   return Array.from(seen.values());
-}
+});
 
 /**
  * Fetch SearchResult rows for a set of chunk IDs. Used to hydrate
@@ -185,14 +177,21 @@ export async function expandAnchors(
  * expects. Missing chunk IDs (chunk deleted between the edge walk
  * and the fetch) are silently skipped.
  */
-export async function hydrateChunks(
-  engine: BrainEngine,
+export const hydrateChunks = Effect.fn('Search.hydrateChunks')(function* (
+  sql: Pick<BrainSqlService, 'query'>,
   chunkIds: number[],
-): Promise<SearchResult[]> {
+) {
   if (chunkIds.length === 0) return [];
-  const rows = await engine.executeRaw<{
-    slug: string; page_id: number; title: string; type: string; source_id: string;
-    chunk_id: number; chunk_index: number; chunk_text: string; chunk_source: string;
+  const rows = yield* sql.query<{
+    slug: string;
+    page_id: number;
+    title: string;
+    type: string;
+    source_id: string;
+    chunk_id: number;
+    chunk_index: number;
+    chunk_text: string;
+    chunk_source: string;
   }>(
     `SELECT p.slug, p.id as page_id, p.title, p.type, p.source_id,
             cc.id as chunk_id, cc.chunk_index, cc.chunk_text, cc.chunk_source
@@ -201,17 +200,17 @@ export async function hydrateChunks(
        WHERE cc.id = ANY($1::int[])`,
     [chunkIds],
   );
-  return rows.map((r) => ({
-    slug: r.slug,
-    page_id: r.page_id,
-    title: r.title,
-    type: r.type as import('../types.ts').PageType,
-    chunk_text: r.chunk_text,
-    chunk_source: r.chunk_source as 'compiled_truth' | 'timeline',
-    chunk_id: r.chunk_id,
-    chunk_index: r.chunk_index,
-    score: 0, // two-pass caller assigns scores.
+  return rows.map((row) => ({
+    slug: row.slug,
+    page_id: row.page_id,
+    title: row.title,
+    type: row.type as import('../types.ts').PageType,
+    chunk_text: row.chunk_text,
+    chunk_source: row.chunk_source as 'compiled_truth' | 'timeline',
+    chunk_id: row.chunk_id,
+    chunk_index: row.chunk_index,
+    score: 0,
     stale: false,
-    source_id: r.source_id,
+    source_id: row.source_id,
   } as SearchResult));
-}
+});

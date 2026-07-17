@@ -29,6 +29,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { Effect, Result } from 'effect';
 import type { BrainEngine } from '../engine.ts';
+import { BrainStore } from '../effect/services.ts';
 import { loadBenchmark } from './benchmark.ts';
 import { D_SEL_MIN_SIZE } from './types.ts';
 import type { BenchmarkTask } from './types.ts';
@@ -55,8 +56,9 @@ export function capturePath(skillName: string, runId: string): string {
 }
 
 /** Read the opt-in flag. Default false. */
-export const isCaptureEnabled = Effect.fn('Skillopt.isCaptureEnabled')(function*(engine: BrainEngine) {
-  const result = yield* Effect.result(Effect.tryPromise(() => engine.getConfig(CAPTURE_CONFIG_KEY)));
+export const isCaptureEnabled = Effect.fn('Skillopt.isCaptureEnabled')(function*() {
+  const store = yield* BrainStore;
+  const result = yield* Effect.result(store.getConfig(CAPTURE_CONFIG_KEY));
   return Result.isSuccess(result) && result.success === 'true';
 });
 

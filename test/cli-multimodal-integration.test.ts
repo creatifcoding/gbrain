@@ -1,41 +1,15 @@
-// v0.28.11 (PR #719, D5): cli connectEngine() DB→gateway plumbing.
-//
-// The unit tests for loadConfigWithEngine and embedMultimodal cover their
-// own contracts but don't exercise the cli.ts glue that ties them together.
-// Codex F3 flagged this as the actual bug site. This file drives the same
-// merge + reconfigure sequence connectEngine() runs and asserts the gateway
-// observed the DB-set value through buildGatewayConfig.
-//
-// PGLite-only: in-memory engine, no DATABASE_URL needed.
+// v0.28.11 (PR #719, D5): DB-derived multimodal configuration reaches the
+// command-scoped AI gateway layer without mutating process-global gateway state.
 
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
-import { PGLiteEngine } from '../src/core/pglite-engine.ts';
-import { loadConfigWithEngine, type GBrainConfig } from '../src/core/config.ts';
-import {
-  configureGateway,
-  getEmbeddingModel,
-  getMultimodalModel,
-  resetGateway,
-} from '../src/core/ai/gateway.ts';
-import type { AIGatewayConfig } from '../src/core/ai/types.ts';
+import { Effect, Layer, Redacted } from 'effect';
 
-// Mirror the cli.ts buildGatewayConfig helper exactly. Keeping a copy here
-// (instead of exporting from cli.ts) is intentional: the test asserts the
-// shape of the contract, not the helper's identity. If cli.ts drifts, the
-// e2e behavior these tests care about (DB-set value lands in gateway) still
-// holds, but a helper-shape test would also catch the drift in PR review.
-function buildGatewayConfig(c: GBrainConfig): AIGatewayConfig {
-  return {
-    embedding_model: c.embedding_model,
-    embedding_dimensions: c.embedding_dimensions,
-    embedding_multimodal_model: c.embedding_multimodal_model,
-    expansion_model: c.expansion_model,
-    chat_model: c.chat_model,
-    chat_fallback_chain: c.chat_fallback_chain,
-    base_urls: c.provider_base_urls,
-    env: { ...process.env },
-  };
-}
+import { AiGateway, makeAiGatewayLayer } from '../src/core/ai/gateway.ts';
+import { buildGatewayConfig } from '../src/core/ai/build-gateway-config.ts';
+import { loadConfigWithEngine, type GBrainConfig } from '../src/core/config.ts';
+import { PGLiteEngine } from '../src/core/pglite-engine.ts';
+import type { AIGatewayConfig } from '../src/core/ai/types.ts';
+import { makeGatewayTestDependencies } from './helpers/ai-gateway.ts';
 
 let engine: PGLiteEngine;
 
@@ -50,15 +24,51 @@ afterAll(async () => {
 });
 
 beforeEach(async () => {
-  resetGateway();
-  // Clear any prior config rows so tests are independent. setConfig with
-  // empty string is treated as undefined by loadConfigWithEngine (per
-  // dbStr semantics), so this is safe to call between tests.
+  // Empty strings are treated as undefined by loadConfigWithEngine, so this
+  // removes DB-plane state without creating a second gateway lifecycle.
   await engine.setConfig('embedding_multimodal_model', '');
 });
 
-describe('cli connectEngine — embedding_multimodal_model DB→gateway plumbing', () => {
-  test('DB-set multimodal_model flows to gateway via merge + reconfigure', async () => {
+async function inspectCommandGateway(config: AIGatewayConfig): Promise<{
+  readonly embeddingModel: string;
+  readonly providerConfig: AIGatewayConfig | undefined;
+}> {
+  let providerConfig: AIGatewayConfig | undefined;
+  const credentials = {
+    ...Redacted.value(config.credentials),
+    OPENAI_API_KEY: 'test-openai-key',
+    VOYAGE_API_KEY: 'test-voyage-key',
+  };
+  const layer = makeAiGatewayLayer({
+    ...config,
+    credentials: Redacted.make(credentials),
+  }).pipe(
+    Layer.provide(makeGatewayTestDependencies({
+      provider: {
+        embedMultimodal: async (received, inputs) => {
+          providerConfig = received;
+          return inputs.map(() => new Float32Array(1024));
+        },
+      },
+    })),
+  );
+
+  const embeddingModel = await Effect.runPromise(
+    Effect.gen(function*() {
+      const gateway = yield* AiGateway;
+      const model = yield* gateway.getEmbeddingModel();
+      if (config.embedding_multimodal_model !== undefined) {
+        yield* gateway.embedMultimodal([{ kind: 'text', text: 'probe' }]);
+      }
+      return model;
+    }).pipe(Effect.provide(layer)),
+  );
+
+  return { embeddingModel, providerConfig };
+}
+
+describe('command gateway — embedding_multimodal_model DB plumbing', () => {
+  test('DB-set multimodal model reaches a freshly constructed gateway layer', async () => {
     await engine.setConfig('embedding_multimodal_model', 'voyage:voyage-multimodal-3');
 
     const baseConfig: GBrainConfig = {
@@ -67,58 +77,46 @@ describe('cli connectEngine — embedding_multimodal_model DB→gateway plumbing
       embedding_dimensions: 1536,
     };
 
-    // First call mirrors cli.ts:715 (pre-engine-connect).
-    configureGateway(buildGatewayConfig(baseConfig));
-    expect(getMultimodalModel()).toBeUndefined();
-
-    // Second call mirrors cli.ts:776 (post-DB-merge).
     const merged = await loadConfigWithEngine(engine, baseConfig);
     expect(merged).not.toBeNull();
-    configureGateway(buildGatewayConfig(merged!));
 
-    // Primary embedding_model stays put (file/env wins); multimodal_model
-    // arrived via DB.
-    expect(getEmbeddingModel()).toBe('openai:text-embedding-3-large');
-    expect(getMultimodalModel()).toBe('voyage:voyage-multimodal-3');
+    const observed = await inspectCommandGateway(buildGatewayConfig(merged!));
+    expect(observed.embeddingModel).toBe('openai:text-embedding-3-large');
+    expect(observed.providerConfig?.embedding_multimodal_model).toBe(
+      'voyage:voyage-multimodal-3',
+    );
   });
 
-  test('file value wins over DB value (env > file > DB precedence at gateway level)', async () => {
+  test('file value wins over the DB value in the gateway layer', async () => {
     await engine.setConfig('embedding_multimodal_model', 'voyage:voyage-3-large');
 
     const baseConfig: GBrainConfig = {
       engine: 'pglite',
       embedding_model: 'openai:text-embedding-3-large',
       embedding_dimensions: 1536,
-      embedding_multimodal_model: 'voyage:voyage-multimodal-3', // file plane
+      embedding_multimodal_model: 'voyage:voyage-multimodal-3',
     };
 
     const merged = await loadConfigWithEngine(engine, baseConfig);
-    configureGateway(buildGatewayConfig(merged!));
-
-    expect(getMultimodalModel()).toBe('voyage:voyage-multimodal-3');
+    const observed = await inspectCommandGateway(buildGatewayConfig(merged!));
+    expect(observed.providerConfig?.embedding_multimodal_model).toBe(
+      'voyage:voyage-multimodal-3',
+    );
   });
 
-  test('un-gated re-config: merged DB has no multimodal_model → gateway still gets re-configured', async () => {
-    // Codex F5 was about whether the un-gated re-config weakens an
-    // intentional contract. This test pins the actual behavior (D6 = B):
-    // re-config always fires when merge succeeds, even when no DB key
-    // changed. Schema-sizing fields stay stable because loadConfigWithEngine
-    // respects file/env first.
+  test('missing DB value leaves the command gateway model unchanged', async () => {
     const baseConfig: GBrainConfig = {
       engine: 'pglite',
       embedding_model: 'openai:text-embedding-3-large',
       embedding_dimensions: 1536,
     };
 
-    configureGateway(buildGatewayConfig(baseConfig));
-    expect(getEmbeddingModel()).toBe('openai:text-embedding-3-large');
-
     const merged = await loadConfigWithEngine(engine, baseConfig);
-    configureGateway(buildGatewayConfig(merged!));
+    const gatewayConfig = buildGatewayConfig(merged!);
+    const observed = await inspectCommandGateway(gatewayConfig);
 
-    // Primary model unchanged (DB had no override); the re-config is a
-    // semantic no-op for these fields.
-    expect(getEmbeddingModel()).toBe('openai:text-embedding-3-large');
-    expect(getMultimodalModel()).toBeUndefined();
+    expect(observed.embeddingModel).toBe('openai:text-embedding-3-large');
+    expect(gatewayConfig.embedding_multimodal_model).toBeUndefined();
+    expect(observed.providerConfig).toBeUndefined();
   });
 });

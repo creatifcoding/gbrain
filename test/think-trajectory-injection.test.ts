@@ -19,7 +19,7 @@ import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { Effect } from 'effect';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { runThink, type ThinkLLMClient } from '../src/core/think/index.ts';
-import { runGatewayTest } from './helpers/ai-gateway.ts';
+import { runGatewayStorageTest } from './helpers/ai-gateway.ts';
 
 let engine: PGLiteEngine;
 
@@ -88,7 +88,7 @@ function captureClient(): { client: ThinkLLMClient; captured: { system: string; 
 describe('runThink — trajectory injection happy path', () => {
   test('temporal intent → trajectory block appears in user message', async () => {
     const { client, captured } = captureClient();
-    await runGatewayTest(runThink(engine, {
+    await runGatewayStorageTest(engine, runThink(engine, {
       question: 'When did Marco last switch jobs?',
       client,
     }));
@@ -100,7 +100,7 @@ describe('runThink — trajectory injection happy path', () => {
 
   test('"other" intent → no trajectory block', async () => {
     const { client, captured } = captureClient();
-    await runGatewayTest(runThink(engine, {
+    await runGatewayStorageTest(engine, runThink(engine, {
       question: 'Summarize the deal pipeline',
       client,
     }));
@@ -113,7 +113,7 @@ describe('runThink — trajectory injection happy path', () => {
 describe('runThink — kill switches', () => {
   test('withTrajectory: false bypasses injection even for temporal intent', async () => {
     const { client, captured } = captureClient();
-    await runGatewayTest(runThink(engine, {
+    await runGatewayStorageTest(engine, runThink(engine, {
       question: 'When did Marco last switch jobs?',
       client,
       withTrajectory: false,
@@ -127,7 +127,7 @@ describe('runThink — kill switches', () => {
        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
     );
     const { client, captured } = captureClient();
-    await runGatewayTest(runThink(engine, {
+    await runGatewayStorageTest(engine, runThink(engine, {
       question: 'When did Marco last switch jobs?',
       client,
     }));
@@ -146,7 +146,7 @@ describe('runThink — empty trajectory short-circuits', () => {
       compiled_truth: 'No facts here.',
     });
     const { client, captured } = captureClient();
-    await runGatewayTest(runThink(engine, {
+    await runGatewayStorageTest(engine, runThink(engine, {
       question: 'When did empty last visit?',
       client,
     }));
@@ -169,7 +169,7 @@ describe('runThink — graceful degradation', () => {
     };
     try {
       const { client, captured } = captureClient();
-      const result = await runGatewayTest(runThink(engine, {
+      const result = await runGatewayStorageTest(engine, runThink(engine, {
         question: 'When did Marco last switch jobs?',
         client,
       }));
@@ -190,7 +190,7 @@ describe('runThink — graceful degradation', () => {
 describe('runThink — trajectory points count exposed via warnings', () => {
   test('successful injection records TRAJECTORY_INJECTED_*_POINTS warning', async () => {
     const { client } = captureClient();
-    const result = await runGatewayTest(runThink(engine, {
+    const result = await runGatewayStorageTest(engine, runThink(engine, {
       question: 'When did Marco last switch jobs?',
       client,
     }));
@@ -219,7 +219,7 @@ describe('runThink — trajectory points count exposed via warnings', () => {
 describe('runThink — calibration-mode trajectory placement', () => {
   test('default mode: trajectory block lands AFTER retrieved blocks, BEFORE instruction', async () => {
     const { client, captured } = captureClient();
-    await runGatewayTest(runThink(engine, {
+    await runGatewayStorageTest(engine, runThink(engine, {
       question: 'When did Marco last switch jobs?',
       client,
       // No withCalibration → default-mode prompt assembly.
@@ -267,7 +267,7 @@ describe('runThink — calibration-mode trajectory placement', () => {
     }
 
     const { client, captured } = captureClient();
-    await runGatewayTest(runThink(engine, {
+    await runGatewayStorageTest(engine, runThink(engine, {
       question: 'When did Marco last switch jobs?',
       client,
       withCalibration: true,
@@ -304,7 +304,7 @@ describe('runThink — calibration-mode trajectory placement', () => {
     // 'other' intent → no trajectory block. Verify calibration mode's
     // shape is unchanged from the v0.36 baseline.
     const { client, captured } = captureClient();
-    await runGatewayTest(runThink(engine, {
+    await runGatewayStorageTest(engine, runThink(engine, {
       question: 'Summarize the deal pipeline',
       client,
       withCalibration: true,
@@ -352,7 +352,7 @@ describe('runThink — resolution_source != fallback_slugify gate', () => {
     `);
 
     const { client, captured } = captureClient();
-    await runGatewayTest(runThink(engine, {
+    await runGatewayStorageTest(engine, runThink(engine, {
       question: 'When did I last meet zelda?',
       client,
     }));

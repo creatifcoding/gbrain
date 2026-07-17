@@ -40,7 +40,7 @@ import { computeContentHash } from '../core/ingestion/types.ts';
 import { operations } from '../core/operations.ts';
 import type { OperationContext } from '../core/operations.ts';
 import { resolveSourceWithTier } from '../core/source-resolver.ts';
-import { operationServicesFor, runHandler } from '../core/effect/operation-runtime.ts';
+import { operationServicesLayerFor, runHandler } from '../core/effect/operation-runtime.ts'
 
 interface RunOpts {
   content?: string;
@@ -592,13 +592,13 @@ export async function runCapture(engine: BrainEngine | null, args: string[]): Pr
       : parsed.stdin
         ? 'stdin'
         : 'cli-positional';
-    const result = (await Effect.runPromise(runHandler(operationServicesFor(engine), putPageOp, ctx, {
+    const result = (await Effect.runPromise(runHandler(putPageOp, ctx, {
       slug,
       content: fullContent,
       source_kind: 'capture-cli',
       source_uri: sourceUri,
       ingested_via: 'capture-cli',
-    }))) as {
+    }).pipe(Effect.provide(operationServicesLayerFor(engine))))) as {
       slug: string;
       status?: string;
       chunks?: number;

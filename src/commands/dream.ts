@@ -39,6 +39,9 @@ import { resolve } from 'node:path';
 import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
 import { loadConfig } from '../core/config.ts';
 import { runWithAiGateway } from './ai-gateway-runtime.ts';
+import { BrainSql } from '../core/effect/services.ts';
+import { makeBrainSql } from '../core/effect/sql.ts';
+import { makeBrainStorageLayerFromEngine } from '../core/effect/storage-layer.ts';
 
 interface DreamArgs {
   json: boolean;
@@ -464,7 +467,7 @@ async function runDrain(
 
   // Dry-run: preview the backlog without holding the lock or extracting.
   if (opts.dryRun) {
-    const remaining = await Effect.runPromise(countExtractAtomsBacklog(engine, extractionSourceId));
+    const remaining = await Effect.runPromise(countExtractAtomsBacklog(extractionSourceId).pipe(Effect.provideService(BrainSql, makeBrainSql(engine))));
     if (opts.json) {
       console.log(JSON.stringify({ phase: 'extract_atoms', status: 'ok', dry_run: true, extracted: 0, skipped: 0, remaining, batches: 0, stopped: 'window' }, null, 2));
     } else {
@@ -589,20 +592,27 @@ async function runDreamImpl(engine: BrainEngine | null, args: string[]): Promise
 
   const phases: CyclePhase[] | undefined = opts.phase ? [opts.phase] : undefined;
 
+  const cycleEffect = runCycle(engine, {
+    brainDir,
+    dryRun: opts.dryRun,
+    pull: opts.pull,
+    phases,
+    sourceId: resolvedSourceId,
+    synthInputFile: opts.inputFile ?? undefined,
+    synthDate: opts.date ?? undefined,
+    synthFrom: opts.from ?? undefined,
+    synthTo: opts.to ?? undefined,
+    synthBypassDreamGuard: opts.bypassDreamGuard,
+  });
+  // engine null → filesystem-only phases that never access storage services
+  // at runtime; the type-level R still carries BrainSql etc. because Effect
+  // context requirements are static, so the non-null branch provides the real
+  // engine-derived layer and the null branch trusts that no DB phase fires.
   const report = await runWithAiGateway(
     buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }),
-    runCycle(engine, {
-      brainDir,
-      dryRun: opts.dryRun,
-      pull: opts.pull,
-      phases,
-      sourceId: resolvedSourceId,
-      synthInputFile: opts.inputFile ?? undefined,
-      synthDate: opts.date ?? undefined,
-      synthFrom: opts.from ?? undefined,
-      synthTo: opts.to ?? undefined,
-      synthBypassDreamGuard: opts.bypassDreamGuard,
-    }),
+    engine !== null
+      ? cycleEffect.pipe(Effect.provide(makeBrainStorageLayerFromEngine(engine)))
+      : (cycleEffect as Effect.Effect<CycleReport, unknown, AiGateway>),
   ) as CycleReport;
 
   if (opts.json) {

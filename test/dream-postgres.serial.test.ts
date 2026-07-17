@@ -22,7 +22,7 @@ import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { runDream } from '../src/commands/dream.ts';
 import { runCycle } from '../src/core/cycle.ts';
 import { resetPgliteState } from './helpers/reset-pglite.ts';
-import { runCyclePhase } from './helpers/cycle-effect-runtime.ts';
+import { runCyclePhaseWithEngine } from './helpers/cycle-effect-runtime.ts';
 import { runGatewayTest } from './helpers/ai-gateway.ts';
 import type { CycleReport } from '../src/core/cycle.ts';
 
@@ -204,7 +204,7 @@ describe('runCycle — A7 deriveStatus counts resolved edges as work', () => {
       [caller[0]!.id],
     );
 
-    const report = await runCyclePhase(runCycle(engine, { brainDir: null, phases: ['resolve_symbol_edges'] }));
+    const report = await runCyclePhaseWithEngine(engine, runCycle(engine, { brainDir: null, phases: ['resolve_symbol_edges'] }));
     expect(report.totals.edges_resolved).toBe(1);
     expect(report.status).toBe('ok'); // pre-A7 this was 'clean'
   });

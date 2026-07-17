@@ -6,6 +6,7 @@ import { makeBrainEngineResourceLayer } from './engine-layers.ts';
 import { BrainEngineResource } from './services.ts';
 import { makeBrainStorageSqlLayer } from './sql.ts';
 import { makeBrainStoreLayer } from './store.ts';
+import { makeBrainLiveQueryLayer } from './live-query.ts';
 
 /**
  * Adapts one already-owned database driver to the Effect storage contract.
@@ -19,6 +20,7 @@ export function makeBrainStorageLayerFromEngine(engine: BrainEngine) {
 
   return Layer.mergeAll(
     makeBrainStoreLayer(),
+    makeBrainLiveQueryLayer(),
     makeBrainStorageSqlLayer(),
   ).pipe(Layer.provide(resource));
 }
@@ -35,6 +37,7 @@ export function makeBrainStorageLayer(config: EngineConfig) {
 
   return Layer.mergeAll(
     makeBrainStoreLayer(),
+    makeBrainLiveQueryLayer(),
     makeBrainStorageSqlLayer(),
   ).pipe(Layer.provide(resource));
 }

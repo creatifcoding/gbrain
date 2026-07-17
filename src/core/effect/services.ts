@@ -18,16 +18,16 @@ export interface BrainSqlOptions {
 }
 
 export interface BrainSqlService {
-  readonly query: (
+  readonly query: <Row = BrainSqlRow>(
     statement: string,
     parameters?: ReadonlyArray<unknown>,
     options?: BrainSqlOptions,
-  ) => Effect.Effect<BrainSqlRows, BrainEngineError>;
-  readonly queryDirect: (
+  ) => Effect.Effect<ReadonlyArray<Row>, BrainEngineError>;
+  readonly queryDirect: <Row = BrainSqlRow>(
     statement: string,
     parameters?: ReadonlyArray<unknown>,
     options?: BrainSqlOptions,
-  ) => Effect.Effect<BrainSqlRows, BrainEngineError>;
+  ) => Effect.Effect<ReadonlyArray<Row>, BrainEngineError>;
 }
 
 export class BrainSql extends Context.Service<BrainSql, BrainSqlService>()(
@@ -106,11 +106,11 @@ export class BrainLiveQuery extends Context.Service<BrainLiveQuery, BrainLiveQue
 ) {}
 
 export interface BrainReservedSqlService {
-  readonly executeRaw: (
+  readonly executeRaw: <Row = BrainSqlRow>(
     statement: string,
     parameters?: ReadonlyArray<unknown>,
     options?: BrainSqlOptions,
-  ) => Effect.Effect<BrainSqlRows, BrainEngineError>;
+  ) => Effect.Effect<ReadonlyArray<Row>, BrainEngineError>;
 }
 
 export class BrainReservedSql extends Context.Service<BrainReservedSql, BrainReservedSqlService>()(

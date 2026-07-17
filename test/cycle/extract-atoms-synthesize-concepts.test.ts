@@ -13,14 +13,13 @@
 
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
 import { Effect } from 'effect'
-import { runCyclePhase } from '../helpers/cycle-effect-runtime.ts';
+import { runCyclePhaseWithEngine } from '../helpers/cycle-effect-runtime.ts';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { runPhaseExtractAtoms, parseAtomsResponse } from '../../src/core/cycle/extract-atoms.ts';
 import { runPhaseSynthesizeConcepts } from '../../src/core/cycle/synthesize-concepts.ts';
 import { resetPgliteState } from '../helpers/reset-pglite.ts';
 import type { ChatResult, ChatOpts } from '../../src/core/ai/gateway.ts';
 import { AiError } from '../../src/core/effect/errors.ts';
-import { runGatewayRuntimeTest } from '../helpers/ai-gateway.ts';
 
 let engine: PGLiteEngine;
 
@@ -131,7 +130,7 @@ describe('v0.41 T5: runPhaseExtractAtoms via stubbed chat', () => {
     // v0.41.2.1: _pages:[] suppresses page-discovery so this matches the
     // pre-v0.41.2.1 "transcript-only no-op" path. Reason changed from
     // 'no_transcripts' to 'no_work' to reflect the dual-source design.
-    const result = await runGatewayRuntimeTest(runPhaseExtractAtoms(engine, { _transcripts: [], _pages: [] }));
+    const result = await runCyclePhaseWithEngine(engine, runPhaseExtractAtoms(engine, { _transcripts: [], _pages: [] }));
     expect(result.status).toBe('skipped');
     expect(result.details?.reason).toBe('no_work');
   });
@@ -141,7 +140,7 @@ describe('v0.41 T5: runPhaseExtractAtoms via stubbed chat', () => {
       {"title":"Renders vs physical proof","atom_type":"insight","body":"Enterprise buyers want tangible prototypes."},
       {"title":"Founder lesson","atom_type":"anecdote","body":"Story about a founder."}
     ]`);
-    const result = await runGatewayRuntimeTest(runPhaseExtractAtoms(engine, {
+    const result = await runCyclePhaseWithEngine(engine, runPhaseExtractAtoms(engine, {
       _transcripts: [{ filePath: '/fake/meeting.txt', content: 'content', contentHash: 'abc123def' }],
       _pages: [], // suppress page discovery — transcript-only test
       _chat: chat,
@@ -159,7 +158,7 @@ describe('v0.41 T5: runPhaseExtractAtoms via stubbed chat', () => {
 
   test('dry-run counts but does NOT write', async () => {
     const chat = stubChat(`[{"title":"x","atom_type":"insight","body":"b"}]`);
-    const result = await runGatewayRuntimeTest(runPhaseExtractAtoms(engine, {
+    const result = await runCyclePhaseWithEngine(engine, runPhaseExtractAtoms(engine, {
       _transcripts: [{ filePath: '/x.txt', content: 'c', contentHash: 'h' }],
       _pages: [],
       _chat: chat,
@@ -194,7 +193,7 @@ describe('v0.41 T5: runPhaseExtractAtoms via stubbed chat', () => {
         providerId: 'anthropic',
       });
     };
-    const result = await runGatewayRuntimeTest(runPhaseExtractAtoms(engine, {
+    const result = await runCyclePhaseWithEngine(engine, runPhaseExtractAtoms(engine, {
       _transcripts: [
         { filePath: '/a.txt', content: 'a', contentHash: 'ha' },
         { filePath: '/b.txt', content: 'b', contentHash: 'hb' },
@@ -214,7 +213,7 @@ describe('v0.41 T5: runPhaseExtractAtoms via stubbed chat', () => {
   // are zeros. Closes the "transcript path silently regresses" risk.
   test('legacy transcript-only fields unchanged when _pages:[] (regression guard)', async () => {
     const chat = stubChat(`[{"title":"r","atom_type":"insight","body":"b"}]`);
-    const result = await runGatewayRuntimeTest(runPhaseExtractAtoms(engine, {
+    const result = await runCyclePhaseWithEngine(engine, runPhaseExtractAtoms(engine, {
       _transcripts: [{ filePath: '/regression.txt', content: 'c', contentHash: 'rH' }],
       _pages: [],
       _chat: chat,
@@ -239,7 +238,7 @@ describe('v0.41 T5: runPhaseExtractAtoms via stubbed chat', () => {
 
 describe('v0.41 T6: runPhaseSynthesizeConcepts via stubbed chat', () => {
   test('no-op when no atoms have concept refs', async () => {
-    const result = await runCyclePhase(runPhaseSynthesizeConcepts(engine, { _atoms: [] }));
+    const result = await runCyclePhaseWithEngine(engine, runPhaseSynthesizeConcepts(engine, { _atoms: [] }));
     expect(result.status).toBe('skipped');
     expect(result.details?.reason).toBe('no_atoms');
   });
@@ -272,7 +271,7 @@ describe('v0.41 T6: runPhaseSynthesizeConcepts via stubbed chat', () => {
     }
 
     const chat = stubConceptChat('AI agents are software factories.');
-    const result = await runCyclePhase(runPhaseSynthesizeConcepts(engine, { _atoms: atoms, chat }));
+    const result = await runCyclePhaseWithEngine(engine, runPhaseSynthesizeConcepts(engine, { _atoms: atoms, chat }));
     expect(result.status).toBe('ok');
     expect(result.details?.concepts_written).toBe(3);
     const tiers = result.details?.tier_counts as Record<string, number>;
@@ -286,13 +285,13 @@ describe('v0.41 T6: runPhaseSynthesizeConcepts via stubbed chat', () => {
       { slug: 's1', title: 't1', body: 'b1', concept_refs: [] },
       { slug: 's2', title: 't2', body: 'b2', concept_refs: [] },
     ];
-    const result = await runCyclePhase(runPhaseSynthesizeConcepts(engine, { _atoms: atoms }));
+    const result = await runCyclePhaseWithEngine(engine, runPhaseSynthesizeConcepts(engine, { _atoms: atoms }));
     expect(result.status).toBe('skipped');
   });
 
   test('concept count below T3 threshold (2) is filtered out', async () => {
     const atoms = [{ slug: 's', title: 't', body: 'b', concept_refs: ['only-one-mention'] }];
-    const result = await runCyclePhase(runPhaseSynthesizeConcepts(engine, { _atoms: atoms }));
+    const result = await runCyclePhaseWithEngine(engine, runPhaseSynthesizeConcepts(engine, { _atoms: atoms }));
     expect(result.status).toBe('skipped');
     expect(result.details?.reason).toBe('no_groups_above_threshold');
   });
@@ -305,7 +304,7 @@ describe('v0.41 T6: runPhaseSynthesizeConcepts via stubbed chat', () => {
     let chatCalled = false;
     const chat = (_o: ChatOpts) =>
       Effect.sync(() => { chatCalled = true; }).pipe(Effect.andThen(stubConceptChat('should not be called')(_o)));
-    await runCyclePhase(runPhaseSynthesizeConcepts(engine, { _atoms: atoms, chat }));
+    await runCyclePhaseWithEngine(engine, runPhaseSynthesizeConcepts(engine, { _atoms: atoms, chat }));
     expect(chatCalled).toBe(false);
   });
 
@@ -317,7 +316,7 @@ describe('v0.41 T6: runPhaseSynthesizeConcepts via stubbed chat', () => {
       concept_refs: ['theme'],
     }));
     const chat = stubConceptChat('synthesized narrative');
-    const result = await runCyclePhase(runPhaseSynthesizeConcepts(engine, {
+    const result = await runCyclePhaseWithEngine(engine, runPhaseSynthesizeConcepts(engine, {
       _atoms: atoms,
       chat,
       dryRun: true,
@@ -338,7 +337,7 @@ describe('v0.41 T6: runPhaseSynthesizeConcepts via stubbed chat', () => {
       concept_refs: ['theme'],
     }));
     const chat = stubConceptChat('Custom synthesized narrative from LLM.');
-    await runCyclePhase(runPhaseSynthesizeConcepts(engine, { _atoms: atoms, chat }));
+    await runCyclePhaseWithEngine(engine, runPhaseSynthesizeConcepts(engine, { _atoms: atoms, chat }));
     const rows = await engine.executeRaw<{ compiled_truth: string }>(
       `SELECT compiled_truth FROM pages WHERE slug = 'concepts/theme'`,
     );

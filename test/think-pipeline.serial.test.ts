@@ -8,7 +8,7 @@ import { resolveCitations, parseInlineCitations, normalizeStructuredCitations } 
 import { runGather } from '../src/core/think/gather.ts';
 import { withoutAnthropicKey } from './helpers/no-anthropic-key.ts';
 import { runOp } from './helpers/operations.ts';
-import { runGatewayTest } from './helpers/ai-gateway.ts';
+import { runGatewayStorageTest } from './helpers/ai-gateway.ts';
 
 let engine: PGLiteEngine;
 let alicePageId: number;
@@ -131,7 +131,7 @@ describe('cite-render', () => {
 
 describe('runGather', () => {
   test('gathers pages + takes (no anchor)', async () => {
-    const r = await runGatewayTest(runGather(engine, { question: 'technical founder' }));
+    const r = await runGatewayStorageTest(engine, runGather(engine, { question: 'technical founder' }));
     expect(r.takes.length).toBeGreaterThan(0);
     expect(r.takes.some(h => h.claim === 'Strong technical founder')).toBe(true);
     // No anchor → graph stream is empty
@@ -139,7 +139,7 @@ describe('runGather', () => {
   });
 
   test('honors takesHoldersAllowList filter', async () => {
-    const r = await runGatewayTest(runGather(engine, { question: 'founder', takesHoldersAllowList: ['world'] }));
+    const r = await runGatewayStorageTest(engine, runGather(engine, { question: 'founder', takesHoldersAllowList: ['world'] }));
     expect(r.takes.every(h => h.holder === 'world')).toBe(true);
   });
 });
@@ -169,7 +169,7 @@ describe('runThink (with stub client)', () => {
       }),
     };
 
-    const result = await runGatewayTest(runThink(engine, {
+    const result = await runGatewayStorageTest(engine, runThink(engine, {
       question: 'technical founder',  // matches pg_trgm against 'Strong technical founder'
       client: stubClient,
     }));
@@ -200,7 +200,7 @@ describe('runThink (with stub client)', () => {
       }),
     };
 
-    const result = await runGatewayTest(runThink(engine, {
+    const result = await runGatewayStorageTest(engine, runThink(engine, {
       question: 'malformed test',
       client: stubClient,
     }));
@@ -214,7 +214,7 @@ describe('runThink (with stub client)', () => {
     // Hermetic: neutralize BOTH the env var AND ~/.gbrain config key, else a
     // developer/CI machine with a configured key fires a real LLM call and this
     // assertion flips to LLM_OUTPUT_NOT_JSON.
-    const result = await withoutAnthropicKey(() => runGatewayTest(runThink(engine, { question: 'no key test' })));
+    const result = await withoutAnthropicKey(() => runGatewayStorageTest(engine, runThink(engine, { question: 'no key test' })));
     expect(result.warnings).toContain('NO_ANTHROPIC_API_KEY');
     expect(result.answer).toContain('no LLM available');
     expect(result.rounds).toBe(0);
@@ -241,8 +241,8 @@ describe('runThink (with stub client)', () => {
       }),
     };
 
-    const result = await runGatewayTest(runThink(engine, { question: 'persist test', client: stubClient }));
-    const saved = await runGatewayTest(persistSynthesis(engine, result));
+    const result = await runGatewayStorageTest(engine, runThink(engine, { question: 'persist test', client: stubClient }));
+    const saved = await runGatewayStorageTest(engine, persistSynthesis(result));
     expect(saved.slug).toContain('synthesis/persist-test');
     expect(saved.evidenceInserted).toBe(1);
 
@@ -275,20 +275,20 @@ function stubClientFromText(text: string): ThinkLLMClient {
 describe('runThink — #1698 explicit-model hard error', () => {
   test('explicit unresolvable --model THROWS before gather (unknown_provider)', async () => {
     await expect(
-      runGatewayTest(runThink(engine, { question: 'x', model: 'bogusprovider:foo', modelExplicit: true })),
+      runGatewayStorageTest(engine, runThink(engine, { question: 'x', model: 'bogusprovider:foo', modelExplicit: true })),
     ).rejects.toThrow(/not usable/);
   });
 
   test('explicit typo native --model THROWS (unknown_model)', async () => {
     await expect(
-      runGatewayTest(runThink(engine, { question: 'x', model: 'anthropic:claude-bogus-9', modelExplicit: true })),
+      runGatewayStorageTest(engine, runThink(engine, { question: 'x', model: 'anthropic:claude-bogus-9', modelExplicit: true })),
     ).rejects.toThrow();
   });
 
   test('NON-explicit bad model does NOT throw — graceful degrade (no modelExplicit)', async () => {
     // model present but modelExplicit unset → early gate skipped; builder returns null.
     // Hermetic no-key so the assertion can't be perturbed by a configured key.
-    const result = await withoutAnthropicKey(() => runGatewayTest(runThink(engine, { question: 'nonexplicit bad', model: 'bogusprovider:foo' })));
+    const result = await withoutAnthropicKey(() => runGatewayStorageTest(engine, runThink(engine, { question: 'nonexplicit bad', model: 'bogusprovider:foo' })));
     expect(result.warnings).toContain('NO_ANTHROPIC_API_KEY');
     expect(result.synthesisOk).toBe(false);
   });
@@ -296,46 +296,46 @@ describe('runThink — #1698 explicit-model hard error', () => {
 
 describe('runThink + persistSynthesis — #1698 never persist empty', () => {
   test('empty-but-valid-JSON answer → synthesisOk false → persist-skip signal', async () => {
-    const result = await runGatewayTest(runThink(engine, {
+    const result = await runGatewayStorageTest(engine, runThink(engine, {
       question: 'empty answer test',
       client: stubClientFromText(JSON.stringify({ answer: '', citations: [], gaps: [] })),
     }));
     expect(result.synthesisOk).toBe(false);
 
-    const saved = await runGatewayTest(persistSynthesis(engine, result));
+    const saved = await runGatewayStorageTest(engine, persistSynthesis(result));
     expect(saved.slug).toBe('');
     expect(saved.warnings).toContain('SYNTHESIS_EMPTY_NOT_PERSISTED');
   });
 
   test('malformed (not-JSON) output → synthesisOk false → persist-skip', async () => {
-    const result = await runGatewayTest(runThink(engine, {
+    const result = await runGatewayStorageTest(engine, runThink(engine, {
       question: 'malformed persist test',
       client: stubClientFromText('not json at all, just prose'),
     }));
     expect(result.warnings).toContain('LLM_OUTPUT_NOT_JSON');
     expect(result.synthesisOk).toBe(false);
-    const saved = await runGatewayTest(persistSynthesis(engine, result));
+    const saved = await runGatewayStorageTest(engine, persistSynthesis(result));
     expect(saved.slug).toBe('');
     expect(saved.warnings).toContain('SYNTHESIS_EMPTY_NOT_PERSISTED');
   });
 
   test('valid non-empty synthesis → synthesisOk true → persists', async () => {
-    const result = await runGatewayTest(runThink(engine, {
+    const result = await runGatewayStorageTest(engine, runThink(engine, {
       question: 'nonempty persist test',
       client: stubClientFromText(JSON.stringify({ answer: 'A real answer.', citations: [], gaps: [] })),
     }));
     expect(result.synthesisOk).toBe(true);
-    const saved = await runGatewayTest(persistSynthesis(engine, result));
+    const saved = await runGatewayStorageTest(engine, persistSynthesis(result));
     expect(saved.slug).toContain('synthesis/nonempty-persist-test');
   });
 
   test('stubResponse with empty answer → synthesisOk false; non-empty → true', async () => {
-    const empty = await runGatewayTest(runThink(engine, {
+    const empty = await runGatewayStorageTest(engine, runThink(engine, {
       question: 'stub empty', stubResponse: { answer: '', citations: [], gaps: [] },
     }));
     expect(empty.synthesisOk).toBe(false);
 
-    const full = await runGatewayTest(runThink(engine, {
+    const full = await runGatewayStorageTest(engine, runThink(engine, {
       question: 'stub full', stubResponse: { answer: 'has content', citations: [], gaps: [] },
     }));
     expect(full.synthesisOk).toBe(true);
@@ -348,7 +348,7 @@ describe('runThink + persistSynthesis — #1698 never persist empty', () => {
       diagnostics: { pagesFromHybrid: 0, takesFromKeyword: 0, takesFromVector: 0, graphHits: 0 },
       // NOTE: no synthesisOk field
     };
-    const saved = await runGatewayTest(persistSynthesis(engine, legacy));
+    const saved = await runGatewayStorageTest(engine, persistSynthesis(legacy));
     expect(saved.slug).toContain('synthesis/legacy-backcompat');
   });
 });

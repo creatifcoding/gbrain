@@ -13,6 +13,9 @@ import {
   type BudgetTrackerOpts,
 } from '../../src/core/budget/budget-tracker.ts';
 import type { AIGatewayConfig } from '../../src/core/ai/types.ts';
+import type { BrainEngine } from '../../src/core/engine.ts';
+import { makeBrainStorageLayerFromEngine } from '../../src/core/effect/storage-layer.ts';
+import { BrainSql, BrainStore } from '../../src/core/effect/services.ts';
 
 /**
  * Plain-text test inputs become an immutable redacted credential snapshot at
@@ -143,4 +146,18 @@ export function runGatewayTest<A, E>(
   options: GatewayTestLayerOptions = {},
 ): Promise<A> {
   return Effect.runPromise(program.pipe(Effect.provide(makeGatewayTestLayer(options))));
+}
+
+/** Runs an AI program against one owned engine through explicit storage layers. */
+export function runGatewayStorageTest<A, E>(
+  engine: BrainEngine,
+  program: Effect.Effect<A, E, AiGateway | BrainSql | BrainStore>,
+  options: GatewayTestLayerOptions = {},
+): Promise<A> {
+  return Effect.runPromise(
+    program.pipe(
+      Effect.provide(makeBrainStorageLayerFromEngine(engine)),
+      Effect.provide(makeGatewayTestLayer(options)),
+    ),
+  );
 }

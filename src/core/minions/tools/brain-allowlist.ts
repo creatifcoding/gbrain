@@ -22,13 +22,14 @@
  * level; repeats re-derive the same embedding over identical content.
  */
 
+import { Effect } from 'effect';
 import type { BrainEngine } from '../../engine.ts';
 import type { GBrainConfig } from '../../config.ts';
 import { operations } from '../../operations.ts';
 import type { Operation, OperationContext } from '../../operations.ts';
 import { paramDefToSchema } from '../../../mcp/tool-defs.ts';
 import type { ToolCtx, ToolDef } from '../types.ts';
-import { operationServicesFor, runHandler } from '../../effect/operation-runtime.ts';
+import { operationServicesLayerFor, runHandler } from '../../effect/operation-runtime.ts'
 
 /**
  * v0.15 brain-tool allow-list. Review carefully when extending. Op names
@@ -273,7 +274,7 @@ export function buildBrainTools(opts: BuildBrainToolsOpts): ToolDef[] {
           allowedSlugPrefixes: opts.allowedSlugPrefixes,
         });
         const params = (input && typeof input === 'object') ? input as Record<string, unknown> : {};
-        return runHandler(operationServicesFor(ctx.engine), op, opCtx, params);
+        return runHandler(op, opCtx, params).pipe(Effect.provide(operationServicesLayerFor(ctx.engine)));
       },
     };
   });

@@ -68,8 +68,8 @@ export {
   makeBrainTransactorLayer,
 } from './sql.ts';
 export {
-  makeOperationServices,
-  operationServicesFor,
+  makeOperationServicesLayer,
+  operationServicesLayerFor,
   runHandler,
 } from './operation-runtime.ts';
 export { makeBrainMigrationsLayer } from './migrations.ts';

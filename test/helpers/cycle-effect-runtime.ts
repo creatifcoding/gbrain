@@ -1,6 +1,9 @@
 import { Effect, Layer } from 'effect';
 import { AiGateway, type AiGatewayService } from '../../src/core/ai/gateway.ts';
 import { makeBudgetTrackerLayer, BudgetTrackerService } from '../../src/core/budget/budget-tracker.ts';
+import type { BrainEngine } from '../../src/core/engine.ts';
+import { makeBrainStorageLayerFromEngine } from '../../src/core/effect/storage-layer.ts';
+import { BrainSql, BrainStore } from '../../src/core/effect/services.ts';
 
 const cycleTestGateway = AiGateway.of({
   chat: () => Effect.succeed({
@@ -28,4 +31,35 @@ export function runCyclePhase<A, E>(
   effect: Effect.Effect<A, E, AiGateway | BudgetTrackerService>,
 ): Promise<A> {
   return Effect.runPromise(effect.pipe(Effect.provide(cycleTestLayer)));
+}
+
+export function runCyclePhaseWithEngine<A, E>(
+  engine: BrainEngine,
+  effect: Effect.Effect<
+    A,
+    E,
+    AiGateway | BudgetTrackerService | BrainSql | BrainStore
+  >,
+): Promise<A> {
+  return Effect.runPromise(
+    effect.pipe(
+      Effect.provide(cycleTestLayer),
+      Effect.provide(makeBrainStorageLayerFromEngine(engine)),
+    ),
+  );
+}
+
+/**
+ * Runs phases whose public contract admits storage services but whose
+ * engine-less branch is required not to acquire them.
+ */
+export function runCyclePhaseWithoutStorage<A, E>(
+  effect: Effect.Effect<
+    A,
+    E,
+    AiGateway | BudgetTrackerService | BrainSql | BrainStore
+  >,
+): Promise<A> {
+  const engineLess = effect.pipe(Effect.provide(cycleTestLayer));
+  return Effect.runPromise(engineLess as Effect.Effect<A, E, never>);
 }

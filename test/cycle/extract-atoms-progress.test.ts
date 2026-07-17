@@ -13,7 +13,7 @@ import { runPhaseExtractAtoms } from '../../src/core/cycle/extract-atoms.ts';
 import { resetPgliteState } from '../helpers/reset-pglite.ts';
 import type { ProgressReporter } from '../../src/core/progress.ts';
 import type { ChatResult, ChatOpts } from '../../src/core/ai/gateway.ts';
-import { runGatewayRuntimeTest } from '../helpers/ai-gateway.ts';
+import { runCyclePhaseWithEngine } from '../helpers/cycle-effect-runtime.ts';
 
 let engine: PGLiteEngine;
 
@@ -66,7 +66,7 @@ describe('extract_atoms progress wiring (T4)', () => {
     const validAtomJson = JSON.stringify([
       { title: 'A', atom_type: 'insight', body: 'body a' },
     ]);
-    await runGatewayRuntimeTest(runPhaseExtractAtoms(engine, {
+    await runCyclePhaseWithEngine(engine, runPhaseExtractAtoms(engine, {
       sourceId: 'default',
       _transcripts: [
         { filePath: '/tmp/t1.txt', content: 'transcript 1 body', contentHash: 'h1'.repeat(8) },
@@ -83,7 +83,7 @@ describe('extract_atoms progress wiring (T4)', () => {
 
   test('emits a heartbeat before the batch idempotency check', async () => {
     const { reporter, events } = makeMockReporter();
-    await runGatewayRuntimeTest(runPhaseExtractAtoms(engine, {
+    await runCyclePhaseWithEngine(engine, runPhaseExtractAtoms(engine, {
       sourceId: 'default',
       _transcripts: [
         { filePath: '/tmp/t1.txt', content: 'transcript', contentHash: 'h1'.repeat(8) },
@@ -103,7 +103,7 @@ describe('extract_atoms progress wiring (T4)', () => {
     const validAtomJson = JSON.stringify([
       { title: 'A', atom_type: 'insight', body: 'body a' },
     ]);
-    await runGatewayRuntimeTest(runPhaseExtractAtoms(engine, {
+    await runCyclePhaseWithEngine(engine, runPhaseExtractAtoms(engine, {
       sourceId: 'default',
       _transcripts: [
         { filePath: '/tmp/t1.txt', content: 'a', contentHash: 'h1'.repeat(8) },
@@ -121,7 +121,7 @@ describe('extract_atoms progress wiring (T4)', () => {
 
   test('no progress wiring required — opts.progress is optional', async () => {
     // Sanity: phase works without a reporter.
-    const result = await runGatewayRuntimeTest(runPhaseExtractAtoms(engine, {
+    const result = await runCyclePhaseWithEngine(engine, runPhaseExtractAtoms(engine, {
       sourceId: 'default',
       _transcripts: [],
       _pages: [],

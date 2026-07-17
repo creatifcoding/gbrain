@@ -38,10 +38,12 @@
  * rates cross-process.
  */
 
+import { Effect, type Cause } from 'effect';
 import type { SearchResult } from '../types.ts';
 import type { AdjacencyRow } from '../types.ts';
-import type { BrainEngine } from '../engine.ts';
 import { createAuditWriter } from '../audit/audit-writer.ts';
+import type { BrainStoreService } from '../effect/services.ts';
+import type { BrainEngineError } from '../effect/errors.ts';
 
 // ===========================================================================
 // Constants (D14=B halved magnitudes; the score-distribution probe feeds the
@@ -286,11 +288,11 @@ export function computeScoreDistribution(scores: number[]): ScoreDistribution {
  * should be stamped by the caller BEFORE this stage so eval-capture
  * sees the pre-boost score. runPostFusionStages does this in T6.
  */
-export async function applyGraphSignals(
+export const applyGraphSignals = Effect.fn('Search.applyGraphSignals')(function* (
   results: SearchResult[],
-  engine: BrainEngine,
+  store: Pick<BrainStoreService, 'getAdjacencyBoosts'>,
   opts: GraphSignalsOpts,
-): Promise<void> {
+) {
   const startedAt = Date.now();
   const meta: GraphSignalsMeta = {
     enabled: opts.enabled,
@@ -311,108 +313,85 @@ export async function applyGraphSignals(
   const topKSize = opts.topK ?? DEFAULT_TOP_K;
   const topK = results.slice(0, topKSize);
   meta.top_k_size = topK.length;
-
-  // Score-distribution probe always fires when enabled (instrumentation
-  // for T-todo-2 calibration wave, even if no signal subsequently fires).
-  if (opts.onScoreDistribution) {
-    opts.onScoreDistribution(computeScoreDistribution(topK.map(r => r.score)));
-  }
-
-  // ---- Adjacency + cross-source ----
-  // Dedup page_ids before the SQL call. Same pattern as
-  // runPostFusionStages line 265 uses for slugs. A SearchResult with
-  // a missing page_id is treated as invariant-broken upstream
-  // (page_id is documented as REQUIRED in SearchResult JSDoc) — skip
-  // such rows from the dedup set; they can't be matched in the result
-  // Map anyway.
-  const uniquePageIds = Array.from(
-    new Set(topK.map(r => r.page_id).filter(id => typeof id === 'number' && id > 0)),
+  opts.onScoreDistribution?.(
+    computeScoreDistribution(topK.map((result) => result.score)),
   );
 
-  let adjacency: Map<number, AdjacencyRow>;
-  try {
-    adjacency = opts.adjacencyFn
-      ? await opts.adjacencyFn(uniquePageIds)
-      : await engine.getAdjacencyBoosts(uniquePageIds);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    failureWriter.log({
-      error_summary: truncateErrorSummary(msg),
-      top_k_size: topK.length,
-    });
-    meta.errored = true;
-    meta.duration_ms = Date.now() - startedAt;
-    opts.onMeta?.(meta);
-    // Fail-open: caller's results are unchanged. Session diversification
-    // also skips (predictable all-or-nothing posture).
-    return;
-  }
+  const uniquePageIds = Array.from(
+    new Set(
+      topK
+        .map((result) => result.page_id)
+        .filter((id) => typeof id === 'number' && id > 0),
+    ),
+  );
+  const adjacencyEffect = opts.adjacencyFn
+    ? Effect.tryPromise(() => opts.adjacencyFn!(uniquePageIds))
+    : store.getAdjacencyBoosts(uniquePageIds);
+  const adjacency = yield* adjacencyEffect.pipe(
+    Effect.catch((error: Cause.UnknownError | BrainEngineError) => {
+      failureWriter.log({
+        error_summary: truncateErrorSummary(
+          error instanceof Error ? error.message : String(error),
+        ),
+        top_k_size: topK.length,
+      });
+      meta.errored = true;
+      meta.duration_ms = Date.now() - startedAt;
+      opts.onMeta?.(meta);
+      return Effect.succeed(null);
+    }),
+  );
+  if (adjacency === null) return;
 
-  const floorThreshold = opts.floorThreshold;
-
-  for (const r of topK) {
-    // Floor-gate: D1=A inheritance. Below-floor results don't accumulate
-    // graph boosts even if they're hubs (matches the v0.35.6.0
-    // weak-page-becomes-hub protection that motivates putting graph-
-    // signals inside runPostFusionStages).
-    if (floorThreshold !== undefined && !(r.score >= floorThreshold)) continue;
-    const row = adjacency.get(r.page_id);
+  for (const result of topK) {
+    if (
+      opts.floorThreshold !== undefined &&
+      !(result.score >= opts.floorThreshold)
+    ) {
+      continue;
+    }
+    const row = adjacency.get(result.page_id);
     if (!row) continue;
     if (row.hits >= ADJACENCY_MIN_HITS) {
-      r.score *= ADJACENCY_BOOST;
-      r.graph_adjacency_hits = row.hits;
-      r.graph_adjacency_boost = ADJACENCY_BOOST;
+      result.score *= ADJACENCY_BOOST;
+      result.graph_adjacency_hits = row.hits;
+      result.graph_adjacency_boost = ADJACENCY_BOOST;
       meta.adjacency_fires++;
     }
     if (row.cross_source_hits >= CROSS_SOURCE_MIN_HITS) {
-      r.score *= CROSS_SOURCE_BOOST;
-      r.graph_cross_source_hits = row.cross_source_hits;
-      r.graph_cross_source_boost = CROSS_SOURCE_BOOST;
+      result.score *= CROSS_SOURCE_BOOST;
+      result.graph_cross_source_hits = row.cross_source_hits;
+      result.graph_cross_source_boost = CROSS_SOURCE_BOOST;
       meta.cross_source_fires++;
     }
   }
 
-  // ---- Session diversification (D9 single-pass Map, D11=B DEMOTE) ----
-  // Only fires when sessionPrefix detects a session-like pattern
-  // (chat/transcript marker OR date segment). Non-session slugs
-  // (entity directories like `people/`, `companies/`, topical dirs
-  // like `docs/`) skip diversification entirely — codex outside-voice
-  // catch: the original implementation grouped ALL same-parent-directory
-  // slugs, which silently demoted legitimate entity-search results.
   const sessionGroups = new Map<string, SearchResult[]>();
-  for (const r of topK) {
-    const prefix = sessionPrefix(r.slug);
-    if (prefix === null) continue;  // not session-shaped — skip diversification
-    let group = sessionGroups.get(prefix);
-    if (!group) {
-      group = [];
-      sessionGroups.set(prefix, group);
-    }
-    group.push(r);
+  for (const result of topK) {
+    const prefix = sessionPrefix(result.slug);
+    if (prefix === null) continue;
+    const group = sessionGroups.get(prefix);
+    if (group) group.push(result);
+    else sessionGroups.set(prefix, [result]);
   }
   for (const [prefix, members] of sessionGroups) {
     if (members.length < SESSION_MIN_SHARE) continue;
-    // Highest-scoring member keeps full score; others demoted.
-    // Sort by current score (post-adjacency boost) descending so the
-    // representative is whichever member scored highest AFTER any
-    // adjacency boost. Stable for ties via slug for determinism.
-    members.sort((a, b) => {
-      if (b.score !== a.score) return b.score - a.score;
-      return a.slug.localeCompare(b.slug);
-    });
-    for (let i = 1; i < members.length; i++) {
-      members[i].score *= SESSION_DEMOTE;
-      members[i].graph_session_demoted = true;
-      members[i].graph_session_prefix = prefix;
-      members[i].session_demote_factor = SESSION_DEMOTE;
+    members.sort((left, right) => (
+      right.score !== left.score
+        ? right.score - left.score
+        : left.slug.localeCompare(right.slug)
+    ));
+    for (let index = 1; index < members.length; index++) {
+      const member = members[index];
+      member.score *= SESSION_DEMOTE;
+      member.graph_session_demoted = true;
+      member.graph_session_prefix = prefix;
+      member.session_demote_factor = SESSION_DEMOTE;
       meta.session_demotions++;
     }
-    // Stamp the prefix on the representative too so --explain can show
-    // "representative of session_x" attribution. graph_session_demoted
-    // stays false/undefined on the representative.
     members[0].graph_session_prefix = prefix;
   }
 
   meta.duration_ms = Date.now() - startedAt;
   opts.onMeta?.(meta);
-}
+});

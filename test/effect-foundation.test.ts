@@ -269,18 +269,18 @@ describe('Effect v4 foundation', () => {
     ]);
 
     const transactionSql = {
-      queryDirect: (statement: string, parameters: ReadonlyArray<unknown> = []) =>
-        Effect.succeed([{ connection: 'transaction', statement, parameters }]),
-      query: (statement: string, parameters: ReadonlyArray<unknown> = []) =>
-        Effect.succeed([{ connection: 'transaction', statement, parameters }]),
+      queryDirect: <Row>(statement: string, parameters: ReadonlyArray<unknown> = []) =>
+        Effect.succeed([{ connection: 'transaction', statement, parameters }] as unknown as ReadonlyArray<Row>),
+      query: <Row>(statement: string, parameters: ReadonlyArray<unknown> = []) =>
+        Effect.succeed([{ connection: 'transaction', statement, parameters }] as unknown as ReadonlyArray<Row>),
     };
 
     const layer = Layer.mergeAll(
       Layer.succeed(BrainSql)({
-        query: (statement: string, parameters: ReadonlyArray<unknown> = []) =>
-          Effect.succeed([{ connection: 'shared', statement, parameters }]),
-        queryDirect: (statement: string, parameters: ReadonlyArray<unknown> = []) =>
-          Effect.succeed([{ connection: 'shared', statement, parameters }]),
+        query: <Row>(statement: string, parameters: ReadonlyArray<unknown> = []) =>
+          Effect.succeed([{ connection: 'shared', statement, parameters }] as unknown as ReadonlyArray<Row>),
+        queryDirect: <Row>(statement: string, parameters: ReadonlyArray<unknown> = []) =>
+          Effect.succeed([{ connection: 'shared', statement, parameters }] as unknown as ReadonlyArray<Row>),
       }),
       Layer.succeed(BrainTransactor)({
         withTransaction: (body) => Effect.provideService(body, BrainSql, transactionSql),

@@ -19,6 +19,7 @@ import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:tes
 import { Effect } from 'effect';
 import { setupDB, teardownDB, hasDatabase } from './helpers.ts';
 import { PostgresEngine } from '../../src/core/postgres-engine.ts';
+import { makeBrainStorageLayerFromEngine } from '../../src/core/effect/storage-layer.ts';
 import { discoverExtractablePages } from '../../src/core/cycle/extract-atoms.ts';
 
 const skip = !hasDatabase();
@@ -77,7 +78,7 @@ describeIfDB('v0.41.2.1 D10 — discoverExtractablePages on real Postgres', () =
     await seedPage({ slug: 'source/b', type: 'source', content_hash: 'hash-B-1234567890abc' });
     await seedPage({ slug: 'notes/skip', type: 'note', content_hash: 'hash-N-1234567890abc' });
 
-    const discovered = await Effect.runPromise(discoverExtractablePages(engine, 'default'));
+    const discovered = await Effect.runPromise(discoverExtractablePages('default').pipe(Effect.provide(makeBrainStorageLayerFromEngine(engine))));
     const slugs = discovered.map((d) => d.slug).sort();
     expect(slugs).toContain('meeting/a');
     expect(slugs).toContain('source/b');
@@ -93,7 +94,7 @@ describeIfDB('v0.41.2.1 D10 — discoverExtractablePages on real Postgres', () =
     }
     await seedPage({ slug: 'note/skip', type: 'note', content_hash: 'hash-note-1234567890' });
 
-    const discovered = await Effect.runPromise(discoverExtractablePages(engine, 'default'));
+    const discovered = await Effect.runPromise(discoverExtractablePages('default').pipe(Effect.provide(makeBrainStorageLayerFromEngine(engine))));
     const slugs = discovered.map((d) => d.slug).sort();
     expect(slugs).toEqual([
       'article/x', 'book/x', 'meeting/x', 'original/x', 'source/x', 'video/x',
@@ -116,7 +117,7 @@ describeIfDB('v0.41.2.1 D10 — discoverExtractablePages on real Postgres', () =
       { sourceId: 'default' },
     );
 
-    const discovered = await Effect.runPromise(discoverExtractablePages(engine, 'default'));
+    const discovered = await Effect.runPromise(discoverExtractablePages('default').pipe(Effect.provide(makeBrainStorageLayerFromEngine(engine))));
     expect(discovered.map((d) => d.slug)).toEqual(['meeting/new']);
   });
 
@@ -127,8 +128,8 @@ describeIfDB('v0.41.2.1 D10 — discoverExtractablePages on real Postgres', () =
     await seedPage({ slug: 'meeting/a-default', type: 'meeting', content_hash: 'hash-default-A-12345' });
     await seedPage({ slug: 'meeting/a-dept-x', type: 'meeting', content_hash: 'hash-dept-x-A-12345', source_id: 'dept-x' });
 
-    const fromDefault = await Effect.runPromise(discoverExtractablePages(engine, 'default'));
-    const fromDeptX = await Effect.runPromise(discoverExtractablePages(engine, 'dept-x'));
+    const fromDefault = await Effect.runPromise(discoverExtractablePages('default').pipe(Effect.provide(makeBrainStorageLayerFromEngine(engine))));
+    const fromDeptX = await Effect.runPromise(discoverExtractablePages('dept-x').pipe(Effect.provide(makeBrainStorageLayerFromEngine(engine))));
 
     expect(fromDefault.map((d) => d.slug)).toEqual(['meeting/a-default']);
     expect(fromDeptX.map((d) => d.slug)).toEqual(['meeting/a-dept-x']);

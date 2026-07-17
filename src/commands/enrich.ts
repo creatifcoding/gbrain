@@ -34,7 +34,7 @@ import { makeMinionQueueService } from '../core/minions/effect-services.ts';
 import type { EnrichCandidate, PageType } from '../core/types.ts';
 import { operations } from '../core/operations.ts';
 import type { OperationContext } from '../core/operations.ts';
-import { operationServicesFor, runHandler } from '../core/effect/operation-runtime.ts';
+import { operationServicesLayerFor, runHandler } from '../core/effect/operation-runtime.ts'
 import { AiGateway, makeAiGatewayLayer } from '../core/ai/gateway.ts';
 import { makeAiProviderAdapterLive } from '../core/ai/provider-adapter-live.ts';
 import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
@@ -45,6 +45,7 @@ import {
 } from '../core/budget/budget-tracker.ts';
 import { serializeMarkdown } from '../core/markdown.ts';
 import { hybridSearch } from '../core/search/hybrid.ts';
+import { makeHybridSearchServices } from '../core/search/engine-adapter.ts';
 import { listSources } from '../core/sources-ops.ts';
 import {
   loadOpCheckpoint,
@@ -229,7 +230,7 @@ const retrieveEvidence = Effect.fn('GbrainEnrich.retrieveEvidence')(
     const evidence: EnrichEvidence[] = [];
     const seen = new Set<string>();
 
-    const hits = yield* hybridSearch(engine, title || slug, {
+    const hits = yield* hybridSearch(makeHybridSearchServices(engine), title || slug, {
       limit: HYBRID_SEARCH_LIMIT,
       sourceId,
     }).pipe(Effect.catch(() => Effect.succeed(null)));
@@ -371,7 +372,7 @@ const enrichOneLocked = Effect.fn('GbrainEnrich.enrichOneLocked')(
       remote: false,
       sourceId,
     };
-    yield* runHandler(operationServicesFor(engine), putPageOp, opCtx, { slug, content });
+    yield* runHandler(putPageOp, opCtx, { slug, content }).pipe(Effect.provide(operationServicesLayerFor(engine)));
     ctx.result.pages_enriched++;
     ctx.done.add(completedKey(sourceId, slug));
   },

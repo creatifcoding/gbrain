@@ -28,9 +28,12 @@
  *     exclusive sources OR empty capture table with hint
  */
 
-import { Effect } from 'effect';
+import { Effect, Layer } from 'effect';
 import { readFileSync } from 'node:fs';
 import type { BrainEngine } from '../core/engine.ts';
+import { BrainEngineResource } from '../core/effect/services.ts';
+import { makeBrainStoreLayer } from '../core/effect/store.ts';
+import { makeBrainStorageSqlLayer } from '../core/effect/sql.ts';
 import { resolveModel } from '../core/model-config.ts';
 import {
   PreFlightBudgetError,
@@ -286,7 +289,6 @@ const runRun = Effect.fn('EvalContradictions.run')(function*(engine: BrainEngine
   // the runner spends any tokens when PROMPT_VERSION changed since the last
   // persisted run. Non-TTY and env-skip paths auto-proceed.
   const promptResult = yield* maybePromptForCostBeforeProbe({
-    engine,
     queryCount: queries.length,
     topK: f.topK,
     judgeModel,
@@ -316,7 +318,7 @@ const runRun = Effect.fn('EvalContradictions.run')(function*(engine: BrainEngine
     });
 
     // Persist to runs table (M5).
-    yield* writeRunRow(engine, out.report, out.report.duration_ms);
+    yield* writeRunRow(out.report, out.report.duration_ms);
 
     // Human summary.
     const r = out.report;
@@ -385,8 +387,8 @@ const runRun = Effect.fn('EvalContradictions.run')(function*(engine: BrainEngine
   }
 });
 
-const runTrend = Effect.fn('EvalContradictions.trend')(function*(engine: BrainEngine, f: ParsedFlags) {
-  const rows = yield* loadTrend(engine, f.days);
+const runTrend = Effect.fn('EvalContradictions.trend')(function*(_engine: BrainEngine, f: ParsedFlags) {
+  const rows = yield* loadTrend(f.days);
   if (f.json) {
     console.log(JSON.stringify({ schema_version: 1, days: f.days, rows }, null, 2));
     return;
@@ -394,8 +396,8 @@ const runTrend = Effect.fn('EvalContradictions.trend')(function*(engine: BrainEn
   console.error(renderTrendChart(rows));
 });
 
-const runReview = Effect.fn('EvalContradictions.review')(function*(engine: BrainEngine, f: ParsedFlags) {
-  const rows = yield* loadTrend(engine, 90);
+const runReview = Effect.fn('EvalContradictions.review')(function*(_engine: BrainEngine, f: ParsedFlags) {
+  const rows = yield* loadTrend(90);
   if (rows.length === 0) {
     console.error('No probe runs in the last 90 days. Run the probe first.');
     process.exit(1);
@@ -433,6 +435,13 @@ const runReview = Effect.fn('EvalContradictions.review')(function*(engine: Brain
 /** Effect-native command operation; process I/O and the connected engine are explicit inputs. */
 export const runEvalSuspectedContradictions = Effect.fn('EvalContradictions.command')(
   function*(engine: BrainEngine, args: string[]) {
+    const resource = Layer.succeed(BrainEngineResource, { engine });
+    const storageSql = makeBrainStorageSqlLayer().pipe(Layer.provide(resource));
+    const storage = Layer.merge(
+      makeBrainStoreLayer().pipe(Layer.provide(resource)),
+      storageSql,
+    );
+    return yield* Effect.gen(function*() {
     let flags: ParsedFlags;
     try {
       flags = parseFlags(args);
@@ -453,5 +462,6 @@ export const runEvalSuspectedContradictions = Effect.fn('EvalContradictions.comm
     }
     if (flags.sub === 'trend') return yield* runTrend(engine, flags);
     return yield* runReview(engine, flags);
+    }).pipe(Effect.provide(storage));
   },
 );

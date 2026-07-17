@@ -15,6 +15,8 @@ import { mkdtempSync, rmSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runGatewayRuntimeTest } from '../helpers/ai-gateway.ts';
+import { Effect } from 'effect';
+import { makeBrainStorageLayerFromEngine } from '../../src/core/effect/storage-layer.ts';
 
 let engine: PGLiteEngine;
 let brainDir: string;
@@ -66,7 +68,7 @@ describe('v0.29 — recompute_emotional_weight phase runs end-to-end', () => {
     const report = await runGatewayRuntimeTest(runCycle(engine, {
       brainDir,
       phases: ['recompute_emotional_weight'],
-    }));
+    }).pipe(Effect.provide(makeBrainStorageLayerFromEngine(engine))));
     expect(report.status).not.toBe('failed');
     const phaseResult = report.phases.find(p => p.phase === 'recompute_emotional_weight');
     expect(phaseResult).toBeDefined();
@@ -97,7 +99,7 @@ describe('v0.29 — recompute_emotional_weight phase runs end-to-end', () => {
       brainDir,
       phases: ['recompute_emotional_weight'],
       dryRun: true,
-    }));
+    }).pipe(Effect.provide(makeBrainStorageLayerFromEngine(engine))));
     const phaseResult = report.phases.find(p => p.phase === 'recompute_emotional_weight');
     expect(phaseResult).toBeDefined();
     expect(phaseResult!.status).toBe('ok');

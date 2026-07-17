@@ -22,7 +22,8 @@
 import { describe, test, expect } from 'bun:test';
 import type { SearchResult } from '../../src/core/types.ts';
 import type { AdjacencyRow } from '../../src/core/types.ts';
-import type { BrainEngine } from '../../src/core/engine.ts';
+import { Effect } from 'effect';
+import type { BrainStoreService } from '../../src/core/effect/services.ts';
 import {
   applyGraphSignals,
   ADJACENCY_BOOST,
@@ -49,10 +50,14 @@ function makeResult(slug: string, score: number, page_id: number, source_id = 'a
   };
 }
 
-// Engine stub — only the methods applyGraphSignals reaches into are used.
-// adjacencyFn is the test seam, so engine is rarely called; fall through to
-// throwing if accidentally hit.
-const ENGINE_STUB = {} as BrainEngine;
+// Store stub — applyGraphSignals consumes only getAdjacencyBoosts, but every
+// test injects opts.adjacencyFn as the seam, so the store is never reached.
+// Falls through to throwing if accidentally hit.
+const STORE_STUB = {
+  getAdjacencyBoosts: () => {
+    throw new Error('STORE_STUB.getAdjacencyBoosts must not be called; inject opts.adjacencyFn');
+  },
+} as Pick<BrainStoreService, 'getAdjacencyBoosts'>;
 
 describe('sessionPrefix (v0.40.4 narrowed scope — codex fix for entity-dir false positives)', () => {
   test('chat marker → prefix up to and including session id', () => {
@@ -123,11 +128,11 @@ describe('applyGraphSignals — gate', () => {
     const before = results.map(r => ({ score: r.score, slug: r.slug }));
     let calledFn = false;
     let metaOut: any;
-    await applyGraphSignals(results, ENGINE_STUB, {
+    await Effect.runPromise(applyGraphSignals(results, STORE_STUB, {
       enabled: false,
       adjacencyFn: async () => { calledFn = true; return new Map(); },
       onMeta: (m) => { metaOut = m; },
-    });
+    }));
     expect(calledFn).toBe(false);
     expect(results.map(r => ({ score: r.score, slug: r.slug }))).toEqual(before);
     expect(metaOut.enabled).toBe(false);
@@ -137,11 +142,11 @@ describe('applyGraphSignals — gate', () => {
   test('empty results → unchanged + zero-meta + no SQL', async () => {
     let calledFn = false;
     let metaOut: any;
-    await applyGraphSignals([], ENGINE_STUB, {
+    await Effect.runPromise(applyGraphSignals([], STORE_STUB, {
       enabled: true,
       adjacencyFn: async () => { calledFn = true; return new Map(); },
       onMeta: (m) => { metaOut = m; },
-    });
+    }));
     expect(calledFn).toBe(false);
     expect(metaOut.enabled).toBe(true);
     expect(metaOut.top_k_size).toBe(0);
@@ -158,10 +163,10 @@ describe('applyGraphSignals — adjacency boost', () => {
     const adjacency = new Map<number, AdjacencyRow>([
       [3, { hits: 3, cross_source_hits: 0 }],
     ]);
-    await applyGraphSignals(results, ENGINE_STUB, {
+    await Effect.runPromise(applyGraphSignals(results, STORE_STUB, {
       enabled: true,
       adjacencyFn: async () => adjacency,
-    });
+    }));
     const acme = results.find(r => r.slug === 'companies/acme')!;
     expect(acme.score).toBeCloseTo(8 * ADJACENCY_BOOST, 5);
     expect(acme.graph_adjacency_hits).toBe(3);
@@ -174,10 +179,10 @@ describe('applyGraphSignals — adjacency boost', () => {
     const adjacency = new Map<number, AdjacencyRow>([
       [2, { hits: 1, cross_source_hits: 0 }],  // below threshold
     ]);
-    await applyGraphSignals(results, ENGINE_STUB, {
+    await Effect.runPromise(applyGraphSignals(results, STORE_STUB, {
       enabled: true,
       adjacencyFn: async () => adjacency,
-    });
+    }));
     const r = results.find(r => r.slug === 'beta/c')!;
     expect(r.score).toBe(9);
     expect(r.graph_adjacency_hits).toBeUndefined();
@@ -193,10 +198,10 @@ describe('applyGraphSignals — cross-source boost (stacks on adjacency)', () =>
     const adjacency = new Map<number, AdjacencyRow>([
       [3, { hits: 3, cross_source_hits: 2 }],
     ]);
-    await applyGraphSignals(results, ENGINE_STUB, {
+    await Effect.runPromise(applyGraphSignals(results, STORE_STUB, {
       enabled: true,
       adjacencyFn: async () => adjacency,
-    });
+    }));
     const acme = results.find(r => r.slug === 'companies/acme')!;
     expect(acme.score).toBeCloseTo(8 * ADJACENCY_BOOST * CROSS_SOURCE_BOOST, 5);
     expect(acme.graph_adjacency_boost).toBe(ADJACENCY_BOOST);
@@ -209,10 +214,10 @@ describe('applyGraphSignals — cross-source boost (stacks on adjacency)', () =>
     const adjacency = new Map<number, AdjacencyRow>([
       [3, { hits: 1, cross_source_hits: 2 }],
     ]);
-    await applyGraphSignals(results, ENGINE_STUB, {
+    await Effect.runPromise(applyGraphSignals(results, STORE_STUB, {
       enabled: true,
       adjacencyFn: async () => adjacency,
-    });
+    }));
     const acme = results[0];
     expect(acme.score).toBeCloseTo(8 * CROSS_SOURCE_BOOST, 5);
     expect(acme.graph_adjacency_boost).toBeUndefined();
@@ -227,10 +232,10 @@ describe('applyGraphSignals — session diversification', () => {
       makeResult('media/chat/2026-05-20-foo/b', 9, 2),
       makeResult('media/chat/2026-05-20-foo/c', 7, 3),
     ];
-    await applyGraphSignals(results, ENGINE_STUB, {
+    await Effect.runPromise(applyGraphSignals(results, STORE_STUB, {
       enabled: true,
       adjacencyFn: async () => new Map(),
-    });
+    }));
     // Highest (slug a, score 10) keeps full.
     const a = results[0];
     expect(a.score).toBe(10);
@@ -254,10 +259,10 @@ describe('applyGraphSignals — session diversification', () => {
       makeResult('people/bob', 9, 2),
       makeResult('people/charlie', 7, 3),
     ];
-    await applyGraphSignals(results, ENGINE_STUB, {
+    await Effect.runPromise(applyGraphSignals(results, STORE_STUB, {
       enabled: true,
       adjacencyFn: async () => new Map(),
-    });
+    }));
     expect(results[0].score).toBe(10);
     expect(results[1].score).toBe(9);   // NOT demoted
     expect(results[2].score).toBe(7);   // NOT demoted
@@ -272,10 +277,10 @@ describe('applyGraphSignals — session diversification', () => {
       makeResult('media/chat/2026-05-20-foo/a', 9, 2),
       makeResult('media/chat/2026-05-20-foo/b', 8, 3),
     ];
-    await applyGraphSignals(results, ENGINE_STUB, {
+    await Effect.runPromise(applyGraphSignals(results, STORE_STUB, {
       enabled: true,
       adjacencyFn: async () => new Map(),
-    });
+    }));
     // standalone: not session-shaped → no demote.
     const standalone = results[0];
     expect(standalone.score).toBe(10);
@@ -290,10 +295,10 @@ describe('applyGraphSignals — session diversification', () => {
       makeResult('media/chat/foo-session', 10, 1),
       makeResult('media/chat/bar-session', 9, 2),
     ];
-    await applyGraphSignals(results, ENGINE_STUB, {
+    await Effect.runPromise(applyGraphSignals(results, STORE_STUB, {
       enabled: true,
       adjacencyFn: async () => new Map(),
-    });
+    }));
     expect(results[0].score).toBe(10);
     expect(results[1].score).toBe(9);
     expect(results[0].graph_session_demoted).toBeUndefined();
@@ -316,11 +321,11 @@ describe('applyGraphSignals — IRON RULE (T11): floor-gate respected', () => {
     const adjacency = new Map<number, AdjacencyRow>([
       [2, { hits: 5, cross_source_hits: 5 }],  // would be massive boost
     ]);
-    await applyGraphSignals(results, ENGINE_STUB, {
+    await Effect.runPromise(applyGraphSignals(results, STORE_STUB, {
       enabled: true,
       floorThreshold: 50,  // weak hub at 30 is BELOW
       adjacencyFn: async () => adjacency,
-    });
+    }));
     const weak = results[1];
     // Score MUST be unchanged — no adjacency, no cross-source boost.
     expect(weak.score).toBe(30);
@@ -337,11 +342,11 @@ describe('applyGraphSignals — IRON RULE (T11): floor-gate respected', () => {
     const adjacency = new Map<number, AdjacencyRow>([
       [1, { hits: 3, cross_source_hits: 0 }],
     ]);
-    await applyGraphSignals(results, ENGINE_STUB, {
+    await Effect.runPromise(applyGraphSignals(results, STORE_STUB, {
       enabled: true,
       floorThreshold: 50,
       adjacencyFn: async () => adjacency,
-    });
+    }));
     expect(results[0].score).toBeCloseTo(50 * ADJACENCY_BOOST, 5);
     expect(results[0].graph_adjacency_hits).toBe(3);
   });
@@ -351,11 +356,11 @@ describe('applyGraphSignals — IRON RULE (T11): floor-gate respected', () => {
     const adjacency = new Map<number, AdjacencyRow>([
       [1, { hits: 3, cross_source_hits: 0 }],
     ]);
-    await applyGraphSignals(results, ENGINE_STUB, {
+    await Effect.runPromise(applyGraphSignals(results, STORE_STUB, {
       enabled: true,
       floorThreshold: 50,
       adjacencyFn: async () => adjacency,
-    });
+    }));
     // NaN >= threshold is FALSE → gate kicks in → no boost.
     expect(Number.isNaN(results[0].score)).toBe(true);
     expect(results[0].graph_adjacency_hits).toBeUndefined();
@@ -367,11 +372,11 @@ describe('applyGraphSignals — fail-open', () => {
     const results = [makeResult('a/b', 10, 1), makeResult('c/d', 9, 2)];
     const before = results.map(r => r.score);
     let metaOut: any;
-    await applyGraphSignals(results, ENGINE_STUB, {
+    await Effect.runPromise(applyGraphSignals(results, STORE_STUB, {
       enabled: true,
       adjacencyFn: async () => { throw new Error('boom'); },
       onMeta: (m) => { metaOut = m; },
-    });
+    }));
     expect(results.map(r => r.score)).toEqual(before);
     expect(metaOut.errored).toBe(true);
     // Session diversification also skips (predictable all-or-nothing).
@@ -388,11 +393,11 @@ describe('applyGraphSignals — fail-open', () => {
       makeResult('media/2026-05-20/chunk-b', 9, 2),
     ];
     let metaOut: any;
-    await applyGraphSignals(results, ENGINE_STUB, {
+    await Effect.runPromise(applyGraphSignals(results, STORE_STUB, {
       enabled: true,
       adjacencyFn: async () => new Map(),
       onMeta: (m) => { metaOut = m; },
-    });
+    }));
     expect(metaOut.errored).toBe(false);
     expect(metaOut.adjacency_fires).toBe(0);
     // Session demotion DOES fire — both share session 'media/2026-05-20'.
@@ -404,11 +409,11 @@ describe('applyGraphSignals — score-distribution probe', () => {
   test('always emitted when enabled, even with no fires', async () => {
     const results = [makeResult('a/b', 10, 1), makeResult('a/c', 9, 2)];
     let dist: any;
-    await applyGraphSignals(results, ENGINE_STUB, {
+    await Effect.runPromise(applyGraphSignals(results, STORE_STUB, {
       enabled: true,
       adjacencyFn: async () => new Map(),
       onScoreDistribution: (d) => { dist = d; },
-    });
+    }));
     expect(dist.top_k_size).toBe(2);
     expect(dist.max).toBe(10);
     expect(dist.min).toBe(9);
@@ -417,10 +422,10 @@ describe('applyGraphSignals — score-distribution probe', () => {
 
   test('not emitted when disabled', async () => {
     let called = false;
-    await applyGraphSignals([makeResult('a/b', 10, 1)], ENGINE_STUB, {
+    await Effect.runPromise(applyGraphSignals([makeResult('a/b', 10, 1)], STORE_STUB, {
       enabled: false,
       onScoreDistribution: () => { called = true; },
-    });
+    }));
     expect(called).toBe(false);
   });
 });
@@ -439,11 +444,11 @@ describe('applyGraphSignals — meta + timing', () => {
       [3, { hits: 3, cross_source_hits: 2 }],
     ]);
     let metaOut: any;
-    await applyGraphSignals(results, ENGINE_STUB, {
+    await Effect.runPromise(applyGraphSignals(results, STORE_STUB, {
       enabled: true,
       adjacencyFn: async () => adjacency,
       onMeta: (m) => { metaOut = m; },
-    });
+    }));
     expect(metaOut.adjacency_fires).toBe(1);
     expect(metaOut.cross_source_fires).toBe(1);
     expect(metaOut.session_demotions).toBe(1);  // chat/a + chat/b → demote chat/b
@@ -458,10 +463,10 @@ describe('applyGraphSignals — page_id invariant', () => {
     (r as any).page_id = undefined;
     const results = [r, makeResult('normal', 9, 1)];
     const pageIdsSeen: number[][] = [];
-    await applyGraphSignals(results, ENGINE_STUB, {
+    await Effect.runPromise(applyGraphSignals(results, STORE_STUB, {
       enabled: true,
       adjacencyFn: async (ids) => { pageIdsSeen.push(ids); return new Map(); },
-    });
+    }));
     // The invalid page_id should NOT appear in the SQL input set.
     expect(pageIdsSeen[0]).toEqual([1]);
   });

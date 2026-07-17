@@ -42,6 +42,9 @@ import { logSelfUpgrade } from '../core/audit/self-upgrade-audit.ts';
 import { detectInstallMethod } from './upgrade.ts';
 import { evaluateQuietHours } from '../core/minions/quiet-hours.ts';
 import { inspectLock } from '../core/db-lock.ts';
+import { BrainSql } from '../core/effect/services.ts';
+import { makeBrainSql } from '../core/effect/sql.ts';
+import { makeBrainStorageLayerFromEngine } from '../core/effect/storage-layer.ts';
 
 /**
  * v0.37.7.0 #1162 — classify autopilot reconnect-loop errors.
@@ -749,7 +752,7 @@ export async function runAutopilot(engine: BrainEngine, args: string[]) {
                   for (const src of sources) {
                     if (submittedToday >= maxJobsToday) break; // brain-wide daily cap (fairness)
                     if (!src.local_path) continue;
-                    const backlog = await Effect.runPromise(countExtractAtomsBacklog(engine, src.id));
+                    const backlog = await Effect.runPromise(countExtractAtomsBacklog(src.id).pipe(Effect.provideService(BrainSql, makeBrainSql(engine))));
                     if (backlog === null || backlog <= threshold) continue;
                     // Time-sloted key (CODEX #2): a static key would block the
                     // source FOREVER once the first job completes. A new UTC-day
@@ -963,7 +966,7 @@ export async function runAutopilot(engine: BrainEngine, args: string[]) {
             // for cron safety; that choice is scoped to dream only.
             pull: true,
             yieldBetweenPhases: () => Effect.sync(() => {}),
-          }),
+          }).pipe(Effect.provide(makeBrainStorageLayerFromEngine(engine))),
         );
         // Only 'failed' (every attempted phase failed) trips the autopilot
         // circuit breaker. 'partial' means at least one phase warned or

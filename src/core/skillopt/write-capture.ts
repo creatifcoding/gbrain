@@ -27,7 +27,7 @@ import { paramDefToSchema } from '../../mcp/tool-defs.ts';
 import { loadConfig } from '../config.ts';
 import { BRAIN_TOOL_ALLOWLIST } from '../minions/tools/brain-allowlist.ts';
 import type { BrainEngine } from '../engine.ts';
-import { operationServicesFor, runHandler } from '../effect/operation-runtime.ts';
+import { operationServicesLayerFor, runHandler } from '../effect/operation-runtime.ts'
 
 /**
  * A single captured write from a write-flavored rollout. Persists in
@@ -70,7 +70,7 @@ export function buildWriteCaptureRegistry(engine: BrainEngine): WriteCaptureRegi
   let nextOrdinal = 0;
 
   const ctx = buildOpContext(engine);
-  const services = operationServicesFor(engine);
+  const operationLayer = operationServicesLayerFor(engine);
   const baseDefs: ChatToolDef[] = [];
   const baseHandlers = new Map<string, ToolHandler<unknown>>();
 
@@ -90,7 +90,7 @@ export function buildWriteCaptureRegistry(engine: BrainEngine): WriteCaptureRegi
         const params = input !== null && typeof input === 'object' && !Array.isArray(input)
           ? Object.fromEntries(Object.entries(input))
           : {};
-        return runHandler(services, op, ctx, params);
+        return runHandler(op, ctx, params).pipe(Effect.provide(operationLayer));
       },
     });
   }

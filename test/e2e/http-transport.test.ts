@@ -39,7 +39,7 @@ async function startServer(): Promise<ServerHandle> {
   const engine = getEngine();
   const server = await Effect.runPromise(startHttpTransport({ port: 0, engine }));
   return {
-    port: server.port,
+    port: server.port!,
     stop: async () => { server.stop(true); },
   };
 }

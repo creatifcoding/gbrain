@@ -5,7 +5,7 @@ import {
   type Operation,
   type OperationContext,
 } from '../../src/core/operations.ts';
-import { operationServicesFor, runHandler } from '../../src/core/effect/operation-runtime.ts';
+import { operationServicesLayerFor, runHandler } from '../../src/core/effect/operation-runtime.ts';
 
 /**
  * Runs an operation through the temporary G4.2 Effect boundary while retaining
@@ -24,10 +24,9 @@ export async function runOp(
     throw new Error(`Unknown operation: ${operation}`);
   }
 
-  return Effect.runPromise(runHandler(
-    operationServicesFor(engine),
-    resolved,
-    context,
-    params,
-  ));
+  return Effect.runPromise(
+    runHandler(resolved, context, params).pipe(
+      Effect.provide(operationServicesLayerFor(engine)),
+    ),
+  );
 }

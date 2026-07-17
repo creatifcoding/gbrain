@@ -11,6 +11,7 @@
 import type { BrainEngine } from '../core/engine.ts';
 import { readFileSync } from 'fs';
 import { hybridSearch } from '../core/search/hybrid.ts';
+import { makeHybridSearchServices } from '../core/search/engine-adapter.ts';
 import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
 import { loadConfig } from '../core/config.ts';
 import { runWithAiGateway } from './ai-gateway-runtime.ts';
@@ -41,12 +42,14 @@ export async function runEvalRetrievalQuality(engine: BrainEngine, args: string[
     process.exit(2);
   }
 
+  const searchServices = makeHybridSearchServices(engine);
+
   // Core-retrieval measurement: reranker/expansion at config defaults; the
   // families key off title/alias/pool which are upstream of the rescue layers.
   const searchFn: SearchFn = async (q) => {
     const results = await runWithAiGateway(
       buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }),
-      hybridSearch(engine, q, {
+        hybridSearch(searchServices, q, {
         limit: 10,
         ...(sourceId ? { sourceId } : {}),
       }),
@@ -61,7 +64,7 @@ export async function runEvalRetrievalQuality(engine: BrainEngine, args: string[
     const mk = (relationalRetrieval: boolean): SearchFn => async (q) => {
       const results = await runWithAiGateway(
         buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }),
-        hybridSearch(engine, q, {
+        hybridSearch(searchServices, q, {
           limit: 10, relationalRetrieval, expansion: false,
           ...(sourceId ? { sourceId } : {}),
         }),

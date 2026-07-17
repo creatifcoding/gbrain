@@ -10,6 +10,8 @@ import { resetPgliteState } from './helpers/reset-pglite.ts';
 import { runPostFusionStages, type PostFusionOpts } from '../src/core/search/hybrid.ts';
 import { KNOBS_HASH_VERSION } from '../src/core/search/mode.ts';
 import type { SearchResult } from '../src/core/types.ts';
+import { Effect } from 'effect';
+import { makeHybridSearchServices } from '../src/core/search/engine-adapter.ts';
 
 let engine: PGLiteEngine;
 
@@ -52,7 +54,7 @@ describe('alias_resolved boost stage', () => {
         title: 'Plain', type: 'concept' as never, slug_lower: 'plain-page',
       } as unknown as SearchResult,
     ];
-    await runPostFusionStages(engine, results, noopPostFusionOpts);
+    await Effect.runPromise(runPostFusionStages(makeHybridSearchServices(engine), results, noopPostFusionOpts));
     // canonical-page gets 1.05x boost
     expect(results[0].score).toBeCloseTo(1.05, 5);
     expect(results[0].alias_resolved_boost).toBe(1.05);
@@ -67,7 +69,7 @@ describe('alias_resolved boost stage', () => {
       chunk_id: 1, page_id: 1, chunk_text: '', chunk_index: 0,
       title: 'p', type: 'concept' as never, slug_lower: 'plain',
     } as unknown as SearchResult];
-    await runPostFusionStages(engine, results, noopPostFusionOpts);
+    await Effect.runPromise(runPostFusionStages(makeHybridSearchServices(engine), results, noopPostFusionOpts));
     expect(results[0].score).toBeCloseTo(1.0, 5);
     expect(results[0].alias_resolved_boost).toBeUndefined();
   });
@@ -83,7 +85,7 @@ describe('alias_resolved boost stage', () => {
       chunk_id: 1, page_id: 1, chunk_text: '', chunk_index: 0,
       title: 's', type: 'concept' as never, slug_lower: 'shared',
     } as unknown as SearchResult];
-    await runPostFusionStages(engine, results, noopPostFusionOpts);
+    await Effect.runPromise(runPostFusionStages(makeHybridSearchServices(engine), results, noopPostFusionOpts));
     expect(results[0].alias_resolved_boost).toBeUndefined();
   });
 });

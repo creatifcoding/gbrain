@@ -157,7 +157,7 @@ export const runExtractAtomsDrainForSource = Effect.fn('Cycle.runExtractAtomsDra
           skipped: Number(details.duplicates_skipped ?? 0),
         };
       }),
-      countRemaining: () => countExtractAtomsBacklog(engine, extractionSourceId),
+      countRemaining: () => countExtractAtomsBacklog(extractionSourceId),
       now: Date.now,
       onBatch: opts.onBatch,
     },

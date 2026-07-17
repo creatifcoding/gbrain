@@ -1,23 +1,17 @@
-// Commit 2 (Phase 2): search_by_image MCP op trust-boundary + spend cap.
-//
-// Covers:
-//   - D18: remote (ctx.remote=true) + image_path is rejected
-//   - Local (ctx.remote=false) + image_path is accepted
-//   - Missing all three of image_path/url/data is rejected
-//   - Multiple of image_path/url/data is rejected
-//   - D23-#6 spend cap blocks at budget; allows under budget
-//   - Spend log records on successful call
+// Commit 2 (Phase 2): search_by_image MCP op trust boundary and spend cap.
 
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
+import { Effect } from 'effect';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+
+import { operationServicesLayerFor } from '../src/core/effect/operation-runtime.ts';
+import { operationsByName, type OperationContext } from '../src/core/operations.ts';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
+import { getTodaySpendCents, recordSpend } from '../src/core/spend-log.ts';
+import { makeGatewayTestRuntimeLayer } from './helpers/ai-gateway.ts';
 import { resetPgliteState } from './helpers/reset-pglite.ts';
-import { operationsByName } from '../src/core/operations.ts';
-import { configureGateway, resetGateway } from '../src/core/ai/gateway.ts';
-import { recordSpend, getTodaySpendCents } from '../src/core/spend-log.ts';
-import { runOp } from './helpers/operations.ts';
 
 let engine: PGLiteEngine;
 let tmpRoot: string;
@@ -28,10 +22,6 @@ const PNG_BYTES = Buffer.from([
   31, 21, 196, 137, 0, 0, 0, 12, 73, 68, 65, 84, 8, 87, 99, 248, 207, 192, 0, 0, 0, 3, 0, 1,
   90, 12, 105, 240, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
 ]);
-
-type FetchHandler = (url: string, init: RequestInit) => Promise<Response>;
-let fetchHandler: FetchHandler | null = null;
-const origFetch = globalThis.fetch;
 
 beforeAll(async () => {
   engine = new PGLiteEngine();
@@ -46,52 +36,59 @@ afterAll(async () => {
 beforeEach(async () => {
   await resetPgliteState(engine);
   tmpRoot = mkdtempSync(join(tmpdir(), 'gbrain-search-by-image-op-'));
-  fetchHandler = async () => new Response(
-    JSON.stringify({
-      data: [{ embedding: Array.from({ length: 1024 }, () => 0.1), index: 0 }],
-      model: 'voyage-multimodal-3',
-    }),
-    { status: 200 },
-  );
-  globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
-    if (!fetchHandler) throw new Error('no fetch handler');
-    return fetchHandler(typeof url === 'string' ? url : url.toString(), init ?? {});
-  }) as typeof fetch;
-  configureGateway({
-    embedding_model: 'openai:text-embedding-3-large',
-    embedding_dimensions: 1536,
-    embedding_multimodal_model: 'voyage:voyage-multimodal-3',
-    env: { OPENAI_API_KEY: 'test', VOYAGE_API_KEY: 'test' },
-  });
-});
-
-afterEach(() => {
-  globalThis.fetch = origFetch;
-  resetGateway();
 });
 
 const op = () => operationsByName.search_by_image;
+
+function runImageOp(
+  context: OperationContext,
+  params: Record<string, unknown>,
+): Promise<unknown> {
+  const gatewayLayer = makeGatewayTestRuntimeLayer({
+    config: {
+      embedding_model: 'openai:text-embedding-3-large',
+      embedding_dimensions: 1536,
+      embedding_multimodal_model: 'voyage:voyage-multimodal-3',
+    },
+    provider: {
+      embedMultimodal: async (_config, inputs) =>
+        inputs.map(() => new Float32Array(1024).fill(0.1)),
+    },
+  });
+
+  return Effect.runPromise(
+    op().handler(context, params).pipe(
+      Effect.provide(operationServicesLayerFor(engine)),
+      Effect.provide(gatewayLayer),
+    ),
+  );
+}
+
+async function captureError(promise: Promise<unknown>): Promise<Error> {
+  try {
+    await promise;
+    return new Error('Expected operation to fail');
+  } catch (error) {
+    return error instanceof Error ? error : new Error(String(error));
+  }
+}
 
 describe('search_by_image op — D18 remote image_path ban', () => {
   test('rejects image_path when ctx.remote=true', async () => {
     const path = join(tmpRoot, 'test.png');
     writeFileSync(path, PNG_BYTES);
-    const err = await runOp(
-      engine,
-      op(),
+    const err = await captureError(runImageOp(
       { engine, remote: true, auth: { token: 't', clientId: 'c1', scopes: ['read'] } } as any,
       { image_path: path },
-    ).catch((e: any) => e as Error);
+    ));
     expect(err).toBeInstanceOf(Error);
-    expect((err as Error).message).toContain('permission_denied');
+    expect(err.message).toContain('permission_denied');
   });
 
   test('accepts image_path when ctx.remote=false (local CLI)', async () => {
     const path = join(tmpRoot, 'test.png');
     writeFileSync(path, PNG_BYTES);
-    const results = await runOp(
-      engine,
-      op(),
+    const results = await runImageOp(
       { engine, remote: false } as any,
       { image_path: path },
     );
@@ -101,80 +98,66 @@ describe('search_by_image op — D18 remote image_path ban', () => {
 
 describe('search_by_image op — input validation', () => {
   test('rejects missing all three inputs', async () => {
-    const err = await runOp(
-      engine,
-      op(),
+    const err = await captureError(runImageOp(
       { engine, remote: false } as any,
       {},
-    ).catch((e: any) => e as Error);
+    ));
     expect(err).toBeInstanceOf(Error);
-    expect((err as Error).message).toMatch(/image_path|image_url|image_data/);
+    expect(err.message).toMatch(/image_path|image_url|image_data/);
   });
 
   test('rejects multiple inputs together', async () => {
     const path = join(tmpRoot, 'test.png');
     writeFileSync(path, PNG_BYTES);
-    const err = await runOp(
-      engine,
-      op(),
+    const err = await captureError(runImageOp(
       { engine, remote: false } as any,
       { image_path: path, image_data: PNG_BYTES.toString('base64') },
-    ).catch((e: any) => e as Error);
+    ));
     expect(err).toBeInstanceOf(Error);
-    expect((err as Error).message).toMatch(/only one of/);
+    expect(err.message).toMatch(/only one of/);
   });
 });
 
 describe('search_by_image op — D23-#6 spend cap', () => {
   test('blocks remote call when daily spend already at budget', async () => {
-    // Configure budget to $0.05 cap.
     await engine.setConfig('search.image_query.daily_budget_usd_per_client', '0.05');
-    // Pre-record $0.05 = 5 cents of spend for client_a.
     await recordSpend(engine, {
       clientId: 'client_a',
       operation: 'search_by_image',
       spendCents: 5,
     });
-    // Verify the recorded spend is at the budget.
-    const spent = await getTodaySpendCents(engine, 'client_a');
-    expect(spent).toBeGreaterThanOrEqual(5);
+    expect(await getTodaySpendCents(engine, 'client_a')).toBeGreaterThanOrEqual(5);
 
-    const err = await runOp(
-      engine,
-      op(),
+    const err = await captureError(runImageOp(
       { engine, remote: true, auth: { token: 't', clientId: 'client_a', scopes: ['read'] } } as any,
       { image_data: PNG_BYTES.toString('base64') },
-    ).catch((e: any) => e as Error);
+    ));
     expect(err).toBeInstanceOf(Error);
-    expect((err as Error).message).toContain('Daily Voyage spend cap reached');
+    expect(err.message).toContain('Daily Voyage spend cap reached');
   });
 
   test('allows remote call when under budget', async () => {
     await engine.setConfig('search.image_query.daily_budget_usd_per_client', '5');
-    // No prior spend recorded.
-    const results = await runOp(
-      engine,
-      op(),
+    const results = await runImageOp(
       { engine, remote: true, auth: { token: 't', clientId: 'client_b', scopes: ['read'] } } as any,
       { image_data: PNG_BYTES.toString('base64') },
     );
     expect(Array.isArray(results)).toBe(true);
-    // Verify spend was recorded after the call.
-    // (Allow a small tick for the async best-effort recordSpend.)
-    await new Promise(r => setTimeout(r, 20));
-    const spent = await getTodaySpendCents(engine, 'client_b');
-    expect(spent).toBeGreaterThan(0);
+
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(await getTodaySpendCents(engine, 'client_b')).toBeGreaterThan(0);
   });
 
-  test('local CLI calls bypass budget gate (ctx.remote=false, no clientId)', async () => {
-    // Even with cap=$0 set, local call is allowed.
+  test('local CLI calls bypass the budget gate', async () => {
     await engine.setConfig('search.image_query.daily_budget_usd_per_client', '0.01');
-    await recordSpend(engine, { clientId: 'somebody', operation: 'search_by_image', spendCents: 100 });
+    await recordSpend(engine, {
+      clientId: 'somebody',
+      operation: 'search_by_image',
+      spendCents: 100,
+    });
     const path = join(tmpRoot, 'local.png');
     writeFileSync(path, PNG_BYTES);
-    const results = await runOp(
-      engine,
-      op(),
+    const results = await runImageOp(
       { engine, remote: false } as any,
       { image_path: path },
     );

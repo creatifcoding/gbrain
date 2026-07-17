@@ -15,6 +15,7 @@ import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { runExtract } from '../../src/commands/extract.ts';
 import { operationsByName } from '../../src/core/operations.ts';
 import type { OperationContext } from '../../src/core/operations.ts';
+import { runOp } from '../helpers/operations.ts';
 
 let engine: PGLiteEngine;
 
@@ -104,15 +105,15 @@ describe('E2E graph quality (v0.10.1 pipeline)', () => {
     // post-hook fires.
     const putOp = operationsByName['put_page'];
     expect(putOp).toBeDefined();
-    const result = await putOp.handler(makeContext(), {
+    const result = await runOp(engine, putOp, makeContext(), {
       slug: 'meetings/auto',
       content: `---
-type: meeting
-title: Auto Meeting
----
+    type: meeting
+    title: Auto Meeting
+    ---
 
-Attendees: [Alice](people/alice). Discussed [Acme](companies/acme).
-`,
+    Attendees: [Alice](people/alice). Discussed [Acme](companies/acme).
+    `,
     });
 
     // The response should include auto_links results.
@@ -134,15 +135,15 @@ Attendees: [Alice](people/alice). Discussed [Acme](companies/acme).
     const putOp = operationsByName['put_page'];
 
     // First write: links to Alice.
-    await putOp.handler(makeContext(), {
+    await runOp(engine, putOp, makeContext(), {
       slug: 'notes/test',
       content: `---
-type: concept
-title: Test Note
----
+    type: concept
+    title: Test Note
+    ---
 
-I met [Alice](people/alice) today.
-`,
+    I met [Alice](people/alice) today.
+    `,
     });
 
     let links = await engine.getLinks('notes/test');
@@ -150,15 +151,15 @@ I met [Alice](people/alice) today.
     expect(links[0].to_slug).toBe('people/alice');
 
     // Second write: removes Alice ref, adds Bob ref.
-    const result = await putOp.handler(makeContext(), {
+    const result = await runOp(engine, putOp, makeContext(), {
       slug: 'notes/test',
       content: `---
-type: concept
-title: Test Note
----
+    type: concept
+    title: Test Note
+    ---
 
-Now I'm meeting with [Bob](people/bob).
-`,
+    Now I'm meeting with [Bob](people/bob).
+    `,
     });
 
     expect((result as any).auto_links.removed).toBe(1);
@@ -171,20 +172,20 @@ Now I'm meeting with [Bob](people/bob).
 
   test('auto-timeline: put_page extracts + inserts timeline entries', async () => {
     const putOp = operationsByName['put_page'];
-    const result = await putOp.handler(makeContext(), {
+    const result = await runOp(engine, putOp, makeContext(), {
       slug: 'people/dana',
       content: `---
-type: person
-title: Dana
----
+    type: person
+    title: Dana
+    ---
 
-Dana is a founder.
+    Dana is a founder.
 
-## Timeline
+    ## Timeline
 
-- **2026-03-15** | Shipped v1.0
-- **2026-04-02** | Closed seed round
-`,
+    - **2026-03-15** | Shipped v1.0
+    - **2026-04-02** | Closed seed round
+    `,
     });
 
     expect((result as any).auto_timeline).toBeDefined();
@@ -210,8 +211,8 @@ title: Eve
 
 - **2026-03-15** | Shipped
 `;
-    await putOp.handler(makeContext(), { slug: 'people/eve', content });
-    await putOp.handler(makeContext(), { slug: 'people/eve', content });
+    await runOp(engine, putOp, makeContext(), { slug: 'people/eve', content });
+    await runOp(engine, putOp, makeContext(), { slug: 'people/eve', content });
 
     const entries = await engine.getTimeline('people/eve');
     expect(entries.length).toBe(1);
@@ -221,17 +222,17 @@ title: Eve
     await engine.setConfig('auto_timeline', 'false');
     try {
       const putOp = operationsByName['put_page'];
-      const result = await putOp.handler(makeContext(), {
+      const result = await runOp(engine, putOp, makeContext(), {
         slug: 'people/frank',
         content: `---
-type: person
-title: Frank
----
+      type: person
+      title: Frank
+      ---
 
-## Timeline
+      ## Timeline
 
-- **2026-03-15** | Something happened
-`,
+      - **2026-03-15** | Something happened
+      `,
       });
       expect((result as any).auto_timeline).toBeUndefined();
       const entries = await engine.getTimeline('people/frank');
@@ -246,15 +247,15 @@ title: Frank
     try {
       await engine.putPage('people/alice', { type: 'person', title: 'Alice', compiled_truth: '', timeline: '' });
       const putOp = operationsByName['put_page'];
-      const result = await putOp.handler(makeContext(), {
+      const result = await runOp(engine, putOp, makeContext(), {
         slug: 'notes/disabled',
         content: `---
-type: concept
-title: Disabled Auto Link
----
+      type: concept
+      title: Disabled Auto Link
+      ---
 
-Mention of [Alice](people/alice).
-`,
+      Mention of [Alice](people/alice).
+      `,
       });
 
       // No auto_links field when disabled (we skip the helper entirely).

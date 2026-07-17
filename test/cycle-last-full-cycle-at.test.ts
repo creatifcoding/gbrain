@@ -19,7 +19,7 @@ import { runCycle } from '../src/core/cycle.ts';
 import { mkdtempSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { runCyclePhase } from './helpers/cycle-effect-runtime.ts';
+import { runCyclePhaseWithEngine } from './helpers/cycle-effect-runtime.ts';
 
 let engine: PGLiteEngine;
 let brainDir: string;
@@ -75,7 +75,7 @@ describe('runCycle last_full_cycle_at exit hook', () => {
 
       // Run a minimal cycle: just lint (filesystem, no DB writes, always returns 'ok')
       const t0 = Date.now();
-      const report = await runCyclePhase(runCycle(engine, {
+      const report = await runCyclePhaseWithEngine(engine, runCycle(engine, {
         brainDir,
         sourceId: 'alpha',
         phases: ['lint'],
@@ -95,7 +95,7 @@ describe('runCycle last_full_cycle_at exit hook', () => {
     await withEnv({ GBRAIN_HOME: gbrainHome }, async () => {
       await seedSource('default-like');
       // No sourceId passed; should remain untouched.
-      await runCyclePhase(runCycle(engine, {
+      await runCyclePhaseWithEngine(engine, runCycle(engine, {
         brainDir,
         phases: ['lint'],
       }));
@@ -108,7 +108,7 @@ describe('runCycle last_full_cycle_at exit hook', () => {
   test('dryRun=true skips the write', async () => {
     await withEnv({ GBRAIN_HOME: gbrainHome }, async () => {
       await seedSource('beta');
-      await runCyclePhase(runCycle(engine, {
+      await runCyclePhaseWithEngine(engine, runCycle(engine, {
         brainDir,
         sourceId: 'beta',
         phases: ['lint'],
@@ -131,7 +131,7 @@ describe('runCycle last_full_cycle_at exit hook', () => {
          VALUES ($1, $2, 'test', NOW(), NOW() + INTERVAL '30 minutes')`,
         [lockId, pid + 99999],
       );
-      const report = await runCyclePhase(runCycle(engine, {
+      const report = await runCyclePhaseWithEngine(engine, runCycle(engine, {
         brainDir,
         sourceId: 'gamma',
         phases: ['lint', 'sync'], // sync triggers lock acquisition
@@ -146,12 +146,12 @@ describe('runCycle last_full_cycle_at exit hook', () => {
   test('two consecutive per-source cycles update the timestamp on each run', async () => {
     await withEnv({ GBRAIN_HOME: gbrainHome }, async () => {
       await seedSource('delta');
-      await runCyclePhase(runCycle(engine, { brainDir, sourceId: 'delta', phases: ['lint'] }));
+      await runCyclePhaseWithEngine(engine, runCycle(engine, { brainDir, sourceId: 'delta', phases: ['lint'] }));
       const first = await readLastFullCycleAt('delta');
       expect(first).not.toBeNull();
       // Wait 10ms so the timestamp can advance
       await new Promise(r => setTimeout(r, 10));
-      await runCyclePhase(runCycle(engine, { brainDir, sourceId: 'delta', phases: ['lint'] }));
+      await runCyclePhaseWithEngine(engine, runCycle(engine, { brainDir, sourceId: 'delta', phases: ['lint'] }));
       const second = await readLastFullCycleAt('delta');
       expect(second).not.toBeNull();
       expect(new Date(second!).getTime()).toBeGreaterThan(new Date(first!).getTime());

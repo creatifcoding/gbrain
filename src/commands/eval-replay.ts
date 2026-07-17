@@ -30,6 +30,7 @@ import { readFileSync, existsSync } from 'fs';
 import type { BrainEngine } from '../core/engine.ts';
 import type { SearchResult } from '../core/types.ts';
 import { hybridSearch } from '../core/search/hybrid.ts';
+import { makeHybridSearchServices } from '../core/search/engine-adapter.ts';
 import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
 import { loadConfig } from '../core/config.ts';
 import { runWithAiGateway } from './ai-gateway-runtime.ts';
@@ -259,7 +260,7 @@ async function replayRow(engine: BrainEngine, row: CapturedRow, opts: ReplayOpts
     } else {
       current = await runWithAiGateway(
         buildGatewayConfig(loadConfig() ?? { engine: 'pglite' }),
-        hybridSearch(engine, row.query, {
+        hybridSearch(makeHybridSearchServices(engine), row.query, {
           limit,
           detail: row.detail ?? undefined,
           expansion: row.expand_enabled ?? false,

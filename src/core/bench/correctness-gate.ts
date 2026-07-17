@@ -21,6 +21,7 @@ import { Effect } from 'effect';
 import type { AiGateway } from '../ai/gateway.ts';
 import type { BrainEngine } from '../engine.ts';
 import { hybridSearch } from '../search/hybrid.ts';
+import { makeHybridSearchServices } from '../search/engine-adapter.ts';
 import {
   computeExpectedTop1Hit,
   computeFirstRelevantHit,
@@ -133,7 +134,7 @@ export const runCorrectnessGate = Effect.fn('Bench.runCorrectnessGate')(function
   }
   const k = opts.k ?? DEFAULT_QRELS_THRESHOLDS.k;
   const searchFn = opts.searchFn ?? ((candidateEngine, query, searchOpts) =>
-    hybridSearch(candidateEngine, query, { limit: searchOpts.limit }).pipe(
+    hybridSearch(makeHybridSearchServices(candidateEngine), query, { limit: searchOpts.limit }).pipe(
       Effect.map((results) => results.map((result) => ({
         source_id: result.source_id,
         slug: result.slug,

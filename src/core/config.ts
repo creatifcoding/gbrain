@@ -1,7 +1,9 @@
+import { Effect } from 'effect';
 import { readFileSync, writeFileSync, mkdirSync, chmodSync, existsSync } from 'fs';
 import { isAbsolute, join } from 'path';
 import { homedir } from 'os';
 import type { EngineConfig, EmbeddingColumnConfig } from './types.ts';
+import type { BrainStoreService } from './effect/services.ts';
 
 /**
  * Where is the active DB URL coming from? Pure introspection, no connection
@@ -607,59 +609,55 @@ export function loadConfig(): GBrainConfig | null {
  * fields (embedding_model, etc.) keep their file/env-only loading because they
  * size the schema and must be stable across engine connect.
  */
-export async function loadConfigWithEngine(
-  engine: { getConfig(key: string): Promise<string | null | undefined> },
+type ConfigEffectReader = (
+  key: string,
+) => Effect.Effect<string | null | undefined, unknown>;
+
+const loadConfigFromReader = Effect.fn('Config.loadFromReader')(function* (
+  getConfig: ConfigEffectReader,
   base?: GBrainConfig | null,
-): Promise<GBrainConfig | null> {
+) {
   // Codex /ship finding #3: when there's no file config AND no env DB URL,
   // loadConfig() returns null and the DB merge would be skipped — env-only
   // installs (engine wired via direct SDK pass) wouldn't see DB-plane
   // overrides like `embedding_columns` / `search_embedding_column` set via
-  // `gbrain config set`. Since we have a live engine here, synthesize a
-  // minimal base config so the DB-plane merge still runs. The synthesized
-  // config has no auth or model fields; DB-plane keys overlay correctly
-  // and downstream callers either find them or fall through to defaults.
-  // Also applies when callers pass an explicit null for `base`.
+  // `gbrain config set`. Since we have a live reader here, synthesize a
+  // minimal base config so the DB-plane merge still runs.
   const fileConfig: GBrainConfig =
     (base !== undefined ? base : loadConfig()) ??
     ({ engine: 'postgres' } as GBrainConfig);
 
-  // DB-plane reads. Quiet failures — if the config table doesn't exist yet
-  // (pre-v36 brain mid-migration), treat as null and let file/env defaults
-  // win. The migration runner reads file/env directly anyway.
-  async function dbBool(key: string): Promise<boolean | undefined> {
-    try {
-      const v = await engine.getConfig(key);
-      if (v === undefined || v === null || v === '') return undefined;
-      return v === 'true';
-    } catch {
-      return undefined;
-    }
-  }
-  async function dbStr(key: string): Promise<string | undefined> {
-    try {
-      const v = await engine.getConfig(key);
-      if (v === undefined || v === null || v === '') return undefined;
-      return v;
-    } catch {
-      return undefined;
-    }
-  }
+  // DB-plane reads fail open so pre-migration brains retain file/env defaults.
+  const dbStr = (key: string) =>
+    getConfig(key).pipe(
+      Effect.map((value) =>
+        value === undefined || value === null || value === ''
+          ? undefined
+          : value
+      ),
+      Effect.catch(() => Effect.succeed(undefined)),
+    );
+  const dbBool = (key: string) =>
+    dbStr(key).pipe(Effect.map((value) =>
+      value === undefined ? undefined : value === 'true'
+    ));
+  const dbInt = (key: string) =>
+    dbStr(key).pipe(Effect.map((value) => {
+      if (value === undefined) return undefined;
+      const parsed = parseInt(value, 10);
+      return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+    }));
 
-  const dbMultimodal = await dbBool('embedding_multimodal');
-  const dbMultimodalModel = await dbStr('embedding_multimodal_model');
-  const dbOcr = await dbBool('embedding_image_ocr');
-  const dbOcrModel = await dbStr('embedding_image_ocr_model');
+  const dbMultimodal = yield* dbBool('embedding_multimodal');
+  const dbMultimodalModel = yield* dbStr('embedding_multimodal_model');
+  const dbOcr = yield* dbBool('embedding_image_ocr');
+  const dbOcrModel = yield* dbStr('embedding_image_ocr_model');
   // v0.36 (D7) — embedding-column registry merge. Stored as JSON string in
-  // the config table. Parse + shape-check here; full registry validation
-  // (regex on keys, type/dim/provider field shapes) runs in the resolver at
-  // first use so a malformed DB row doesn't kill engine connect.
-  const dbEmbeddingColumns = await dbStr('embedding_columns');
-  const dbSearchEmbeddingColumn = await dbStr('search_embedding_column');
+  // the config table. Full shape validation remains in the resolver.
+  const dbEmbeddingColumns = yield* dbStr('embedding_columns');
+  const dbSearchEmbeddingColumn = yield* dbStr('search_embedding_column');
 
-  // DB applies only when env did NOT win. Env presence is detected by the
-  // sync loadConfig() already setting the field. For each flag, prefer the
-  // existing fileConfig value when defined; otherwise fall through to DB.
+  // Env/file values win per field; DB fills only missing values.
   const merged: GBrainConfig = { ...fileConfig };
   if (merged.embedding_multimodal === undefined && dbMultimodal !== undefined) {
     merged.embedding_multimodal = dbMultimodal;
@@ -681,35 +679,28 @@ export async function loadConfigWithEngine(
       } else {
         console.warn('[gbrain] config: embedding_columns DB value is not a JSON object; ignoring');
       }
-    } catch (err) {
-      console.warn(`[gbrain] config: embedding_columns DB value is not valid JSON; ignoring (${(err as Error).message})`);
+    } catch (error) {
+      console.warn(
+        `[gbrain] config: embedding_columns DB value is not valid JSON; ignoring (${(error as Error).message})`,
+      );
     }
   }
   if (merged.search_embedding_column === undefined && dbSearchEmbeddingColumn !== undefined) {
     merged.search_embedding_column = dbSearchEmbeddingColumn;
   }
 
-  // v0.41 content-sanity DB-plane merge (D1: lint lifts to read these
-  // when reachable). Per-key sparse-merge: env/file wins per individual
-  // key; DB fills the gaps. The container object is constructed only if
-  // at least one source provides a value, mirroring the env-merge logic
-  // in loadConfig().
-  async function dbInt(key: string): Promise<number | undefined> {
-    const v = await dbStr(key);
-    if (v === undefined) return undefined;
-    const n = parseInt(v, 10);
-    return Number.isFinite(n) && n > 0 ? n : undefined;
-  }
-  const dbWarnBytes = await dbInt('content_sanity.bytes_warn');
-  const dbBlockBytes = await dbInt('content_sanity.bytes_block');
-  const dbJunkEnabled = await dbBool('content_sanity.junk_patterns_enabled');
-  const dbSanityDisabled = await dbBool('content_sanity.disabled');
-  const dbJunkDisposition = await dbStr('content_sanity.junk_disposition');
-  const dbMaxMarkupRatioStr = await dbStr('content_sanity.max_markup_ratio');
-  const dbProseCheckEnabled = await dbBool('content_sanity.prose_check_enabled');
+  // v0.41 content-sanity DB-plane sparse merge.
+  const dbWarnBytes = yield* dbInt('content_sanity.bytes_warn');
+  const dbBlockBytes = yield* dbInt('content_sanity.bytes_block');
+  const dbJunkEnabled = yield* dbBool('content_sanity.junk_patterns_enabled');
+  const dbSanityDisabled = yield* dbBool('content_sanity.disabled');
+  const dbJunkDisposition = yield* dbStr('content_sanity.junk_disposition');
+  const dbMaxMarkupRatioStr = yield* dbStr('content_sanity.max_markup_ratio');
+  const dbProseCheckEnabled = yield* dbBool('content_sanity.prose_check_enabled');
 
-  const existingCS = merged.content_sanity ?? {};
-  const mergedCS: NonNullable<GBrainConfig['content_sanity']> = { ...existingCS };
+  const mergedCS: NonNullable<GBrainConfig['content_sanity']> = {
+    ...(merged.content_sanity ?? {}),
+  };
   if (mergedCS.bytes_warn === undefined && dbWarnBytes !== undefined) {
     mergedCS.bytes_warn = dbWarnBytes;
   }
@@ -729,8 +720,10 @@ export async function loadConfigWithEngine(
     mergedCS.junk_disposition = dbJunkDisposition;
   }
   if (mergedCS.max_markup_ratio === undefined && dbMaxMarkupRatioStr !== undefined) {
-    const n = parseFloat(dbMaxMarkupRatioStr);
-    if (Number.isFinite(n) && n > 0 && n <= 1) mergedCS.max_markup_ratio = n;
+    const parsed = parseFloat(dbMaxMarkupRatioStr);
+    if (Number.isFinite(parsed) && parsed > 0 && parsed <= 1) {
+      mergedCS.max_markup_ratio = parsed;
+    }
   }
   if (mergedCS.prose_check_enabled === undefined && dbProseCheckEnabled !== undefined) {
     mergedCS.prose_check_enabled = dbProseCheckEnabled;
@@ -739,24 +732,22 @@ export async function loadConfigWithEngine(
     merged.content_sanity = mergedCS;
   }
 
-  // v0.41.2.1 — dream.* DB-plane merge. Precedence is file > DB > defaults
-  // per key (NO env layer; see GBrainConfig.dream JSDoc). Without this,
-  // `extract-atoms.ts` and any other consumer that reads the merged config
-  // (vs calling `engine.getConfig()` directly) silently misses dream.*
-  // config set via `gbrain config set`.
-  const dbSessionCorpusDir = await dbStr('dream.synthesize.session_corpus_dir');
-  const dbMeetingTranscriptsDir = await dbStr('dream.synthesize.meeting_transcripts_dir');
-  const dbVerdictModel = await dbStr('dream.synthesize.verdict_model');
-  const dbMaxPromptTokens = await dbInt('dream.synthesize.max_prompt_tokens');
-  const dbMaxChunksPerTranscript = await dbInt('dream.synthesize.max_chunks_per_transcript');
-  const dbLookbackDays = await dbInt('dream.patterns.lookback_days');
-  const dbMinEvidence = await dbInt('dream.patterns.min_evidence');
+  // v0.41.2.1 — dream.* DB-plane sparse merge.
+  const dbSessionCorpusDir = yield* dbStr('dream.synthesize.session_corpus_dir');
+  const dbMeetingTranscriptsDir = yield* dbStr('dream.synthesize.meeting_transcripts_dir');
+  const dbVerdictModel = yield* dbStr('dream.synthesize.verdict_model');
+  const dbMaxPromptTokens = yield* dbInt('dream.synthesize.max_prompt_tokens');
+  const dbMaxChunksPerTranscript = yield* dbInt('dream.synthesize.max_chunks_per_transcript');
+  const dbLookbackDays = yield* dbInt('dream.patterns.lookback_days');
+  const dbMinEvidence = yield* dbInt('dream.patterns.min_evidence');
 
   const existingDream = merged.dream ?? {};
-  const existingSynth = existingDream.synthesize ?? {};
-  const existingPatterns = existingDream.patterns ?? {};
-  const mergedSynth: NonNullable<NonNullable<GBrainConfig['dream']>['synthesize']> = { ...existingSynth };
-  const mergedPatterns: NonNullable<NonNullable<GBrainConfig['dream']>['patterns']> = { ...existingPatterns };
+  const mergedSynth: NonNullable<NonNullable<GBrainConfig['dream']>['synthesize']> = {
+    ...(existingDream.synthesize ?? {}),
+  };
+  const mergedPatterns: NonNullable<NonNullable<GBrainConfig['dream']>['patterns']> = {
+    ...(existingDream.patterns ?? {}),
+  };
 
   if (mergedSynth.session_corpus_dir === undefined && dbSessionCorpusDir !== undefined) {
     mergedSynth.session_corpus_dir = dbSessionCorpusDir;
@@ -770,7 +761,10 @@ export async function loadConfigWithEngine(
   if (mergedSynth.max_prompt_tokens === undefined && dbMaxPromptTokens !== undefined) {
     mergedSynth.max_prompt_tokens = dbMaxPromptTokens;
   }
-  if (mergedSynth.max_chunks_per_transcript === undefined && dbMaxChunksPerTranscript !== undefined) {
+  if (
+    mergedSynth.max_chunks_per_transcript === undefined &&
+    dbMaxChunksPerTranscript !== undefined
+  ) {
     mergedSynth.max_chunks_per_transcript = dbMaxChunksPerTranscript;
   }
   if (mergedPatterns.lookback_days === undefined && dbLookbackDays !== undefined) {
@@ -780,9 +774,6 @@ export async function loadConfigWithEngine(
     mergedPatterns.min_evidence = dbMinEvidence;
   }
 
-  // Only construct the dream container when at least one leaf was populated
-  // — mirrors the content_sanity pattern so empty brains keep `cfg.dream`
-  // undefined.
   if (Object.keys(mergedSynth).length > 0 || Object.keys(mergedPatterns).length > 0) {
     const mergedDream: NonNullable<GBrainConfig['dream']> = {};
     if (Object.keys(mergedSynth).length > 0) mergedDream.synthesize = mergedSynth;
@@ -791,7 +782,27 @@ export async function loadConfigWithEngine(
   }
 
   return merged;
+});
+
+export function loadConfigWithEngine(
+  engine: { getConfig(key: string): Promise<string | null | undefined> },
+  base?: GBrainConfig | null,
+): Promise<GBrainConfig | null> {
+  return Effect.runPromise(loadConfigFromReader(
+    (key) => Effect.tryPromise({
+      try: () => engine.getConfig(key),
+      catch: (error) => error,
+    }),
+    base,
+  ));
 }
+
+export const loadConfigWithStore = Effect.fn('Config.loadWithStore')(function* (
+  store: Pick<BrainStoreService, 'getConfig'>,
+  base?: GBrainConfig | null,
+) {
+  return yield* loadConfigFromReader((key) => store.getConfig(key), base);
+});
 
 /**
  * v0.37 (D6): canonical list of known config keys for `gbrain config set`

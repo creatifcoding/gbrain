@@ -20,12 +20,15 @@
  */
 
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
+import { Effect } from 'effect';
+import { makeBrainSql } from '../../src/core/effect/sql.ts';
+import { DEFAULT_EMBEDDING_DIMENSIONS } from '../../src/core/ai/defaults.ts';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { resetPgliteState } from '../helpers/reset-pglite.ts';
 import { SemanticQueryCache } from '../../src/core/search/query-cache.ts';
 import type { SearchResult, HybridSearchMeta } from '../../src/core/types.ts';
+const FAKE_EMBEDDING_DIM = DEFAULT_EMBEDDING_DIMENSIONS;
 
-const FAKE_EMBEDDING_DIM = 1536; // Matches default OpenAI / pglite-schema __EMBEDDING_DIMS__.
 
 function fakeEmbedding(seed: number): Float32Array {
   const v = new Float32Array(FAKE_EMBEDDING_DIM);
@@ -56,7 +59,7 @@ describe('cache gate end-to-end (PGLite)', () => {
     engine = new PGLiteEngine();
     await engine.connect({});
     await engine.initSchema();
-    cache = new SemanticQueryCache(engine);
+    cache = new SemanticQueryCache(makeBrainSql(engine));
   });
 
   afterAll(async () => {
@@ -90,8 +93,8 @@ describe('cache gate end-to-end (PGLite)', () => {
       } as unknown as SearchResult,
     ];
     const emb = fakeEmbedding(1);
-    await cache.store('alpha bravo', emb, results, fakeMeta(), { sourceId: 'default' });
-    const hit = await cache.lookup(emb, { sourceId: 'default' });
+    await Effect.runPromise(cache.store('alpha bravo', emb, results, fakeMeta(), { sourceId: 'default' }));
+    const hit = await Effect.runPromise(cache.lookup(emb, { sourceId: 'default' }));
     expect(hit.hit).toBe(true);
     expect(hit.results?.length).toBe(1);
   });
@@ -102,7 +105,7 @@ describe('cache gate end-to-end (PGLite)', () => {
       { page_id: p1, slug: 'test/p1', title: 'test/p1', snippet: 'x', score: 1.0 } as unknown as SearchResult,
     ];
     const emb = fakeEmbedding(2);
-    await cache.store('alpha bravo', emb, results, fakeMeta(), { sourceId: 'default' });
+    await Effect.runPromise(cache.store('alpha bravo', emb, results, fakeMeta(), { sourceId: 'default' }));
 
     // Update content_truth — trigger bumps p1.generation
     await engine.putPage('test/p1', {
@@ -113,7 +116,7 @@ describe('cache gate end-to-end (PGLite)', () => {
       frontmatter: {},
     });
 
-    const hit = await cache.lookup(emb, { sourceId: 'default' });
+    const hit = await Effect.runPromise(cache.lookup(emb, { sourceId: 'default' }));
     expect(hit.hit).toBe(false);
   });
 
@@ -123,7 +126,7 @@ describe('cache gate end-to-end (PGLite)', () => {
       { page_id: p1, slug: 'test/p1', title: 'test/p1', snippet: 'a', score: 1.0 } as unknown as SearchResult,
     ];
     const emb = fakeEmbedding(3);
-    await cache.store('alpha', emb, results, fakeMeta(), { sourceId: 'default' });
+    await Effect.runPromise(cache.store('alpha', emb, results, fakeMeta(), { sourceId: 'default' }));
 
     // Create an UNRELATED new page (different topic, not in result set).
     await seedPage('test/p2', 'beta gamma');
@@ -132,7 +135,7 @@ describe('cache gate end-to-end (PGLite)', () => {
     // (per-page snapshot) sees p1's generation unchanged → row serves.
     // This is the SUBTLE correctness property: cache stays useful in
     // brains that are actively being written to.
-    const hit = await cache.lookup(emb, { sourceId: 'default' });
+    const hit = await Effect.runPromise(cache.lookup(emb, { sourceId: 'default' }));
     expect(hit.hit).toBe(true);
   });
 
@@ -143,7 +146,7 @@ describe('cache gate end-to-end (PGLite)', () => {
       { page_id: p1, slug: 'test/p1', title: 'test/p1', snippet: 'g', score: 1.0 } as unknown as SearchResult,
     ];
     // Simulate a pre-v0.40.3.0 row: empty snapshot + zero bookmark.
-    await cache.store('gamma delta', emb, results, fakeMeta(), { sourceId: 'default' });
+    await Effect.runPromise(cache.store('gamma delta', emb, results, fakeMeta(), { sourceId: 'default' }));
     await engine.executeRaw(
       `UPDATE query_cache
           SET page_generations = '{}'::jsonb,
@@ -159,7 +162,7 @@ describe('cache gate end-to-end (PGLite)', () => {
     await seedPage('test/p2', 'unrelated bump');
     await seedPage('test/p3', 'another unrelated bump');
 
-    const hit = await cache.lookup(emb, { sourceId: 'default' });
+    const hit = await Effect.runPromise(cache.lookup(emb, { sourceId: 'default' }));
     expect(hit.hit).toBe(false);
   });
 
@@ -171,7 +174,7 @@ describe('cache gate end-to-end (PGLite)', () => {
       { page_id: p2, slug: 'test/p2', title: 'test/p2', snippet: 'q', score: 0.9 } as unknown as SearchResult,
     ];
     const emb = fakeEmbedding(7);
-    await cache.store('phi chi', emb, results, fakeMeta(), { sourceId: 'default' });
+    await Effect.runPromise(cache.store('phi chi', emb, results, fakeMeta(), { sourceId: 'default' }));
 
     // Hard-delete via engine.deletePage. Pre-v0.41.19.0 the trigger
     // didn't fire on DELETE so MAX(generation) didn't move and the cache
@@ -179,7 +182,7 @@ describe('cache gate end-to-end (PGLite)', () => {
     // trigger bumps page_generation_clock → Layer 1 fails → invalidate.
     await engine.deletePage('test/p1', { sourceId: 'default' });
 
-    const hit = await cache.lookup(emb, { sourceId: 'default' });
+    const hit = await Effect.runPromise(cache.lookup(emb, { sourceId: 'default' }));
     expect(hit.hit).toBe(false);
   });
 
@@ -197,7 +200,7 @@ describe('cache gate end-to-end (PGLite)', () => {
       { page_id: p1, slug: 'test/non-max-p1', title: 'test/non-max-p1', snippet: 'o', score: 1.0 } as unknown as SearchResult,
     ];
     const emb = fakeEmbedding(8);
-    await cache.store('omega psi', emb, results, fakeMeta(), { sourceId: 'default' });
+    await Effect.runPromise(cache.store('omega psi', emb, results, fakeMeta(), { sourceId: 'default' }));
 
     // UPDATE p1 (the non-max page) with new content.
     await engine.putPage('test/non-max-p1', {
@@ -208,7 +211,7 @@ describe('cache gate end-to-end (PGLite)', () => {
       frontmatter: {},
     });
 
-    const hit = await cache.lookup(emb, { sourceId: 'default' });
+    const hit = await Effect.runPromise(cache.lookup(emb, { sourceId: 'default' }));
     expect(hit.hit).toBe(false);
   });
 
@@ -218,7 +221,7 @@ describe('cache gate end-to-end (PGLite)', () => {
       { page_id: p1, slug: 'test/p1', title: 'test/p1', snippet: 'e', score: 1.0 } as unknown as SearchResult,
     ];
     const emb = fakeEmbedding(5);
-    await cache.store('epsilon', emb, results, fakeMeta(), { sourceId: 'default' });
+    await Effect.runPromise(cache.store('epsilon', emb, results, fakeMeta(), { sourceId: 'default' }));
 
     // Soft-delete: UPDATE pages SET deleted_at = now() — production path
     // for the user-facing `archive` command. The row-level trigger fires
@@ -233,7 +236,7 @@ describe('cache gate end-to-end (PGLite)', () => {
     // test above for that path.
     await engine.executeRaw(`UPDATE pages SET deleted_at = now() WHERE id = $1`, [p1]);
 
-    const hit = await cache.lookup(emb, { sourceId: 'default' });
+    const hit = await Effect.runPromise(cache.lookup(emb, { sourceId: 'default' }));
     expect(hit.hit).toBe(false);
   });
 
@@ -245,7 +248,7 @@ describe('cache gate end-to-end (PGLite)', () => {
       { page_id: p2, slug: 'test/p2', title: 'test/p2', snippet: 'e', score: 0.9 } as unknown as SearchResult,
     ];
     const emb = fakeEmbedding(6);
-    await cache.store('zeta eta', emb, results, fakeMeta(), { sourceId: 'default' });
+    await Effect.runPromise(cache.store('zeta eta', emb, results, fakeMeta(), { sourceId: 'default' }));
 
     // Bump only p2.
     await engine.putPage('test/p2', {
@@ -256,7 +259,7 @@ describe('cache gate end-to-end (PGLite)', () => {
       frontmatter: {},
     });
 
-    const hit = await cache.lookup(emb, { sourceId: 'default' });
+    const hit = await Effect.runPromise(cache.lookup(emb, { sourceId: 'default' }));
     expect(hit.hit).toBe(false);
   });
 });

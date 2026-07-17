@@ -11,10 +11,9 @@
 
 import { Effect } from 'effect';
 import { AiGateway } from '../ai/gateway.ts';
-import type { BrainEngine } from '../engine.ts';
 import { MAX_SEARCH_LIMIT, clampSearchLimit } from '../engine.ts';
+import type { BrainSqlService, BrainStoreService } from '../effect/services.ts';
 import type { SearchResult, SearchOpts, HybridSearchMeta } from '../types.ts';
-import { registerBackgroundWorkDrainer } from '../background-work.ts';
 import { resolveEmbeddingColumn, isCacheSafe } from './embedding-column.ts';
 import {
   resolveAdaptiveReturn,
@@ -25,7 +24,7 @@ import {
 } from './return-policy.ts';
 import { applyAutocut, type AutocutDecision } from './autocut.ts';
 import { buildRelationalArm } from './relational-recall.ts';
-import { loadConfig, loadConfigWithEngine } from '../config.ts';
+import { loadConfig, loadConfigWithStore } from '../config.ts';
 import { dedupResults } from './dedup.ts';
 import { applyReranker } from './rerank.ts';
 import { autoDetectDetail, classifyQuery, isAmbiguousModalityQuery } from './query-intent.ts';
@@ -34,7 +33,7 @@ import { normalizeAlias } from './alias-normalize.ts';
 import { stampEvidence } from './evidence.ts';
 import { expandAnchors, hydrateChunks } from './two-pass.ts';
 import { enforceTokenBudget } from './token-budget.ts';
-import { recordSearchTelemetry } from './telemetry.ts';
+
 import {
   weightsForIntent,
   effectiveRrfK,
@@ -44,14 +43,25 @@ import {
   SemanticQueryCache,
   loadCacheConfig,
 } from './query-cache.ts';
-import { loadSearchModeConfig, resolveSearchMode, knobsHash } from './mode.ts';
+import { loadSearchModeConfigWithStore, resolveSearchMode, knobsHash } from './mode.ts';
 import { DEFAULT_FALLBACK, DEFAULT_RECENCY_DECAY } from './recency-decay.ts';
 import { applyGraphSignals } from './graph-signals.ts';
 import { classifyModalityWithLLM } from './llm-intent.ts';
 
 export const RRF_K = 60;
 const COMPILED_TRUTH_BOOST = 2.0;
-const pendingCacheWrites = new Set<Promise<unknown>>();
+export interface HybridSearchServices {
+  readonly sql: BrainSqlService;
+  readonly store: BrainStoreService;
+  readonly recordTelemetry?: (
+    meta: HybridSearchMeta,
+    opts: {
+      results_count: number;
+      tokens_estimate?: number;
+      rank1_score?: number;
+    },
+  ) => void;
+}
 
 /**
  * v0.42 (issue #1699) agent-warning channel. Stamps `SearchResult.content_flag`
@@ -61,70 +71,29 @@ const pendingCacheWrites = new Set<Promise<unknown>>();
  * candidate pool. Fail-open: the warning is best-effort and never breaks search.
  * Mirrors the stampEvidence post-fusion precedent (T4).
  */
-export async function stampContentFlags(engine: BrainEngine, results: SearchResult[]): Promise<void> {
+export const stampContentFlags = Effect.fn('Search.stampContentFlags')(function* (
+  store: Pick<BrainStoreService, 'getContentFlagsByPageIds'>,
+  results: SearchResult[],
+) {
   if (results.length === 0) return;
-  try {
-    const ids = [...new Set(
-      results.map((r) => r.page_id).filter((n): n is number => typeof n === 'number' && Number.isFinite(n)),
-    )];
-    if (ids.length === 0) return;
-    const flags = await engine.getContentFlagsByPageIds(ids);
-    if (flags.size === 0) return;
-    for (const r of results) {
-      const f = flags.get(r.page_id);
-      if (f) r.content_flag = f;
-    }
-  } catch {
-    // best-effort: a flag-fetch failure must not break retrieval.
+  const ids = [...new Set(
+    results
+      .map((result) => result.page_id)
+      .filter((id): id is number => typeof id === 'number' && Number.isFinite(id)),
+  )];
+  if (ids.length === 0) return;
+
+  const flags = yield* store.getContentFlagsByPageIds(ids).pipe(
+    Effect.catch(() =>
+      Effect.succeed(new Map<number, { reason: string; detail: string }>())
+    ),
+  );
+  for (const result of results) {
+    const flag = flags.get(result.page_id);
+    if (flag) result.content_flag = flag;
   }
-}
-
-/**
- * v0.42.20.0 — bounded drain (was an unbounded `Promise.allSettled`, codex
- * confirmed; TODOS retrofit). Mirrors `awaitPendingLastRetrievedWrites`: races
- * the in-flight cache writes against a timeout and reports leftovers so the
- * background-work registry can move on to disconnect instead of hanging on a
- * wedged cache write. Drops the timed-out snapshot's references so a long-lived
- * process doesn't accumulate forever-pending ghosts.
- */
-export async function awaitPendingSearchCacheWrites(
-  timeoutMs = 5_000,
-): Promise<{ unfinished: number }> {
-  if (pendingCacheWrites.size === 0) return { unfinished: 0 };
-  const snapshot = [...pendingCacheWrites];
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<'timeout'>((resolve) => {
-    timer = setTimeout(() => resolve('timeout'), timeoutMs);
-  });
-  const drain = Promise.allSettled(snapshot).then(() => 'drained' as const);
-  const outcome = await Promise.race([drain, timeout]);
-  if (timer) clearTimeout(timer);
-  if (outcome === 'timeout') {
-    const unfinished = pendingCacheWrites.size;
-    for (const p of snapshot) pendingCacheWrites.delete(p);
-    return { unfinished };
-  }
-  return { unfinished: 0 };
-}
-
-/** Test seam — clears the pending cache-write set so each test starts clean. */
-export function _resetPendingSearchCacheWritesForTests(): void {
-  pendingCacheWrites.clear();
-}
-
-function trackCacheWrite(promise: Promise<unknown>): void {
-  pendingCacheWrites.add(promise);
-  promise.finally(() => pendingCacheWrites.delete(promise)).catch(() => { /* swallow */ });
-}
-
-// v0.42.20.0 — register as a background-work sink (order 2; no abort — bare
-// cache INSERTs). Drained before CLI disconnect, for BOTH search and query
-// (previously only `query` drained it, and unbounded).
-registerBackgroundWorkDrainer({
-  name: 'search-cache',
-  order: 2,
-  drain: (ms) => awaitPendingSearchCacheWrites(ms),
 });
+
 /**
  * Backlink boost coefficient. Score is multiplied by (1 + BACKLINK_BOOST_COEF * log(1 + count)).
  * - 0 backlinks: factor = 1.0 (no boost).
@@ -434,125 +403,82 @@ export interface PostFusionOpts {
   titleBoost?: number;
 }
 
-export async function runPostFusionStages(
-  engine: import('../engine.ts').BrainEngine,
+export const runPostFusionStages = Effect.fn('Search.runPostFusionStages')(function* (
+  services: HybridSearchServices,
   results: SearchResult[],
   opts: PostFusionOpts,
-): Promise<void> {
+) {
   if (results.length === 0) return;
+  const { sql, store } = services;
 
-  // v0.40.4 attribution stamp (D12=A) — capture base_score ONCE at entry,
-  // BEFORE any boost mutates r.score. Without this, --explain can't
-  // reconstruct the pre-boost score. Idempotent: if base_score is
-  // already populated (caller stamped upstream), preserve it.
-  for (const r of results) {
-    if (r.base_score === undefined) {
-      r.base_score = r.score;
-    }
+  for (const result of results) {
+    if (result.base_score === undefined) result.base_score = result.score;
   }
-
-  // v0.35.6.0 [floor-ratio gate]: compute threshold ONCE at entry, BEFORE any
-  // boost mutates scores. Single-baseline semantic — the same threshold gates
-  // all three downstream stages. This is intentionally different from a
-  // per-stage recompute (which would couple stage order to gating decisions);
-  // see plan `swift-sniffing-nygaard.md` D6 / codex outside-voice T2.
   const floorThreshold = computeFloorThreshold(results, opts.floorRatio);
 
-  // Backlink stage (existing behavior, preserved).
   if (opts.applyBacklinks) {
-    try {
-      const slugs = Array.from(new Set(results.map(r => r.slug)));
-      const counts = await engine.getBacklinkCounts(slugs);
-      applyBacklinkBoost(results, counts, floorThreshold);
-    } catch {
-      // Non-fatal; preserves the existing pre-v0.29.1 contract.
-    }
+    const slugs = Array.from(new Set(results.map((result) => result.slug)));
+    yield* store.getBacklinkCounts(slugs).pipe(
+      Effect.map((counts) => applyBacklinkBoost(results, counts, floorThreshold)),
+      Effect.catch(() => Effect.succeed(undefined)),
+    );
   }
 
-  // Composite refs for the orthogonal axes (multi-source isolation).
   const refs = Array.from(
     new Map(
-      results.map(r => [`${r.source_id ?? 'default'}::${r.slug}`, { slug: r.slug, source_id: r.source_id ?? 'default' }]),
+      results.map((result) => [
+        `${result.source_id ?? 'default'}::${result.slug}`,
+        { slug: result.slug, source_id: result.source_id ?? 'default' },
+      ]),
     ).values(),
   );
 
-  // Salience stage (mattering, no time).
   if (opts.salience !== 'off') {
-    try {
-      const scores = await engine.getSalienceScores(refs);
-      applySalienceBoost(results, scores, opts.salience, floorThreshold);
-    } catch {
-      // Non-fatal.
-    }
+    const salienceMode = opts.salience;
+    yield* store.getSalienceScores(refs).pipe(
+      Effect.map((scores) => applySalienceBoost(results, scores, salienceMode, floorThreshold)),
+      Effect.catch(() => Effect.succeed(undefined)),
+    );
   }
 
-  // Recency stage (per-prefix decay, no mattering).
   if (opts.recency !== 'off') {
-    try {
-      const dates = await engine.getEffectiveDates(refs);
-      applyRecencyBoost(
+    const recencyMode = opts.recency;
+    yield* store.getEffectiveDates(refs).pipe(
+      Effect.map((dates) => applyRecencyBoost(
         results,
         dates,
-        opts.recency,
+        recencyMode,
         opts.decayMap ?? DEFAULT_RECENCY_DECAY,
         opts.fallback ?? DEFAULT_FALLBACK,
         Date.now(),
         floorThreshold,
-      );
-    } catch {
-      // Non-fatal.
-    }
-
-    // v0.42.x — Life Chronicle (#2390) E1: chronicle event/diary type boost.
-    // Gated INSIDE the recency!=off branch so it fires ONLY on temporal queries;
-    // non-temporal search never reaches here → bit-for-bit unchanged. Shares the
-    // floor threshold so it can't leapfrog a strong primary hit.
+      )),
+      Effect.catch(() => Effect.succeed(undefined)),
+    );
     applyChronicleTypeBoost(results, opts.recency, floorThreshold);
   }
 
-  // T2 — title-phrase boost. Runs after the metadata stages, before graph
-  // signals. Shares the single floor-threshold so a title hit on a weak page
-  // can't leapfrog a strong primary hit (Codex#10). Fail-soft: pure + in-memory,
-  // but guarded so a bad query/title can't throw the whole pipeline.
   if (opts.query && opts.titleBoost && opts.titleBoost > 1.0) {
     try {
       applyTitleBoost(results, opts.query, opts.titleBoost, floorThreshold);
     } catch {
-      // Non-fatal; preserves the per-stage contract.
+      // Pure ranking refinements are best-effort.
     }
   }
 
-  // v0.40.4 — graph-signals stage (4th post-fusion stage). Runs AFTER
-  // backlink/salience/recency so it stacks on top of metadata boosts;
-  // shares the same floor-threshold so a weak hub gets the same
-  // protection v0.35.6.0 added for other metadata boosts. Fail-open at
-  // this level matches the per-stage non-fatal contract.
   if (opts.graphSignalsEnabled) {
-    try {
-      await applyGraphSignals(results, engine, {
-        enabled: true,
-        floorThreshold,
-        onMeta: opts.onGraphMeta,
-        onScoreDistribution: opts.onScoreDistribution,
-      });
-    } catch {
-      // Non-fatal; preserves the per-stage contract.
-    }
+    yield* applyGraphSignals(results, store, {
+      enabled: true,
+      floorThreshold,
+      onMeta: opts.onGraphMeta,
+      onScoreDistribution: opts.onScoreDistribution,
+    }).pipe(Effect.catch(() => Effect.succeed(undefined)));
   }
 
-  // v0.42 (T19, plan D6) — alias_resolved stage (5th post-fusion stage).
-  // Runs LAST so its 1.05x multiplier stacks on top of every other boost.
-  // Fires when the result's slug is a canonical_slug in slug_aliases —
-  // the page is the authoritative version of one or more aliases. Signal
-  // intent: "user explicitly disambiguated this as canonical." Defense-
-  // in-depth: pre-v105 brains don't have slug_aliases table; the lookup
-  // throws isUndefinedTableError and the stage no-ops.
-  try {
-    await applyAliasResolvedBoost(results, engine);
-  } catch {
-    // Non-fatal; preserves the per-stage contract.
-  }
-}
+  yield* applyAliasResolvedBoost(results, sql).pipe(
+    Effect.catch(() => Effect.succeed(undefined)),
+  );
+});
 
 /**
  * v0.42 (T19) — apply 1.05x boost to results whose slug is a canonical_slug
@@ -567,49 +493,39 @@ export async function runPostFusionStages(
  */
 const ALIAS_RESOLVED_BOOST = 1.05;
 
-async function applyAliasResolvedBoost(
+const applyAliasResolvedBoost = Effect.fn('Search.applyAliasResolvedBoost')(function* (
   results: SearchResult[],
-  engine: import('../engine.ts').BrainEngine,
-): Promise<void> {
+  sql: Pick<BrainSqlService, 'query'>,
+) {
   if (results.length === 0) return;
-  // Build the (source_id, slug) composite list for the lookup.
   const refs = Array.from(
     new Map(
-      results.map(r => [
-        `${r.source_id ?? 'default'}::${r.slug}`,
-        { slug: r.slug, source_id: r.source_id ?? 'default' },
+      results.map((result) => [
+        `${result.source_id ?? 'default'}::${result.slug}`,
+        { slug: result.slug, source_id: result.source_id ?? 'default' },
       ]),
     ).values(),
   );
   if (refs.length === 0) return;
-  // Find which refs are canonical of any slug_aliases row.
-  // Two-array unnest for source-scoped composite lookup.
-  const sourceIds = refs.map(r => r.source_id);
-  const slugs = refs.map(r => r.slug);
-  let rows: Array<{ source_id: string; canonical_slug: string }> = [];
-  try {
-    rows = await engine.executeRaw<{ source_id: string; canonical_slug: string }>(
-      `SELECT DISTINCT source_id, canonical_slug
-       FROM slug_aliases
-       WHERE (source_id, canonical_slug) IN (
-         SELECT * FROM unnest($1::text[], $2::text[])
-       )`,
-      [sourceIds, slugs],
-    );
-  } catch {
-    // Pre-v104 brain or other SQL miss; no-op.
-    return;
-  }
-  if (rows.length === 0) return;
-  const canonicalSet = new Set(rows.map(r => `${r.source_id}::${r.canonical_slug}`));
-  for (const r of results) {
-    const key = `${r.source_id ?? 'default'}::${r.slug}`;
-    if (canonicalSet.has(key)) {
-      r.score *= ALIAS_RESOLVED_BOOST;
-      r.alias_resolved_boost = ALIAS_RESOLVED_BOOST;
+
+  const rows = yield* sql.query<{ source_id: string; canonical_slug: string }>(
+    `SELECT DISTINCT source_id, canonical_slug
+     FROM slug_aliases
+     WHERE (source_id, canonical_slug) IN (
+       SELECT * FROM unnest($1::text[], $2::text[])
+     )`,
+    [refs.map((ref) => ref.source_id), refs.map((ref) => ref.slug)],
+  ).pipe(Effect.catch(() => Effect.succeed([])));
+  const canonicalSet = new Set(
+    rows.map((row) => `${row.source_id}::${row.canonical_slug}`),
+  );
+  for (const result of results) {
+    if (canonicalSet.has(`${result.source_id ?? 'default'}::${result.slug}`)) {
+      result.score *= ALIAS_RESOLVED_BOOST;
+      result.alias_resolved_boost = ALIAS_RESOLVED_BOOST;
     }
   }
-}
+});
 
 // T3 — free-text alias hop tuning.
 const ALIAS_HOP_PRESENT_BOOST = 1.10; // bounded boost when canonical already in results
@@ -636,56 +552,66 @@ const MAX_ALIAS_INJECT = 3;           // cap injected pages per query (collision
  * Fail-open: pre-v110 brains (no page_aliases table) and any lookup error
  * degrade to the input unchanged (D9). Returns a NEW array; caller re-slices.
  */
-export async function applyAliasHop(
-  engine: import('../engine.ts').BrainEngine,
+export const applyAliasHop = Effect.fn('Search.applyAliasHop')(function* (
+  store: Pick<BrainStoreService, 'getPage' | 'resolveAliases'>,
   results: SearchResult[],
   query: string,
   opts: { sourceId?: string; sourceIds?: string[] },
-): Promise<SearchResult[]> {
+) {
   if (!query) return results;
-  const qNorm = normalizeAlias(query);
-  if (!qNorm || qNorm.split(' ').length > MAX_ALIAS_QUERY_TOKENS) return results;
-
-  let aliasMap: Map<string, Array<{ slug: string; source_id: string }>>;
-  try {
-    aliasMap = await engine.resolveAliases([qNorm], { sourceId: opts.sourceId, sourceIds: opts.sourceIds });
-  } catch {
-    return results; // pre-v110 table-missing OR transient error -> fail-open
+  const normalizedQuery = normalizeAlias(query);
+  if (
+    !normalizedQuery ||
+    normalizedQuery.split(' ').length > MAX_ALIAS_QUERY_TOKENS
+  ) {
+    return results;
   }
-  const refs = aliasMap.get(qNorm);
+
+  const aliasMap = yield* store.resolveAliases([normalizedQuery], {
+    sourceId: opts.sourceId,
+    sourceIds: opts.sourceIds,
+  }).pipe(Effect.catch(() => Effect.succeed(new Map())));
+  const refs = aliasMap.get(normalizedQuery);
   if (!refs || refs.length === 0) return results;
 
-  // Deterministic + capped. Source-scoped: each canonical is a (source_id, slug)
-  // pair so a federated caller boosts/injects the RIGHT source's page, never
-  // collapsing or cross-injecting (P0 source-isolation contract).
   const ordered = [...refs]
-    .sort((a, b) => (a.source_id === b.source_id ? a.slug.localeCompare(b.slug) : a.source_id.localeCompare(b.source_id)))
+    .sort((left, right) => (
+      left.source_id === right.source_id
+        ? left.slug.localeCompare(right.slug)
+        : left.source_id.localeCompare(right.source_id)
+    ))
     .slice(0, MAX_ALIAS_INJECT);
-  const out = [...results];
-  const topScore = out.reduce((m, r) => (Number.isFinite(r.score) && r.score > m ? r.score : m), 0);
+  const output = [...results];
+  const topScore = output.reduce(
+    (maximum, result) => (
+      Number.isFinite(result.score) && result.score > maximum
+        ? result.score
+        : maximum
+    ),
+    0,
+  );
   let injectScore = topScore > 0 ? topScore : 1.0;
 
   for (const ref of ordered) {
-    const idx = out.findIndex(r => r.slug === ref.slug && (r.source_id ?? 'default') === ref.source_id);
-    if (idx >= 0) {
-      if (Number.isFinite(out[idx].score)) out[idx].score *= ALIAS_HOP_PRESENT_BOOST;
-      out[idx].alias_hit = true;
+    const existingIndex = output.findIndex((result) => (
+      result.slug === ref.slug &&
+      (result.source_id ?? 'default') === ref.source_id
+    ));
+    if (existingIndex >= 0) {
+      const existing = output[existingIndex];
+      if (Number.isFinite(existing.score)) {
+        existing.score *= ALIAS_HOP_PRESENT_BOOST;
+      }
+      existing.alias_hit = true;
       continue;
     }
-    // Absent canonical: fetch (in its OWN source) + inject at top-of-organic + epsilon.
-    let page;
-    try {
-      page = await engine.getPage(ref.slug, { sourceId: ref.source_id });
-    } catch {
-      continue;
-    }
+
+    const page = yield* store.getPage(ref.slug, {
+      sourceId: ref.source_id,
+    }).pipe(Effect.catch(() => Effect.succeed(null)));
     if (!page) continue;
     injectScore += 1e-6;
-    out.push({
-      // #2339-sibling: include page_id. The `as SearchResult` cast hid its
-      // absence, so any consumer reading page_id off an alias-injected result got
-      // undefined — e.g. listActiveTakesForPages bound undefined/NaN into
-      // ANY($1::int[]) and crashed the contradiction probe on real Postgres.
+    output.push({
       page_id: page.id,
       slug: page.slug,
       title: page.title,
@@ -699,9 +625,10 @@ export async function applyAliasHop(
       alias_hit: true,
     } as SearchResult);
   }
-  out.sort((a, b) => b.score - a.score);
-  return out;
-}
+
+  output.sort((left, right) => right.score - left.score);
+  return output;
+});
 
 export interface HybridSearchOpts extends SearchOpts {
   expansion?: boolean;
@@ -795,15 +722,20 @@ export const embedQueryBounded = Effect.fn('Search.embedQueryBounded')(function*
   return yield* gateway.embedQuery(text, embedOpts).pipe(Effect.timeout(remaining));
 });
 
-export const hybridSearch: (
-  engine: BrainEngine,
+export function hybridSearch(
+  services: HybridSearchServices,
   query: string,
   opts?: HybridSearchOpts,
-) => Effect.Effect<SearchResult[], unknown, AiGateway> = Effect.fn('Search.hybridSearch')(function*(
-  engine: BrainEngine,
+): Effect.Effect<SearchResult[], unknown, AiGateway> {
+  return hybridSearchEffect(services, query, opts);
+}
+
+const hybridSearchEffect: typeof hybridSearch = Effect.fn('Search.hybridSearch')(function*(
+  services: HybridSearchServices,
   query: string,
   opts?: HybridSearchOpts,
 ) {
+  const { sql, store } = services;
   // v0.32.3 search-lite mode: resolve the active mode + per-key overrides
   // once at entry. Mode supplies DEFAULTS for intentWeighting, tokenBudget,
   // expansion, and searchLimit when the caller leaves those undefined.
@@ -813,7 +745,7 @@ export const hybridSearch: (
   // because eval-replay and eval-longmemeval call bare hybridSearch — and
   // per-mode evals would not test production search if modes lived only in
   // the wrapper. See `[CDX-5+6]` in the plan.
-  const modeInput = yield* Effect.tryPromise(() => loadSearchModeConfig(engine));
+  const modeInput = yield* loadSearchModeConfigWithStore(store);
   const resolvedMode = resolveSearchMode({
     // T4/D5 — per-call mode selector (e.g. `--mode tokenmax`). The op layer
     // only passes this for trusted/local callers; remote callers leave it
@@ -851,10 +783,9 @@ export const hybridSearch: (
   // round-trip to read DB-plane config (mirrors loadSearchModeConfig).
   // Resolver throws on unknown name with a paste-ready hint; let it
   // propagate — a misconfig should be loud, not silently fall back.
-  // Failing cfg load (pre-config brain, mid-migration, no engine.getConfig)
-  // falls through to the file-plane sync loadConfig() — same shape, just
-  // misses DB-plane overrides.
-  const mergedCfg = yield* Effect.tryPromise(() => loadConfigWithEngine(engine)).pipe(
+  // Failing cfg reads (pre-config brain or mid-migration) fall through to the
+  // file-plane sync config.
+  const mergedCfg = yield* loadConfigWithStore(store).pipe(
     Effect.catch(() => Effect.succeed(null)),
   );
   const cfgForColumn = mergedCfg ?? loadConfig() ?? null;
@@ -936,7 +867,10 @@ export const hybridSearch: (
       // swallow — capture telemetry is best-effort
     }
     try {
-      recordSearchTelemetry(engine, meta, { results_count: lastResultsCount, rank1_score: lastRank1Score });
+      services.recordTelemetry?.(meta, {
+        results_count: lastResultsCount,
+        rank1_score: lastRank1Score,
+      });
     } catch {
       // swallow — telemetry must never break the search hot path.
     }
@@ -962,7 +896,7 @@ export const hybridSearch: (
     : (suggestions.suggestedModality ?? 'text');
   const keywordResults: SearchResult[] = earlyModality === 'image'
     ? []
-    : yield* Effect.tryPromise(() => engine.searchKeyword(query, searchOpts));
+    : yield* store.searchKeyword(query, searchOpts);
 
   // v0.29.1: resolve salience/recency from caller (back-compat aliases for
   // PR #618's `recencyBoost` numeric scale) or fall back to the heuristic.
@@ -1021,13 +955,13 @@ export const hybridSearch: (
   // path; the parser only matches text-shaped relational queries anyway.)
   let relationalList: SearchResult[] = [];
   if (resolvedMode.relationalRetrieval) {
-    relationalList = yield* Effect.tryPromise(() => buildRelationalArm(engine, query, {
+    relationalList = yield* buildRelationalArm(services, query, {
       sourceId: opts?.sourceId,
       sourceIds: opts?.sourceIds,
       depth: resolvedMode.relational_retrieval_depth,
       limit: opts?.limit ?? resolvedMode.searchLimit,
       onMeta: opts?.onRelationalMeta,
-    }));
+    });
   }
 
   // Skip vector search entirely if the gateway has no embedding provider configured (Codex C3).
@@ -1050,20 +984,20 @@ export const hybridSearch: (
       );
     }
     if (noEmbedResults.length > 0) {
-      yield* Effect.tryPromise(() => runPostFusionStages(engine, noEmbedResults, postFusionOpts));
+      yield* runPostFusionStages(services, noEmbedResults, postFusionOpts);
       noEmbedResults.sort((a, b) => b.score - a.score);
     }
     // T3/T4 — alias hop + evidence stamp even without an embedding provider
     // (the named-thing fix is most valuable exactly when vector is unavailable).
-    const noEmbedHopped = yield* Effect.tryPromise(() => applyAliasHop(engine, dedupResults(noEmbedResults), query, {
+    const noEmbedHopped = yield* applyAliasHop(store, dedupResults(noEmbedResults), query, {
       sourceId: opts?.sourceId,
       sourceIds: opts?.sourceIds,
-    }));
+    });
     stampEvidence(noEmbedHopped);
     const noEmbedSliced = noEmbedHopped.slice(offset, offset + limit);
     // v0.32.3 search-lite: budget enforcement on the no-embedding-provider path.
     const { results: noEmbedBudgeted, meta: noEmbedBudgetMeta } = enforceTokenBudget(noEmbedSliced, resolvedMode.tokenBudget);
-    yield* Effect.tryPromise(() => stampContentFlags(engine, noEmbedBudgeted));
+    yield* stampContentFlags(store, noEmbedBudgeted);
     lastResultsCount = noEmbedBudgeted.length;
     lastRank1Score = noEmbedBudgeted[0] ? (noEmbedBudgeted[0].base_score ?? noEmbedBudgeted[0].score) : undefined;
     emitMeta({
@@ -1169,10 +1103,10 @@ export const hybridSearch: (
       if (embedding === undefined) {
         return yield* Effect.fail(new Error('gateway returned no unified multimodal embedding'));
       }
-      const list = yield* Effect.tryPromise(() => engine.searchVector(embedding, {
+      const list = yield* store.searchVector(embedding, {
         ...searchOpts,
         embeddingColumn: 'embedding_multimodal',
-      }));
+      });
       return { embedding, list };
     }).pipe(
       Effect.map((right) => ({ _tag: 'Right' as const, right })),
@@ -1208,10 +1142,10 @@ export const hybridSearch: (
       if (embedding === undefined) {
         return yield* Effect.fail(new Error('gateway returned no image-side embedding'));
       }
-      return yield* Effect.tryPromise(() => engine.searchVector(embedding, {
+      return yield* store.searchVector(embedding, {
         ...searchOpts,
         embeddingColumn: 'embedding_image',
-      }));
+      });
     }).pipe(
       Effect.map((right) => ({ _tag: 'Right' as const, right })),
       Effect.catch((left) => Effect.succeed({ _tag: 'Left' as const, left })),
@@ -1250,7 +1184,7 @@ export const hybridSearch: (
       )),
     ).pipe(
       Effect.flatMap((embeddings) => Effect.all(
-        embeddings.map((embedding) => Effect.tryPromise(() => engine.searchVector(embedding, searchOpts))),
+        embeddings.map((embedding) => store.searchVector(embedding, searchOpts)),
       ).pipe(Effect.map((lists) => ({ embeddings, lists })))),
       Effect.map((right) => ({ _tag: 'Right' as const, right })),
       Effect.catch((left) => Effect.succeed({ _tag: 'Left' as const, left })),
@@ -1284,18 +1218,18 @@ export const hybridSearch: (
       );
     }
     if (fallbackResults.length > 0) {
-      yield* Effect.tryPromise(() => runPostFusionStages(engine, fallbackResults, postFusionOpts));
+      yield* runPostFusionStages(services, fallbackResults, postFusionOpts);
       fallbackResults.sort((a, b) => b.score - a.score);
     }
-    const kwHopped = yield* Effect.tryPromise(() => applyAliasHop(engine, dedupResults(fallbackResults), query, {
+    const kwHopped = yield* applyAliasHop(store, dedupResults(fallbackResults), query, {
       sourceId: opts?.sourceId,
       sourceIds: opts?.sourceIds,
-    }));
+    });
     stampEvidence(kwHopped);
     const kwSliced = kwHopped.slice(offset, offset + limit);
     // v0.32.3 search-lite: budget enforcement on the keyword-fallback path too.
     const { results: kwBudgeted, meta: kwBudgetMeta } = enforceTokenBudget(kwSliced, resolvedMode.tokenBudget);
-    yield* Effect.tryPromise(() => stampContentFlags(engine, kwBudgeted));
+    yield* stampContentFlags(store, kwBudgeted);
     lastResultsCount = kwBudgeted.length;
     lastRank1Score = kwBudgeted[0] ? (kwBudgeted[0].base_score ?? kwBudgeted[0].score) : undefined;
     emitMeta({
@@ -1362,7 +1296,7 @@ export const hybridSearch: (
   // in the same vector space the HNSW just ranked in. Pre-v0.36 this
   // always pulled from `embedding` and silently corrupted alt-column ranks.
   if (queryEmbedding) {
-    fused = yield* Effect.tryPromise(() => cosineReScore(engine, fused, queryEmbedding, resolvedCol.name));
+    fused = yield* cosineReScore(store, fused, queryEmbedding, resolvedCol.name);
   }
 
   // v0.29.1: post-fusion stages (backlink + salience + recency) run via
@@ -1370,7 +1304,7 @@ export const hybridSearch: (
   // boost surface. Salience and recency are independent axes — either,
   // both, or neither fires depending on resolved modes.
   if (fused.length > 0) {
-    yield* Effect.tryPromise(() => runPostFusionStages(engine, fused, postFusionOpts));
+    yield* runPostFusionStages(services, fused, postFusionOpts);
     // No-op when boost factor is 1.0 (general intent or weighting disabled).
     if (intentWeights.exactMatchBoost !== 1.0) {
       applyExactMatchBoost(fused, query, intentWeights);
@@ -1393,11 +1327,11 @@ export const hybridSearch: (
 
   if (needsExpansion) {
     const anchorSet = fused.slice(0, Math.max(10, limit));
-    const expanded = yield* Effect.tryPromise(() => expandAnchors(engine, anchorSet, {
+    const expanded = yield* expandAnchors(services, anchorSet, {
       walkDepth,
       nearSymbol: opts?.nearSymbol,
       sourceId: opts?.sourceId,
-    })).pipe(
+    }).pipe(
       Effect.map((right) => ({ _tag: 'Right' as const, right })),
       Effect.catch((left) => Effect.succeed({ _tag: 'Left' as const, left })),
     );
@@ -1407,7 +1341,7 @@ export const hybridSearch: (
         .filter(e => !existingIds.has(e.chunk_id))
         .map(e => e.chunk_id);
       if (newIds.length > 0) {
-        const hydrated = yield* Effect.tryPromise(() => hydrateChunks(engine, newIds)).pipe(
+        const hydrated = yield* hydrateChunks(sql, newIds).pipe(
           Effect.catch(() => Effect.succeed([])),
         );
         const scoreById = new Map(expanded.right.map(e => [e.chunk_id, e.score]));
@@ -1434,7 +1368,7 @@ export const hybridSearch: (
   // call's onMeta fires with the escalated detail_resolved; do NOT also
   // fire here (would double-emit and capture stale meta).
   if (deduped.length === 0 && opts?.detail === 'low') {
-    return yield* hybridSearch(engine, query, { ...opts, detail: 'high' });
+    return yield* hybridSearch(services, query, { ...opts, detail: 'high' });
   }
 
   // v0.35.0.0+: cross-encoder reranker. Slots between dedup and slice so the
@@ -1459,10 +1393,10 @@ export const hybridSearch: (
   // T3 — free-text alias hop. Runs AFTER rerank so a query that is a page's
   // declared chosen name reliably surfaces that page regardless of how the
   // reranker scored body chunks. Fail-open on pre-v110 brains.
-  const aliasHopped = yield* Effect.tryPromise(() => applyAliasHop(engine, reranked, query, {
+  const aliasHopped = yield* applyAliasHop(store, reranked, query, {
     sourceId: opts?.sourceId,
     sourceIds: opts?.sourceIds,
-  }));
+  });
 
   // T4 — stamp evidence + create_safety so the agent's don't-duplicate
   // decision keys off WHY a page matched, not a raw blended score. Stamp on
@@ -1520,7 +1454,7 @@ export const hybridSearch: (
   // hybridSearch enforces it too so eval-replay + eval-longmemeval see
   // the same budget behavior as the production query op.
   const { results: budgeted, meta: budgetMeta } = enforceTokenBudget(sliced, resolvedMode.tokenBudget);
-  yield* Effect.tryPromise(() => stampContentFlags(engine, budgeted));
+  yield* stampContentFlags(store, budgeted);
   lastResultsCount = budgeted.length;
   lastRank1Score = budgeted[0] ? (budgeted[0].base_score ?? budgeted[0].score) : undefined;
   emitMeta({
@@ -1561,15 +1495,16 @@ export const hybridSearch: (
  * that case the cache is also skipped — there's no embedding to key on.
  */
 export const hybridSearchCached = Effect.fn('Search.hybridSearchCached')(function*(
-  engine: BrainEngine,
+  services: HybridSearchServices,
   query: string,
   opts?: HybridSearchOpts,
 ) {
+  const { sql, store } = services;
   // v0.32.3 search-lite mode: resolve mode + per-key overrides once. The
   // resolved knob set drives cache enable/threshold/TTL AND the knobs_hash
   // that scopes the cache row so a tokenmax write can't be served to a
   // conservative read. See [CDX-4] in the plan.
-  const modeInputForCache = yield* Effect.tryPromise(() => loadSearchModeConfig(engine));
+  const modeInputForCache = yield* loadSearchModeConfigWithStore(store);
   const resolvedForCache = resolveSearchMode({
     // T4/D5 — per-call mode folds into the cache key (resolved_mode is part
     // of knobsHash) so a per-call `--mode tokenmax` read can't be served a
@@ -1614,7 +1549,7 @@ export const hybridSearchCached = Effect.fn('Search.hybridSearchCached')(functio
   // provider/dim. isCacheSafe compares the resolved column's full
   // embedding space (name + dim + model) against cfg and returns true
   // only when ALL match. Otherwise skip.
-  const mergedCfgCached = yield* Effect.tryPromise(() => loadConfigWithEngine(engine)).pipe(
+  const mergedCfgCached = yield* loadConfigWithStore(store).pipe(
     Effect.catch(() => Effect.succeed(null)),
   );
   const cfgCached = mergedCfgCached ?? loadConfig() ?? { engine: 'pglite' as const };
@@ -1631,9 +1566,9 @@ export const hybridSearchCached = Effect.fn('Search.hybridSearchCached')(functio
   // Cache decision: opts.useCache (explicit) wins over global config; global
   // config wins over mode bundle default. Mode bundle is on for all 3 modes
   // today; the resolver already folded everything through.
-  const cacheCfg = yield* Effect.tryPromise(() => loadCacheConfig(engine));
+  const cacheCfg = yield* loadCacheConfig(sql);
   const cacheEnabled = resolvedForCache.cache_enabled;
-  const cache = new SemanticQueryCache(engine, {
+  const cache = new SemanticQueryCache(sql, {
     ...cacheCfg,
     enabled: cacheEnabled,
     similarityThreshold: resolvedForCache.cache_similarity_threshold,
@@ -1695,10 +1630,10 @@ export const hybridSearchCached = Effect.fn('Search.hybridSearchCached')(functio
   }
 
   if (!skipCache && queryEmbedding && cacheStatus !== 'disabled') {
-    const hit = yield* Effect.tryPromise(() => cache.lookup(queryEmbedding!, {
+    const hit = yield* cache.lookup(queryEmbedding!, {
       sourceId: cacheScopeKey(opts),
       knobsHash: cacheKnobsHash,
-    }));
+    });
     if (hit.hit && hit.results) {
       cacheStatus = 'hit';
       cacheSimilarity = hit.similarity;
@@ -1748,7 +1683,7 @@ export const hybridSearchCached = Effect.fn('Search.hybridSearchCached')(functio
   // we use a single-element box to keep the type stable.
   const innerMetaBox: { current: HybridSearchMeta | null } = { current: null };
   const userOnMeta = opts?.onMeta;
-  const results = yield* hybridSearch(engine, query, {
+  const results = yield* hybridSearch(services, query, {
     ...opts,
     // v0.42.20.0 (Fix 3) — share the query-embed deadline so the inner embed
     // doesn't start a fresh 6s budget after the cache-lookup already spent it.
@@ -1797,10 +1732,12 @@ export const hybridSearchCached = Effect.fn('Search.hybridSearchCached')(functio
     results.length > 0 &&
     (innerMeta?.vector_enabled ?? false)
   ) {
-    trackCacheWrite(
-      cache
-        .store(query, queryEmbedding, results, finalMeta, { sourceId: cacheScopeKey(opts), knobsHash: cacheKnobsHash })
-        .catch(() => { /* swallow */ }),
+    yield* cache.store(
+      query,
+      queryEmbedding,
+      results,
+      finalMeta,
+      { sourceId: cacheScopeKey(opts), knobsHash: cacheKnobsHash },
     );
   }
 
@@ -1940,50 +1877,46 @@ export function rrfFusion(lists: SearchResult[][], k: number, applyBoost = true)
  * Cosine re-scoring: blend RRF score with query-chunk cosine similarity.
  * Runs before dedup so semantically better chunks survive.
  */
-async function cosineReScore(
-  engine: BrainEngine,
+const cosineReScore = Effect.fn('Search.cosineReScore')(function* (
+  store: Pick<BrainStoreService, 'getEmbeddingsByChunkIds'>,
   results: SearchResult[],
   queryEmbedding: Float32Array,
   column: string = 'embedding',
-): Promise<SearchResult[]> {
+) {
   const chunkIds = results
-    .map(r => r.chunk_id)
+    .map((result) => result.chunk_id)
     .filter((id): id is number => id != null);
 
   if (chunkIds.length === 0) return results;
 
-  let embeddingMap: Map<number, Float32Array>;
-  try {
-    // v0.36 (D9): hydrate from the active column so rescore happens in
-    // the same embedding space the HNSW just ranked in. Without this,
-    // a Voyage HNSW retrieval would HNSW-rank against Voyage vectors but
-    // rescore against OpenAI vectors → NaN or wrong rankings.
-    embeddingMap = await engine.getEmbeddingsByChunkIds(chunkIds, column);
-  } catch {
-    // DB error is non-fatal, return results without re-scoring
-    return results;
-  }
-
+  // Hydrate from the active column so re-scoring stays in the same embedding
+  // space as retrieval. DB failures are non-fatal for ranking.
+  const embeddingMap = yield* store.getEmbeddingsByChunkIds(chunkIds, column).pipe(
+    Effect.catch(() => Effect.succeed(new Map<number, Float32Array>())),
+  );
   if (embeddingMap.size === 0) return results;
 
-  // Normalize RRF scores to 0-1 for blending
-  const maxRrf = Math.max(...results.map(r => r.score));
+  const maxRrf = Math.max(...results.map((result) => result.score));
+  return results.map((result) => {
+    const chunkEmbedding = result.chunk_id != null
+      ? embeddingMap.get(result.chunk_id)
+      : undefined;
+    if (!chunkEmbedding) return result;
 
-  return results.map(r => {
-    const chunkEmb = r.chunk_id != null ? embeddingMap.get(r.chunk_id) : undefined;
-    if (!chunkEmb) return r;
-
-    const cosine = cosineSimilarity(queryEmbedding, chunkEmb);
-    const normRrf = maxRrf > 0 ? r.score / maxRrf : 0;
-    const blended = 0.7 * normRrf + 0.3 * cosine;
+    const cosine = cosineSimilarity(queryEmbedding, chunkEmbedding);
+    const normalizedRrf = maxRrf > 0 ? result.score / maxRrf : 0;
+    const blended = 0.7 * normalizedRrf + 0.3 * cosine;
 
     if (DEBUG) {
-      console.error(`[search-debug] ${r.slug}:${r.chunk_id} cosine=${cosine.toFixed(4)} norm_rrf=${normRrf.toFixed(4)} blended=${blended.toFixed(4)}`);
+      console.error(
+        `[search-debug] ${result.slug}:${result.chunk_id} cosine=${cosine.toFixed(4)} ` +
+        `norm_rrf=${normalizedRrf.toFixed(4)} blended=${blended.toFixed(4)}`,
+      );
     }
 
-    return { ...r, score: blended };
-  }).sort((a, b) => b.score - a.score);
-}
+    return { ...result, score: blended };
+  }).sort((left, right) => right.score - left.score);
+});
 
 export function cosineSimilarity(a: Float32Array, b: Float32Array): number {
   let dot = 0, magA = 0, magB = 0;

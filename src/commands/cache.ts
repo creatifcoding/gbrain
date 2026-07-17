@@ -14,6 +14,7 @@
 import { loadConfig, toEngineConfig } from '../core/config.ts';
 import { Effect } from "effect"
 import { createEngineEffect } from '../core/engine-factory.ts'
+import { makeBrainSql } from '../core/effect/sql.ts';
 import { SemanticQueryCache, loadCacheConfig } from '../core/search/query-cache.ts';
 
 function printHelp(): void {
@@ -49,13 +50,14 @@ export async function runCache(args: string[]): Promise<void> {
   const engineConfig = toEngineConfig(config);
   const engine = await Effect.runPromise(createEngineEffect(engineConfig));
   await engine.connect(engineConfig);
+  const sql = makeBrainSql(engine);
 
   try {
-    const cacheCfg = await loadCacheConfig(engine);
-    const cache = new SemanticQueryCache(engine, cacheCfg);
+    const cacheCfg = await Effect.runPromise(loadCacheConfig(sql));
+    const cache = new SemanticQueryCache(sql, cacheCfg);
 
     if (sub === 'stats') {
-      const stats = await cache.stats();
+      const stats = await Effect.runPromise(cache.stats());
       // eslint-disable-next-line no-console
       console.log('Semantic Query Cache stats');
       // eslint-disable-next-line no-console
@@ -88,14 +90,14 @@ export async function runCache(args: string[]): Promise<void> {
         console.error('gbrain cache clear: refusing to wipe without --yes flag.');
         process.exit(1);
       }
-      const n = await cache.clear(sourceId ? { sourceId } : {});
+      const n = await Effect.runPromise(cache.clear(sourceId ? { sourceId } : {}));
       // eslint-disable-next-line no-console
       console.log(`Cleared ${n} cache row(s)${sourceId ? ` (source=${sourceId})` : ''}.`);
       return;
     }
 
     if (sub === 'prune') {
-      const n = await cache.prune();
+      const n = await Effect.runPromise(cache.prune());
       // eslint-disable-next-line no-console
       console.log(`Pruned ${n} stale cache row(s).`);
       return;

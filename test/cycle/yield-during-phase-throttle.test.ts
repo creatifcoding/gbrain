@@ -28,7 +28,7 @@ import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { runPhaseExtractAtoms } from '../../src/core/cycle/extract-atoms.ts';
 import { resetPgliteState } from '../helpers/reset-pglite.ts';
 import type { ChatResult, ChatOpts } from '../../src/core/ai/gateway.ts';
-import { runCyclePhase } from '../helpers/cycle-effect-runtime.ts';
+import { runCyclePhaseWithEngine } from '../helpers/cycle-effect-runtime.ts';
 
 let engine: PGLiteEngine;
 
@@ -61,7 +61,7 @@ describe('extract_atoms yieldDuringPhase throttle (T3)', () => {
   test('fast iterations within 30s fire 0 yields (throttle blocks first 30s after start)', async () => {
     const yieldTimestamps: number[] = [];
     const yieldFn = () => Effect.sync(() => { yieldTimestamps.push(Date.now()); });
-    await runCyclePhase(runPhaseExtractAtoms(engine, {
+    await runCyclePhaseWithEngine(engine, runPhaseExtractAtoms(engine, {
       sourceId: 'default',
       _transcripts: [
         { filePath: '/tmp/a', content: 'a', contentHash: 'a1'.repeat(8) },
@@ -84,7 +84,7 @@ describe('extract_atoms yieldDuringPhase throttle (T3)', () => {
 
   test('phase tolerates undefined yieldDuringPhase', async () => {
     // Sanity: phase doesn't crash without the hook.
-    const result = await runCyclePhase(runPhaseExtractAtoms(engine, {
+    const result = await runCyclePhaseWithEngine(engine, runPhaseExtractAtoms(engine, {
       sourceId: 'default',
       _transcripts: [],
       _pages: [],
@@ -100,7 +100,7 @@ describe('extract_atoms yieldDuringPhase throttle (T3)', () => {
       'utf-8',
     );
     expect(src).toContain('yield* opts.yieldDuringPhase().pipe(Effect.catch(() => Effect.void))');
-    const result = await runCyclePhase(runPhaseExtractAtoms(engine, {
+    const result = await runCyclePhaseWithEngine(engine, runPhaseExtractAtoms(engine, {
       sourceId: 'default',
       _transcripts: [],
       _pages: [],

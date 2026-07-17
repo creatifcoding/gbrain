@@ -6,7 +6,7 @@
 //      pages already extracted by content hash — see "Idempotency" below).
 //   2. Dedup by content_hash; transcripts win on collision.
 //   3. Per work-item, ask Haiku for 1-3 atoms.
-//   4. Write each atom via engine.putPage(slug, page, {sourceId})
+//   4. Write each atom through BrainStore.putPage(slug, page, {sourceId})
 //      with sourceId threaded so federated brains route correctly.
 //
 // Idempotency (D1 from /plan-eng-review):
@@ -46,6 +46,7 @@
 
 import { Effect } from 'effect';
 import type { BrainEngine } from '../engine.ts';
+import { BrainSql, BrainStore } from '../effect/services.ts';
 import type { PhaseResult } from '../cycle.ts';
 import type { GBrainConfig } from '../config.ts';
 import type { ProgressReporter } from '../progress.ts';
@@ -166,10 +167,10 @@ interface DiscoveredPage {
  *      its own output (e.g. dream-generated originals).
  */
 export const discoverExtractablePages = Effect.fn('Cycle.discoverExtractablePages')(function*(
-  engine: BrainEngine,
   sourceId: string,
   affectedSlugs?: string[],
 ) {
+  const sqlService = yield* BrainSql;
   const hasFilter = Array.isArray(affectedSlugs) && affectedSlugs.length > 0;
   const sql = `
     SELECT p.slug, p.compiled_truth, p.content_hash
@@ -191,9 +192,9 @@ export const discoverExtractablePages = Effect.fn('Cycle.discoverExtractablePage
     ORDER BY p.updated_at DESC LIMIT $4`;
   const params: unknown[] = [sourceId, EXTRACTABLE_PAGE_TYPES as unknown as string[], MIN_PAGE_CHARS_FOR_EXTRACTION, PAGE_DISCOVERY_BUDGET];
   if (hasFilter) params.push(affectedSlugs);
-  const rows = yield* Effect.tryPromise(() => engine.executeRaw<{
+  const rows = (yield* sqlService.query(sql, params).pipe(Effect.catch(() => Effect.succeed([])))) as ReadonlyArray<{
     slug: string; compiled_truth: string; content_hash: string;
-  }>(sql, params)).pipe(Effect.catch(() => Effect.succeed([])));
+  }>;
   return rows.map((row) => ({ slug: row.slug, content: row.compiled_truth, contentHash: row.content_hash }));
 });
 /**
@@ -212,9 +213,9 @@ export const discoverExtractablePages = Effect.fn('Cycle.discoverExtractablePage
  * (query failed) rather than a misleading 0.
  */
 export const countExtractAtomsBacklog = Effect.fn('Cycle.countExtractAtomsBacklog')(function*(
-  engine: BrainEngine,
   sourceId?: string,
 ) {
+  const sqlService = yield* BrainSql;
   const scoped = sourceId !== undefined;
   const sql = scoped
     ? `SELECT COUNT(*) AS cnt FROM pages p
@@ -235,8 +236,9 @@ export const countExtractAtomsBacklog = Effect.fn('Cycle.countExtractAtomsBacklo
   const params = scoped
     ? [sourceId, EXTRACTABLE_PAGE_TYPES as unknown as string[], MIN_PAGE_CHARS_FOR_EXTRACTION]
     : [EXTRACTABLE_PAGE_TYPES as unknown as string[], MIN_PAGE_CHARS_FOR_EXTRACTION];
-  const rows = yield* Effect.tryPromise(() => engine.executeRaw<{ cnt: string | number }>(sql, params))
-    .pipe(Effect.catch(() => Effect.succeed([])));
+  const rows = (yield* sqlService.query(sql, params).pipe(Effect.catch(() => Effect.succeed([])))) as ReadonlyArray<{
+    cnt: string | number;
+  }>;
   return rows.length === 0 ? null : Number(rows[0]?.cnt ?? 0);
 });
 /**
@@ -256,17 +258,17 @@ export const countExtractAtomsBacklog = Effect.fn('Cycle.countExtractAtomsBacklo
  * the full phase.
  */
 export const atomsExistingForHashes = Effect.fn('Cycle.atomsExistingForHashes')(function*(
-  engine: BrainEngine,
   sourceId: string,
   contentHash16s: string[],
 ) {
+  const sql = yield* BrainSql;
   if (contentHash16s.length === 0) return new Set<string>();
-  const rows = yield* Effect.tryPromise(() => engine.executeRaw<{ h: string }>(
+  const rows = (yield* sql.query(
     `SELECT frontmatter->>'source_hash' AS h FROM pages
      WHERE type = 'atom' AND source_id = $1 AND deleted_at IS NULL
        AND frontmatter->>'source_hash' = ANY($2::text[])`,
     [sourceId, contentHash16s],
-  )).pipe(Effect.catch(() => Effect.succeed([])));
+  ).pipe(Effect.catch(() => Effect.succeed([])))) as ReadonlyArray<{ h: string }>;
   return new Set(rows.map((row) => row.h));
 });
 /**
@@ -279,6 +281,7 @@ export const runPhaseExtractAtoms = Effect.fn('Cycle.runExtractAtoms')(function*
   engine: BrainEngine,
   opts: ExtractAtomsOpts = {},
 ) {
+  const store = yield* BrainStore;
   const sourceId = opts.sourceId ?? 'default';
   const chat = opts._chat ?? (yield* AiGateway).chat;
   const tracker = yield* BudgetTrackerService;
@@ -297,10 +300,10 @@ export const runPhaseExtractAtoms = Effect.fn('Cycle.runExtractAtoms')(function*
       }
     } catch {}
   }
-  const pages = opts._pages ?? (yield* discoverExtractablePages(engine, sourceId, opts.affectedSlugs));
+  const pages = opts._pages ?? (yield* discoverExtractablePages(sourceId, opts.affectedSlugs));
   const hashes = transcripts.map((transcript) => transcript.contentHash.slice(0, 16));
   opts.progress?.heartbeat(`checking existing atoms for ${hashes.length} transcripts`);
-  const existing = yield* atomsExistingForHashes(engine, sourceId, hashes);
+  const existing = yield* atomsExistingForHashes(sourceId, hashes);
   let duplicatesSkipped = 0;
   const liveTranscripts = transcripts.filter((transcript) => {
     if (!existing.has(transcript.contentHash.slice(0, 16))) return true;
@@ -383,7 +386,7 @@ export const runPhaseExtractAtoms = Effect.fn('Cycle.runExtractAtoms')(function*
         for (const atom of atoms) {
           const originFrontmatter = item.kind === 'transcript'
             ? { source_path: item.filePath } : { source_slug: item.slug };
-          yield* Effect.tryPromise(() => engine.putPage(
+          yield* store.putPage(
             `atoms/${todayDate()}/${slugify(atom.title)}`,
             {
               title: atom.title, type: 'atom', compiled_truth: atom.body,
@@ -399,7 +402,7 @@ export const runPhaseExtractAtoms = Effect.fn('Cycle.runExtractAtoms')(function*
               timeline: '',
             },
             { sourceId },
-          ));
+          );
         }
       }
       atomsExtracted += atoms.length;

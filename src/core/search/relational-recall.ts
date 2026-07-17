@@ -24,10 +24,11 @@
  * Tested in test/relational-recall.test.ts.
  */
 
-import type { BrainEngine } from '../engine.ts';
+import { Effect } from 'effect';
 import type { SearchResult, PageType, RelationalFanoutRow } from '../types.ts';
+import type { BrainSqlService, BrainStoreService } from '../effect/services.ts';
 import { createAuditWriter } from '../audit/audit-writer.ts';
-import { resolveEntitySlugWithSource } from '../entities/resolve.ts';
+import { slugify } from '../entities/resolve.ts';
 import { parseRelationalQuery, type RelationalQuery, type RelationVocab } from './relational-intent.ts';
 
 export interface RelationalArmOpts {
@@ -37,6 +38,10 @@ export interface RelationalArmOpts {
   limit?: number;
   vocab?: RelationVocab;
   onMeta?: (meta: RelationalArmMeta) => void;
+}
+export interface RelationalArmServices {
+  readonly sql: Pick<BrainSqlService, 'query'>;
+  readonly store: Pick<BrainStoreService, 'relationalFanout'>;
 }
 
 export interface RelationalArmMeta {
@@ -80,84 +85,143 @@ function scopeSources(opts: RelationalArmOpts): string[] {
 
 /** Resolve a seed phrase to all in-scope (source_id, slug) pairs that
  *  resolve to a REAL page (confidence gate D3 tier-1: drop fallback_slugify). */
-async function resolveSeedScoped(
-  engine: BrainEngine,
+const resolveSeedScoped = Effect.fn('Search.resolveRelationalSeed')(function* (
+  sql: Pick<BrainSqlService, 'query'>,
   sources: string[],
   phrase: string,
-): Promise<Array<{ source_id: string; slug: string }>> {
-  const out: Array<{ source_id: string; slug: string }> = [];
+) {
+  const output: Array<{ source_id: string; slug: string }> = [];
   const seen = new Set<string>();
-  for (const sid of sources) {
-    const r = await resolveEntitySlugWithSource(engine, sid, phrase);
-    if (!r || r.source === 'fallback_slugify') continue;
-    const key = `${sid}:${r.slug}`;
+  const normalized = phrase.trim();
+  const fragment = slugify(normalized);
+  const slugShaped =
+    !/\s/.test(normalized) &&
+    normalized === normalized.toLowerCase() &&
+    /^[a-z0-9/_-]+$/.test(normalized);
+  const bareName =
+    !normalized.includes('/') &&
+    normalized.split(/\s+/).filter(Boolean).length === 1 &&
+    Boolean(fragment) &&
+    !fragment.includes('-');
+
+  for (const sourceId of sources) {
+    let slug: string | undefined;
+    if (slugShaped) {
+      const exact = yield* sql.query<{ slug: string }>(
+        `SELECT slug FROM pages
+         WHERE source_id = $1 AND slug = $2 AND deleted_at IS NULL
+         LIMIT 1`,
+        [sourceId, normalized],
+      ).pipe(Effect.catch(() => Effect.succeed([])));
+      slug = exact[0]?.slug;
+    }
+    if (!slug) {
+      const fuzzy = yield* sql.query<{ slug: string; score: number }>(
+        `SELECT slug,
+           GREATEST(
+             similarity(lower(title), $2),
+             similarity(slug, $3)
+           ) AS score
+         FROM pages
+         WHERE source_id = $1
+           AND deleted_at IS NULL
+           AND (lower(title) % $2 OR slug ILIKE '%' || $3 || '%')
+         ORDER BY score DESC, slug ASC
+         LIMIT 3`,
+        [sourceId, normalized.toLowerCase(), fragment],
+      ).pipe(Effect.catch(() => Effect.succeed([])));
+      if (fuzzy[0] && Number(fuzzy[0].score) >= 0.4) slug = fuzzy[0].slug;
+    }
+    if (!slug && bareName) {
+      const prefixed = yield* sql.query<{ slug: string }>(
+        `SELECT p.slug
+         FROM pages p
+         WHERE p.source_id = $1
+           AND p.deleted_at IS NULL
+           AND p.slug LIKE ANY($2::text[])
+         ORDER BY
+           ((SELECT COUNT(*)::int FROM links WHERE to_page_id = p.id)
+            + (SELECT COUNT(*)::int FROM links WHERE from_page_id = p.id)
+            + (SELECT COUNT(*)::int FROM content_chunks WHERE page_id = p.id)) DESC,
+           p.slug ASC
+         LIMIT 1`,
+        [sourceId, [`people/${fragment}-%`, `companies/${fragment}-%`]],
+      ).pipe(Effect.catch(() => Effect.succeed([])));
+      slug = prefixed[0]?.slug;
+    }
+    if (!slug) continue;
+    const key = `${sourceId}:${slug}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    out.push({ source_id: sid, slug: r.slug });
+    output.push({ source_id: sourceId, slug });
   }
-  return out;
-}
+  return output;
+});
 
 /** Batch-hydrate fanout rows into SearchResult rows in fanout (ranked) order. */
-async function hydrate(
-  engine: BrainEngine,
+const hydrate = Effect.fn('Search.hydrateRelationalRows')(function* (
+  sql: Pick<BrainSqlService, 'query'>,
   rows: RelationalFanoutRow[],
   seedSlug: string,
-): Promise<SearchResult[]> {
+) {
   if (rows.length === 0) return [];
-  const slugs = Array.from(new Set(rows.map(r => r.slug)));
-  const pageRows = await engine.executeRaw<{
-    page_id: number; slug: string; source_id: string; title: string; type: string; synopsis: string | null;
+  const pageRows = yield* sql.query<{
+    page_id: number;
+    slug: string;
+    source_id: string;
+    title: string;
+    type: string;
+    synopsis: string | null;
   }>(
     `SELECT p.id AS page_id, p.slug, p.source_id, p.title, p.type,
             LEFT(p.compiled_truth, 240) AS synopsis
      FROM pages p
      WHERE p.slug = ANY($1::text[]) AND p.deleted_at IS NULL`,
-    [slugs],
+    [Array.from(new Set(rows.map((row) => row.slug)))],
   );
-  const byKey = new Map<string, typeof pageRows[number]>();
-  for (const pr of pageRows) byKey.set(`${pr.source_id}:${pr.slug}`, pr);
-
-  const out: SearchResult[] = [];
-  for (const r of rows) {
-    const pr = byKey.get(`${r.source_id}:${r.slug}`);
-    if (!pr) continue;
-    out.push({
-      slug: r.slug,
-      page_id: pr.page_id,
-      title: pr.title,
-      type: pr.type as PageType,
-      chunk_text: pr.synopsis ?? r.slug,
+  const byKey = new Map(
+    pageRows.map((row) => [`${row.source_id}:${row.slug}`, row] as const),
+  );
+  return rows.flatMap((row): SearchResult[] => {
+    const page = byKey.get(`${row.source_id}:${row.slug}`);
+    if (!page) return [];
+    return [{
+      slug: row.slug,
+      page_id: page.page_id,
+      title: page.title,
+      type: page.type as PageType,
+      chunk_text: page.synopsis ?? row.slug,
       chunk_source: 'compiled_truth',
-      // E1: reinforce the page's REAL canonical chunk; F3: chunkless entity
-      // pages key page-level (chunk_id 0 → rrfKey `source:slug:0`, stable and
-      // collision-safe; SERIAL chunk ids start at 1 so 0 never aliases a real chunk).
-      chunk_id: r.canonical_chunk_id ?? 0,
+      chunk_id: row.canonical_chunk_id ?? 0,
       chunk_index: 0,
-      score: 0, // rank-based: RRF derives score from list position
+      score: 0,
       stale: false,
-      source_id: r.source_id,
-      relational_via_link_types: r.via_link_types,
+      source_id: row.source_id,
+      relational_via_link_types: row.via_link_types,
       relational_seed: seedSlug,
-      relational_hop: r.hop,
-      relational_path: r.path,
-    });
-  }
-  return out;
-}
+      relational_hop: row.hop,
+      relational_path: row.path,
+    }];
+  });
+});
 
 /**
  * Build the relational recall arm. Returns an empty list (pure no-op) when the
  * query isn't relational or no seed resolves. Never throws.
  */
-export async function buildRelationalArm(
-  engine: BrainEngine,
+export const buildRelationalArm = Effect.fn('Search.buildRelationalArm')(function* (
+  services: RelationalArmServices,
   query: string,
   opts: RelationalArmOpts = {},
-): Promise<SearchResult[]> {
+) {
   const startedAt = Date.now();
   const meta: RelationalArmMeta = {
-    fired: false, kind: null, seeds_resolved: 0, candidates: 0, errored: false, duration_ms: 0,
+    fired: false,
+    kind: null,
+    seeds_resolved: 0,
+    candidates: 0,
+    errored: false,
+    duration_ms: 0,
   };
   const finish = (list: SearchResult[]) => {
     meta.candidates = list.length;
@@ -170,7 +234,7 @@ export async function buildRelationalArm(
   if (!parsed) return finish([]);
   meta.kind = parsed.kind;
 
-  try {
+  return yield* Effect.gen(function* () {
     const sources = scopeSources(opts);
     const fanoutOpts = {
       linkTypes: parsed.linkTypes,
@@ -180,53 +244,91 @@ export async function buildRelationalArm(
     };
 
     if (parsed.kind === 'connects' && parsed.seeds.length === 2) {
-      // Resolve both endpoints; both must resolve or the arm no-ops.
-      const resA = await resolveSeedScoped(engine, sources, parsed.seeds[0]);
-      const resB = await resolveSeedScoped(engine, sources, parsed.seeds[1]);
-      if (resA.length === 0 || resB.length === 0) return finish([]);
-      meta.seeds_resolved = resA.length + resB.length;
+      const [resolvedA, resolvedB] = yield* Effect.all([
+        resolveSeedScoped(services.sql, sources, parsed.seeds[0]),
+        resolveSeedScoped(services.sql, sources, parsed.seeds[1]),
+      ]);
+      if (resolvedA.length === 0 || resolvedB.length === 0) return finish([]);
+      meta.seeds_resolved = resolvedA.length + resolvedB.length;
 
-      const perSource = (rs: typeof resA) => ({
-        sourceId: rs.length === 1 ? rs[0].source_id : undefined,
-        sourceIds: rs.length > 1 ? Array.from(new Set(rs.map(x => x.source_id))) : undefined,
-        slugs: Array.from(new Set(rs.map(x => x.slug))),
+      const perSource = (resolved: typeof resolvedA) => ({
+        sourceId: resolved.length === 1 ? resolved[0].source_id : undefined,
+        sourceIds: resolved.length > 1
+          ? Array.from(new Set(resolved.map((item) => item.source_id)))
+          : undefined,
+        slugs: Array.from(new Set(resolved.map((item) => item.slug))),
       });
-      const a = perSource(resA);
-      const b = perSource(resB);
-      const fanA = await engine.relationalFanout(a.slugs, { ...fanoutOpts, sourceId: a.sourceId, sourceIds: a.sourceIds });
-      const fanB = await engine.relationalFanout(b.slugs, { ...fanoutOpts, sourceId: b.sourceId, sourceIds: b.sourceIds });
-      // Shared midpoints: nodes reachable from BOTH endpoints (exclude the
-      // endpoints themselves). Ordered by combined hop.
-      const bByKey = new Map(fanB.map(r => [`${r.source_id}:${r.slug}`, r] as const));
-      const endpointSlugs = new Set([...a.slugs, ...b.slugs]);
-      const shared = fanA
-        .filter(r => bByKey.has(`${r.source_id}:${r.slug}`) && !endpointSlugs.has(r.slug))
-        .map(r => ({ row: r, combined: r.hop + bByKey.get(`${r.source_id}:${r.slug}`)!.hop }))
-        .sort((x, y) => x.combined - y.combined || x.row.slug.localeCompare(y.row.slug))
-        .map(x => x.row);
-      const list = await hydrate(engine, shared, parsed.seeds.join(' ↔ '));
+      const endpointA = perSource(resolvedA);
+      const endpointB = perSource(resolvedB);
+      const [fanoutA, fanoutB] = yield* Effect.all([
+        services.store.relationalFanout(endpointA.slugs, {
+          ...fanoutOpts,
+          sourceId: endpointA.sourceId,
+          sourceIds: endpointA.sourceIds,
+        }),
+        services.store.relationalFanout(endpointB.slugs, {
+          ...fanoutOpts,
+          sourceId: endpointB.sourceId,
+          sourceIds: endpointB.sourceIds,
+        }),
+      ]);
+      const fanoutBByKey = new Map(
+        fanoutB.map((row) => [`${row.source_id}:${row.slug}`, row] as const),
+      );
+      const endpointSlugs = new Set([...endpointA.slugs, ...endpointB.slugs]);
+      const shared = fanoutA
+        .filter((row) => (
+          fanoutBByKey.has(`${row.source_id}:${row.slug}`) &&
+          !endpointSlugs.has(row.slug)
+        ))
+        .map((row) => ({
+          row,
+          combined:
+            row.hop + fanoutBByKey.get(`${row.source_id}:${row.slug}`)!.hop,
+        }))
+        .sort((left, right) => (
+          left.combined - right.combined ||
+          left.row.slug.localeCompare(right.row.slug)
+        ))
+        .map(({ row }) => row);
+      const list = yield* hydrate(
+        services.sql,
+        shared,
+        parsed.seeds.join(' ↔ '),
+      );
       meta.fired = list.length > 0;
       return finish(list);
     }
 
-    // who_rel / who_at / intro: single logical seed (may resolve in N sources).
-    const resolved = await resolveSeedScoped(engine, sources, parsed.seeds[0]);
+    const resolved = yield* resolveSeedScoped(
+      services.sql,
+      sources,
+      parsed.seeds[0],
+    );
     if (resolved.length === 0) return finish([]);
     meta.seeds_resolved = resolved.length;
-    const slugs = Array.from(new Set(resolved.map(r => r.slug)));
-    const srcIds = Array.from(new Set(resolved.map(r => r.source_id)));
-    const rows = await engine.relationalFanout(slugs, {
+    const slugs = Array.from(new Set(resolved.map((item) => item.slug)));
+    const sourceIds = Array.from(
+      new Set(resolved.map((item) => item.source_id)),
+    );
+    const rows = yield* services.store.relationalFanout(slugs, {
       ...fanoutOpts,
-      sourceId: srcIds.length === 1 ? srcIds[0] : undefined,
-      sourceIds: srcIds.length > 1 ? srcIds : undefined,
+      sourceId: sourceIds.length === 1 ? sourceIds[0] : undefined,
+      sourceIds: sourceIds.length > 1 ? sourceIds : undefined,
     });
-    const list = await hydrate(engine, rows, resolved[0].slug);
+    const list = yield* hydrate(services.sql, rows, resolved[0].slug);
     meta.fired = list.length > 0;
     return finish(list);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    failureWriter.log({ error_summary: truncate(msg), query_kind: parsed.kind });
-    meta.errored = true;
-    return finish([]);
-  }
-}
+  }).pipe(
+    Effect.catch((error) => {
+      failureWriter.log({
+        error_summary: truncate(
+          error instanceof Error ? error.message : String(error),
+        ),
+        query_kind: parsed.kind,
+      });
+      meta.errored = true;
+      return Effect.succeed(finish([]));
+    }),
+  );
+});
