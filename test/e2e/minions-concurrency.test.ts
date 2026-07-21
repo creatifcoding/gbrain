@@ -15,7 +15,7 @@
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
 import { hasDatabase, setupDB, teardownDB, getConn, getEngine } from './helpers.ts';
 import { PostgresEngine } from '../../src/core/postgres-engine.ts';
-import { makeMinionQueueService } from '../../src/core/minions/effect-services.ts';
+import { MinionQueueService, makeMinionQueueLayer } from '../../src/core/minions/effect-services.ts'
 import { makeMinionWorkerService } from '../../src/core/minions/worker-effect.ts';
 import { Effect } from 'effect';
 import { runGatewayRuntimeTest } from '../helpers/ai-gateway.ts';
@@ -57,7 +57,7 @@ describeE2E('E2E: Minions concurrent claim (FOR UPDATE SKIP LOCKED)', () => {
 
     try {
       // Submit 20 jobs through whichever engine; the queue table is shared
-      const submitQueue = makeMinionQueueService(engineA);
+      const submitQueue = await Effect.runPromise(Effect.gen(function* () { return yield* MinionQueueService; }).pipe(Effect.provide(makeMinionQueueLayer(engineA))));
       const submitted: number[] = [];
       for (let i = 0; i < 20; i++) {
         const job = await Effect.runPromise(submitQueue.add('echo', { i }));
@@ -82,7 +82,7 @@ describeE2E('E2E: Minions concurrent claim (FOR UPDATE SKIP LOCKED)', () => {
         );
 
       const workerA = await Effect.runPromise(makeMinionWorkerService(
-        makeMinionQueueService(engineA),
+        await Effect.runPromise(Effect.gen(function* () { return yield* MinionQueueService; }).pipe(Effect.provide(makeMinionQueueLayer(engineA)))),
         {
           concurrency: 4,
           pollInterval: 50,
@@ -91,7 +91,7 @@ describeE2E('E2E: Minions concurrent claim (FOR UPDATE SKIP LOCKED)', () => {
         },
       ));
       const workerB = await Effect.runPromise(makeMinionWorkerService(
-        makeMinionQueueService(engineB),
+        await Effect.runPromise(Effect.gen(function* () { return yield* MinionQueueService; }).pipe(Effect.provide(makeMinionQueueLayer(engineB)))),
         {
           concurrency: 4,
           pollInterval: 50,

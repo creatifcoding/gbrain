@@ -12,7 +12,7 @@
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
 import { hasDatabase, setupDB, teardownDB, getConn, getEngine } from './helpers.ts';
 import { PostgresEngine } from '../../src/core/postgres-engine.ts';
-import { makeMinionQueueService, type MinionQueueEffectService } from '../../src/core/minions/effect-services.ts';
+import { MinionQueueService, makeMinionQueueLayer, type MinionQueueEffectService } from '../../src/core/minions/effect-services.ts'
 import { makeMinionWorkerService } from '../../src/core/minions/worker-effect.ts';
 import { shellHandler } from '../../src/core/minions/handlers/shell.ts';
 import { Effect } from 'effect';
@@ -90,7 +90,7 @@ describeE2E('E2E: Minions shell handler', () => {
   test('CLI submit → worker claims → shell runs → completes', async () => {
     const engine = await makeEngine();
     try {
-      const queue = makeMinionQueueService(engine);
+      const queue = await Effect.runPromise(Effect.gen(function* () { return yield* MinionQueueService; }).pipe(Effect.provide(makeMinionQueueLayer(engine))));
       const job = await Effect.runPromise(queue.add(
         'shell',
         { cmd: 'echo hello', cwd: '/tmp' },
@@ -121,7 +121,7 @@ describeE2E('E2E: Minions shell handler', () => {
   test('MinionQueue.add("shell",...) without trusted arg → throws (defense-in-depth)', async () => {
     const engine = await makeEngine();
     try {
-      const queue = makeMinionQueueService(engine);
+      const queue = await Effect.runPromise(Effect.gen(function* () { return yield* MinionQueueService; }).pipe(Effect.provide(makeMinionQueueLayer(engine))));
       await expect(Effect.runPromise(queue.add('shell', { cmd: 'echo ok', cwd: '/tmp' }))).rejects.toThrow(/protected job name/);
       // Whitespace bypass defense (Codex #1)
       await expect(Effect.runPromise(queue.add(' shell ', { cmd: 'echo ok', cwd: '/tmp' }))).rejects.toThrow(/protected job name/);

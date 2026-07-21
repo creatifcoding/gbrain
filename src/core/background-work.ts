@@ -38,6 +38,15 @@
  * double-register).
  */
 
+import { Effect, Schema } from 'effect';
+
+export class BackgroundWorkDrainError extends Schema.TaggedErrorClass<BackgroundWorkDrainError>(
+  '@gbrain/core/background-work/BackgroundWorkDrainError',
+)('BackgroundWorkDrainError', {
+  sink: Schema.String,
+  phase: Schema.Literals(['drain', 'abort']),
+}) {}
+
 export interface BackgroundWorkDrainer {
   /** Stable identity; also the Map key (idempotent registration). */
   name: string;
@@ -47,14 +56,16 @@ export interface BackgroundWorkDrainer {
    * last-retrieved / search-cache drains. Ties break by name for determinism.
    */
   order: number;
-  /** Resolve when in-flight work settles OR the bound elapses; report leftovers. */
-  drain(timeoutMs: number): Promise<{ unfinished: number }>;
+  /** Complete when in-flight work settles or the bound elapses; report leftovers. */
+  drain(timeoutMs: number): Effect.Effect<
+    { unfinished: number },
+    BackgroundWorkDrainError
+  >;
   /**
-   * Optional hard-stop for stragglers (facts-queue: `shutdown()`). AWAITED by
-   * the registry so the aborted job's DB write settles against a live engine
-   * BEFORE the caller disconnects. Only invoked when `drain` reports unfinished.
+   * Optional hard-stop for stragglers. The registry awaits this Effect before
+   * the caller disconnects, so final writes still see a live engine.
    */
-  abort?(): Promise<void>;
+  abort?(): Effect.Effect<void, BackgroundWorkDrainError>;
 }
 
 const drainers = new Map<string, BackgroundWorkDrainer>();
@@ -100,22 +111,20 @@ export function __listDrainerNamesForTest(): string[] {
  * Best-effort and non-throwing: one sink's failure never blocks the others or
  * the subsequent disconnect.
  */
-export async function drainAllBackgroundWorkForCliExit(opts?: { timeoutMs?: number }): Promise<void> {
+export const drainAllBackgroundWorkForCliExit = Effect.fn(
+  'BackgroundWork.drainAllForCliExit',
+)(function* (opts?: { timeoutMs?: number }) {
   const timeoutMs = opts?.timeoutMs ?? 2000;
   const ordered = [...drainers.values()].sort(
-    (a, b) => a.order - b.order || a.name.localeCompare(b.name),
+    (left, right) => left.order - right.order || left.name.localeCompare(right.name),
   );
-  for (const d of ordered) {
-    try {
-      const { unfinished } = await d.drain(timeoutMs);
-      if (unfinished > 0 && d.abort) {
-        // codex #9: AWAIT — the facts:absorb job writes its absorb-log to the
-        // DB on settle; the abort must finish against a live engine before the
-        // caller disconnects.
-        await d.abort();
+
+  for (const drainer of ordered) {
+    yield* Effect.gen(function* () {
+      const { unfinished } = yield* drainer.drain(timeoutMs);
+      if (unfinished > 0 && drainer.abort) {
+        yield* drainer.abort();
       }
-    } catch {
-      /* best-effort; never block disconnect on one sink's failure */
-    }
+    }).pipe(Effect.catch(() => Effect.void));
   }
-}
+});

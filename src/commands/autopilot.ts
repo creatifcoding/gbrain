@@ -26,7 +26,7 @@ import type { BrainEngine } from '../core/engine.ts';
 import { loadPreferences } from '../core/preferences.ts';
 import { loadConfig, saveConfig, gbrainPath as gbrainHomePath } from '../core/config.ts';
 import { ChildWorkerSupervisor } from '../core/minions/child-worker-supervisor.ts';
-import { makeMinionQueueService } from '../core/minions/effect-services.ts';
+import { MinionQueueService, makeMinionQueueLayer } from '../core/minions/effect-services.ts'
 import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
 import { runWithAiGateway } from './ai-gateway-runtime.ts';
 import { VERSION } from '../version.ts';
@@ -43,7 +43,7 @@ import { detectInstallMethod } from './upgrade.ts';
 import { evaluateQuietHours } from '../core/minions/quiet-hours.ts';
 import { inspectLock } from '../core/db-lock.ts';
 import { BrainSql } from '../core/effect/services.ts';
-import { makeBrainSql } from '../core/effect/sql.ts';
+import { brainSqlFor } from '../core/effect/sql.ts';
 import { makeBrainStorageLayerFromEngine } from '../core/effect/storage-layer.ts';
 
 /**
@@ -641,7 +641,7 @@ export async function runAutopilot(engine: BrainEngine, args: string[]) {
       // poll-only deployments.
       try {
         const { computeRecommendations, embeddingProviderConfigured, HOSTED_EMBED_KEY_CONFIG } = await import('../core/brain-score-recommendations.ts');
-        const queue = makeMinionQueueService(engine);
+        const queue = await Effect.runPromise(Effect.gen(function* () { return yield* MinionQueueService; }).pipe(Effect.provide(makeMinionQueueLayer(engine))));
         const slotMs = Math.floor(Date.now() / (baseInterval * 1000)) * baseInterval * 1000;
         const slot = new Date(slotMs).toISOString();
         const timeoutMs = Math.max(baseInterval * 2 * 1000, 300_000);
@@ -752,7 +752,7 @@ export async function runAutopilot(engine: BrainEngine, args: string[]) {
                   for (const src of sources) {
                     if (submittedToday >= maxJobsToday) break; // brain-wide daily cap (fairness)
                     if (!src.local_path) continue;
-                    const backlog = await Effect.runPromise(countExtractAtomsBacklog(src.id).pipe(Effect.provideService(BrainSql, makeBrainSql(engine))));
+                    const backlog = await Effect.runPromise(countExtractAtomsBacklog(src.id).pipe(Effect.provide(makeBrainStorageLayerFromEngine(engine))));
                     if (backlog === null || backlog <= threshold) continue;
                     // Time-sloted key (CODEX #2): a static key would block the
                     // source FOREVER once the first job completes. A new UTC-day

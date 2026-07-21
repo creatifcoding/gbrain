@@ -11,8 +11,8 @@ import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { buildRelationalArm } from '../src/core/search/relational-recall.ts';
 import { Effect } from 'effect';
-import { makeBrainSql } from '../src/core/effect/sql.ts';
-import { makeBrainStore } from '../src/core/effect/store.ts';
+import { brainSqlFor } from '../src/core/effect/sql.ts';
+import { brainStoreFor } from '../src/core/effect/store.ts';
 import { probeEmbeddingDim } from './fixtures/retrieval-quality/relational/corpus.ts';
 import type { ChunkInput } from '../src/core/types.ts';
 
@@ -38,7 +38,7 @@ afterAll(async () => { await eng.disconnect(); });
 
 describe('buildRelationalArm', () => {
   test('surfaces the edge answer that lexical search would miss', async () => {
-    const list = await Effect.runPromise(buildRelationalArm({ sql: makeBrainSql(eng), store: makeBrainStore(eng) }, 'who invested in widget-co'));
+    const list = await Effect.runPromise(buildRelationalArm({ sql: brainSqlFor(eng), store: brainStoreFor(eng) }, 'who invested in widget-co'));
     const alice = list.find(r => r.slug === 'people/alice-example');
     expect(alice).toBeDefined();
     expect(alice!.relational_via_link_types).toEqual(['invested_in']);
@@ -50,13 +50,13 @@ describe('buildRelationalArm', () => {
 
   test('non-relational query is a pure no-op', async () => {
     const meta: { fired?: boolean } = {};
-    const list = await Effect.runPromise(buildRelationalArm({ sql: makeBrainSql(eng), store: makeBrainStore(eng) }, 'summary of the payments roadmap', { onMeta: m => { meta.fired = m.fired; } }));
+    const list = await Effect.runPromise(buildRelationalArm({ sql: brainSqlFor(eng), store: brainStoreFor(eng) }, 'summary of the payments roadmap', { onMeta: m => { meta.fired = m.fired; } }));
     expect(list).toEqual([]);
     expect(meta.fired).toBe(false);
   });
 
   test('unresolvable seed → no-op (never traverse from a guess)', async () => {
-    const list = await Effect.runPromise(buildRelationalArm({ sql: makeBrainSql(eng), store: makeBrainStore(eng) }, 'who invested in nonexistent-phantom-xyz'));
+    const list = await Effect.runPromise(buildRelationalArm({ sql: brainSqlFor(eng), store: brainStoreFor(eng) }, 'who invested in nonexistent-phantom-xyz'));
     expect(list).toEqual([]);
   });
 
@@ -65,7 +65,7 @@ describe('buildRelationalArm', () => {
     let captured: { errored?: boolean } = {};
     eng.relationalFanout = async () => { throw new Error('boom'); };
     try {
-      const list = await Effect.runPromise(buildRelationalArm({ sql: makeBrainSql(eng), store: makeBrainStore(eng) }, 'who invested in widget-co', { onMeta: m => { captured = m; } }));
+      const list = await Effect.runPromise(buildRelationalArm({ sql: brainSqlFor(eng), store: brainStoreFor(eng) }, 'who invested in widget-co', { onMeta: m => { captured = m; } }));
       expect(list).toEqual([]);
       expect(captured.errored).toBe(true);
     } finally {

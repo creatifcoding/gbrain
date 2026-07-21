@@ -14,7 +14,7 @@
 import { loadConfig, toEngineConfig } from '../core/config.ts';
 import { Effect } from "effect"
 import { createEngineEffect } from '../core/engine-factory.ts'
-import { makeBrainSql } from '../core/effect/sql.ts';
+import { brainSqlFor } from '../core/effect/sql.ts';
 import { SemanticQueryCache, loadCacheConfig } from '../core/search/query-cache.ts';
 
 function printHelp(): void {
@@ -50,7 +50,7 @@ export async function runCache(args: string[]): Promise<void> {
   const engineConfig = toEngineConfig(config);
   const engine = await Effect.runPromise(createEngineEffect(engineConfig));
   await engine.connect(engineConfig);
-  const sql = makeBrainSql(engine);
+  const sql = brainSqlFor(engine);
 
   try {
     const cacheCfg = await Effect.runPromise(loadCacheConfig(sql));

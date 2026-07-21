@@ -10,6 +10,7 @@
  */
 
 import { loadavg, freemem, totalmem, cpus } from 'os';
+import { Effect, Schema } from 'effect';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -41,6 +42,15 @@ export interface ThrottleResult {
   load: number;
   memoryUsed: number;
 }
+
+export class ThrottleCapacityError extends Schema.TaggedErrorClass<ThrottleCapacityError>(
+  '@gbrain/core/backoff/ThrottleCapacityError',
+)('ThrottleCapacityError', {
+  message: Schema.String,
+  attempts: Schema.Number,
+  load: Schema.Number,
+  memoryUsed: Schema.Number,
+}) {}
 
 const DEFAULT_CONFIG: ThrottleConfig = {
   loadStopPct: 0.62,
@@ -129,7 +139,9 @@ export function shouldProceed(config?: Partial<ThrottleConfig>): ThrottleResult 
  * Wait until system has capacity for batch work.
  * Exponential backoff from 1s to 60s, max attempts before throwing.
  */
-export async function waitForCapacity(config?: Partial<ThrottleConfig>): Promise<void> {
+export const waitForCapacity = Effect.fn('Backoff.waitForCapacity')(function* (
+  config?: Partial<ThrottleConfig>,
+) {
   const cfg = mergeConfig(config);
   let backoff = 1000;
   const maxBackoff = 60000;
@@ -138,25 +150,31 @@ export async function waitForCapacity(config?: Partial<ThrottleConfig>): Promise
     const result = shouldProceed(cfg);
     if (result.proceed) {
       if (result.delay > 0) {
-        await sleep(result.delay);
+        yield* Effect.sleep(result.delay);
       }
       return;
     }
 
-    // Not safe to proceed — wait with exponential backoff
     const waitTime = Math.min(backoff, maxBackoff);
-    await sleep(waitTime);
+    yield* Effect.sleep(waitTime);
     backoff = Math.min(backoff * 1.5, maxBackoff);
   }
 
-  throw new Error(`Throttle timeout: system overloaded after ${cfg.maxAttempts} attempts (~${Math.round(cfg.maxAttempts * 30)}s). Load: ${(getLoad() * 100).toFixed(0)}%, Memory: ${(getMemoryUsage() * 100).toFixed(0)}%`);
-}
+  const load = getLoad();
+  const memoryUsed = getMemoryUsage();
+  return yield* new ThrottleCapacityError({
+    message: `Throttle timeout: system overloaded after ${cfg.maxAttempts} attempts (~${Math.round(cfg.maxAttempts * 30)}s). Load: ${(load * 100).toFixed(0)}%, Memory: ${(memoryUsed * 100).toFixed(0)}%`,
+    attempts: cfg.maxAttempts,
+    load,
+    memoryUsed,
+  });
+});
 
 /**
  * Pre-flight check at script/command start.
  * Registers this process as active and returns false if overloaded.
  */
-export async function preflight(processName: string, config?: Partial<ThrottleConfig>): Promise<boolean> {
+export function preflight(_processName: string, config?: Partial<ThrottleConfig>): boolean {
   const result = shouldProceed(config);
   if (!result.proceed) {
     return false;
@@ -183,8 +201,4 @@ export function getThrottleState(): { load: number; memoryUsed: number; activePr
 // For testing: reset module state
 export function _resetForTest(): void {
   _activeProcesses = 0;
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise(resolve => setTimeout(resolve, ms));
 }

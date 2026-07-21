@@ -18,7 +18,11 @@
  * concurrency + dropping under load.
  */
 
-import { registerBackgroundWorkDrainer } from '../background-work.ts';
+import { Effect } from 'effect';
+import {
+  BackgroundWorkDrainError,
+  registerBackgroundWorkDrainer,
+} from '../background-work.ts';
 
 export interface FactsQueueCounters {
   enqueued: number;
@@ -266,6 +270,12 @@ export function __resetFactsQueueForTests(): void {
 registerBackgroundWorkDrainer({
   name: 'facts',
   order: 0,
-  drain: (ms) => getFactsQueue().drainPending({ timeout: ms }).then((r) => ({ unfinished: r.unfinished })),
-  abort: () => getFactsQueue().shutdown(),
+  drain: (ms) => Effect.tryPromise({
+    try: () => getFactsQueue().drainPending({ timeout: ms }),
+    catch: () => new BackgroundWorkDrainError({ sink: 'facts', phase: 'drain' }),
+  }),
+  abort: () => Effect.tryPromise({
+    try: () => getFactsQueue().shutdown(),
+    catch: () => new BackgroundWorkDrainError({ sink: 'facts', phase: 'abort' }),
+  }),
 });

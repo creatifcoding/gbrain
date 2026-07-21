@@ -16,7 +16,7 @@ const liveQueryFailure = (
 
 
 
-export function makeBrainLiveQuery(engine: BrainEngine): BrainLiveQueryService {
+function buildBrainLiveQuery(engine: BrainEngine): BrainLiveQueryService {
   return {
     supported: Effect.sync(() => {
       try {
@@ -57,6 +57,6 @@ export function makeBrainLiveQuery(engine: BrainEngine): BrainLiveQueryService {
 export function makeBrainLiveQueryLayer() {
   return Layer.effect(
     BrainLiveQuery,
-    Effect.map(BrainEngineResource, ({ engine }) => makeBrainLiveQuery(engine)),
+    Effect.map(BrainEngineResource, ({ engine }) => buildBrainLiveQuery(engine)),
   );
 }

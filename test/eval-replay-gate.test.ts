@@ -24,6 +24,7 @@ import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:tes
 import { readFileSync } from 'fs';
 import { join } from 'path';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
+import { DEFAULT_EMBEDDING_DIMENSIONS } from '../src/core/ai/defaults.ts';
 import { resetPgliteState } from './helpers/reset-pglite.ts';
 import { withEnv } from './helpers/with-env.ts';
 import type { ChunkInput } from '../src/core/types.ts';
@@ -55,8 +56,8 @@ beforeEach(async () => {
 interface QrelQuery {
   query_id: string;
   query: string;
-  /** Basis-vector dimension this query embeds at — same dim as first_relevant_slug. */
-  embedding_dim: number;
+  /** Basis-vector axis this query uses within the configured vector width. */
+  embedding_axis: number;
   relevant_slugs: string[];
   first_relevant_slug: string;
 }
@@ -73,7 +74,7 @@ function loadFixture(): QrelFixture {
 }
 
 /** Basis vector with 1.0 at `idx` and 0.0 elsewhere. Mirrors search-quality.test.ts. */
-function basisEmbedding(idx: number, dim = 1536): Float32Array {
+function basisEmbedding(idx: number, dim = DEFAULT_EMBEDDING_DIMENSIONS): Float32Array {
   const emb = new Float32Array(dim);
   emb[idx % dim] = 1.0;
   return emb;
@@ -95,7 +96,7 @@ async function seedCorpus(fix: QrelFixture): Promise<void> {
       const slug = q.relevant_slugs[i];
       if (seenSlugs.has(slug)) continue;
       seenSlugs.add(slug);
-      // First relevant: top-1 should win, so embed at THIS query's dim with
+      // First relevant: top-1 should win, so embed at THIS query's axis with
       // chunk_source=compiled_truth (gets the source boost). Subsequent
       // relevant slugs use timeline source so they outrank pure noise but
       // don't beat the first relevant.
@@ -113,7 +114,7 @@ async function seedCorpus(fix: QrelFixture): Promise<void> {
           ? `Primary content about ${q.query}`
           : `Mentioned in context of ${q.query}`,
         chunk_source: isFirst ? 'compiled_truth' : 'timeline',
-        embedding: basisEmbedding(q.embedding_dim),
+        embedding: basisEmbedding(q.embedding_axis),
         token_count: 10,
       };
       await engine.upsertChunks(slug, [chunk]);
@@ -133,7 +134,7 @@ async function measureGate(
   let recallSum = 0;
   const perQuery: Array<{ id: string; top1Match: boolean; recall: number }> = [];
   for (const q of fix.queries) {
-    const results = await engine.searchVector(basisEmbedding(q.embedding_dim), { limit: 10 });
+    const results = await engine.searchVector(basisEmbedding(q.embedding_axis), { limit: 10 });
     const top1Slug = results[0]?.slug;
     const top1Match = top1Slug === q.first_relevant_slug;
     if (top1Match) top1Hits++;
@@ -232,7 +233,7 @@ describe('eval replay gate — hermetic retrieval qrels (v0.40.1.0 Track D / T5)
     for (const q of fix.queries) {
       expect(typeof q.query_id).toBe('string');
       expect(typeof q.query).toBe('string');
-      expect(typeof q.embedding_dim).toBe('number');
+      expect(typeof q.embedding_axis).toBe('number');
       expect(Array.isArray(q.relevant_slugs)).toBe(true);
       expect(q.relevant_slugs.length).toBeGreaterThan(0);
       expect(q.relevant_slugs).toContain(q.first_relevant_slug);

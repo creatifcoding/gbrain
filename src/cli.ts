@@ -271,7 +271,7 @@ async function main() {
       // writes) — route through the shared bounded teardown like every other
       // one-shot path. The connect-timeout process.exit(124) above is reviewed
       // and intentionally unchanged: no engine exists at that point.
-      await finishCliTeardown({ engine });
+      await Effect.runPromise(finishCliTeardown({ engine }));
     }
     return;
   }
@@ -468,7 +468,7 @@ async function main() {
     // 1s per-sink drain budget: read paths with no pending work pay the ~0ms
     // fast path; capture/import that DO enqueue pay up to 1s (+ facts shutdown
     // grace) while in-flight Haiku finishes (#1762 drain-before-disconnect).
-    await finishCliTeardown({ engine, drainTimeoutMs: 1000 });
+    await Effect.runPromise(finishCliTeardown({ engine, drainTimeoutMs: 1000 }));
   }
 }
 
@@ -1253,13 +1253,13 @@ async function handleCliOnly(command: string, args: string[]) {
     if (args.includes('--remediation-plan')) {
       const { runRemediationPlan } = await import('./commands/doctor.ts');
       const eng = await connectEngine();
-      try { await runRemediationPlan(eng, args); } finally { await finishCliTeardown({ engine: eng }); }
+      try { await runRemediationPlan(eng, args); } finally { await Effect.runPromise(finishCliTeardown({ engine: eng })); }
       return;
     }
     if (args.includes('--remediate')) {
       const { runRemediate } = await import('./commands/doctor.ts');
       const eng = await connectEngine();
-      try { await runRemediate(eng, args); } finally { await finishCliTeardown({ engine: eng }); }
+      try { await runRemediate(eng, args); } finally { await Effect.runPromise(finishCliTeardown({ engine: eng })); }
       return;
     }
 
@@ -1286,7 +1286,7 @@ async function handleCliOnly(command: string, args: string[]) {
         // DB unavailable — still run filesystem checks
         await runDoctor(null, args, getDbUrlSource());
       } finally {
-        if (eng) await finishCliTeardown({ engine: eng });
+        if (eng) await Effect.runPromise(finishCliTeardown({ engine: eng }));
       }
     }
     return;
@@ -1300,7 +1300,7 @@ async function handleCliOnly(command: string, args: string[]) {
     try {
       await runZeSwitch(args, eng);
     } finally {
-      await finishCliTeardown({ engine: eng });
+      await Effect.runPromise(finishCliTeardown({ engine: eng }));
     }
     return;
   }
@@ -1356,7 +1356,7 @@ async function handleCliOnly(command: string, args: string[]) {
       // #2084: routed through the shared bounded teardown — dream runs as an
       // overnight cron, where a lingering-socket hang is a silent zombie
       // (closes the TODOS.md drain-before-owner-disconnect item).
-      if (eng) await finishCliTeardown({ engine: eng });
+      if (eng) await Effect.runPromise(finishCliTeardown({ engine: eng }));
     }
     return;
   }
@@ -1534,7 +1534,7 @@ async function handleCliOnly(command: string, args: string[]) {
       }
       throw e;
     } finally {
-      await finishCliTeardown({ engine });
+      await Effect.runPromise(finishCliTeardown({ engine }));
     }
     return;
   }
@@ -2077,7 +2077,7 @@ async function handleCliOnly(command: string, args: string[]) {
     // module-singleton borrowers never outlive it. `serve` skips teardown
     // entirely: the daemon owns its lifecycle.
     if (command !== 'serve') {
-      await finishCliTeardown({ engine });
+      await Effect.runPromise(finishCliTeardown({ engine }));
     }
   }
 }

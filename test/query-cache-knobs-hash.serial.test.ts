@@ -16,7 +16,8 @@
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
 import { Effect } from 'effect';
-import { makeBrainSql } from '../src/core/effect/sql.ts';
+import { makeBrainStorageLayerFromEngine } from '../src/core/effect/storage-layer.ts';
+import { BrainSql } from '../src/core/effect/services.ts';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { SemanticQueryCache, cacheRowId } from '../src/core/search/query-cache.ts';
 import type { SearchResult } from '../src/core/types.ts';
@@ -24,6 +25,13 @@ import { knobsHash, resolveSearchMode } from '../src/core/search/mode.ts';
 import { DEFAULT_EMBEDDING_DIMENSIONS } from '../src/core/ai/defaults.ts';
 
 let engine: PGLiteEngine;
+
+const sqlFor = () =>
+  Effect.runPromise(
+    Effect.gen(function*() {
+      return yield* BrainSql;
+    }).pipe(Effect.provide(makeBrainStorageLayerFromEngine(engine))),
+  );
 
 const conservativeHash = knobsHash(resolveSearchMode({ mode: 'conservative' }));
 const balancedHash = knobsHash(resolveSearchMode({ mode: 'balanced' }));
@@ -99,7 +107,7 @@ describe('cacheRowId is bifurcated by knobsHash', () => {
 
 describe('SemanticQueryCache cross-mode isolation (CDX-4 hotfix)', () => {
   test('tokenmax write does NOT contaminate conservative lookup', async () => {
-    const cache = new SemanticQueryCache(makeBrainSql(engine));
+    const cache = new SemanticQueryCache(await sqlFor());
     const emb = makeEmbedding(1);
     const tokenmaxResults = makeResults('tokenmax', 50);
 
@@ -122,7 +130,7 @@ describe('SemanticQueryCache cross-mode isolation (CDX-4 hotfix)', () => {
   });
 
   test('three modes coexist as distinct rows for the same query', async () => {
-    const cache = new SemanticQueryCache(makeBrainSql(engine));
+    const cache = new SemanticQueryCache(await sqlFor());
     const emb = makeEmbedding(2);
 
     await Effect.runPromise(cache.store('q', emb, makeResults('conservative', 10), {
@@ -171,7 +179,7 @@ describe('SemanticQueryCache cross-mode isolation (CDX-4 hotfix)', () => {
       ],
     );
 
-    const cache = new SemanticQueryCache(makeBrainSql(engine));
+    const cache = new SemanticQueryCache(await sqlFor());
     // Any mode's lookup → MISS (NULL row is excluded by the knobs_hash filter).
     expect((await Effect.runPromise(cache.lookup(emb, { knobsHash: conservativeHash }))).hit).toBe(false);
     expect((await Effect.runPromise(cache.lookup(emb, { knobsHash: balancedHash }))).hit).toBe(false);
@@ -179,7 +187,7 @@ describe('SemanticQueryCache cross-mode isolation (CDX-4 hotfix)', () => {
   });
 
   test('same mode written twice updates in place (no duplicate rows)', async () => {
-    const cache = new SemanticQueryCache(makeBrainSql(engine));
+    const cache = new SemanticQueryCache(await sqlFor());
     const emb = makeEmbedding(4);
 
     await Effect.runPromise(cache.store('q', emb, makeResults('first', 5), {
@@ -202,7 +210,7 @@ describe('SemanticQueryCache cross-mode isolation (CDX-4 hotfix)', () => {
   });
 
   test('empty knobsHash arg writes a row but does not collide with mode-hash rows', async () => {
-    const cache = new SemanticQueryCache(makeBrainSql(engine));
+    const cache = new SemanticQueryCache(await sqlFor());
     const emb = makeEmbedding(5);
 
     await Effect.runPromise(cache.store('q', emb, makeResults('no-mode', 3), {

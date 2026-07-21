@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { Effect } from 'effect';
 
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
-import { makeMinionQueueService } from '../src/core/minions/effect-services.ts';
+import { MinionQueueService, makeMinionQueueLayer } from '../src/core/minions/effect-services.ts'
 import { makeMinionWorkerService } from '../src/core/minions/worker-effect.ts';
 import { registerBuiltinHandlers } from '../src/commands/jobs.ts';
 
@@ -13,11 +13,13 @@ beforeAll(async () => {
   engine = new PGLiteEngine();
   await engine.connect({});
   await engine.initSchema();
-  registeredNames = await Effect.runPromise(Effect.gen(function*() {
-    const worker = yield* makeMinionWorkerService(makeMinionQueueService(engine), { queue: 'test' });
-    yield* registerBuiltinHandlers(worker, engine, { quiet: true });
-    return yield* worker.registeredNames;
-  }));
+  registeredNames = await Effect.runPromise(
+    Effect.gen(function*() {
+      const worker = yield* makeMinionWorkerService(yield* MinionQueueService, { queue: 'test' });
+      yield* registerBuiltinHandlers(worker, engine, { quiet: true });
+      return yield* worker.registeredNames;
+    }).pipe(Effect.provide(makeMinionQueueLayer(engine))),
+  );
 }, 30_000);
 
 afterAll(async () => {

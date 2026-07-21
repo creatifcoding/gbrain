@@ -35,7 +35,8 @@ import { join, relative, dirname } from 'path';
 import type { BrainEngine, LinkBatchInput, TimelineBatchInput } from '../core/engine.ts';
 import type { PageType } from '../core/types.ts';
 import { BrainStore } from '../core/effect/services.ts';
-import { makeBrainStore } from '../core/effect/store.ts';
+import { brainStoreFor } from '../core/effect/store.ts';
+import { makeBrainStorageLayerFromEngine } from '../core/effect/storage-layer.ts';
 import { parseMarkdown } from '../core/markdown.ts';
 import {
   extractPageLinks, parseTimelineEntries, inferLinkType, makeResolver,
@@ -976,7 +977,7 @@ async function extractForSlugs(
   // Issue #972: read the basename flag once per extract run.
   const globalBasename = await Effect.runPromise(
     isGlobalBasenameEnabled().pipe(
-      Effect.provideService(BrainStore, makeBrainStore(engine)),
+      Effect.provide(makeBrainStorageLayerFromEngine(engine)),
     ),
   );
 
@@ -1093,7 +1094,7 @@ async function extractLinksFromDir(
   // match for bare wikilinks like `[[struktura]]`.
   const globalBasename = await Effect.runPromise(
     isGlobalBasenameEnabled().pipe(
-      Effect.provideService(BrainStore, makeBrainStore(engine)),
+      Effect.provide(makeBrainStorageLayerFromEngine(engine)),
     ),
   );
 
@@ -1251,7 +1252,7 @@ export async function extractLinksForSlugs(
   // Issue #972: same flag as the standalone extract path.
   const globalBasename = await Effect.runPromise(
     isGlobalBasenameEnabled().pipe(
-      Effect.provideService(BrainStore, makeBrainStore(engine)),
+      Effect.provide(makeBrainStorageLayerFromEngine(engine)),
     ),
   );
   let created = 0;
@@ -1326,7 +1327,7 @@ async function extractLinksFromDB(
   // Issue #972 (codex [P1]): scope basename resolution to the source being
   // extracted so bare wikilinks don't resolve across unrelated sources.
   const resolver = makeResolver({ mode: 'batch', sourceId: sourceIdFilter });
-  const store = makeBrainStore(engine);
+  const store = brainStoreFor(engine);
   const unresolved: UnresolvedFrontmatterRef[] = [];
   // Issue #972: opt-in global-basename wikilink resolution. Read once
   // per extract run; threaded into each extractPageLinks call.
@@ -1641,7 +1642,7 @@ async function extractStaleFromDB(
   const resolver = makeResolver({ mode: 'batch' });
   const nullResolver = { resolve: () => Effect.succeed(null as string | null) };
   const activeResolver = includeFrontmatter ? resolver : nullResolver;
-  const store = makeBrainStore(engine);
+  const store = brainStoreFor(engine);
   const allRefs = await engine.listAllPageRefs();
   const allSlugs = new Set<string>();
   const slugToSources = new Map<string, string[]>();

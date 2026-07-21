@@ -22,6 +22,7 @@ import { makeBudgetTrackerLayer } from '../core/budget/budget-tracker.ts';
 import { loadConfig } from '../core/config.ts';
 import type { BrainEngine } from '../core/engine.ts';
 import { computeRemediationPlan, runRemediation } from '../core/remediation/index.ts';
+import { makeMinionQueueLayer } from '../core/minions/effect-services.ts';
 import { runAllOnboardChecks } from '../core/onboard/checks.ts';
 import { buildOnboardReport, renderHuman } from '../core/onboard/render.ts';
 
@@ -131,9 +132,12 @@ export async function runOnboard(engine: BrainEngine, args: string[]): Promise<v
     const plan = await Effect.runPromise(
       computeRemediationPlan(engine, { targetScore, extraRemediations }).pipe(
         Effect.provide(
-          Layer.provide(
-            makeAiGatewayLiveLayer(buildGatewayConfig(loadConfig() ?? { engine: engine.kind })),
-            makeBudgetTrackerLayer({ label: 'remediation.plan' }),
+          Layer.mergeAll(
+            Layer.provideMerge(
+              makeAiGatewayLiveLayer(buildGatewayConfig(loadConfig() ?? { engine: engine.kind })),
+              makeBudgetTrackerLayer({ label: 'remediation.plan' }),
+            ),
+            makeMinionQueueLayer(engine),
           ),
         ),
       ),
@@ -202,9 +206,12 @@ export async function runOnboard(engine: BrainEngine, args: string[]): Promise<v
       },
     ).pipe(
       Effect.provide(
-        Layer.provideMerge(
-          makeAiGatewayLiveLayer(buildGatewayConfig(loadConfig() ?? { engine: engine.kind })),
-          makeBudgetTrackerLayer({ label: 'remediation.run', maxCostUsd: maxUsd }),
+        Layer.mergeAll(
+          Layer.provideMerge(
+            makeAiGatewayLiveLayer(buildGatewayConfig(loadConfig() ?? { engine: engine.kind })),
+            makeBudgetTrackerLayer({ label: 'remediation.run', maxCostUsd: maxUsd }),
+          ),
+          makeMinionQueueLayer(engine),
         ),
       ),
     ),

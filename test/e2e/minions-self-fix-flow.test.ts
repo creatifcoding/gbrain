@@ -12,12 +12,17 @@
  */
 
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
+import { Effect } from 'effect';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { MinionQueue } from '../../src/core/minions/queue.ts';
 import {
-  decideSelfFix,
-  submitSelfFixChild,
+  decideSelfFix as decideSelfFixEffect,
+  submitSelfFixChild as submitSelfFixChildEffect,
 } from '../../src/core/minions/self-fix.ts';
+const decideSelfFix = (...args: Parameters<typeof decideSelfFixEffect>) =>
+  Effect.runPromise(decideSelfFixEffect(...args));
+const submitSelfFixChild = (...args: Parameters<typeof submitSelfFixChildEffect>) =>
+  Effect.runPromise(submitSelfFixChildEffect(...args));
 
 let engine: PGLiteEngine;
 let queue: MinionQueue;

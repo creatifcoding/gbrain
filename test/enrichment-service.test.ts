@@ -1,5 +1,12 @@
 import { describe, test, expect } from 'bun:test';
-import { slugifyEntity, entityPagePath, extractEntities } from '../src/core/enrichment-service.ts';
+import { Effect } from 'effect';
+import type { BrainEngine } from '../src/core/engine.ts';
+import {
+  enrichEntity,
+  entityPagePath,
+  extractEntities,
+  slugifyEntity,
+} from '../src/core/enrichment-service.ts';
 
 describe('enrichment-service', () => {
   describe('slugifyEntity', () => {
@@ -80,20 +87,48 @@ describe('enrichment-service', () => {
     });
   });
 
-  describe('enrichEntity (mock)', () => {
-    test('module exports enrichEntity function', async () => {
-      const mod = await import('../src/core/enrichment-service.ts');
-      expect(typeof mod.enrichEntity).toBe('function');
+  describe('enrichEntity', () => {
+    test('runs as an Effect and preserves best-effort link failures', async () => {
+      const engine = {
+        searchKeyword: async () => [],
+        getPage: async () => null,
+        putPage: async () => undefined,
+        addTimelineEntry: async () => {
+          throw new Error('timeline unavailable');
+        },
+        addLink: async () => undefined,
+      } as unknown as BrainEngine;
+
+      const result = await Effect.runPromise(enrichEntity(engine, {
+        entityName: 'Jane Doe',
+        entityType: 'person',
+        context: 'Met during planning',
+        sourceSlug: 'meetings/planning',
+      }));
+
+      expect(result.action).toBe('created');
+      expect(result.timelineAdded).toBe(false);
+      expect(result.backlinkCreated).toBe(true);
     });
 
-    test('module exports enrichEntities for batch processing', async () => {
-      const mod = await import('../src/core/enrichment-service.ts');
-      expect(typeof mod.enrichEntities).toBe('function');
-    });
+    test('translates engine failures into a typed EnrichmentError', async () => {
+      const engine = {
+        searchKeyword: async () => [],
+        getPage: async () => {
+          throw new Error('raw database details');
+        },
+      } as unknown as BrainEngine;
 
-    test('module exports extractAndEnrich for text processing', async () => {
-      const mod = await import('../src/core/enrichment-service.ts');
-      expect(typeof mod.extractAndEnrich).toBe('function');
+      const error = await Effect.runPromise(Effect.flip(enrichEntity(engine, {
+        entityName: 'Jane Doe',
+        entityType: 'person',
+        context: 'Met during planning',
+        sourceSlug: 'meetings/planning',
+      })));
+
+      expect(error._tag).toBe('EnrichmentError');
+      expect(error.operation).toBe('get-page');
+      expect('cause' in error).toBe(false);
     });
   });
 

@@ -19,7 +19,7 @@
 
 import { Effect } from 'effect';
 import type { BrainEngine } from '../engine.ts';
-import { makeBrainSql } from '../effect/sql.ts';
+import { brainSqlFor } from '../effect/sql.ts';
 import { SemanticQueryCache } from '../search/query-cache.ts';
 
 export interface InvalidateQueryCacheResult {
@@ -43,7 +43,7 @@ export async function invalidateQueryCache(
   sourceId?: string,
 ): Promise<InvalidateQueryCacheResult> {
   try {
-    const cache = new SemanticQueryCache(makeBrainSql(engine));
+    const cache = new SemanticQueryCache(brainSqlFor(engine));
     const rows_invalidated = await Effect.runPromise(
       cache.clear(sourceId !== undefined ? { sourceId } : {}),
     );

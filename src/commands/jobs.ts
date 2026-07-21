@@ -6,10 +6,10 @@
 import { Effect, Layer } from 'effect';
 import { MinionError } from '../core/effect/errors.ts';
 import type { BrainEngine } from '../core/engine.ts';
-import { makeBrainStore } from '../core/effect/store.ts';
-import { makeBrainSql } from '../core/effect/sql.ts';
+import { brainStoreFor } from '../core/effect/store.ts';
+import { brainSqlFor } from '../core/effect/sql.ts';
 import type { GBrainConfig } from '../core/config.ts';
-import { makeMinionQueueService } from '../core/minions/effect-services.ts';
+import { MinionQueueService, makeMinionQueueLayer } from '../core/minions/effect-services.ts'
 import { makeMinionWorkerService, type MinionWorkerEffectService } from '../core/minions/worker-effect.ts';
 import type { EffectMinionHandler } from '../core/minions/types.ts';
 import { WORKER_EXIT_RSS_WATCHDOG } from '../core/minions/worker-exit-codes.ts';
@@ -248,7 +248,7 @@ HANDLER TYPES (built in)
     return;
   }
 
-  const queue = makeMinionQueueService(engine);
+  const queue = await Effect.runPromise(Effect.gen(function* () { return yield* MinionQueueService; }).pipe(Effect.provide(makeMinionQueueLayer(engine))));
 
   switch (sub) {
     case 'submit': {
@@ -1643,8 +1643,8 @@ export const registerBuiltinHandlers = (
   // `gbrain jobs get <id>` shows the full structured report. Does NOT
   // throw on partial: a flaky phase must not block every future cycle.
   register('autopilot-cycle', (job) => Effect.gen(function*() {
-    const store = makeBrainStore(engine);
-    const sql = makeBrainSql(engine);
+    const store = brainStoreFor(engine);
+    const sql = brainSqlFor(engine);
     const repoPath = typeof job.data.repoPath === 'string'
       ? job.data.repoPath
       : yield* store.getConfig('sync.repo_path').pipe(
@@ -1712,7 +1712,7 @@ export const registerBuiltinHandlers = (
   // No source_id → uses the legacy global cycle lock; stamps autopilot.last_global_at
   // on success so the dispatch gate backs off.
   register('autopilot-global-maintenance', (job) => Effect.gen(function*() {
-    const store = makeBrainStore(engine);
+    const store = brainStoreFor(engine);
     const repoPath = typeof job.data.repoPath === 'string'
       ? job.data.repoPath
       : yield* store.getConfig('sync.repo_path').pipe(
@@ -1870,7 +1870,7 @@ export const registerBuiltinHandlers = (
   // Smaller diff than full standalone phase extraction; cycle.ts remains
   // the single source of truth for phase semantics.
   const makePhaseHandler = (phase: string): EffectMinionHandler => (job) => Effect.gen(function*() {
-    const store = makeBrainStore(engine);
+    const store = brainStoreFor(engine);
     const { runCycle } = yield* Effect.promise(() => import('../core/cycle.ts'));
     let repoPath: string | null;
     if (typeof job.data.repoPath === 'string') {

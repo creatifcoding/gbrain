@@ -15,7 +15,7 @@ import {
   type BrainSqlService,
   type BrainTransactorService,
 } from './services.ts';
-import { makeBrainStore } from './store.ts';
+import { brainStoreFor } from './store.ts';
 
 class BoundaryExit<A, E> {
   constructor(readonly exit: Exit.Exit<A, E>) {}
@@ -151,7 +151,7 @@ function executeSql<Row = BrainSqlRow>(
   });
 }
 
-export function makeBrainSql(engine: BrainEngine, boundarySignal?: AbortSignal): BrainSqlService {
+export function brainSqlFor(engine: BrainEngine, boundarySignal?: AbortSignal): BrainSqlService {
   return {
     query: <Row = BrainSqlRow>(
       statement: string,
@@ -282,9 +282,9 @@ export function withTransaction<A, E, R>(
           const scopedContext = Context.add(
             Context.add(
               Context.add(
-                Context.add(context, BrainSql, makeBrainSql(transactionEngine, signal)),
+                Context.add(context, BrainSql, brainSqlFor(transactionEngine, signal)),
                 BrainStore,
-                makeBrainStore(transactionEngine),
+                brainStoreFor(transactionEngine),
               ),
               BrainTransactor,
               nestedTransactor,
@@ -391,7 +391,7 @@ export function withReserved<A, E, R>(
 export function makeBrainSqlLayer() {
   return Layer.effect(
     BrainSql,
-    Effect.map(BrainEngineResource, ({ engine }) => makeBrainSql(engine)),
+    Effect.map(BrainEngineResource, ({ engine }) => brainSqlFor(engine)),
   );
 }
 

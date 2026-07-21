@@ -32,9 +32,12 @@
  * DB query latency. Local DB latency is noise; upstream latency is the
  * actual congestion signal. Codex pass-3 #2.
  */
+import { Effect } from 'effect';
 
 import type { BrainEngine } from '../engine.ts';
+import { MinionError } from '../effect/errors.ts';
 import { tryWithDbElection } from '../db-lock.ts';
+import { isRetryableConnError } from '../retry-matcher.ts';
 
 /** Rolling-window stats the controller reads each tick. */
 export interface ControllerWindowStats {
@@ -144,7 +147,7 @@ export function nextLeaseCap(
  * Latency signal is approximate today (uses subagent job durations as a
  * proxy — full upstream-latency tracking is filed as v0.42 follow-up).
  */
-export async function readControllerWindow(
+async function readControllerWindowPromise(
   engine: BrainEngine,
   windowMs: number,
 ): Promise<ControllerWindowStats> {
@@ -232,13 +235,18 @@ export async function readControllerWindow(
     window_ms: windowMs,
   };
 }
+export const readControllerWindow = Effect.fn('Minions.readControllerWindow')(
+  function* (engine: BrainEngine, windowMs: number) {
+    return yield* Effect.promise(() => readControllerWindowPromise(engine, windowMs));
+  },
+);
 
 /**
  * Read the current lease cap from config (write target for the controller).
  * Falls back to opts.initial_cap when unset. Workers read this on every
  * acquire so they pick up controller writes within the cache TTL.
  */
-export async function readCurrentLeaseCap(
+async function readCurrentLeaseCapPromise(
   engine: BrainEngine,
   opts: ControllerOpts = DEFAULT_CONTROLLER_OPTS,
 ): Promise<number> {
@@ -253,33 +261,63 @@ export async function readCurrentLeaseCap(
   }
   return opts.initial_cap;
 }
+export const readCurrentLeaseCap = Effect.fn('Minions.readCurrentLeaseCap')(
+  function* (engine: BrainEngine, opts: ControllerOpts = DEFAULT_CONTROLLER_OPTS) {
+    return yield* Effect.promise(() => readCurrentLeaseCapPromise(engine, opts));
+  },
+);
 
 /**
  * Write the new lease cap to config. Called by the elected worker after
  * a controller decision. Workers reading via readCurrentLeaseCap pick up
  * the new value within their cache TTL.
  */
-export async function writeLeaseCap(engine: BrainEngine, cap: number): Promise<void> {
-  await engine.setConfig('minions.lease_cap_current', String(cap));
-}
+export const writeLeaseCap = Effect.fn('Minions.writeLeaseCap')(
+  function* (engine: BrainEngine, cap: number) {
+    yield* Effect.tryPromise({
+      try: () => engine.setConfig('minions.lease_cap_current', String(cap)),
+      catch: (cause) =>
+        new MinionError({
+          reason: isRetryableConnError(cause)
+            ? 'retryable_connection_failure'
+            : 'sql_failure',
+          operation: 'rate_lease.write_cap',
+          retryable: isRetryableConnError(cause),
+        }),
+    });
+  },
+);
 
 /**
  * Run one controller tick. Elects a single mutator via tryWithDbElection;
  * other workers no-op. Returns the cap change tuple when elected, null
  * otherwise.
  */
-export async function controllerTick(
-  engine: BrainEngine,
-  opts: ControllerOpts = DEFAULT_CONTROLLER_OPTS,
-  windowMs: number = 60_000,
-): Promise<{ previous: number; next: number; changed: boolean } | null> {
-  return tryWithDbElection(engine, 'minions-lease-cap-controller', 2, async () => {
-    const window = await readControllerWindow(engine, windowMs);
-    const current = await readCurrentLeaseCap(engine, opts);
-    const next = nextLeaseCap(current, window, opts);
-    if (next !== current) {
-      await writeLeaseCap(engine, next);
-    }
-    return { previous: current, next, changed: next !== current };
-  });
-}
+export const controllerTick = Effect.fn('Minions.controllerTick')(
+  function* (
+    engine: BrainEngine,
+    opts: ControllerOpts = DEFAULT_CONTROLLER_OPTS,
+    windowMs: number = 60_000,
+  ) {
+    return yield* Effect.tryPromise({
+      try: () =>
+        tryWithDbElection(engine, 'minions-lease-cap-controller', 2, async () => {
+          const window = await readControllerWindowPromise(engine, windowMs);
+          const current = await readCurrentLeaseCapPromise(engine, opts);
+          const next = nextLeaseCap(current, window, opts);
+          if (next !== current) {
+            await engine.setConfig('minions.lease_cap_current', String(next));
+          }
+          return { previous: current, next, changed: next !== current };
+        }),
+      catch: (cause) =>
+        new MinionError({
+          reason: isRetryableConnError(cause)
+            ? 'retryable_connection_failure'
+            : 'sql_failure',
+          operation: 'rate_lease.controller_tick',
+          retryable: isRetryableConnError(cause),
+        }),
+    });
+  },
+);

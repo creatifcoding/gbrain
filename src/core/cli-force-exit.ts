@@ -52,6 +52,7 @@
  * every path directly (cli.ts is a script entrypoint).
  */
 
+import { Effect } from 'effect';
 import { drainAllBackgroundWorkForCliExit, backgroundWorkSinkCount } from './background-work.ts';
 import { POOL_END_TIMEOUT_SECONDS } from './db.ts';
 import { parseGlobalFlags } from './cli-options.ts';
@@ -271,7 +272,7 @@ export interface FinishCliTeardownOpts {
   // ---- test seams (default to the real thing) ----
   exit?: (code: number) => void;
   warn?: (msg: string) => void;
-  drain?: (opts: { timeoutMs: number }) => Promise<void>;
+  drain?: (opts: { timeoutMs: number }) => Effect.Effect<void, unknown>;
   stdout?: MinimalWritable;
   stderr?: MinimalWritable;
 }
@@ -283,50 +284,49 @@ export interface FinishCliTeardownOpts {
  * import.meta.main seam (see module header). The backstop timer is the ONLY
  * exit in here, and it means a component violated its own bound.
  */
-export async function finishCliTeardown(opts: FinishCliTeardownOpts): Promise<void> {
+export const finishCliTeardown = Effect.fn(
+  'Cli.finishTeardown',
+)(function* (opts: FinishCliTeardownOpts) {
   const drainTimeoutMs = opts.drainTimeoutMs ?? DEFAULT_DRAIN_TIMEOUT_MS;
-  const warn = opts.warn ?? ((m: string) => console.warn(m));
+  const warn = opts.warn ?? ((message: string) => console.warn(message));
   const drain = opts.drain ?? drainAllBackgroundWorkForCliExit;
   const deadlineMs =
     opts.deadlineMs ??
-    computeTeardownDeadlineMs({ sinkCount: backgroundWorkSinkCount(), drainTimeoutMs });
+    computeTeardownDeadlineMs({
+      sinkCount: backgroundWorkSinkCount(),
+      drainTimeoutMs,
+    });
 
   const backstop = setTimeout(() => {
     warn(
       `[cli] teardown (background-work drain + engine.disconnect()) did not return within ${deadlineMs}ms — force-exiting`,
     );
-    // currentExitCode() reads the gbrain-owned verdict channel — an errored
-    // op's setCliExitVerdict(1) is honored even when PGLite has scribbled over
-    // process.exitCode; a bare exit(0) would mask the failure.
     flushThenExit(currentExitCode(), opts);
   }, deadlineMs);
-  // Deliberately REF'D (adversarial F3): if teardown hangs while nothing else
-  // keeps Bun's loop alive, an unref'd timer would let the process exit
-  // NATURALLY — skipping the flush and exiting with whatever PGLite scribbled
-  // into process.exitCode. The ref'd timer costs nothing on the clean path
-  // (cleared in the finally as soon as teardown returns).
 
-  try {
-    try {
-      await drain({ timeoutMs: drainTimeoutMs });
-    } catch (e) {
-      // The registry is contractually non-throwing, but a throw here must not
-      // skip the disconnect or escape a caller's finally (it would replace a
-      // successful op's completion). Same D3 posture as the disconnect guard.
-      warn(
-        `[cli] background-work drain failed during teardown: ${e instanceof Error ? e.message : String(e)} — continuing to disconnect`,
-      );
-    }
-    try {
-      await opts.engine.disconnect();
-    } catch (e) {
-      // D3: the exit code reports the operation, not the cleanup. Matches the
-      // non-throwing posture of endPoolBounded (db.ts).
-      warn(
-        `[cli] engine.disconnect() failed during teardown: ${e instanceof Error ? e.message : String(e)} — continuing to exit`,
-      );
-    }
-  } finally {
-    clearTimeout(backstop);
-  }
-}
+  return yield* Effect.gen(function* () {
+    yield* drain({ timeoutMs: drainTimeoutMs }).pipe(
+      Effect.catch((error) =>
+        Effect.sync(() => warn(
+          `[cli] background-work drain failed during teardown: ${
+            error instanceof Error ? error.message : String(error)
+          } — continuing to disconnect`,
+        ))
+      ),
+    );
+    yield* Effect.tryPromise({
+      try: () => opts.engine.disconnect(),
+      catch: (error) => error,
+    }).pipe(
+      Effect.catch((error) =>
+        Effect.sync(() => warn(
+          `[cli] engine.disconnect() failed during teardown: ${
+            error instanceof Error ? error.message : String(error)
+          } — continuing to exit`,
+        ))
+      ),
+    );
+  }).pipe(
+    Effect.ensuring(Effect.sync(() => clearTimeout(backstop))),
+  );
+});

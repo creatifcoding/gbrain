@@ -36,7 +36,7 @@ import { resolveModel } from '../model-config.ts';
 import { join, dirname, isAbsolute, resolve } from 'node:path';
 import type { BrainEngine } from '../engine.ts';
 import type { PhaseResult, PhaseError } from '../cycle.ts';
-import { makeMinionQueueService } from '../minions/effect-services.ts';
+import { MinionQueueService, makeMinionQueueLayer } from '../minions/effect-services.ts'
 import { waitForCompletion, MinionWaitError } from '../minions/wait-for-completion.ts';
 import type { MinionJobInput, SubagentHandlerData } from '../minions/types.ts';
 import { discoverTranscripts, type DiscoveredTranscript } from './transcript-discovery.ts';
@@ -352,7 +352,7 @@ export function runPhaseSynthesize(
       if (allowedSlugPrefixes.length === 0) {
         return failed(makeError('InternalError', 'NO_ALLOWLIST', 'skills/_brain-filing-rules.json missing dream_synthesize_paths.globs'));
       }
-      const queue = makeMinionQueueService(engine);
+      const queue = yield* MinionQueueService;
       const childIds: number[] = [];
       const chunkInfo = new Map<number, { idx: number; hash6: string }>();
       const skipReports: Array<{ filePath: string; reason: string }> = [];
@@ -445,11 +445,14 @@ export function runPhaseSynthesize(
         summary_slug: summarySlug,
         verdicts,
       });
-    }).pipe(Effect.catch((cause) => Effect.succeed(failed(makeError(
-      'InternalError',
-      'SYNTH_PHASE_FAIL',
-      cause instanceof Error ? (cause.message || 'synthesize phase threw') : String(cause),
-    )))));
+    }).pipe(
+      Effect.catch((cause) => Effect.succeed(failed(makeError(
+        'InternalError',
+        'SYNTH_PHASE_FAIL',
+        cause instanceof Error ? (cause.message || 'synthesize phase threw') : String(cause),
+      )))),
+      Effect.provide(makeMinionQueueLayer(engine)),
+    );
   })();
 }
 

@@ -3,7 +3,7 @@
 // flag and enqueues a `chronicle_extract` minion job. The LLM judgment runs off
 // the write path in the job handler. Mirrors facts/backstop.ts (queue mode).
 import { Effect } from 'effect';
-import { makeMinionQueueService } from '../minions/effect-services.ts';
+import { MinionQueueService, makeMinionQueueLayer } from '../minions/effect-services.ts'
 import type { BrainEngine } from '../engine.ts';
 import { isChronicleEligible } from './eligibility.ts';
 import { isAutoChronicleEnabled } from './config.ts';
@@ -30,7 +30,7 @@ export async function runChronicleBackstop(
   if (!elig.ok) return { enqueued: false, skipped: elig.reason };
   if (!(await isAutoChronicleEnabled(ctx.engine))) return { enqueued: false, skipped: 'auto_chronicle_off' };
   try {
-    const queue = makeMinionQueueService(ctx.engine);
+    const queue = await Effect.runPromise(Effect.gen(function* () { return yield* MinionQueueService; }).pipe(Effect.provide(makeMinionQueueLayer(ctx.engine))));
     await Effect.runPromise(queue.add('chronicle_extract', { slug: page.slug, sourceId: ctx.sourceId }));
     return { enqueued: true };
   } catch {

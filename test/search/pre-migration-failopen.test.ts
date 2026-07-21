@@ -8,7 +8,7 @@ import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:tes
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { resetPgliteState } from '../helpers/reset-pglite.ts';
 import { applyAliasHop } from '../../src/core/search/hybrid.ts';
-import { makeBrainStore } from '../../src/core/effect/store.ts';
+import { brainStoreFor } from '../../src/core/effect/store.ts';
 import { importFromContent, makeGbrainImportLayerFromEngine } from '../../src/core/import-file.ts';
 import type { SearchResult } from '../../src/core/types.ts';
 import { runGatewayTest } from '../helpers/ai-gateway.ts';
@@ -36,7 +36,7 @@ function r(slug: string, score: number): SearchResult {
 describe('pre-migration (no page_aliases table) fail-open', () => {
   test('applyAliasHop returns input unchanged, does not throw', async () => {
     const organic = [r('a', 0.9), r('b', 0.8)];
-    const out = await Effect.runPromise(applyAliasHop(makeBrainStore(engine), organic, 'hall of light', { sourceId: 'default' }));
+    const out = await Effect.runPromise(applyAliasHop(brainStoreFor(engine), organic, 'hall of light', { sourceId: 'default' }));
     expect(out.map(x => x.slug)).toEqual(['a', 'b']);
   });
 

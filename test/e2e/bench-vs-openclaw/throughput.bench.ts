@@ -26,7 +26,7 @@ import { performance } from 'node:perf_hooks';
 import Anthropic from '@anthropic-ai/sdk';
 import { hasDatabase, setupDB, teardownDB, getConn, getEngine } from '../helpers.ts';
 import { PostgresEngine } from '../../../src/core/postgres-engine.ts';
-import { makeMinionQueueService } from '../../../src/core/minions/effect-services.ts';
+import { MinionQueueService, makeMinionQueueLayer } from '../../../src/core/minions/effect-services.ts'
 import { makeMinionWorkerService } from '../../../src/core/minions/worker-effect.ts';
 import { Effect } from 'effect';
 import { runGatewayRuntimeTest } from '../../helpers/ai-gateway.ts';
@@ -71,7 +71,7 @@ describeBench('Bench: Throughput (per-dispatch wall clock)', () => {
     await engine.connect({ engine: 'postgres', database_url: url, poolSize: 4 });
 
     try {
-      const queue = makeMinionQueueService(engine);
+      const queue = await Effect.runPromise(Effect.gen(function* () { return yield* MinionQueueService; }).pipe(Effect.provide(makeMinionQueueLayer(engine))));
       const worker = await Effect.runPromise(makeMinionWorkerService(queue, {
         concurrency: 1,
         pollInterval: 25,

@@ -34,7 +34,7 @@
 import { Effect } from 'effect';
 import type { BrainEngine } from '../engine.ts';
 import { readLineSafe } from '../../commands/init.ts';
-import { makeMinionQueueService } from '../minions/effect-services.ts';
+import { MinionQueueService, makeMinionQueueLayer } from '../minions/effect-services.ts'
 import { isSearchMode, type SearchMode } from './mode.ts';
 
 export type TransitionKind =
@@ -320,7 +320,7 @@ export async function runModeSwitchUx(opts: ModeSwitchOpts): Promise<void> {
     params: Record<string, unknown>,
     idemKey: string,
   ): Promise<number> {
-    const queue = makeMinionQueueService(opts.engine);
+    const queue = await Effect.runPromise(Effect.gen(function* () { return yield* MinionQueueService; }).pipe(Effect.provide(makeMinionQueueLayer(opts.engine))));
     const job = await Effect.runPromise(queue.add(
       jobName,
       params,

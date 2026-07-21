@@ -14,6 +14,7 @@
  */
 
 import type { BrainEngine } from './engine.ts';
+import { Effect, Schema } from 'effect';
 import { waitForCapacity } from './backoff.ts';
 
 // ---------------------------------------------------------------------------
@@ -39,6 +40,13 @@ export interface EnrichmentResult {
   suggestedTier: 1 | 2 | 3;
   tierEscalated: boolean;
 }
+
+export class EnrichmentError extends Schema.TaggedErrorClass<EnrichmentError>(
+  '@gbrain/core/enrichment/EnrichmentError',
+)('EnrichmentError', {
+  operation: Schema.Literals(['get-page', 'put-page']),
+  reason: Schema.Literal('engine-failure'),
+}) {}
 
 // ---------------------------------------------------------------------------
 // Entity naming utilities
@@ -69,67 +77,65 @@ export function entityPagePath(name: string, type: 'person' | 'company'): string
  * Enrich a single entity: check brain, create/update, backlink, timeline.
  * Uses searchKeyword to count mentions and derive source skills.
  */
-export async function enrichEntity(
+export const enrichEntity = Effect.fn('Enrichment.enrichEntity')(function* (
   engine: BrainEngine,
   request: EnrichmentRequest,
-): Promise<EnrichmentResult> {
+) {
   const slug = slugifyEntity(request.entityName, request.entityType);
-
-  // 1. Count existing mentions for tier auto-escalation
-  const { mentionCount, mentionSources } = await countMentions(engine, request.entityName);
-
-  // 2. Determine tier (auto-escalate based on mentions)
+  const { mentionCount, mentionSources } = yield* countMentions(engine, request.entityName);
   const suggestedTier = suggestTier(mentionCount, mentionSources, request.context);
   const tier = request.tier || suggestedTier;
-  const tierEscalated = suggestedTier < (request.tier || 3); // lower tier number = higher importance
+  const tierEscalated = suggestedTier < (request.tier || 3);
 
-  // 3. Check if entity page exists
-  const existingPage = await engine.getPage(slug);
+  const existingPage = yield* Effect.tryPromise({
+    try: () => engine.getPage(slug),
+    catch: () => new EnrichmentError({ operation: 'get-page', reason: 'engine-failure' }),
+  });
   let action: 'created' | 'updated' | 'skipped';
 
   if (existingPage) {
-    // UPDATE path — add timeline entry
     action = 'updated';
   } else {
-    // CREATE path — new entity page
-    const title = request.entityName;
-    const type = request.entityType;
-    const content = generateStubContent(request.entityName, request.entityType, request.context);
-    await engine.putPage(slug, {
-      title,
-      type,
-      compiled_truth: content,
-      timeline: '',
-      frontmatter: {
-        created: new Date().toISOString().split('T')[0],
-        source: request.sourceSlug,
-        tier,
-      },
+    yield* Effect.tryPromise({
+      try: () => engine.putPage(slug, {
+        title: request.entityName,
+        type: request.entityType,
+        compiled_truth: generateStubContent(request.entityName, request.entityType, request.context),
+        timeline: '',
+        frontmatter: {
+          created: new Date().toISOString().split('T')[0],
+          source: request.sourceSlug,
+          tier,
+        },
+      }),
+      catch: () => new EnrichmentError({ operation: 'put-page', reason: 'engine-failure' }),
     });
     action = 'created';
   }
 
-  // 4. Add timeline entry
-  let timelineAdded = false;
-  try {
-    await engine.addTimelineEntry(slug, { // gbrain-allow-direct-insert: auto-timeline reconciliation triggered by entity reference in source markdown
+  const timelineAdded = yield* Effect.tryPromise({
+    try: () => engine.addTimelineEntry(slug, {
       date: new Date().toISOString().split('T')[0] ?? '',
       summary: `Referenced in [${request.sourceSlug}](${request.sourceSlug}) — ${request.context}`,
       source: request.sourceSlug,
-    });
-    timelineAdded = true;
-  } catch {
-    // Timeline add failed (page might not support it)
-  }
+    }),
+    catch: () => false as const,
+  }).pipe(
+    Effect.as(true),
+    Effect.catch(() => Effect.succeed(false)),
+  );
 
-  // 5. Add backlink from entity to source
-  let backlinkCreated = false;
-  try {
-    await engine.addLink(slug, request.sourceSlug, `Entity mention from ${request.sourceSlug}`); // gbrain-allow-direct-insert: auto-link reconciliation triggered by entity reference in source markdown
-    backlinkCreated = true;
-  } catch {
-    // Link might already exist
-  }
+  const backlinkCreated = yield* Effect.tryPromise({
+    try: () => engine.addLink(
+      slug,
+      request.sourceSlug,
+      `Entity mention from ${request.sourceSlug}`,
+    ),
+    catch: () => false as const,
+  }).pipe(
+    Effect.as(true),
+    Effect.catch(() => Effect.succeed(false)),
+  );
 
   return {
     slug,
@@ -141,81 +147,86 @@ export async function enrichEntity(
     mentionSources,
     suggestedTier,
     tierEscalated,
-  };
-}
+  } satisfies EnrichmentResult;
+});
 
 /**
  * Enrich multiple entities with throttling between each.
  * config.onProgress is called after each entity so callers can stream
  * progress to a reporter (CLI) or job.updateProgress (Minion).
  */
-export async function enrichEntities(
+export const enrichEntities = Effect.fn('Enrichment.enrichEntities')(function* (
   engine: BrainEngine,
   requests: EnrichmentRequest[],
-  config?: { throttle?: boolean; onProgress?: (done: number, total: number, name: string) => void },
-): Promise<EnrichmentResult[]> {
+  config?: {
+    throttle?: boolean;
+    onProgress?: (done: number, total: number, name: string) => void;
+  },
+) {
   const results: EnrichmentResult[] = [];
-  for (const req of requests) {
+  for (const request of requests) {
     if (config?.throttle !== false) {
-      await waitForCapacity({ maxAttempts: 5 }); // shorter timeout for batch items
+      yield* waitForCapacity({ maxAttempts: 5 });
     }
-    const result = await enrichEntity(engine, req);
+    const result = yield* enrichEntity(engine, request);
     results.push(result);
-    config?.onProgress?.(results.length, requests.length, req.entityName);
+    config?.onProgress?.(results.length, requests.length, request.entityName);
   }
   return results;
-}
+});
 
 /**
  * Extract entities from text, then enrich each.
  * Uses simple regex patterns for entity detection.
  * This is the first fail-improve integration candidate (per Codex review).
  */
-export async function extractAndEnrich(
+export const extractAndEnrich = Effect.fn('Enrichment.extractAndEnrich')(function* (
   engine: BrainEngine,
   text: string,
   sourceSlug: string,
-): Promise<EnrichmentResult[]> {
+) {
   const entities = extractEntities(text);
   if (entities.length === 0) return [];
 
-  const requests: EnrichmentRequest[] = entities.map(e => ({
-    entityName: e.name,
-    entityType: e.type,
-    context: e.context,
+  const requests: EnrichmentRequest[] = entities.map((entity) => ({
+    entityName: entity.name,
+    entityType: entity.type,
+    context: entity.context,
     sourceSlug,
   }));
 
-  return enrichEntities(engine, requests);
-}
+  return yield* enrichEntities(engine, requests);
+});
 
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
 
 /** Count entity mentions across the brain using keyword search. */
-async function countMentions(
+const countMentions = Effect.fn('Enrichment.countMentions')(function* (
   engine: BrainEngine,
   entityName: string,
-): Promise<{ mentionCount: number; mentionSources: string[] }> {
-  try {
-    const results = await engine.searchKeyword(entityName, { limit: 100 });
-    // Derive sources from slug prefixes since SearchResult has no metadata.skill
-    const sources = new Set<string>();
-    for (const r of results) {
-      const prefix = r.slug.split('/')[0];
-      if (prefix === 'people' || prefix === 'companies') sources.add('enrich');
-      else if (prefix === 'meetings') sources.add('meeting-ingestion');
-      else if (prefix === 'media') sources.add('media-ingest');
-      else if (prefix === 'sources' || prefix === 'ideas') sources.add('idea-ingest');
-      else if (prefix === 'voice-notes') sources.add('voice-note');
-      else sources.add('brain-ops');
-    }
-    return { mentionCount: results.length, mentionSources: [...sources] };
-  } catch {
+) {
+  const results = yield* Effect.tryPromise({
+    try: () => engine.searchKeyword(entityName, { limit: 100 }),
+    catch: () => null,
+  }).pipe(Effect.catch(() => Effect.succeed(null)));
+  if (results === null) {
     return { mentionCount: 0, mentionSources: [] };
   }
-}
+
+  const sources = new Set<string>();
+  for (const result of results) {
+    const prefix = result.slug.split('/')[0];
+    if (prefix === 'people' || prefix === 'companies') sources.add('enrich');
+    else if (prefix === 'meetings') sources.add('meeting-ingestion');
+    else if (prefix === 'media') sources.add('media-ingest');
+    else if (prefix === 'sources' || prefix === 'ideas') sources.add('idea-ingest');
+    else if (prefix === 'voice-notes') sources.add('voice-note');
+    else sources.add('brain-ops');
+  }
+  return { mentionCount: results.length, mentionSources: [...sources] };
+});
 
 /** Suggest enrichment tier based on mention frequency. */
 function suggestTier(

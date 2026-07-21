@@ -16,15 +16,22 @@
  */
 
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
+import { Effect } from 'effect';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { MinionQueue } from '../src/core/minions/queue.ts';
 import {
-  decideSelfFix,
+  decideSelfFix as decideSelfFixEffect,
   buildSelfFixPrompt,
-  submitSelfFixChild,
-  computeChainDepth,
+  submitSelfFixChild as submitSelfFixChildEffect,
+  computeChainDepth as computeChainDepthEffect,
 } from '../src/core/minions/self-fix.ts';
 import { setOwnerBudget, inheritBudgetOwner, getBudgetOwner } from '../src/core/minions/budget-tracker.ts';
+const decideSelfFix = (...args: Parameters<typeof decideSelfFixEffect>) =>
+  Effect.runPromise(decideSelfFixEffect(...args));
+const submitSelfFixChild = (...args: Parameters<typeof submitSelfFixChildEffect>) =>
+  Effect.runPromise(submitSelfFixChildEffect(...args));
+const computeChainDepth = (...args: Parameters<typeof computeChainDepthEffect>) =>
+  Effect.runPromise(computeChainDepthEffect(...args));
 
 let engine: PGLiteEngine;
 let queue: MinionQueue;

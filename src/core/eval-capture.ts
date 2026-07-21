@@ -34,6 +34,7 @@
  * `logEvalCaptureFailure(reason)` with the right reason tag.
  */
 
+import { Effect } from 'effect';
 import type { BrainEngine } from './engine.ts';
 import type {
   EvalCandidateInput,
@@ -43,7 +44,10 @@ import type {
 } from './types.ts';
 import type { GBrainConfig } from './config.ts';
 import { scrubPii } from './eval-capture-scrub.ts';
-import { registerBackgroundWorkDrainer } from './background-work.ts';
+import {
+  BackgroundWorkDrainError,
+  registerBackgroundWorkDrainer,
+} from './background-work.ts';
 
 // HybridSearchMeta is canonical in src/core/types.ts and exported via the
 // public `gbrain/types` subpath. Surfaced from hybridSearch via the
@@ -226,7 +230,10 @@ export function _resetPendingEvalCapturesForTests(): void {
 registerBackgroundWorkDrainer({
   name: 'eval-capture',
   order: 3,
-  drain: (ms) => awaitPendingEvalCaptures(ms),
+  drain: (ms) => Effect.tryPromise({
+    try: () => awaitPendingEvalCaptures(ms),
+    catch: () => new BackgroundWorkDrainError({ sink: 'eval-capture', phase: 'drain' }),
+  }),
 });
 
 /**

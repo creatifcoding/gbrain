@@ -17,13 +17,21 @@
 
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
 import { Effect } from 'effect';
-import { makeBrainSql } from '../src/core/effect/sql.ts';
+import { makeBrainStorageLayerFromEngine } from '../src/core/effect/storage-layer.ts';
+import { BrainSql } from '../src/core/effect/services.ts';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { SemanticQueryCache, cacheRowId } from '../src/core/search/query-cache.ts';
 import { DEFAULT_EMBEDDING_DIMENSIONS } from '../src/core/ai/defaults.ts';
 import type { SearchResult, HybridSearchMeta } from '../src/core/types.ts';
 
 let engine: PGLiteEngine;
+
+const sqlFor = () =>
+  Effect.runPromise(
+    Effect.gen(function*() {
+      return yield* BrainSql;
+    }).pipe(Effect.provide(makeBrainStorageLayerFromEngine(engine))),
+  );
 
 // Embeddings match the schema's deterministic default vector width.
 const DIM = DEFAULT_EMBEDDING_DIMENSIONS;
@@ -124,7 +132,7 @@ describe('cacheRowId', () => {
 
 describe('SemanticQueryCache \u2014 store + lookup', () => {
   test('roundtrip: exact embedding match returns a hit', async () => {
-    const cache = new SemanticQueryCache(makeBrainSql(engine));
+    const cache = new SemanticQueryCache(await sqlFor());
     const emb = makeEmbedding(1);
     const results = [makeResult('a'), makeResult('b')];
 
@@ -138,7 +146,7 @@ describe('SemanticQueryCache \u2014 store + lookup', () => {
   });
 
   test('similar embedding (cosine > 0.92) is a hit', async () => {
-    const cache = new SemanticQueryCache(makeBrainSql(engine));
+    const cache = new SemanticQueryCache(await sqlFor());
     const base = makeEmbedding(100);
 
     // Construct a near-neighbor: tweak a few dims so cosine stays > 0.92.
@@ -158,7 +166,7 @@ describe('SemanticQueryCache \u2014 store + lookup', () => {
   });
 
   test('orthogonal embedding is a miss', async () => {
-    const cache = new SemanticQueryCache(makeBrainSql(engine));
+    const cache = new SemanticQueryCache(await sqlFor());
     const a = makeEmbedding(1);
     const b = makeOrthogonalEmbedding(2);
     await Effect.runPromise(cache.store('q1', a, [makeResult('a')], META));
@@ -169,7 +177,7 @@ describe('SemanticQueryCache \u2014 store + lookup', () => {
 
 describe('SemanticQueryCache \u2014 TTL', () => {
   test('stale row (past TTL) is not returned', async () => {
-    const cache = new SemanticQueryCache(makeBrainSql(engine), { ttlSeconds: 1 });
+    const cache = new SemanticQueryCache(await sqlFor(), { ttlSeconds: 1 });
     const emb = makeEmbedding(42);
     await Effect.runPromise(cache.store('q', emb, [makeResult('a')], META, { ttlSeconds: 1 }));
 
@@ -184,7 +192,7 @@ describe('SemanticQueryCache \u2014 TTL', () => {
 
 describe('SemanticQueryCache \u2014 source isolation', () => {
   test('different source_id cannot read each other\u2019s rows', async () => {
-    const cache = new SemanticQueryCache(makeBrainSql(engine));
+    const cache = new SemanticQueryCache(await sqlFor());
     const emb = makeEmbedding(7);
     await Effect.runPromise(cache.store('q', emb, [makeResult('a')], META, { sourceId: 'src-A' }));
     const hitB = await Effect.runPromise(cache.lookup(emb, { sourceId: 'src-B' }));
@@ -196,7 +204,7 @@ describe('SemanticQueryCache \u2014 source isolation', () => {
 
 describe('SemanticQueryCache \u2014 management', () => {
   test('clear() wipes all rows', async () => {
-    const cache = new SemanticQueryCache(makeBrainSql(engine));
+    const cache = new SemanticQueryCache(await sqlFor());
     const emb = makeEmbedding(9);
     await Effect.runPromise(cache.store('q1', emb, [makeResult('a')], META));
     await Effect.runPromise(cache.store('q2', makeEmbedding(10), [makeResult('b')], META));
@@ -207,7 +215,7 @@ describe('SemanticQueryCache \u2014 management', () => {
   });
 
   test('prune() deletes only stale rows', async () => {
-    const cache = new SemanticQueryCache(makeBrainSql(engine));
+    const cache = new SemanticQueryCache(await sqlFor());
     await Effect.runPromise(cache.store('fresh', makeEmbedding(11), [makeResult('a')], META));
     await Effect.runPromise(cache.store('stale', makeEmbedding(12), [makeResult('b')], META, { ttlSeconds: 1 }));
     await engine.executeRaw(
@@ -221,7 +229,7 @@ describe('SemanticQueryCache \u2014 management', () => {
   });
 
   test('stats() reports fresh / stale / total / hit counters', async () => {
-    const cache = new SemanticQueryCache(makeBrainSql(engine));
+    const cache = new SemanticQueryCache(await sqlFor());
     const emb = makeEmbedding(13);
     await Effect.runPromise(cache.store('q', emb, [makeResult('a')], META));
     await Effect.runPromise(cache.lookup(emb));  // bump hit
@@ -237,7 +245,7 @@ describe('SemanticQueryCache \u2014 management', () => {
 
 describe('SemanticQueryCache \u2014 disabled', () => {
   test('disabled cache is a pure no-op on lookup', async () => {
-    const cache = new SemanticQueryCache(makeBrainSql(engine), { enabled: false });
+    const cache = new SemanticQueryCache(await sqlFor(), { enabled: false });
     const emb = makeEmbedding(99);
     await Effect.runPromise(cache.store('q', emb, [makeResult('a')], META));
     // Even after a store call, lookup must miss because enabled=false.

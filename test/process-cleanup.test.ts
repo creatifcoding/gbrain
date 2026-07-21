@@ -19,7 +19,9 @@
  * + cleanup-registry coexist requires real process boundaries.
  */
 import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
+import { Effect } from 'effect';
 import {
+  ProcessCleanupError,
   registerCleanup,
   triggerCleanupAndExit,
   installSignalHandlers,
@@ -36,28 +38,28 @@ afterEach(() => { _resetForTests(); });
 describe('registerCleanup', () => {
   test('adds an entry to the registry', () => {
     expect(_registeredCleanupCountForTests()).toBe(0);
-    registerCleanup('test-1', async () => {});
+    registerCleanup('test-1', Effect.void);
     expect(_registeredCleanupCountForTests()).toBe(1);
   });
 
   test('returned deregister removes the entry', () => {
-    const dereg = registerCleanup('test-2', async () => {});
+    const dereg = registerCleanup('test-2', Effect.void);
     expect(_registeredCleanupCountForTests()).toBe(1);
     dereg();
     expect(_registeredCleanupCountForTests()).toBe(0);
   });
 
   test('deregister is idempotent (second call is NO-OP)', () => {
-    const dereg = registerCleanup('test-3', async () => {});
+    const dereg = registerCleanup('test-3', Effect.void);
     dereg();
     dereg(); // should not throw or under-count
     expect(_registeredCleanupCountForTests()).toBe(0);
   });
 
   test('multiple entries co-exist independently', () => {
-    const d1 = registerCleanup('a', async () => {});
-    const d2 = registerCleanup('b', async () => {});
-    const d3 = registerCleanup('c', async () => {});
+    const d1 = registerCleanup('a', Effect.void);
+    const d2 = registerCleanup('b', Effect.void);
+    const d3 = registerCleanup('c', Effect.void);
     expect(_registeredCleanupCountForTests()).toBe(3);
     d2();
     expect(_registeredCleanupCountForTests()).toBe(2);
@@ -81,27 +83,35 @@ describe('triggerCleanupAndExit', () => {
 
   test('walks every registered callback', async () => {
     const fired: string[] = [];
-    registerCleanup('a', async () => { fired.push('a'); });
-    registerCleanup('b', async () => { fired.push('b'); });
-    registerCleanup('c', async () => { fired.push('c'); });
+    registerCleanup('a', Effect.sync(() => { fired.push('a'); }));
+    registerCleanup('b', Effect.sync(() => { fired.push('b'); }));
+    registerCleanup('c', Effect.sync(() => { fired.push('c'); }));
 
     const { codes, restore } = patchExit();
     try {
-      await triggerCleanupAndExit(0);
+      await Effect.runPromise(triggerCleanupAndExit(0));
     } finally { restore(); }
 
     expect(fired.sort()).toEqual(['a', 'b', 'c']);
     expect(codes).toEqual([0]);
   });
 
-  test('callback throw does not block other callbacks (Promise.allSettled)', async () => {
+  test('callback failure does not block other callbacks', async () => {
     const fired: string[] = [];
-    registerCleanup('throwing', async () => { fired.push('throwing'); throw new Error('boom'); });
-    registerCleanup('quiet', async () => { fired.push('quiet'); });
+    registerCleanup(
+      'throwing',
+      Effect.sync(() => { fired.push('throwing'); }).pipe(
+        Effect.andThen(Effect.fail(new ProcessCleanupError({
+          name: 'throwing',
+          reason: 'cleanup-failed',
+        }))),
+      ),
+    );
+    registerCleanup('quiet', Effect.sync(() => { fired.push('quiet'); }));
 
     const { codes, restore } = patchExit();
     try {
-      await triggerCleanupAndExit(0);
+      await Effect.runPromise(triggerCleanupAndExit(0));
     } finally { restore(); }
 
     expect(fired.sort()).toEqual(['quiet', 'throwing']);
@@ -110,13 +120,17 @@ describe('triggerCleanupAndExit', () => {
 
   test('second concurrent trigger is NO-OP (idempotent)', async () => {
     let fireCount = 0;
-    registerCleanup('once', async () => { fireCount++; await new Promise(r => setTimeout(r, 20)); });
+    registerCleanup(
+      'once',
+      Effect.sync(() => { fireCount++; }).pipe(Effect.andThen(Effect.sleep(20))),
+    );
 
     const { codes, restore } = patchExit();
     try {
-      const p1 = triggerCleanupAndExit(0);
-      const p2 = triggerCleanupAndExit(0); // should be no-op since cleanup is in flight
-      await Promise.all([p1, p2]);
+      await Effect.runPromise(Effect.all(
+        [triggerCleanupAndExit(0), triggerCleanupAndExit(0)],
+        { concurrency: 'unbounded', discard: true },
+      ));
     } finally { restore(); }
 
     expect(fireCount).toBe(1);
@@ -126,16 +140,18 @@ describe('triggerCleanupAndExit', () => {
   test('deadline honored — long-running callback does not block exit beyond 3s', async () => {
     let blockerStarted = false;
     let blockerFinished = false;
-    registerCleanup('blocker', async () => {
-      blockerStarted = true;
-      await new Promise(r => setTimeout(r, 5000)); // longer than 3s deadline
-      blockerFinished = true;
-    });
+    registerCleanup(
+      'blocker',
+      Effect.sync(() => { blockerStarted = true; }).pipe(
+        Effect.andThen(Effect.sleep(5_000)),
+        Effect.andThen(Effect.sync(() => { blockerFinished = true; })),
+      ),
+    );
 
     const { codes, restore } = patchExit();
     const start = Date.now();
     try {
-      await triggerCleanupAndExit(0);
+      await Effect.runPromise(triggerCleanupAndExit(0));
     } finally { restore(); }
     const elapsed = Date.now() - start;
 
@@ -147,19 +163,22 @@ describe('triggerCleanupAndExit', () => {
 
   test('empty registry triggers exit immediately', async () => {
     const { codes, restore } = patchExit();
-    try { await triggerCleanupAndExit(0); }
+    try { await Effect.runPromise(triggerCleanupAndExit(0)); }
     finally { restore(); }
     expect(codes).toEqual([0]);
   });
 
   test('deregister-then-trigger: deregistered callback does not fire', async () => {
     const fired: string[] = [];
-    const dereg = registerCleanup('dropped', async () => { fired.push('dropped'); });
-    registerCleanup('kept', async () => { fired.push('kept'); });
+    const dereg = registerCleanup(
+      'dropped',
+      Effect.sync(() => { fired.push('dropped'); }),
+    );
+    registerCleanup('kept', Effect.sync(() => { fired.push('kept'); }));
     dereg();
 
     const { codes, restore } = patchExit();
-    try { await triggerCleanupAndExit(0); }
+    try { await Effect.runPromise(triggerCleanupAndExit(0)); }
     finally { restore(); }
 
     expect(fired).toEqual(['kept']);

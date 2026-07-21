@@ -10,6 +10,7 @@
  */
 
 import { describe, test, expect } from 'bun:test';
+import { Effect } from 'effect';
 import {
   finishCliTeardown,
   flushThenExit,
@@ -91,7 +92,7 @@ describe('computeTeardownDeadlineMs', () => {
     // no production sinks are loaded, so the zero-sink baseline sits below the
     // 10s floor and would mask the first sink's delta.
     const mkSink = (name: string) =>
-      __registerDrainerForTest({ name, order: 99, drain: async () => ({ unfinished: 0 }) });
+      __registerDrainerForTest({ name, order: 99, drain: () => Effect.succeed({ unfinished: 0 }) });
     const un1 = mkSink('test-2084-sink-a');
     try {
       const withOne = computeTeardownDeadlineMs({
@@ -121,19 +122,19 @@ describe('finishCliTeardown — clean path', () => {
     let drainBudget = -1;
     const exits: number[] = [];
     const warns: string[] = [];
-    await finishCliTeardown({
+    await Effect.runPromise(finishCliTeardown({
       engine: { disconnect: async () => void calls.push('disconnect') },
       drainTimeoutMs: 777,
       deadlineMs: 250,
-      drain: async ({ timeoutMs }) => {
+      drain: ({ timeoutMs }) => Effect.sync(() => {
         drainBudget = timeoutMs;
         calls.push('drain');
-      },
+      }),
       exit: (c) => void exits.push(c),
       warn: (m) => void warns.push(m),
       stdout: fakeStream(),
       stderr: fakeStream(),
-    });
+    }));
     // Past the 250ms deadline: a leaked backstop would fire here.
     await sleep(400);
     expect(calls).toEqual(['drain', 'disconnect']);
@@ -144,16 +145,15 @@ describe('finishCliTeardown — clean path', () => {
 
   test('drain runs BEFORE disconnect (live-engine window for sinks)', async () => {
     const order: string[] = [];
-    await finishCliTeardown({
+    await Effect.runPromise(finishCliTeardown({
       engine: { disconnect: async () => void order.push('disconnect') },
       deadlineMs: 1000,
-      drain: async () => {
-        await sleep(20);
-        order.push('drain');
-      },
+      drain: () => Effect.sleep(20).pipe(
+        Effect.andThen(Effect.sync(() => order.push('drain'))),
+      ),
       exit: () => {},
       warn: () => {},
-    });
+    }));
     expect(order).toEqual(['drain', 'disconnect']);
   });
 });
@@ -166,16 +166,16 @@ describe('finishCliTeardown — backstop on hung teardown', () => {
       const exits: number[] = [];
       const warns: string[] = [];
       let resolveHang!: () => void;
-      const teardown = finishCliTeardown({
+      const teardown = Effect.runPromise(finishCliTeardown({
         engine: { disconnect: () => new Promise<void>((r) => (resolveHang = r)) },
         deadlineMs: 100,
-        drain: async () => {},
+        drain: () => Effect.void,
         exit: (c) => void exits.push(c),
         warn: (m) => void warns.push(m),
         stdout: fakeStream(),
         stderr: fakeStream(),
         graceMs: 0,
-      });
+      }));
       await sleep(300);
       expect(warns.length).toBe(1);
       expect(warns[0]).toContain('did not return within');
@@ -195,16 +195,16 @@ describe('finishCliTeardown — backstop on hung teardown', () => {
       setCliExitVerdict(1); // what the op-dispatch catch does
       const exits: number[] = [];
       let resolveHang!: () => void;
-      const teardown = finishCliTeardown({
+      const teardown = Effect.runPromise(finishCliTeardown({
         engine: { disconnect: () => new Promise<void>((r) => (resolveHang = r)) },
         deadlineMs: 100,
-        drain: async () => {},
+        drain: () => Effect.void,
         exit: (c) => void exits.push(c),
         warn: () => {},
         stdout: fakeStream(),
         stderr: fakeStream(),
         graceMs: 0,
-      });
+      }));
       await sleep(300);
       expect(exits).toEqual([1]);
       resolveHang();
@@ -222,16 +222,18 @@ describe('finishCliTeardown — backstop on hung teardown', () => {
       const exits: number[] = [];
       const warns: string[] = [];
       let resolveHang!: () => void;
-      const teardown = finishCliTeardown({
+      const teardown = Effect.runPromise(finishCliTeardown({
         engine: { disconnect: async () => {} },
         deadlineMs: 100,
-        drain: () => new Promise<void>((r) => (resolveHang = r)),
+        drain: () => Effect.callback<void>((resume) => {
+          resolveHang = () => resume(Effect.void);
+        }),
         exit: (c) => void exits.push(c),
         warn: (m) => void warns.push(m),
         stdout: fakeStream(),
         stderr: fakeStream(),
         graceMs: 0,
-      });
+      }));
       await sleep(300);
       expect(warns.length).toBe(1);
       expect(exits).toEqual([0]);
@@ -253,17 +255,17 @@ describe('verdict channel — immune to PGLite WASM process.exitCode writes', ()
     const prevCode = process.exitCode;
     try {
       setCliExitVerdict(1); // the op errored
-      await finishCliTeardown({
+      await Effect.runPromise(finishCliTeardown({
         engine: {
           disconnect: async () => {
             process.exitCode = 0; // what PGLite's WASM shutdown does
           },
         },
         deadlineMs: 1000,
-        drain: async () => {},
+        drain: () => Effect.void,
         exit: () => {},
         warn: () => {},
-      });
+      }));
       expect(currentExitCode()).toBe(1);
     } finally {
       _resetCliExitVerdictForTests();
@@ -294,15 +296,13 @@ describe('finishCliTeardown — disconnect failure (D3: exit code reports the op
     // finally (it would replace a successful op's completion).
     const calls: string[] = [];
     const warns: string[] = [];
-    await finishCliTeardown({
+    await Effect.runPromise(finishCliTeardown({
       engine: { disconnect: async () => void calls.push('disconnect') },
       deadlineMs: 1000,
-      drain: async () => {
-        throw new Error('sink registry blew up');
-      },
+      drain: () => Effect.fail(new Error('sink registry blew up')),
       exit: () => {},
       warn: (m) => void warns.push(m),
-    });
+    }));
     expect(calls).toEqual(['disconnect']);
     expect(warns.length).toBe(1);
     expect(warns[0]).toContain('sink registry blew up');
@@ -311,17 +311,17 @@ describe('finishCliTeardown — disconnect failure (D3: exit code reports the op
   test('disconnect throw is warned and swallowed; helper resolves', async () => {
     const warns: string[] = [];
     const exits: number[] = [];
-    await finishCliTeardown({
+    await Effect.runPromise(finishCliTeardown({
       engine: {
         disconnect: async () => {
           throw new Error('pool already dead');
         },
       },
       deadlineMs: 1000,
-      drain: async () => {},
+      drain: () => Effect.void,
       exit: (c) => void exits.push(c),
       warn: (m) => void warns.push(m),
-    });
+    }));
     expect(warns.length).toBe(1);
     expect(warns[0]).toContain('pool already dead');
     expect(exits).toEqual([]); // helper never exits on the non-backstop path

@@ -17,8 +17,8 @@ import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { expandAnchors } from '../../src/core/search/two-pass.ts';
 import { Effect } from 'effect';
-import { makeBrainSql } from '../../src/core/effect/sql.ts';
-import { makeBrainStore } from '../../src/core/effect/store.ts';
+import { brainSqlFor } from '../../src/core/effect/sql.ts';
+import { brainStoreFor } from '../../src/core/effect/store.ts';
 import { resetPgliteState } from '../helpers/reset-pglite.ts';
 
 let engine: PGLiteEngine;
@@ -40,7 +40,7 @@ describe('v0.34 W0a — multi-source isolation in two-pass retrieval', () => {
   });
 
   test('expandAnchors with nearSymbol + sourceId returns ONLY source-a chunks', async () => {
-    const result = await Effect.runPromise(expandAnchors({ sql: makeBrainSql(engine), store: makeBrainStore(engine) }, [], {
+    const result = await Effect.runPromise(expandAnchors({ sql: brainSqlFor(engine), store: brainStoreFor(engine) }, [], {
       walkDepth: 0,
       nearSymbol: 'parseMarkdown',
       sourceId: 'source-a',
@@ -65,7 +65,7 @@ describe('v0.34 W0a — multi-source isolation in two-pass retrieval', () => {
   });
 
   test('expandAnchors with nearSymbol + sourceId="source-b" returns ONLY source-b chunks', async () => {
-    const result = await Effect.runPromise(expandAnchors({ sql: makeBrainSql(engine), store: makeBrainStore(engine) }, [], {
+    const result = await Effect.runPromise(expandAnchors({ sql: brainSqlFor(engine), store: brainStoreFor(engine) }, [], {
       walkDepth: 0,
       nearSymbol: 'parseMarkdown',
       sourceId: 'source-b',
@@ -88,7 +88,7 @@ describe('v0.34 W0a — multi-source isolation in two-pass retrieval', () => {
   });
 
   test('expandAnchors with nearSymbol and NO sourceId returns chunks from both sources (legacy cross-source mode preserved)', async () => {
-    const result = await Effect.runPromise(expandAnchors({ sql: makeBrainSql(engine), store: makeBrainStore(engine) }, [], {
+    const result = await Effect.runPromise(expandAnchors({ sql: brainSqlFor(engine), store: brainStoreFor(engine) }, [], {
       walkDepth: 0,
       nearSymbol: 'parseMarkdown',
       // sourceId omitted — should cross sources (matches the documented contract)
@@ -139,7 +139,7 @@ describe('v0.34 W0a — multi-source isolation in two-pass retrieval', () => {
       stale: false,
     }];
 
-    const result = await Effect.runPromise(expandAnchors({ sql: makeBrainSql(engine), store: makeBrainStore(engine) }, anchors, {
+    const result = await Effect.runPromise(expandAnchors({ sql: brainSqlFor(engine), store: brainStoreFor(engine) }, anchors, {
       walkDepth: 1,
       sourceId: 'source-a',
     }));

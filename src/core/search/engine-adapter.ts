@@ -1,6 +1,6 @@
 import type { BrainEngine } from '../engine.ts';
-import { makeBrainSql } from '../effect/sql.ts';
-import { makeBrainStore } from '../effect/store.ts';
+import { brainSqlFor } from '../effect/sql.ts';
+import { brainStoreFor } from '../effect/store.ts';
 import type { HybridSearchServices } from './hybrid.ts';
 import { recordSearchTelemetry } from './telemetry.ts';
 
@@ -12,8 +12,8 @@ export function makeHybridSearchServices(
   engine: BrainEngine,
 ): HybridSearchServices {
   return {
-    sql: makeBrainSql(engine),
-    store: makeBrainStore(engine),
+    sql: brainSqlFor(engine),
+    store: brainStoreFor(engine),
     recordTelemetry: (meta, opts) => recordSearchTelemetry(engine, meta, opts),
   };
 }

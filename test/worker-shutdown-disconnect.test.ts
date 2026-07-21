@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, spyOn, test } from 'bun:test';
 import { Effect, Fiber } from 'effect';
 
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
-import { makeMinionQueueService } from '../src/core/minions/effect-services.ts';
+import { MinionQueueService, makeMinionQueueLayer } from '../src/core/minions/effect-services.ts'
 import { makeMinionWorkerService } from '../src/core/minions/worker-effect.ts';
 import { makeGatewayTestRuntimeLayer } from './helpers/ai-gateway.ts';
 
@@ -22,7 +22,7 @@ afterAll(async () => {
 });
 
 const startAndStop = () => run(Effect.scoped(Effect.gen(function*() {
-  const worker = yield* makeMinionWorkerService(makeMinionQueueService(engine), {
+  const worker = yield* makeMinionWorkerService(yield* MinionQueueService, {
     queue: 'test-no-disconnect',
     pollInterval: 1,
   });

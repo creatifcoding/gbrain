@@ -6,7 +6,7 @@ import { join } from 'path';
 import { Effect } from 'effect';
 import type { BrainEngine } from '../src/core/engine.ts';
 import { BrainStore } from '../src/core/effect/services.ts';
-import { makeBrainStore } from '../src/core/effect/store.ts';
+import { makeBrainStorageLayerFromEngine } from '../src/core/effect/storage-layer.ts';
 import * as migration from '../src/core/migration.ts';
 import type { Page } from '../src/core/types.ts';
 import type { SyncResult } from '../src/commands/sync.ts';
@@ -134,7 +134,7 @@ describe('gbrain/migration', () => {
 
     const inventory = await Effect.runPromise(
       migration.inventoryMigrationProjection(config).pipe(
-        Effect.provideService(BrainStore, makeBrainStore(engine)),
+        Effect.provide(makeBrainStorageLayerFromEngine(engine)),
       ),
     );
 
@@ -186,7 +186,7 @@ describe('gbrain/migration', () => {
           db_tracked: ['notes/'],
           db_only: [],
         }).pipe(
-          Effect.provideService(BrainStore, makeBrainStore(engine)),
+          Effect.provide(makeBrainStorageLayerFromEngine(engine)),
         ),
       );
 
@@ -215,7 +215,7 @@ describe('gbrain/migration', () => {
     });
     const rebuild = await runGatewayTest(
       migration.rebuildMigrationProjection(repoPath).pipe(
-        Effect.provideService(BrainStore, makeBrainStore(engine)),
+        Effect.provide(makeBrainStorageLayerFromEngine(engine)),
         Effect.provideService(migration.GBrainMigrationRebuilder, rebuilder),
       ),
     );

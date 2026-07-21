@@ -30,7 +30,7 @@ import { spawn } from 'node:child_process';
 import { performance } from 'node:perf_hooks';
 import { hasDatabase, setupDB, teardownDB, getConn, getEngine } from '../helpers.ts';
 import { PostgresEngine } from '../../../src/core/postgres-engine.ts';
-import { makeMinionQueueService } from '../../../src/core/minions/effect-services.ts';
+import { MinionQueueService, makeMinionQueueLayer } from '../../../src/core/minions/effect-services.ts'
 import { makeMinionWorkerService } from '../../../src/core/minions/worker-effect.ts';
 import { Effect } from 'effect';
 import { runGatewayRuntimeTest } from '../../helpers/ai-gateway.ts';
@@ -70,7 +70,7 @@ describeBench('Bench: Durability (SIGKILL mid-flight)', () => {
     await engine.connect({ engine: 'postgres', database_url: url, poolSize: 4 });
 
     try {
-      const queue = makeMinionQueueService(engine);
+      const queue = await Effect.runPromise(Effect.gen(function* () { return yield* MinionQueueService; }).pipe(Effect.provide(makeMinionQueueLayer(engine))));
       const conn = getConn();
 
       // Seed: 10 jobs that look like they were claimed by a worker which

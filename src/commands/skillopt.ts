@@ -19,7 +19,7 @@ import { SKILLOPT_HELP_TEXT } from '../core/skillopt/help.ts';
 import { runSkillOpt, parseSplit } from '../core/skillopt/orchestrator.ts';
 import { serializeError, StructuredAgentError } from '../core/errors.ts';
 import type { BrainEngine } from '../core/engine.ts';
-import { makeMinionQueueService } from '../core/minions/effect-services.ts';
+import { MinionQueueService, makeMinionQueueLayer } from '../core/minions/effect-services.ts'
 import type { SkillOptOpts } from '../core/skillopt/types.ts';
 
 interface ParsedFlags {
@@ -253,7 +253,7 @@ export async function runSkillOptCommand(engine: BrainEngine | null, args: strin
       process.stderr.write('[--background] PGLite has no worker daemon; running inline.\n');
     } else {
       try {
-        const queue = makeMinionQueueService(engine);
+        const queue = await Effect.runPromise(Effect.gen(function* () { return yield* MinionQueueService; }).pipe(Effect.provide(makeMinionQueueLayer(engine))));
         const jobData = {
           skills_dir: skillsDir,
           skill_name: parsed.skillName,

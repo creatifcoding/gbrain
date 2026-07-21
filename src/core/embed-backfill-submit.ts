@@ -35,7 +35,7 @@
  */
 import { Effect } from 'effect';
 import type { BrainEngine } from './engine.ts';
-import { makeMinionQueueService } from './minions/effect-services.ts';
+import { MinionQueueService, makeMinionQueueLayer } from './minions/effect-services.ts'
 import { parseUsdLimit, resolveSpendPosture, type SpendPosture } from './spend-posture.ts';
 
 export const COOLDOWN_CONFIG_KEY = 'embed.backfill_cooldown_min';
@@ -202,7 +202,7 @@ export async function submitEmbedBackfill(
   }
 
   // ── Submission ────────────────────────────────────────────────
-  const queue = makeMinionQueueService(engine);
+  const queue = await Effect.runPromise(Effect.gen(function* () { return yield* MinionQueueService; }).pipe(Effect.provide(makeMinionQueueLayer(engine))));
   const job = await Effect.runPromise(queue.add(
     'embed-backfill',
     { sourceId, batchSize: 500, reason: opts.reason },

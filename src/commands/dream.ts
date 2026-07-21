@@ -40,7 +40,7 @@ import { buildGatewayConfig } from '../core/ai/build-gateway-config.ts';
 import { loadConfig } from '../core/config.ts';
 import { runWithAiGateway } from './ai-gateway-runtime.ts';
 import { BrainSql } from '../core/effect/services.ts';
-import { makeBrainSql } from '../core/effect/sql.ts';
+import { brainSqlFor } from '../core/effect/sql.ts';
 import { makeBrainStorageLayerFromEngine } from '../core/effect/storage-layer.ts';
 
 interface DreamArgs {
@@ -467,7 +467,7 @@ async function runDrain(
 
   // Dry-run: preview the backlog without holding the lock or extracting.
   if (opts.dryRun) {
-    const remaining = await Effect.runPromise(countExtractAtomsBacklog(extractionSourceId).pipe(Effect.provideService(BrainSql, makeBrainSql(engine))));
+    const remaining = await Effect.runPromise(countExtractAtomsBacklog(extractionSourceId).pipe(Effect.provide(makeBrainStorageLayerFromEngine(engine))));
     if (opts.json) {
       console.log(JSON.stringify({ phase: 'extract_atoms', status: 'ok', dry_run: true, extracted: 0, skipped: 0, remaining, batches: 0, stopped: 'window' }, null, 2));
     } else {

@@ -34,8 +34,12 @@
  */
 
 import type { BrainEngine } from './engine.ts';
+import { Effect } from 'effect';
 import { isUndefinedColumnError } from './utils.ts';
-import { registerBackgroundWorkDrainer } from './background-work.ts';
+import {
+  BackgroundWorkDrainError,
+  registerBackgroundWorkDrainer,
+} from './background-work.ts';
 
 let _trackRetrievalCache: { ts: number; enabled: boolean } | null = null;
 const TRACK_RETRIEVAL_CACHE_TTL_MS = 30_000;
@@ -131,7 +135,13 @@ export function _peekPendingLastRetrievedWritesForTests(): number {
 registerBackgroundWorkDrainer({
   name: 'last-retrieved',
   order: 1,
-  drain: (ms) => awaitPendingLastRetrievedWrites(ms).then((r) => ({ unfinished: r.pending })),
+  drain: (ms) => Effect.tryPromise({
+    try: async () => {
+      const result = await awaitPendingLastRetrievedWrites(ms);
+      return { unfinished: result.pending };
+    },
+    catch: () => new BackgroundWorkDrainError({ sink: 'last-retrieved', phase: 'drain' }),
+  }),
 });
 
 /**

@@ -21,7 +21,7 @@ import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:tes
 import { spawn, execFileSync } from 'node:child_process';
 import { hasDatabase, setupDB, teardownDB, getConn, getEngine } from '../helpers.ts';
 import { PostgresEngine } from '../../../src/core/postgres-engine.ts';
-import { makeMinionQueueService } from '../../../src/core/minions/effect-services.ts';
+import { MinionQueueService, makeMinionQueueLayer } from '../../../src/core/minions/effect-services.ts'
 import { makeMinionWorkerService } from '../../../src/core/minions/worker-effect.ts';
 import { Deferred, Effect } from 'effect';
 import { runGatewayRuntimeTest } from '../../helpers/ai-gateway.ts';
@@ -81,7 +81,7 @@ describeBench('Bench: Memory (RSS with 10 subagents in flight)', () => {
     await engine.connect({ engine: 'postgres', database_url: url, poolSize: 16 });
 
     try {
-      const queue = makeMinionQueueService(engine);
+      const queue = await Effect.runPromise(Effect.gen(function* () { return yield* MinionQueueService; }).pipe(Effect.provide(makeMinionQueueLayer(engine))));
       const worker = await Effect.runPromise(makeMinionWorkerService(queue, {
         concurrency: IN_FLIGHT,
         pollInterval: 25,

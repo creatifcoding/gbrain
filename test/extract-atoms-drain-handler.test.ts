@@ -6,7 +6,7 @@ import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:tes
 import { Effect } from 'effect';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { MinionQueue } from '../src/core/minions/queue.ts';
-import { makeMinionQueueService } from '../src/core/minions/effect-services.ts';
+import { MinionQueueService, makeMinionQueueLayer } from '../src/core/minions/effect-services.ts'
 import { makeMinionWorkerService } from '../src/core/minions/worker-effect.ts';
 import { registerBuiltinHandlers } from '../src/commands/jobs.ts';
 
@@ -30,11 +30,13 @@ beforeEach(async () => {
 
 describe('extract-atoms-drain handler', () => {
   test('registerBuiltinHandlers registers the handler', async () => {
-    const names = await Effect.runPromise(Effect.gen(function*() {
-      const worker = yield* makeMinionWorkerService(makeMinionQueueService(engine));
-      yield* registerBuiltinHandlers(worker, engine, { quiet: true });
-      return yield* worker.registeredNames;
-    }));
+    const names = await Effect.runPromise(
+      Effect.gen(function*() {
+        const worker = yield* makeMinionWorkerService(yield* MinionQueueService);
+        yield* registerBuiltinHandlers(worker, engine, { quiet: true });
+        return yield* worker.registeredNames;
+      }).pipe(Effect.provide(makeMinionQueueLayer(engine))),
+    );
     expect(names).toContain('extract-atoms-drain');
   });
 

@@ -37,11 +37,20 @@
  *    double-DELETE.
  */
 
+import { Effect, Schema } from 'effect';
+
 const CLEANUP_DEADLINE_MS = 3_000;
+
+export class ProcessCleanupError extends Schema.TaggedErrorClass<ProcessCleanupError>(
+  '@gbrain/core/process-cleanup/ProcessCleanupError',
+)('ProcessCleanupError', {
+  name: Schema.String,
+  reason: Schema.Literal('cleanup-failed'),
+}) {}
 
 interface CleanupEntry {
   name: string;
-  fn: () => Promise<void>;
+  effect: Effect.Effect<void, ProcessCleanupError>;
 }
 
 const registry = new Map<symbol, CleanupEntry>();
@@ -56,9 +65,12 @@ let cleanupInFlight = false;
  * Names are for diagnostic stderr output if the callback throws; pick
  * something human-readable.
  */
-export function registerCleanup(name: string, fn: () => Promise<void>): () => void {
+export function registerCleanup(
+  name: string,
+  effect: Effect.Effect<void, ProcessCleanupError>,
+): () => void {
   const key = Symbol(name);
-  registry.set(key, { name, fn });
+  registry.set(key, { name, effect });
   let deregistered = false;
   return () => {
     if (deregistered) return;
@@ -81,39 +93,36 @@ export function _registeredCleanupCountForTests(): number {
  * handler so a broken pipe routes through cleanup instead of immediate
  * `process.exit(0)` (per outside-voice F10 / eng-review D13 fold-in).
  */
-export async function triggerCleanupAndExit(code: number): Promise<void> {
-  await runCleanupPass();
+export const triggerCleanupAndExit = Effect.fn(
+  'ProcessCleanup.triggerAndExit',
+)(function* (code: number) {
+  yield* runCleanupPass();
   process.exit(code);
-}
+});
 
-async function runCleanupPass(): Promise<void> {
-  if (cleanupInFlight) return; // Idempotent: second signal during cleanup is NO-OP.
+const runCleanupPass = Effect.fn('ProcessCleanup.runPass')(function* () {
+  if (cleanupInFlight) return;
   cleanupInFlight = true;
 
   const entries = Array.from(registry.values());
   if (entries.length === 0) return;
 
-  const deadline = new Promise<'deadline'>((resolve) => {
-    const t = setTimeout(() => resolve('deadline'), CLEANUP_DEADLINE_MS);
-    if (typeof (t as { unref?: () => void }).unref === 'function') {
-      (t as { unref: () => void }).unref();
-    }
-  });
-
-  const cleanupAll = Promise.allSettled(
-    entries.map(async (e) => {
-      try { await e.fn(); }
-      catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        try { process.stderr.write(`[process-cleanup] ${e.name}: ${msg}\n`); }
-        catch { /* even stderr might be broken */ }
-        throw err;
-      }
-    }),
+  const cleanupAll = Effect.forEach(
+    entries,
+    (entry) => entry.effect.pipe(
+      Effect.catch((error) => Effect.sync(() => {
+        try {
+          process.stderr.write(`[process-cleanup] ${entry.name}: ${error._tag}\n`);
+        } catch {
+          // stderr can itself be the failed resource.
+        }
+      })),
+    ),
+    { concurrency: 'unbounded', discard: true },
   );
 
-  await Promise.race([cleanupAll, deadline]);
-}
+  yield* Effect.race(cleanupAll, Effect.sleep(CLEANUP_DEADLINE_MS));
+});
 
 /**
  * Install signal handlers + the EPIPE-on-stdout handler. Idempotent
@@ -127,14 +136,16 @@ export function installSignalHandlers(): void {
   installed = true;
 
   const handleSignal = (signal: NodeJS.Signals) => {
-    void runCleanupPass().finally(() => {
-      // Match GNU `kill` exit-code convention: 128 + signal number for
-      // signal-terminated processes. The actual integer doesn't matter
-      // much (shells generally use it as advisory); the goal is "exit
-      // promptly after cleanup".
-      const code = signal === 'SIGTERM' ? 143 : signal === 'SIGHUP' ? 129 : signal === 'SIGPIPE' ? 141 : 1;
-      process.exit(code);
-    });
+    const code =
+      signal === 'SIGTERM' ? 143
+        : signal === 'SIGHUP' ? 129
+          : signal === 'SIGPIPE' ? 141
+            : 1;
+    Effect.runFork(
+      runCleanupPass().pipe(
+        Effect.ensuring(Effect.sync(() => process.exit(code))),
+      ),
+    );
   };
 
   process.on('SIGTERM', () => handleSignal('SIGTERM'));
@@ -144,22 +155,40 @@ export function installSignalHandlers(): void {
   // for environments where it does fire.
   process.on('SIGPIPE', () => handleSignal('SIGPIPE'));
 
-  process.on('uncaughtException', (err) => {
-    try { process.stderr.write(`[uncaughtException] ${err instanceof Error ? err.stack ?? err.message : err}\n`); }
-    catch { /* stderr might be broken */ }
-    void runCleanupPass().finally(() => process.exit(1));
+  process.on('uncaughtException', (error) => {
+    try {
+      process.stderr.write(
+        `[uncaughtException] ${error instanceof Error ? error.stack ?? error.message : error}\n`,
+      );
+    } catch {
+      // stderr might be broken.
+    }
+    Effect.runFork(
+      runCleanupPass().pipe(
+        Effect.ensuring(Effect.sync(() => process.exit(1))),
+      ),
+    );
   });
   process.on('unhandledRejection', (reason) => {
-    try { process.stderr.write(`[unhandledRejection] ${reason instanceof Error ? reason.stack ?? reason.message : reason}\n`); }
-    catch { /* stderr might be broken */ }
-    void runCleanupPass().finally(() => process.exit(1));
+    try {
+      process.stderr.write(
+        `[unhandledRejection] ${reason instanceof Error ? reason.stack ?? reason.message : reason}\n`,
+      );
+    } catch {
+      // stderr might be broken.
+    }
+    Effect.runFork(
+      runCleanupPass().pipe(
+        Effect.ensuring(Effect.sync(() => process.exit(1))),
+      ),
+    );
   });
 
   // EPIPE on stdout — the canonical `gbrain sync | head -N` case. Route
   // through the cleanup pass so locks release BEFORE we exit.
   process.stdout.on('error', (err: NodeJS.ErrnoException) => {
     if (err.code === 'EPIPE') {
-      void triggerCleanupAndExit(0);
+      Effect.runFork(triggerCleanupAndExit(0));
     }
   });
   // Same for stderr — less common but possible (e.g. `2>&1 | head` after
@@ -167,7 +196,7 @@ export function installSignalHandlers(): void {
   process.stderr.on('error', (err: NodeJS.ErrnoException) => {
     if (err.code === 'EPIPE') {
       // No stderr means no useful logs on the way out; still cleanup.
-      void triggerCleanupAndExit(0);
+      Effect.runFork(triggerCleanupAndExit(0));
     }
   });
 }

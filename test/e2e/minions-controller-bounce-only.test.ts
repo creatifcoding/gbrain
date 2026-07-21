@@ -15,13 +15,24 @@
  */
 
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
+import { Effect } from 'effect';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
-import { controllerTick, writeLeaseCap, readCurrentLeaseCap } from '../../src/core/minions/lease-cap-controller.ts';
+import {
+  controllerTick as controllerTickEffect,
+  writeLeaseCap as writeLeaseCapEffect,
+  readCurrentLeaseCap as readCurrentLeaseCapEffect,
+} from '../../src/core/minions/lease-cap-controller.ts';
 import { logLeasePressure } from '../../src/core/minions/lease-pressure-audit.ts';
 import { MinionQueue } from '../../src/core/minions/queue.ts';
 
 let engine: PGLiteEngine;
 let queue: MinionQueue;
+const controllerTick = (engine: PGLiteEngine) =>
+  Effect.runPromise(controllerTickEffect(engine));
+const writeLeaseCap = (engine: PGLiteEngine, cap: number) =>
+  Effect.runPromise(writeLeaseCapEffect(engine, cap));
+const readCurrentLeaseCap = (engine: PGLiteEngine) =>
+  Effect.runPromise(readCurrentLeaseCapEffect(engine));
 
 beforeAll(async () => {
   engine = new PGLiteEngine();

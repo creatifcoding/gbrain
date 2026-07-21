@@ -47,7 +47,7 @@ import type { BrainEngine } from '../engine.ts';
 import { tryAcquireDbLock, type DbLockHandle } from '../db-lock.ts';
 import { currentBrainId } from './worker-registry.ts';
 import { Effect } from 'effect';
-import { makeMinionQueueService } from './effect-services.ts';
+import { MinionQueueService, makeMinionQueueLayer } from './effect-services.ts'
 import { makeMinionWorkerService } from './worker-effect.ts';
 
 export type SupervisorEvent =
@@ -614,7 +614,7 @@ export class MinionSupervisor {
       // jobs.ts imports supervisor.ts for the CLI command. This lazy boundary is
       // intentional: deriving handler names is process-start work, not domain load.
       const { registerBuiltinHandlers } = await import('../../commands/jobs.ts');
-      const queue = makeMinionQueueService(this.engine);
+      const queue = await Effect.runPromise(Effect.gen(function* () { return yield* MinionQueueService; }).pipe(Effect.provide(makeMinionQueueLayer(this.engine))));
       const probe = await Effect.runPromise(makeMinionWorkerService(queue, {
         queue: this.opts.queue,
         healthCheckInterval: 0,

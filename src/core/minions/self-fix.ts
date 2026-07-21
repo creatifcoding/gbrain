@@ -41,12 +41,27 @@
  * Off-switch: `gbrain config set minions.self_fix_enabled false`
  * (global) or `data.no_self_fix: true` (per-job).
  */
+import { Effect } from 'effect';
 
 import type { BrainEngine } from '../engine.ts';
+import { MinionError } from '../effect/errors.ts';
 import type { MinionQueue } from './queue.ts';
 import { classifyJobError, RECOVERABLE_CLUSTERS, type ErrorCluster } from './error-classify.ts';
 import type { SubagentHandlerData } from './types.ts';
 import { inheritBudgetOwner } from './budget-tracker.ts';
+import { isRetryableConnError } from '../retry-matcher.ts';
+const minionEffect = <A>(operation: string, run: () => Promise<A>) =>
+  Effect.tryPromise({
+    try: run,
+    catch: (cause) =>
+      new MinionError({
+        reason: isRetryableConnError(cause)
+          ? 'retryable_connection_failure'
+          : 'sql_failure',
+        operation,
+        retryable: isRetryableConnError(cause),
+      }),
+  });
 
 export interface SelfFixDecision {
   /** Should we self-fix this failure? */
@@ -74,30 +89,32 @@ const DEFAULT_OPTS: Required<SelfFixOpts> = {
  * for ancestors with `data.is_self_fix_child = true`. Each such ancestor
  * adds 1 to the depth.
  */
-export async function computeChainDepth(engine: BrainEngine, jobId: number): Promise<number> {
-  let depth = 0;
-  let cursor: number | null = jobId;
-  while (cursor !== null && depth < 10 /* safety cap */) {
-    const rows: Array<{ parent_job_id: number | null; data: unknown }> =
-      await engine.executeRaw(
-        `SELECT parent_job_id, data FROM minion_jobs WHERE id = $1`,
-        [cursor],
-      );
-    if (rows.length === 0) break;
-    const data = rows[0]!.data as Record<string, unknown> | null;
-    if (data && data.is_self_fix_child === true) {
-      depth += 1;
-    }
-    cursor = rows[0]!.parent_job_id;
-  }
-  return depth;
-}
+export const computeChainDepth = Effect.fn('Minions.computeChainDepth')(
+  function* (engine: BrainEngine, jobId: number) {
+    return yield* minionEffect('self_fix.compute_chain_depth', async () => {
+      let depth = 0;
+      let cursor: number | null = jobId;
+      while (cursor !== null && depth < 10) {
+        const rows: Array<{ parent_job_id: number | null; data: unknown }> =
+          await engine.executeRaw(
+            `SELECT parent_job_id, data FROM minion_jobs WHERE id = $1`,
+            [cursor],
+          );
+        if (rows.length === 0) break;
+        const data = rows[0]!.data as Record<string, unknown> | null;
+        if (data?.is_self_fix_child === true) depth += 1;
+        cursor = rows[0]!.parent_job_id;
+      }
+      return depth;
+    });
+  },
+);
 
 /**
  * Decide whether a job should self-fix. Pure-ish (one SQL for depth);
  * the decision logic itself is unit-testable in isolation.
  */
-export async function decideSelfFix(
+async function decideSelfFixPromise(
   engine: BrainEngine,
   jobId: number,
   jobData: SubagentHandlerData,
@@ -115,12 +132,37 @@ export async function decideSelfFix(
   if (!RECOVERABLE_CLUSTERS.has(cluster)) {
     return { should_fix: false, cluster, reason: `cluster_not_recoverable:${cluster}` };
   }
-  const depth = await computeChainDepth(engine, jobId);
+  let depth = 0;
+  let cursor: number | null = jobId;
+  while (cursor !== null && depth < 10) {
+    const rows: Array<{ parent_job_id: number | null; data: unknown }> =
+      await engine.executeRaw(
+        `SELECT parent_job_id, data FROM minion_jobs WHERE id = $1`,
+        [cursor],
+      );
+    if (rows.length === 0) break;
+    if ((rows[0]!.data as Record<string, unknown> | null)?.is_self_fix_child === true) depth += 1;
+    cursor = rows[0]!.parent_job_id;
+  }
   if (depth >= merged.max_depth) {
     return { should_fix: false, cluster, reason: `max_depth_reached:${depth}` };
   }
   return { should_fix: true, cluster, reason: `recoverable:${cluster}_at_depth_${depth}` };
 }
+export const decideSelfFix = Effect.fn('Minions.decideSelfFix')(
+  function* (
+    engine: BrainEngine,
+    jobId: number,
+    jobData: SubagentHandlerData,
+    lastError: string | null,
+    opts: SelfFixOpts = {},
+  ) {
+    return yield* minionEffect(
+      'self_fix.decide',
+      () => decideSelfFixPromise(engine, jobId, jobData, lastError, opts),
+    );
+  },
+);
 
 /**
  * Build the user-message text for the self-fix child. Per-cluster prep:
@@ -187,7 +229,7 @@ export function buildSelfFixPrompt(
  *
  * Child inherits budget owner from parent (Eng D7 + D10).
  */
-export async function submitSelfFixChild(
+async function submitSelfFixChildPromise(
   engine: BrainEngine,
   queue: MinionQueue,
   parent: {
@@ -214,7 +256,7 @@ export async function submitSelfFixChild(
     // Inherit budget owner if parent has one.
     await inheritBudgetOwner(engine, child.id, parent.id);
     // Audit row.
-    await logSelfFixEvent(engine, {
+    await logSelfFixEventPromise(engine, {
       parent_id: parent.id,
       child_id: child.id,
       classifier_bucket: cluster,
@@ -226,7 +268,7 @@ export async function submitSelfFixChild(
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     process.stderr.write(`[self-fix] WARN: child submit failed for parent ${parent.id}: ${msg}\n`);
-    await logSelfFixEvent(engine, {
+    await logSelfFixEventPromise(engine, {
       parent_id: parent.id,
       child_id: 0, // sentinel — submit failed; no child exists
       classifier_bucket: cluster,
@@ -237,6 +279,23 @@ export async function submitSelfFixChild(
     return null;
   }
 }
+export const submitSelfFixChild = Effect.fn('Minions.submitSelfFixChild')(
+  function* (
+    engine: BrainEngine,
+    queue: MinionQueue,
+    parent: {
+      id: number;
+      data: SubagentHandlerData;
+      last_error: string;
+    },
+    cluster: ErrorCluster,
+  ) {
+    return yield* minionEffect(
+      'self_fix.submit_child',
+      () => submitSelfFixChildPromise(engine, queue, parent, cluster),
+    );
+  },
+);
 
 export interface SelfFixEventRecord {
   parent_id: number;
@@ -248,7 +307,7 @@ export interface SelfFixEventRecord {
 }
 
 /** Best-effort write to minion_self_fix_log (audit table from migration v94). */
-export async function logSelfFixEvent(
+async function logSelfFixEventPromise(
   engine: BrainEngine,
   record: SelfFixEventRecord,
 ): Promise<void> {
@@ -273,3 +332,11 @@ export async function logSelfFixEvent(
     );
   }
 }
+export const logSelfFixEvent = Effect.fn('Minions.logSelfFixEvent')(
+  function* (engine: BrainEngine, record: SelfFixEventRecord) {
+    return yield* minionEffect(
+      'self_fix.log_event',
+      () => logSelfFixEventPromise(engine, record),
+    );
+  },
+);

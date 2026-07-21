@@ -18,7 +18,7 @@ const patternsSrc = readFileSync(
 
 describe('patterns phase wiring', () => {
   test('uses the Effect-native Minion queue and completion boundary', () => {
-    expect(patternsSrc).toContain('makeMinionQueueService');
+    expect(patternsSrc).toContain('MinionQueueService');
     expect(patternsSrc).toContain('waitForCompletion');
     expect(patternsSrc).toContain('SubagentHandlerData');
     expect(patternsSrc).toContain("Effect.fn('Cycle.runPhasePatterns')");

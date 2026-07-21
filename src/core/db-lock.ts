@@ -22,6 +22,7 @@
  * direct sync paths). The cycle path was already protected.
  */
 import { hostname } from 'os';
+import { Effect } from 'effect';
 import type { BrainEngine } from './engine.ts';
 
 export interface DbLockHandle {
@@ -193,7 +194,7 @@ export async function tryAcquireDbLock(
   // in single-threaded JS so no double-DELETE on normal exit path.
   // withRefreshingLock just calls tryAcquireDbLock and gets the same
   // registration for free (single ownership site per outside-voice F11).
-  const { registerCleanup } = await import('./process-cleanup.ts');
+  const { ProcessCleanupError, registerCleanup } = await import('./process-cleanup.ts');
 
   const acquireOnce = async (): Promise<DbLockHandle | null> => {
   if (engine.kind === 'postgres' && maybePG.sql) {
@@ -220,12 +221,22 @@ export async function tryAcquireDbLock(
       RETURNING id
     `;
     if (rows.length === 0) return null;
-    const deregister = registerCleanup(`db-lock:${lockId}`, async () => {
-      await sql`
-        DELETE FROM gbrain_cycle_locks
-        WHERE id = ${lockId} AND holder_pid = ${pid}
-      `;
-    });
+    const cleanupName = `db-lock:${lockId}`;
+    const deregister = registerCleanup(
+      cleanupName,
+      Effect.tryPromise({
+        try: async () => {
+          await sql`
+            DELETE FROM gbrain_cycle_locks
+            WHERE id = ${lockId} AND holder_pid = ${pid}
+          `;
+        },
+        catch: () => new ProcessCleanupError({
+          name: cleanupName,
+          reason: 'cleanup-failed',
+        }),
+      }),
+    );
     return {
       id: lockId,
       refresh: async () => {
@@ -270,12 +281,22 @@ export async function tryAcquireDbLock(
       [lockId, pid, host, ttl, stealGraceSeconds],
     );
     if (rows.length === 0) return null;
-    const deregister = registerCleanup(`db-lock:${lockId}`, async () => {
-      await db.query(
-        `DELETE FROM gbrain_cycle_locks WHERE id = $1 AND holder_pid = $2`,
-        [lockId, pid],
-      );
-    });
+    const cleanupName = `db-lock:${lockId}`;
+    const deregister = registerCleanup(
+      cleanupName,
+      Effect.tryPromise({
+        try: async () => {
+          await db.query(
+            `DELETE FROM gbrain_cycle_locks WHERE id = $1 AND holder_pid = $2`,
+            [lockId, pid],
+          );
+        },
+        catch: () => new ProcessCleanupError({
+          name: cleanupName,
+          reason: 'cleanup-failed',
+        }),
+      }),
+    );
     return {
       id: lockId,
       refresh: async () => {

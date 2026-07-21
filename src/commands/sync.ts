@@ -3,7 +3,7 @@ import { execFileSync } from 'child_process';
 import { join, relative } from 'path';
 import { Effect, Fiber, Schedule, Schema, Stream } from 'effect';
 import type { BrainEngine } from '../core/engine.ts';
-import { makeMinionQueueService } from '../core/minions/effect-services.ts';
+import { MinionQueueService, makeMinionQueueLayer } from '../core/minions/effect-services.ts'
 import { DELETE_BATCH_SIZE } from '../core/engine-constants.ts';
 import { importFile, makeGbrainImportLayerFromEngine } from '../core/import-file.ts';
 import { collectSyncableFiles } from './import.ts';
@@ -86,7 +86,7 @@ import {
   syncFingerprint,
   type OpCheckpointKey,
 } from '../core/op-checkpoint.ts';
-import { registerCleanup } from '../core/process-cleanup.ts';
+import { ProcessCleanupError, registerCleanup } from '../core/process-cleanup.ts';
 import { type DbPacer, createDbPacer, createNoopPacer, observed } from '../core/db-pacer.ts';
 import { resolvePaceMode, loadPaceModeConfig, readPaceEnv } from '../core/pace-mode.ts';
 import { AbortError } from '../core/abort-check.ts';
@@ -1115,7 +1115,7 @@ See also:
     process.exit(1);
   }
 
-  const queue = makeMinionQueueService(engine);
+  const queue = await Effect.runPromise(Effect.gen(function* () { return yield* MinionQueueService; }).pipe(Effect.provide(makeMinionQueueLayer(engine))));
   const job = await Effect.runPromise(queue.add(
     'sync',
     {
@@ -2115,9 +2115,16 @@ async function performSyncInner(engine: BrainEngine, opts: SyncOpts, gateway: Ai
   // is shorter than withRetry's ~12s budget, so a retrying flush would be cut
   // off). Flushes paths ONLY — never clears the checkpoint or advances
   // last_commit, so the D4 invariant holds. Deregistered on every normal return.
-  deregisterCheckpointCleanup = registerCleanup('sync-checkpoint', async () => {
-    await appendCompletedOnce(engine, ckpt.paths, [...pendingCheckpointPaths]);
-  });
+  deregisterCheckpointCleanup = registerCleanup(
+    'sync-checkpoint',
+    Effect.tryPromise({
+      try: () => appendCompletedOnce(engine, ckpt.paths, [...pendingCheckpointPaths]),
+      catch: () => new ProcessCleanupError({
+        name: 'sync-checkpoint',
+        reason: 'cleanup-failed',
+      }),
+    }),
+  );
 
   // Per-file progress on stderr so agents see each step of a big sync.
   // Phases: sync.deletes, sync.renames, sync.imports.

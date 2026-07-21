@@ -4,25 +4,21 @@ import { makeBudgetTrackerLayer } from '../budget/budget-tracker.ts';
 import { buildGatewayConfig } from '../ai/build-gateway-config.ts';
 import { makeAiGatewayLiveLayer } from '../ai/provider-adapter-live.ts';
 import type { BrainEngine } from '../engine.ts';
-import { GbrainImport, makeGbrainImport } from '../import-file.ts';
+import { makeGbrainImportLayerFromEngine } from '../import-file.ts';
+import { makeMinionQueueLayer } from '../minions/effect-services.ts';
 import type {
   Operation,
   OperationContext,
   OperationServices,
 } from '../operations.ts';
-import { makeBrainStore } from './store.ts';
-import { makeBrainProductionMigrations } from './production-migrations.ts';
+import { makeBrainProductionMigrationsLayer } from './production-migrations.ts';
+import { BrainEngineResource } from './services.ts';
 import {
-  BrainEngineResource,
-  BrainMigrations,
-  BrainReservedSession,
-  BrainSql,
-  BrainStore,
-  BrainTransactor,
-  type BrainReservedSessionService,
-  type BrainTransactorService,
-} from './services.ts';
-import { makeBrainSql, withReserved, withTransaction } from './sql.ts';
+  makeBrainReservedSessionLayer,
+  makeBrainSqlLayer,
+  makeBrainTransactorLayer,
+} from './sql.ts';
+import { makeBrainStoreLayer } from './store.ts';
 
 /**
  * Builds the stable Effect capability graph shared by operation handlers.
@@ -32,24 +28,23 @@ import { makeBrainSql, withReserved, withTransaction } from './sql.ts';
 export function makeOperationServicesLayer(
   engine: BrainEngine,
 ): Layer.Layer<OperationServices> {
-  const transactor: BrainTransactorService = {
-    withTransaction: (body, options) => withTransaction(engine, body, options),
-  };
-  const reservedSession: BrainReservedSessionService = {
-    withReserved: (body) => withReserved(engine, body),
-  };
+  const engineResource = Layer.succeed(BrainEngineResource, { engine });
+  const storage = Layer.mergeAll(
+    makeBrainStoreLayer(),
+    makeBrainSqlLayer(),
+    makeBrainTransactorLayer(),
+    makeBrainReservedSessionLayer(),
+  ).pipe(Layer.provide(engineResource));
+  const migrations = makeBrainProductionMigrationsLayer().pipe(
+    Layer.provide(Layer.mergeAll(engineResource, storage)),
+  );
 
   return Layer.mergeAll(
-    Layer.succeed(BrainEngineResource, { engine }),
-    Layer.succeed(BrainStore, makeBrainStore(engine)),
-    Layer.succeed(BrainSql, makeBrainSql(engine)),
-    Layer.succeed(BrainTransactor, transactor),
-    Layer.succeed(BrainReservedSession, reservedSession),
-    Layer.succeed(GbrainImport, makeGbrainImport(engine)),
-    Layer.succeed(
-      BrainMigrations,
-      makeBrainProductionMigrations(engine, reservedSession),
-    ),
+    engineResource,
+    storage,
+    makeGbrainImportLayerFromEngine(engine),
+    makeMinionQueueLayer(engine),
+    migrations,
   );
 }
 

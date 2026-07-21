@@ -30,7 +30,7 @@
 
 import { Effect, Layer } from 'effect';
 import type { BrainEngine } from '../core/engine.ts';
-import { makeMinionQueueService } from '../core/minions/effect-services.ts';
+import { MinionQueueService, makeMinionQueueLayer } from '../core/minions/effect-services.ts'
 import type { EnrichCandidate, PageType } from '../core/types.ts';
 import { operations } from '../core/operations.ts';
 import type { OperationContext } from '../core/operations.ts';
@@ -744,7 +744,7 @@ function addInto(agg: EnrichResult, r: EnrichResult): void {
   agg.would_enrich = (agg.would_enrich ?? 0) + (r.would_enrich ?? 0);
 }
 
-export const runEnrich = Effect.fn('GbrainEnrich.run')(
+const runEnrichEffect = Effect.fn('GbrainEnrich.run')(
   function*(engine: BrainEngine, args: string[]) {
     if (args.includes('--help') || args.includes('-h')) {
       console.log(HELP);
@@ -775,7 +775,7 @@ export const runEnrich = Effect.fn('GbrainEnrich.run')(
         });
         if (backgrounded) return;
       } else {
-        const queue = makeMinionQueueService(engine);
+        const queue = yield* MinionQueueService;
         const jobs = yield* Effect.forEach(
           sourceIds,
           (sourceId) => queue.add(
@@ -905,3 +905,6 @@ export const runEnrich = Effect.fn('GbrainEnrich.run')(
     }
   },
 );
+
+export const runEnrich = (engine: BrainEngine, args: string[]) =>
+  runEnrichEffect(engine, args).pipe(Effect.provide(makeMinionQueueLayer(engine)));

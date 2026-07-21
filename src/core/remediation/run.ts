@@ -23,7 +23,7 @@ import {
   loadRemediationCheckpoint,
   saveRemediationCheckpoint,
 } from '../remediation-checkpoint.ts';
-import { makeMinionQueueService, type MinionQueueEffectService } from '../minions/effect-services.ts';
+import { MinionQueueService, makeMinionQueueLayer, type MinionQueueEffectService } from '../minions/effect-services.ts'
 import { waitForCompletion } from '../minions/wait-for-completion.ts';
 import type { RemediationStep } from '../remediation-step.ts';
 import { loadRecommendationContext } from './context.ts';
@@ -328,7 +328,7 @@ const runRemediationScoped = Effect.fn('Remediation.runScoped')(
     );
 
     let budgetAbort: NonNullable<RemediationResult['budget_exhausted']> | undefined;
-    yield* runRemediationLoop(engine, makeMinionQueueService(engine), state).pipe(
+    yield* runRemediationLoop(engine, yield* MinionQueueService, state).pipe(
       Effect.catch((error) => {
         if (!(error instanceof BudgetExhausted)) return Effect.fail(error);
         budgetAbort = {

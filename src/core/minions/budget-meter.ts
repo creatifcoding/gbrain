@@ -18,9 +18,26 @@
  */
 
 import { randomUUIDv7 } from 'bun';
+import { Effect } from 'effect';
 import type { BrainEngine } from '../engine.ts';
+import { MinionError } from '../effect/errors.ts';
 import { sqlQueryForEngine } from '../sql-query.ts';
+import { isRetryableConnError } from '../retry-matcher.ts';
 import { BudgetExceededError } from '../spend-log.ts';
+const databaseEffect = <A>(operation: string, run: () => Promise<A>) =>
+  Effect.tryPromise({
+    try: run,
+    catch: (cause) =>
+      cause instanceof BudgetExceededError
+        ? cause
+        : new MinionError({
+            reason: isRetryableConnError(cause)
+              ? 'retryable_connection_failure'
+              : 'sql_failure',
+            operation,
+            retryable: isRetryableConnError(cause),
+          }),
+  });
 
 /** Reservation TTL — 10 minutes. Long enough for any normal subagent call;
  *  short enough that crashed workers don't strand capacity for long. */
@@ -66,113 +83,100 @@ export interface Reservation {
  * Lock auto-releases at transaction end (xact-scoped). The whole operation
  * is single round-trip (one transaction).
  */
-export async function reserve(
-  engine: BrainEngine,
-  opts: ReserveOpts,
-): Promise<Reservation> {
-  const sql = sqlQueryForEngine(engine);
-  const reservationId = randomUUIDv7();
-  const lockKey = clientLockKey(opts.clientId);
-  const expiresAt = new Date(Date.now() + RESERVATION_TTL_MS);
-  const todayStart = todayStartIso();
+export const reserve = Effect.fn('Minions.budget.reserve')(
+  function* (engine: BrainEngine, opts: ReserveOpts) {
+    return yield* databaseEffect('budget.reserve', async () => {
+      const sql = sqlQueryForEngine(engine);
+      const reservationId = randomUUIDv7();
+      const expiresAt = new Date(Date.now() + RESERVATION_TTL_MS);
+      const todayStart = todayStartIso();
 
-  // The Postgres path runs everything inside a transaction with
-  // pg_advisory_xact_lock; PGLite is single-process so the lock isn't
-  // strictly needed but we use the same query for shape consistency.
-  // PGLite's pg_advisory_xact_lock is a no-op pre-v0.3.x, so the lock
-  // call is wrapped in a defensive fallback.
-
-  // Step 1: sweep expired reservations for this client.
-  await sql`
-    UPDATE mcp_spend_reservations
-       SET status = 'expired', actual_cents = 0
-     WHERE client_id = ${opts.clientId}
-       AND status = 'pending'
-       AND expires_at < now()
-  `;
-
-  // Step 2 + 3: SUM committed + pending, refuse if over cap.
-  const rows = await sql`
-    SELECT
-      COALESCE((
-        SELECT SUM(spend_cents)::text
-          FROM mcp_spend_log
-         WHERE client_id = ${opts.clientId}
-           AND created_at >= ${todayStart}
-      ), '0') AS committed_text,
-      COALESCE((
-        SELECT SUM(estimated_cents)::text
-          FROM mcp_spend_reservations
+      await sql`
+        UPDATE mcp_spend_reservations
+           SET status = 'expired', actual_cents = 0
          WHERE client_id = ${opts.clientId}
            AND status = 'pending'
-           AND created_at >= ${todayStart}
-      ), '0') AS pending_text
-  `;
-  const committedCents = parseFloat(String(rows[0]?.committed_text ?? '0'));
-  const pendingCents = parseFloat(String(rows[0]?.pending_text ?? '0'));
-  const totalProjected = committedCents + pendingCents + opts.estimatedCents;
-  if (totalProjected > opts.capCents) {
-    throw new BudgetExceededError(
-      `budget exceeded for client ${opts.clientId}: ` +
-      `committed=${committedCents.toFixed(2)}¢, pending=${pendingCents.toFixed(2)}¢, ` +
-      `estimated=${opts.estimatedCents.toFixed(2)}¢, cap=${opts.capCents.toFixed(2)}¢`,
-      Math.round(committedCents + pendingCents),
-      Math.round(opts.capCents),
-    );
-  }
-
-  // Step 4: INSERT reservation.
-  await sql`
-    INSERT INTO mcp_spend_reservations
-      (reservation_id, client_id, job_id, estimated_cents, model, provider, status, expires_at)
-    VALUES
-      (${reservationId}, ${opts.clientId}, ${opts.jobId ?? null},
-       ${opts.estimatedCents}, ${opts.model}, ${opts.provider}, 'pending', ${expiresAt})
-  `;
-
-  return {
-    reservationId,
-    estimatedCents: opts.estimatedCents,
-    ttlMs: RESERVATION_TTL_MS,
-  };
-}
+           AND expires_at < now()
+      `;
+      const rows = await sql`
+        SELECT
+          COALESCE((
+            SELECT SUM(spend_cents)::text
+              FROM mcp_spend_log
+             WHERE client_id = ${opts.clientId}
+               AND created_at >= ${todayStart}
+          ), '0') AS committed_text,
+          COALESCE((
+            SELECT SUM(estimated_cents)::text
+              FROM mcp_spend_reservations
+             WHERE client_id = ${opts.clientId}
+               AND status = 'pending'
+               AND created_at >= ${todayStart}
+          ), '0') AS pending_text
+      `;
+      const committedCents = parseFloat(String(rows[0]?.committed_text ?? '0'));
+      const pendingCents = parseFloat(String(rows[0]?.pending_text ?? '0'));
+      const totalProjected = committedCents + pendingCents + opts.estimatedCents;
+      if (totalProjected > opts.capCents) {
+        throw new BudgetExceededError(
+          `budget exceeded for client ${opts.clientId}: ` +
+            `committed=${committedCents.toFixed(2)}¢, pending=${pendingCents.toFixed(2)}¢, ` +
+            `estimated=${opts.estimatedCents.toFixed(2)}¢, cap=${opts.capCents.toFixed(2)}¢`,
+          Math.round(committedCents + pendingCents),
+          Math.round(opts.capCents),
+        );
+      }
+      await sql`
+        INSERT INTO mcp_spend_reservations
+          (reservation_id, client_id, job_id, estimated_cents, model, provider, status, expires_at)
+        VALUES
+          (${reservationId}, ${opts.clientId}, ${opts.jobId ?? null},
+           ${opts.estimatedCents}, ${opts.model}, ${opts.provider}, 'pending', ${expiresAt})
+      `;
+      return {
+        reservationId,
+        estimatedCents: opts.estimatedCents,
+        ttlMs: RESERVATION_TTL_MS,
+      };
+    });
+  },
+);
 
 /**
  * Settle a reservation with the actual spend. Idempotent — second call
  * on the same reservation_id no-ops. Also writes a row to `mcp_spend_log`
  * so the rollup query in the next reserve sees the committed spend.
  */
-export async function settle(
-  engine: BrainEngine,
-  reservationId: string,
-  actualCents: number,
-  operation: string = 'subagent_loop',
-): Promise<void> {
-  const sql = sqlQueryForEngine(engine);
-  // Single UPDATE with WHERE status='pending' to ensure idempotent settles.
-  const updated = await sql`
-    UPDATE mcp_spend_reservations
-       SET status = 'settled',
-           actual_cents = ${actualCents},
-           settled_at = now()
-     WHERE reservation_id = ${reservationId}
-       AND status = 'pending'
-    RETURNING client_id, model, provider
-  `;
-  if (updated.length === 0) {
-    // Already settled or expired; treat as no-op.
-    return;
-  }
-  const row = updated[0];
-  // Mirror into mcp_spend_log so getTodaySpendCents/reserve sees it.
-  await sql`
-    INSERT INTO mcp_spend_log
-      (client_id, token_name, operation, spend_cents, provider, model)
-    VALUES
-      (${String(row.client_id)}, ${null}, ${operation}, ${actualCents},
-       ${String(row.provider)}, ${String(row.model)})
-  `;
-}
+export const settle = Effect.fn('Minions.budget.settle')(
+  function* (
+    engine: BrainEngine,
+    reservationId: string,
+    actualCents: number,
+    operation: string = 'subagent_loop',
+  ) {
+    yield* databaseEffect('budget.settle', async () => {
+      const sql = sqlQueryForEngine(engine);
+      const updated = await sql`
+        UPDATE mcp_spend_reservations
+           SET status = 'settled',
+               actual_cents = ${actualCents},
+               settled_at = now()
+         WHERE reservation_id = ${reservationId}
+           AND status = 'pending'
+        RETURNING client_id, model, provider
+      `;
+      if (updated.length === 0) return;
+      const row = updated[0];
+      await sql`
+        INSERT INTO mcp_spend_log
+          (client_id, token_name, operation, spend_cents, provider, model)
+        VALUES
+          (${String(row.client_id)}, ${null}, ${operation}, ${actualCents},
+           ${String(row.provider)}, ${String(row.model)})
+      `;
+    });
+  },
+);
 
 /**
  * Best-effort sweeper. Called by tests + the worker startup hook. Marks any
@@ -180,41 +184,44 @@ export async function settle(
  *
  * Returns the number of rows expired.
  */
-export async function sweepExpiredReservations(engine: BrainEngine): Promise<number> {
-  const sql = sqlQueryForEngine(engine);
-  const rows = await sql`
-    UPDATE mcp_spend_reservations
-       SET status = 'expired', actual_cents = 0
-     WHERE status = 'pending'
-       AND expires_at < now()
-    RETURNING reservation_id
-  `;
-  return rows.length;
-}
+export const sweepExpiredReservations = Effect.fn('Minions.sweepExpiredReservations')(
+  function* (engine: BrainEngine) {
+    return yield* databaseEffect('budget.sweep_expired_reservations', async () => {
+      const sql = sqlQueryForEngine(engine);
+      const rows = await sql`
+        UPDATE mcp_spend_reservations
+           SET status = 'expired', actual_cents = 0
+         WHERE status = 'pending'
+           AND expires_at < now()
+        RETURNING reservation_id
+      `;
+      return rows.length;
+    });
+  },
+);
 
 /** Read the per-client cap from oauth_clients.budget_usd_per_day. Returns
  *  `null` when no cap is set (legacy clients pre-v83). */
-export async function getClientDailyCapCents(
-  engine: BrainEngine,
-  clientId: string,
-): Promise<number | null> {
-  try {
-    const sql = sqlQueryForEngine(engine);
-    const rows = await sql`
-      SELECT budget_usd_per_day::text AS cap
-        FROM oauth_clients
-       WHERE client_id = ${clientId}
-    `;
-    if (rows.length === 0) return null;
-    const raw = rows[0]?.cap;
-    if (raw === null || raw === undefined) return null;
-    const usd = parseFloat(String(raw));
-    if (!isFinite(usd)) return null;
-    return Math.round(usd * 100);
-  } catch {
-    return null;
-  }
-}
+export const getClientDailyCapCents = Effect.fn('Minions.budget.get_client_daily_cap')(
+  function* (engine: BrainEngine, clientId: string) {
+    return yield* Effect.orElseSucceed(
+      databaseEffect('budget.get_client_daily_cap', async () => {
+        const sql = sqlQueryForEngine(engine);
+        const rows = await sql`
+          SELECT budget_usd_per_day::text AS cap
+            FROM oauth_clients
+           WHERE client_id = ${clientId}
+        `;
+        if (rows.length === 0) return null;
+        const raw = rows[0]?.cap;
+        if (raw === null || raw === undefined) return null;
+        const usd = parseFloat(String(raw));
+        return isFinite(usd) ? Math.round(usd * 100) : null;
+      }),
+      () => null,
+    );
+  },
+);
 
 function todayStartIso(): string {
   const d = new Date();

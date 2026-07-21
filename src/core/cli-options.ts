@@ -10,7 +10,7 @@
  */
 
 import { Effect } from 'effect';
-import { makeMinionQueueService } from './minions/effect-services.ts';
+import { MinionQueueService, makeMinionQueueLayer } from './minions/effect-services.ts'
 import type { ProgressOptions } from './progress.ts';
 
 export interface CliOptions {
@@ -272,7 +272,7 @@ export async function maybeBackground(opts: MaybeBackgroundOpts): Promise<boolea
   const idempotency_key = `${source}:${opts.jobName}:${sha8(canonicalJson(params))}`;
 
   try {
-    const queue = makeMinionQueueService(opts.engine);
+    const queue = await Effect.runPromise(Effect.gen(function* () { return yield* MinionQueueService; }).pipe(Effect.provide(makeMinionQueueLayer(opts.engine))));
     const job = await Effect.runPromise(queue.add(opts.jobName, params, {
       queue: 'default',
       idempotency_key,

@@ -18,8 +18,12 @@
  * alias/title/slug) — never free conversation text.
  */
 
+import { Effect } from 'effect';
 import type { BrainEngine } from './../engine.ts';
-import { registerBackgroundWorkDrainer } from '../background-work.ts';
+import {
+  BackgroundWorkDrainError,
+  registerBackgroundWorkDrainer,
+} from '../background-work.ts';
 
 export const VOLUNTEER_EVENTS_TTL_DAYS = 90;
 
@@ -147,7 +151,10 @@ export async function awaitPendingVolunteerEventWrites(
 registerBackgroundWorkDrainer({
   name: 'volunteer-events',
   order: 4,
-  drain: (ms) => awaitPendingVolunteerEventWrites(ms),
+  drain: (ms) => Effect.tryPromise({
+    try: () => awaitPendingVolunteerEventWrites(ms),
+    catch: () => new BackgroundWorkDrainError({ sink: 'volunteer-events', phase: 'drain' }),
+  }),
 });
 
 /** Test seam — clears the pending set so each test starts clean. */

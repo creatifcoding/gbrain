@@ -14,14 +14,14 @@ import {
 } from '../src/core/link-extraction.ts';
 import type { BrainEngine } from '../src/core/engine.ts';
 import { BrainStore } from '../src/core/effect/services.ts';
-import { makeBrainStore } from '../src/core/effect/store.ts';
+import { makeBrainStorageLayerFromEngine } from '../src/core/effect/storage-layer.ts';
 
 function runWithEngine<A, E>(
   effect: Effect.Effect<A, E, BrainStore>,
   engine: BrainEngine,
 ): Promise<A> {
   return Effect.runPromise(
-    effect.pipe(Effect.provideService(BrainStore, makeBrainStore(engine))),
+    effect.pipe(Effect.provide(makeBrainStorageLayerFromEngine(engine))),
   );
 }
 

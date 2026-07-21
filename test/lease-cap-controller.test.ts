@@ -11,12 +11,13 @@
  */
 
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
+import { Effect } from 'effect';
 import {
   nextLeaseCap,
-  controllerTick,
-  readControllerWindow,
-  readCurrentLeaseCap,
-  writeLeaseCap,
+  controllerTick as controllerTickEffect,
+  readControllerWindow as readControllerWindowEffect,
+  readCurrentLeaseCap as readCurrentLeaseCapEffect,
+  writeLeaseCap as writeLeaseCapEffect,
   DEFAULT_CONTROLLER_OPTS,
   type ControllerWindowStats,
 } from '../src/core/minions/lease-cap-controller.ts';
@@ -32,6 +33,14 @@ function stableWindow(opts: Partial<ControllerWindowStats> = {}): ControllerWind
     ...opts,
   };
 }
+const controllerTick = (engine: PGLiteEngine) =>
+  Effect.runPromise(controllerTickEffect(engine));
+const writeLeaseCap = (engine: PGLiteEngine, cap: number) =>
+  Effect.runPromise(writeLeaseCapEffect(engine, cap));
+const readCurrentLeaseCap = (engine: PGLiteEngine) =>
+  Effect.runPromise(readCurrentLeaseCapEffect(engine));
+const readControllerWindow = (engine: PGLiteEngine, windowMs: number) =>
+  Effect.runPromise(readControllerWindowEffect(engine, windowMs));
 
 describe('nextLeaseCap (Eng D6 IRON-RULE: bounces without 429 = ramp UP)', () => {
   test('REGRESSION GUARD: bounces only + no 429 = RAMP UP (was: ramp down)', () => {

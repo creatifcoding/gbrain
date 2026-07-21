@@ -3,7 +3,6 @@ export {
   MinionQueueService,
   RateLeaseService,
   makeMinionQueueLayer,
-  makeMinionQueueService,
   makeRateLeaseLayer,
 } from './effect-services.ts';
 export {
@@ -12,11 +11,11 @@ export {
   makeMinionWorkerService,
 } from './worker-effect.ts';
 export {
-  acquireLeaseEffect,
-  releaseLeaseEffect,
-  renewLeaseEffect,
-  renewLeaseWithBackoffEffect,
-} from './rate-leases-effect.ts';
+  acquireLease,
+  releaseLease,
+  renewLease,
+  renewLeaseWithBackoff,
+} from './rate-leases.ts';
 export type {
   MinionQueueEffectService,
   RateLeaseEffectService,

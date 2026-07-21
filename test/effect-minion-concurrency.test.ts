@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { Effect, Ref } from 'effect';
 
 import { withRetryEffect } from '../src/core/retry-effect.ts';
-import { renewLeaseWithBackoffEffect } from '../src/core/minions/rate-leases-effect.ts';
+import { renewLeaseWithBackoff } from '../src/core/minions/rate-leases.ts';
 import { runSlidingPoolEffect, runWithLimitEffect } from '../src/core/worker-pool-effect.ts';
 
 describe('Effect-native minion concurrency', () => {
@@ -65,7 +65,7 @@ describe('Effect-native minion concurrency', () => {
     };
 
     expect(await Effect.runPromise(
-      renewLeaseWithBackoffEffect(engine as never, 1, 1),
+      renewLeaseWithBackoff(engine as never, 1, 1),
     )).toBe(true);
     expect(calls).toBe(3);
   });

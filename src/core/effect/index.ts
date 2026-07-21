@@ -53,11 +53,10 @@ export type {
 export { makeBrainEngineResourceLayer } from './engine-layers.ts';
 export type { BrainEngineFactory } from './engine-layers.ts';
 export { makeBrainStorageLayer } from './storage-layer.ts';
-export { makeBrainLiveQuery, makeBrainLiveQueryLayer } from './live-query.ts';
-export { makeBrainStore, makeBrainStoreLayer } from './store.ts';
+export { makeBrainLiveQueryLayer } from './live-query.ts';
+export { makeBrainStoreLayer } from './store.ts';
 export {
   GbrainImport,
-  makeGbrainImport,
   makeGbrainImportLayerFromEngine,
 } from '../import-file.ts';
 export type { GbrainImportService } from '../import-file.ts';

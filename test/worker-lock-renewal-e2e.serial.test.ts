@@ -35,10 +35,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { MinionError } from '../src/core/effect/errors.ts';
-import {
-  makeMinionQueueService,
-  type MinionQueueEffectService,
-} from '../src/core/minions/effect-services.ts';
+import { MinionQueueService, makeMinionQueueLayer, type MinionQueueEffectService } from '../src/core/minions/effect-services.ts'
 import {
   MinionWorkerService,
   makeMinionWorkerLayer,
@@ -61,7 +58,7 @@ beforeAll(async () => {
   engine = new PGLiteEngine();
   await engine.connect({ database_url: '' });
   await engine.initSchema();
-  queue = makeMinionQueueService(engine);
+  queue = await Effect.runPromise(Effect.gen(function* () { return yield* MinionQueueService; }).pipe(Effect.provide(makeMinionQueueLayer(engine))));
 });
 
 afterAll(async () => {

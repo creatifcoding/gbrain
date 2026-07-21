@@ -3,13 +3,14 @@ import { Context, Effect, Layer } from 'effect';
 import type { BrainEngine } from '../engine.ts';
 import { MinionError } from '../effect/errors.ts';
 import { isRetryableConnError } from '../retry-matcher.ts';
-import type { AcquireOpts, LeaseAcquireResult } from './rate-leases.ts';
 import {
-  acquireLeaseEffect,
-  releaseLeaseEffect,
-  renewLeaseEffect,
-  renewLeaseWithBackoffEffect,
-} from './rate-leases-effect.ts';
+  acquireLease,
+  releaseLease,
+  renewLease,
+  renewLeaseWithBackoff,
+  type AcquireOpts,
+  type LeaseAcquireResult,
+} from './rate-leases.ts';
 import { MinionQueue } from './queue.ts';
 import { logLeasePressure, type LeasePressureRecord } from './lease-pressure-audit.ts';
 import type {
@@ -102,7 +103,7 @@ export class MinionQueueService extends Context.Service<MinionQueueService, Mini
   '@gbrain/core/minions/MinionQueueService',
 ) {}
 
-export const makeMinionQueueService = (engine: BrainEngine): MinionQueueEffectService => {
+const buildMinionQueueService = (engine: BrainEngine): MinionQueueEffectService => {
   const queue = new MinionQueue(engine);
   return MinionQueueService.of({
     ensureSchema: () => queueAdapter('ensure_schema', () => queue.ensureSchema()),
@@ -144,7 +145,7 @@ export const makeMinionQueueService = (engine: BrainEngine): MinionQueueEffectSe
 };
 
 export const makeMinionQueueLayer = (engine: BrainEngine) =>
-  Layer.sync(MinionQueueService, () => makeMinionQueueService(engine));
+  Layer.sync(MinionQueueService, () => buildMinionQueueService(engine));
 
 export interface RateLeaseEffectService {
   readonly acquire: (key: string, ownerJobId: number, maximum: number, options?: AcquireOpts) => Effect.Effect<LeaseAcquireResult, MinionError>;
@@ -159,8 +160,8 @@ export class RateLeaseService extends Context.Service<RateLeaseService, RateLeas
 
 export const makeRateLeaseLayer = (engine: BrainEngine) =>
   Layer.sync(RateLeaseService, () => RateLeaseService.of({
-    acquire: (key, ownerJobId, maximum, options) => acquireLeaseEffect(engine, key, ownerJobId, maximum, options),
-    renew: (leaseId, ttlMs) => renewLeaseEffect(engine, leaseId, ttlMs),
-    renewWithBackoff: (leaseId, ttlMs) => renewLeaseWithBackoffEffect(engine, leaseId, ttlMs),
-    release: (leaseId) => releaseLeaseEffect(engine, leaseId),
+    acquire: (key, ownerJobId, maximum, options) => acquireLease(engine, key, ownerJobId, maximum, options),
+    renew: (leaseId, ttlMs) => renewLease(engine, leaseId, ttlMs),
+    renewWithBackoff: (leaseId, ttlMs) => renewLeaseWithBackoff(engine, leaseId, ttlMs),
+    release: (leaseId) => releaseLease(engine, leaseId),
   }));

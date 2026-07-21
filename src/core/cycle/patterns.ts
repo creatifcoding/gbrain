@@ -23,7 +23,7 @@ import { join, dirname } from 'node:path';
 import { mkdirSync, writeFileSync, existsSync, readFileSync } from 'node:fs';
 import type { BrainEngine } from '../engine.ts';
 import type { PhaseResult, PhaseError } from '../cycle.ts';
-import { makeMinionQueueService } from '../minions/effect-services.ts';
+import { MinionQueueService, makeMinionQueueLayer } from '../minions/effect-services.ts'
 import { waitForCompletion, MinionWaitError } from '../minions/wait-for-completion.ts';
 import type { MinionJobInput, SubagentHandlerData } from '../minions/types.ts';
 import { serializeMarkdown } from '../markdown.ts';
@@ -73,7 +73,7 @@ export const runPhasePatterns = (engine: BrainEngine, opts: PatternsPhaseOpts): 
         'skills/_brain-filing-rules.json missing dream_synthesize_paths.globs'));
     }
 
-    const queue = makeMinionQueueService(engine);
+    const queue = yield* MinionQueueService;
     const data: SubagentHandlerData = {
       prompt: buildPatternsPrompt(reflections, config.minEvidence),
       model: config.model,
@@ -109,11 +109,14 @@ export const runPhasePatterns = (engine: BrainEngine, opts: PatternsPhaseOpts): 
       job_id: job.id,
     });
   },
-)(engine, opts).pipe(Effect.catch((e) => Effect.succeed(failed(makeError(
-  'InternalError',
-  'PATTERNS_PHASE_FAIL',
-  e instanceof Error ? (e.message || 'patterns phase threw') : String(e),
-)))));
+)(engine, opts).pipe(
+  Effect.catch((e) => Effect.succeed(failed(makeError(
+    'InternalError',
+    'PATTERNS_PHASE_FAIL',
+    e instanceof Error ? (e.message || 'patterns phase threw') : String(e),
+  )))),
+  Effect.provide(makeMinionQueueLayer(engine)),
+);
 
 // ── Config ────────────────────────────────────────────────────────────
 

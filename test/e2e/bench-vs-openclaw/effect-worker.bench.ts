@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { Effect, Fiber } from 'effect';
 
-import { makeMinionQueueService } from '../../../src/core/minions/effect-services.ts';
+import { MinionQueueService, makeMinionQueueLayer } from '../../../src/core/minions/effect-services.ts'
 import { makeMinionWorkerService } from '../../../src/core/minions/worker-effect.ts';
 import { PostgresEngine } from '../../../src/core/postgres-engine.ts';
 import { hasDatabase, setupDB, teardownDB, getEngine } from '../helpers.ts';
@@ -24,7 +24,7 @@ describeBench('EffectMinionWorker benchmark', () => {
     const engine = new PostgresEngine();
     await engine.connect({ engine: 'postgres', database_url: process.env.DATABASE_URL!, poolSize: 16 });
     try {
-      const queue = makeMinionQueueService(engine);
+      const queue = await Effect.runPromise(Effect.gen(function* () { return yield* MinionQueueService; }).pipe(Effect.provide(makeMinionQueueLayer(engine))));
       const worker = await Effect.runPromise(makeMinionWorkerService(queue, {
         concurrency: CHILDREN,
         pollInterval: 5,

@@ -7,8 +7,8 @@ import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { collectChronicle } from '../src/core/advisor/collect-chronicle.ts';
 import type { AdvisorContext } from '../src/core/advisor/types.ts';
 import { BrainMigrations, BrainSql, BrainStore } from '../src/core/effect/services.ts';
-import { makeBrainSql } from '../src/core/effect/sql.ts';
-import { makeBrainStore } from '../src/core/effect/store.ts';
+import { brainSqlFor } from '../src/core/effect/sql.ts';
+import { brainStoreFor } from '../src/core/effect/store.ts';
 
 let engine: PGLiteEngine;
 const ctx = (): AdvisorContext => ({
@@ -22,8 +22,8 @@ const ctx = (): AdvisorContext => ({
 
 function runCollector() {
   const layer = Layer.mergeAll(
-    Layer.succeed(BrainStore, makeBrainStore(engine)),
-    Layer.succeed(BrainSql, makeBrainSql(engine)),
+    Layer.succeed(BrainStore, brainStoreFor(engine)),
+    Layer.succeed(BrainSql, brainSqlFor(engine)),
     Layer.succeed(BrainMigrations, {
       hasPending: () => Effect.succeed(false),
     } as never),

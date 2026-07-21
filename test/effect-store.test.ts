@@ -20,7 +20,7 @@ const SERVICES_MODULE_PATH = '../src/core/effect/services.ts';
 
 interface StoreModules {
   readonly store: {
-    readonly makeBrainStore: (engine: unknown) => {
+    readonly brainStoreFor: (engine: unknown) => {
       readonly kind: 'pglite' | 'postgres';
       readonly getPage: (slug: string, options?: unknown) => EffectType.Effect<unknown, unknown, never>;
       readonly putPage: (slug: string, page: unknown, options?: unknown) => EffectType.Effect<unknown, unknown, never>;
@@ -97,7 +97,7 @@ describe('BrainStore mapped domain service — G4.1', () => {
         },
       };
 
-      const direct = modules.store.makeBrainStore(engine);
+      const direct = modules.store.brainStoreFor(engine);
       expect(direct.kind).toBe(kind);
       expect(direct.getPage).toBe(direct.getPage);
       expect(direct.putPage).toBe(direct.putPage);
@@ -158,7 +158,7 @@ describe('BrainStore mapped domain service — G4.1', () => {
       },
     };
 
-    const store = modules.store.makeBrainStore(engine);
+    const store = modules.store.brainStoreFor(engine);
     const deleted = await Effect.runPromise(
       store.deletePages(['pages/one', 'pages/two'], { sourceId: 'default' }),
     );
@@ -221,7 +221,7 @@ describe('BrainStore mapped domain service — G4.1', () => {
         return undefined;
       },
     };
-    const store = modules.store.makeBrainStore(engine) as Record<string, unknown>;
+    const store = modules.store.brainStoreFor(engine) as Record<string, unknown>;
 
     for (const excluded of [
       'connect',
@@ -250,7 +250,7 @@ describe('BrainStore mapped domain service — G4.1', () => {
         migrationCalls += 1;
       },
     };
-    const store = modules.store.makeBrainStore(engine) as Record<string, unknown>;
+    const store = modules.store.brainStoreFor(engine) as Record<string, unknown>;
 
     expect(store).not.toHaveProperty('runMigration');
     expect(store.runMigration).toBeUndefined();

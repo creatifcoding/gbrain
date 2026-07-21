@@ -269,7 +269,7 @@ function tryRunPending(
 }
 
 /** Constructs the migration service over an already-owned engine and session boundary. */
-export function makeBrainMigrations(
+function buildBrainMigrations(
   options: BrainMigrationPlanOptions,
   engine: BrainEngine,
   reservedSession: BrainReservedSessionService,
@@ -304,7 +304,7 @@ export function makeBrainMigrationsLayer(
       yield* BrainTransactor;
       const reservedSession = yield* BrainReservedSession;
 
-      return makeBrainMigrations({ plan }, engine, reservedSession);
+      return buildBrainMigrations({ plan }, engine, reservedSession);
     }),
   );
 }

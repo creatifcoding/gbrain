@@ -43,7 +43,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { Effect } from 'effect';
 import type { BrainEngine } from '../core/engine.ts';
-import { makeMinionQueueService } from '../core/minions/effect-services.ts';
+import { MinionQueueService, makeMinionQueueLayer } from '../core/minions/effect-services.ts'
 import { waitForCompletion, MinionWaitError } from '../core/minions/wait-for-completion.ts';
 import type { MinionJobInput, SubagentHandlerData } from '../core/minions/types.ts';
 import { operations } from '../core/operations.ts';
@@ -411,7 +411,7 @@ export async function runBookMirrorCmd(engine: BrainEngine, args: string[]): Pro
   // Submit fan-out: N children, no aggregator. Each child gets read-only
   // tools so the codex HIGH-1 prompt-injection vector is closed at the
   // tool-allowlist layer rather than at allowedSlugPrefixes scope.
-  const queue = makeMinionQueueService(engine);
+  const queue = await Effect.runPromise(Effect.gen(function* () { return yield* MinionQueueService; }).pipe(Effect.provide(makeMinionQueueLayer(engine))));
   const childIds: number[] = [];
   for (const ch of chapters) {
     const data: SubagentHandlerData = {

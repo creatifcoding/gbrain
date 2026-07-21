@@ -8,7 +8,7 @@ import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:tes
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { resetPgliteState } from '../helpers/reset-pglite.ts';
 import { applyAliasHop } from '../../src/core/search/hybrid.ts';
-import { makeBrainStore } from '../../src/core/effect/store.ts';
+import { brainStoreFor } from '../../src/core/effect/store.ts';
 import { importFromContent, makeGbrainImportLayerFromEngine } from '../../src/core/import-file.ts';
 import { runGatewayTest } from '../helpers/ai-gateway.ts';
 import type { SearchResult } from '../../src/core/types.ts';
@@ -34,7 +34,7 @@ describe('applyAliasHop', () => {
     await engine.setPageAliases('projects/mingtang', 'default', ['hall of light', '明堂']);
 
     const organic = [res('notes/unrelated', 0.5)];
-    const out = await Effect.runPromise(applyAliasHop(makeBrainStore(engine), organic, 'Hall of Light', { sourceId: 'default' }));
+    const out = await Effect.runPromise(applyAliasHop(brainStoreFor(engine), organic, 'Hall of Light', { sourceId: 'default' }));
 
     const hit = out.find(r => r.slug === 'projects/mingtang');
     expect(hit).toBeDefined();
@@ -46,7 +46,7 @@ describe('applyAliasHop', () => {
   test('romanization/CJK alias also resolves', async () => {
     await engine.putPage('projects/mingtang', { type: 'note', title: 'The Mingtang', compiled_truth: 'x' });
     await engine.setPageAliases('projects/mingtang', 'default', ['明堂']);
-    const out = await Effect.runPromise(applyAliasHop(makeBrainStore(engine), [], '明堂', { sourceId: 'default' }));
+    const out = await Effect.runPromise(applyAliasHop(brainStoreFor(engine), [], '明堂', { sourceId: 'default' }));
     expect(out.map(r => r.slug)).toContain('projects/mingtang');
   });
 
@@ -54,7 +54,7 @@ describe('applyAliasHop', () => {
     await engine.putPage('projects/mingtang', { type: 'note', title: 'The Mingtang', compiled_truth: 'x' });
     await engine.setPageAliases('projects/mingtang', 'default', ['hall of light']);
     const organic = [res('projects/mingtang', 0.4), res('notes/other', 0.5)];
-    const out = await Effect.runPromise(applyAliasHop(makeBrainStore(engine), organic, 'hall of light', { sourceId: 'default' }));
+    const out = await Effect.runPromise(applyAliasHop(brainStoreFor(engine), organic, 'hall of light', { sourceId: 'default' }));
     expect(out.filter(r => r.slug === 'projects/mingtang').length).toBe(1); // no dup
     const m = out.find(r => r.slug === 'projects/mingtang')!;
     expect(m.alias_hit).toBe(true);
@@ -69,7 +69,7 @@ describe('applyAliasHop', () => {
       { slug: 'shared/page', source_id: 'src-a', score: 0.5 } as unknown as SearchResult,
       { slug: 'shared/page', source_id: 'src-b', score: 0.5 } as unknown as SearchResult,
     ];
-    const out = await Effect.runPromise(applyAliasHop(makeBrainStore(engine), organic, 'only in b', { sourceIds: ['src-a', 'src-b'] }));
+    const out = await Effect.runPromise(applyAliasHop(brainStoreFor(engine), organic, 'only in b', { sourceIds: ['src-a', 'src-b'] }));
     const a = out.find(r => r.source_id === 'src-a')!;
     const b = out.find(r => r.source_id === 'src-b')!;
     expect(b.alias_hit).toBe(true);
@@ -80,14 +80,14 @@ describe('applyAliasHop', () => {
 
   test('no alias match → input unchanged', async () => {
     const organic = [res('a', 0.9), res('b', 0.8)];
-    const out = await Effect.runPromise(applyAliasHop(makeBrainStore(engine), organic, 'some unrelated query', { sourceId: 'default' }));
+    const out = await Effect.runPromise(applyAliasHop(brainStoreFor(engine), organic, 'some unrelated query', { sourceId: 'default' }));
     expect(out.map(r => r.slug)).toEqual(['a', 'b']);
   });
 
   test('long query is skipped (clearly prose, not a chosen name)', async () => {
     await engine.putPage('p/x', { type: 'note', title: 'X', compiled_truth: 'x' });
     await engine.setPageAliases('p/x', 'default', ['one two three four five six seven']);
-    const out = await Effect.runPromise(applyAliasHop(makeBrainStore(engine), [], 'one two three four five six seven', { sourceId: 'default' }));
+    const out = await Effect.runPromise(applyAliasHop(brainStoreFor(engine), [], 'one two three four five six seven', { sourceId: 'default' }));
     expect(out.length).toBe(0); // >6 tokens → skipped
   });
 
@@ -96,7 +96,7 @@ describe('applyAliasHop', () => {
     await engine.putPage('b/hall', { type: 'note', title: 'B Hall', compiled_truth: 'x' });
     await engine.setPageAliases('a/hall', 'default', ['the hall']);
     await engine.setPageAliases('b/hall', 'default', ['the hall']);
-    const out = await Effect.runPromise(applyAliasHop(makeBrainStore(engine), [], 'the hall', { sourceId: 'default' }));
+    const out = await Effect.runPromise(applyAliasHop(brainStoreFor(engine), [], 'the hall', { sourceId: 'default' }));
     expect(out.map(r => r.slug).sort()).toEqual(['a/hall', 'b/hall']);
   });
 });

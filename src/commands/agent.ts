@@ -16,10 +16,7 @@
 import { Effect } from 'effect';
 import * as fs from 'node:fs';
 import type { BrainEngine } from '../core/engine.ts';
-import {
-  makeMinionQueueService,
-  type MinionQueueEffectService,
-} from '../core/minions/effect-services.ts';
+import { MinionQueueService, makeMinionQueueLayer, type MinionQueueEffectService } from '../core/minions/effect-services.ts'
 import { waitForCompletion, MinionWaitError } from '../core/minions/wait-for-completion.ts';
 import type { MinionJobInput, SubagentHandlerData, AggregatorHandlerData } from '../core/minions/types.ts';
 import { runAgentLogs } from './agent-logs.ts';
@@ -194,7 +191,7 @@ function parseRunFlags(args: string[]): { flags: RunFlags; rest: string[] } {
 
 export async function runAgentRun(engine: BrainEngine, args: string[]): Promise<void> {
   const { flags, rest } = parseRunFlags(args);
-  const queue = makeMinionQueueService(engine);
+  const queue = await Effect.runPromise(Effect.gen(function* () { return yield* MinionQueueService; }).pipe(Effect.provide(makeMinionQueueLayer(engine))));
 
   // Fan-out path: --fanout-manifest supplies explicit child inputs. The
   // aggregator submits first (so its id is available as parent for each

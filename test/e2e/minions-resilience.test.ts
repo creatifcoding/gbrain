@@ -17,7 +17,7 @@
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
 import { hasDatabase, setupDB, teardownDB, getConn, getEngine } from './helpers.ts';
 import { PostgresEngine } from '../../src/core/postgres-engine.ts';
-import { makeMinionQueueService } from '../../src/core/minions/effect-services.ts';
+import { MinionQueueService, makeMinionQueueLayer } from '../../src/core/minions/effect-services.ts'
 import { makeMinionWorkerService } from '../../src/core/minions/worker-effect.ts';
 import { Effect } from 'effect';
 import { runGatewayRuntimeTest } from '../helpers/ai-gateway.ts';
@@ -58,7 +58,7 @@ describeE2E('E2E: Minions resilience (OpenClaw real-world patterns)', () => {
   test('spawn storm: max_children=10 rejects the 11th+ concurrent submit', async () => {
     const { a, b } = await makeEngines();
     try {
-      const queue = makeMinionQueueService(a);
+      const queue = await Effect.runPromise(Effect.gen(function* () { return yield* MinionQueueService; }).pipe(Effect.provide(makeMinionQueueLayer(a))));
       const parent = await Effect.runPromise(queue.add('orchestrator', {}, { max_children: 10 }));
 
       // 50 concurrent submits racing through SELECT ... FOR UPDATE on parent.
@@ -99,7 +99,7 @@ describeE2E('E2E: Minions resilience (OpenClaw real-world patterns)', () => {
   test('runaway handler: ignores AbortSignal, handleTimeouts dead-letters in <2s', async () => {
     const { a, b } = await makeEngines();
     try {
-      const queue = makeMinionQueueService(a);
+      const queue = await Effect.runPromise(Effect.gen(function* () { return yield* MinionQueueService; }).pipe(Effect.provide(makeMinionQueueLayer(a))));
       const worker = await Effect.runPromise(makeMinionWorkerService(queue, {
         concurrency: 1,
         pollInterval: 50,
@@ -152,7 +152,7 @@ describeE2E('E2E: Minions resilience (OpenClaw real-world patterns)', () => {
   test('orchestrator crash: stalled job claimed and completed by another worker', async () => {
     const { a, b } = await makeEngines();
     try {
-      const queue = makeMinionQueueService(a);
+      const queue = await Effect.runPromise(Effect.gen(function* () { return yield* MinionQueueService; }).pipe(Effect.provide(makeMinionQueueLayer(a))));
       const conn = getConn();
 
       // Simulate a dead worker by directly inserting an 'active' job with
@@ -174,7 +174,7 @@ describeE2E('E2E: Minions resilience (OpenClaw real-world patterns)', () => {
       const jobId = inserted[0].id;
 
       // Rescue worker: fast stall sweep picks up the expired-lock job
-      const rescueQueue = makeMinionQueueService(b);
+      const rescueQueue = await Effect.runPromise(Effect.gen(function* () { return yield* MinionQueueService; }).pipe(Effect.provide(makeMinionQueueLayer(b))));
       const rescueWorker = await Effect.runPromise(makeMinionWorkerService(rescueQueue, {
         concurrency: 1,
         pollInterval: 50,
@@ -221,7 +221,7 @@ describeE2E('E2E: Minions resilience (OpenClaw real-world patterns)', () => {
   test('deep tree: grandchild completions propagate child_done up every level', async () => {
     const { a, b } = await makeEngines();
     try {
-      const queue = makeMinionQueueService(a);
+      const queue = await Effect.runPromise(Effect.gen(function* () { return yield* MinionQueueService; }).pipe(Effect.provide(makeMinionQueueLayer(a))));
       const worker = await Effect.runPromise(makeMinionWorkerService(queue, {
         concurrency: 8,
         pollInterval: 50,
@@ -313,7 +313,7 @@ describeE2E('E2E: Minions resilience (OpenClaw real-world patterns)', () => {
   test('cascade kill: cancelJob on parent aborts 10 live children within 2s', async () => {
     const { a, b } = await makeEngines();
     try {
-      const queue = makeMinionQueueService(a);
+      const queue = await Effect.runPromise(Effect.gen(function* () { return yield* MinionQueueService; }).pipe(Effect.provide(makeMinionQueueLayer(a))));
       const worker = await Effect.runPromise(makeMinionWorkerService(queue, {
         concurrency: 12,
         pollInterval: 50,

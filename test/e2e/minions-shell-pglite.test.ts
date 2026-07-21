@@ -15,7 +15,7 @@
 
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
-import { makeMinionQueueService, type MinionQueueEffectService } from '../../src/core/minions/effect-services.ts';
+import { MinionQueueService, makeMinionQueueLayer, type MinionQueueEffectService } from '../../src/core/minions/effect-services.ts'
 import { makeMinionWorkerService } from '../../src/core/minions/worker-effect.ts';
 import { Effect } from 'effect';
 import { runGatewayRuntimeTest } from '../helpers/ai-gateway.ts';
@@ -78,7 +78,7 @@ describe('E2E: Minions shell handler on PGLite (--follow inline path)', () => {
   });
 
   test('submit → worker registered via registerBuiltinHandlers → shell runs → completes', async () => {
-    const queue = makeMinionQueueService(engine);
+    const queue = await Effect.runPromise(Effect.gen(function* () { return yield* MinionQueueService; }).pipe(Effect.provide(makeMinionQueueLayer(engine))));
     const job = await Effect.runPromise(queue.add('shell',
     { cmd: 'echo hello', cwd: '/tmp' },
     {},
@@ -136,7 +136,7 @@ describe('E2E: Minions shell handler on PGLite (--follow inline path)', () => {
     delete process.env.DATABASE_URL;
 
     try {
-      const queue = makeMinionQueueService(engine);
+      const queue = await Effect.runPromise(Effect.gen(function* () { return yield* MinionQueueService; }).pipe(Effect.provide(makeMinionQueueLayer(engine))));
       const job = await Effect.runPromise(queue.add('shell',
       // `printenv` reflects the child env to stdout — proves the inherited
       // secret reached the child without us having to leak it via the test.
@@ -203,7 +203,7 @@ describe('E2E: Minions shell handler on PGLite (--follow inline path)', () => {
     delete process.env.ANTHROPIC_API_KEY;
 
     try {
-      const queue = makeMinionQueueService(engine);
+      const queue = await Effect.runPromise(Effect.gen(function* () { return yield* MinionQueueService; }).pipe(Effect.provide(makeMinionQueueLayer(engine))));
       const job = await Effect.runPromise(queue.add('shell',
       { cmd: 'printenv ANTHROPIC_API_KEY', cwd: '/tmp', inherit: ['anthropic_api_key'] },
       {},
@@ -267,7 +267,7 @@ describe('E2E: Minions shell handler on PGLite (--follow inline path)', () => {
     delete process.env.ANTHROPIC_API_KEY;
 
     try {
-      const queue = makeMinionQueueService(engine);
+      const queue = await Effect.runPromise(Effect.gen(function* () { return yield* MinionQueueService; }).pipe(Effect.provide(makeMinionQueueLayer(engine))));
       const job = await Effect.runPromise(queue.add('shell',
       {
         cmd: 'printenv GBRAIN_DATABASE_URL && printenv ANTHROPIC_API_KEY',
@@ -332,7 +332,7 @@ describe('E2E: Minions shell handler on PGLite (--follow inline path)', () => {
     delete process.env.DATABASE_URL;
 
     try {
-      const queue = makeMinionQueueService(engine);
+      const queue = await Effect.runPromise(Effect.gen(function* () { return yield* MinionQueueService; }).pipe(Effect.provide(makeMinionQueueLayer(engine))));
       const job = await Effect.runPromise(queue.add('shell',
       {
         cmd: 'printenv GBRAIN_DATABASE_URL',

@@ -3,18 +3,27 @@
  */
 
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
+import { Effect } from 'effect';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { MinionQueue } from '../src/core/minions/queue.ts';
 import {
-  acquireLease,
-  renewLease,
-  releaseLease,
-  renewLeaseWithBackoff,
+  acquireLease as acquireLeaseEffect,
+  releaseLease as releaseLeaseEffect,
+  renewLease as renewLeaseEffect,
+  renewLeaseWithBackoff as renewLeaseWithBackoffEffect,
 } from '../src/core/minions/rate-leases.ts';
 
 let engine: PGLiteEngine;
 let queue: MinionQueue;
 let owner: number; // a minion_jobs.id to own leases (FK target)
+const acquireLease = (...args: Parameters<typeof acquireLeaseEffect>) =>
+  Effect.runPromise(acquireLeaseEffect(...args));
+const renewLease = (engine: PGLiteEngine, leaseId: number, ttlMs?: number) =>
+  Effect.runPromise(renewLeaseEffect(engine, leaseId, ttlMs));
+const releaseLease = (engine: PGLiteEngine, leaseId: number) =>
+  Effect.runPromise(releaseLeaseEffect(engine, leaseId));
+const renewLeaseWithBackoff = (engine: PGLiteEngine, leaseId: number, ttlMs?: number) =>
+  Effect.runPromise(renewLeaseWithBackoffEffect(engine, leaseId, ttlMs));
 
 beforeAll(async () => {
   engine = new PGLiteEngine();

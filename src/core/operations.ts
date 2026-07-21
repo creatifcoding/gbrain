@@ -18,7 +18,7 @@ import {
 } from './effect/services.ts';
 import { runAdvisor } from './advisor/run.ts';
 import { VERSION } from '../version.ts';
-import { makeMinionQueueService, type MinionQueueEffectService } from './minions/effect-services.ts';
+import { MinionQueueService, type MinionQueueEffectService } from './minions/effect-services.ts';
 import { AiGateway } from './ai/gateway.ts';
 import { BudgetExhausted, type BudgetTrackerService } from './budget/budget-tracker.ts';
 import type { BrainEngine } from './engine.ts';
@@ -130,7 +130,8 @@ export type OperationServices =
   | BrainTransactor
   | BrainReservedSession
   | BrainMigrations
-  | GbrainImport;
+  | GbrainImport
+  | MinionQueueService;
 
 // --- Upload validators (Fix 1 / B5 / H5 / M4) ---
 
@@ -2997,7 +2998,7 @@ const submit_job: Operation = {
     }
 
     const { engine } = yield* BrainEngineResource;
-    const queue = makeMinionQueueService(engine)
+    const queue = yield* MinionQueueService
     // Trusted flag fires ONLY for an explicit local CLI submission of a protected
     // name. Strict `=== false` so an untyped/cast context can't escalate.
     const trusted = ctx.remote === false && isProtectedJobName(name) ? { allowProtectedSubmit: true } : undefined;
@@ -3179,7 +3180,7 @@ const submit_agent: Operation = {
     // Submit via MinionQueue with allowProtectedSubmit (the agent op is
     // remote-callable but the underlying job name 'subagent' is protected;
     // the OAuth scope check above stands in for the protected-name guard).
-    const queue = makeMinionQueueService(engine)
+    const queue = yield* MinionQueueService
 
     const jobData: Record<string, unknown> = {
       prompt: p.prompt as string,
@@ -3227,7 +3228,7 @@ const get_job: Operation = {
   scope: 'admin',
   handler: (_ctx, p) => Effect.gen(function* () {
     const { engine } = yield* BrainEngineResource;
-    const queue = makeMinionQueueService(engine)
+    const queue = yield* MinionQueueService
     const job = yield* queue.getJob(p.id as number);
     if (!job) return yield* Effect.fail(new OperationError('invalid_params', `Job not found: ${p.id}`));
     return job;
@@ -3246,7 +3247,7 @@ const list_jobs: Operation = {
   scope: 'admin',
   handler: (_ctx, p) => Effect.gen(function* () {
     const { engine } = yield* BrainEngineResource;
-    const queue = makeMinionQueueService(engine)
+    const queue = yield* MinionQueueService
     return yield* queue.getJobs({
       status: p.status as string | undefined,
       queue: p.queue as string | undefined,
@@ -3267,7 +3268,7 @@ const cancel_job: Operation = {
   handler: (ctx, p) => Effect.gen(function* () {
     if (ctx.dryRun) return { dry_run: true, action: 'cancel_job', id: p.id };
     const { engine } = yield* BrainEngineResource;
-    const queue = makeMinionQueueService(engine)
+    const queue = yield* MinionQueueService
     const cancelled = yield* queue.cancelJob(p.id as number);
     if (!cancelled) return yield* Effect.fail(new OperationError('invalid_params', `Cannot cancel job ${p.id} (may already be in terminal status)`));
     return cancelled;
@@ -3285,7 +3286,7 @@ const retry_job: Operation = {
   handler: (ctx, p) => Effect.gen(function* () {
     if (ctx.dryRun) return { dry_run: true, action: 'retry_job', id: p.id };
     const { engine } = yield* BrainEngineResource;
-    const queue = makeMinionQueueService(engine)
+    const queue = yield* MinionQueueService
     const retried = yield* queue.retryJob(p.id as number);
     if (!retried) return yield* Effect.fail(new OperationError('invalid_params', `Cannot retry job ${p.id} (must be failed or dead)`));
     return retried;
@@ -3301,7 +3302,7 @@ const get_job_progress: Operation = {
   scope: 'admin',
   handler: (_ctx, p) => Effect.gen(function* () {
     const { engine } = yield* BrainEngineResource;
-    const queue = makeMinionQueueService(engine)
+    const queue = yield* MinionQueueService
     const job = yield* queue.getJob(p.id as number);
     if (!job) return yield* Effect.fail(new OperationError('invalid_params', `Job not found: ${p.id}`));
     return { id: job.id, name: job.name, status: job.status, progress: job.progress };
@@ -3318,7 +3319,7 @@ const pause_job: Operation = {
   scope: 'admin',
   handler: (_ctx, p) => Effect.gen(function* () {
     const { engine } = yield* BrainEngineResource;
-    const queue = makeMinionQueueService(engine)
+    const queue = yield* MinionQueueService
     const job = yield* queue.pauseJob(p.id as number);
     if (!job) return yield* Effect.fail(new OperationError('invalid_params', `Job not found or not pausable: ${p.id}`));
     return { id: job.id, status: job.status };
@@ -3335,7 +3336,7 @@ const resume_job: Operation = {
   scope: 'admin',
   handler: (_ctx, p) => Effect.gen(function* () {
     const { engine } = yield* BrainEngineResource;
-    const queue = makeMinionQueueService(engine)
+    const queue = yield* MinionQueueService
     const job = yield* queue.resumeJob(p.id as number);
     if (!job) return yield* Effect.fail(new OperationError('invalid_params', `Job not found or not paused: ${p.id}`));
     return { id: job.id, status: job.status };
@@ -3354,7 +3355,7 @@ const replay_job: Operation = {
   handler: (ctx, p) => Effect.gen(function* () {
     if (ctx.dryRun) return { dry_run: true, action: 'replay_job', id: p.id };
     const { engine } = yield* BrainEngineResource;
-    const queue = makeMinionQueueService(engine)
+    const queue = yield* MinionQueueService
     const job = yield* queue.replayJob(p.id as number, p.data_overrides as Record<string, unknown> | undefined);
     if (!job) return yield* Effect.fail(new OperationError('invalid_params', `Job not found or not in terminal state: ${p.id}`));
     return { id: job.id, name: job.name, status: job.status, source_id: p.id };
@@ -3374,7 +3375,7 @@ const send_job_message: Operation = {
   handler: (ctx, p) => Effect.gen(function* () {
     if (ctx.dryRun) return { dry_run: true, action: 'send_job_message', id: p.id };
     const { engine } = yield* BrainEngineResource;
-    const queue = makeMinionQueueService(engine)
+    const queue = yield* MinionQueueService
     const msg = yield* queue.sendMessage(p.id as number, p.payload, (p.sender as string) ?? 'admin');
     if (!msg) return yield* Effect.fail(new OperationError('invalid_params', `Job not found, not messageable, or sender unauthorized: ${p.id}`));
     return { sent: true, message_id: msg.id, job_id: p.id };
@@ -5571,7 +5572,7 @@ const chronicle_backfill: Operation = {
     let queue: MinionQueueEffectService | null = null;
     if (!dryRun) {
       const { engine } = yield* BrainEngineResource;
-      queue = makeMinionQueueService(engine);
+      queue = yield* MinionQueueService;
     }
     let scanned = 0, eligible = 0, enqueued = 0;
     const errors: { slug: string; error: string }[] = [];

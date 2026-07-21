@@ -1,15 +1,29 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
+import { Effect } from 'effect';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { resetPgliteState } from '../helpers/reset-pglite.ts';
 import {
-  reserve,
-  settle,
+  reserve as reserveEffect,
+  settle as settleEffect,
   sweepExpiredReservations,
-  getClientDailyCapCents,
+  getClientDailyCapCents as getClientDailyCapCentsEffect,
   clientLockKey,
-  BudgetExceededError,
   RESERVATION_TTL_MS,
 } from '../../src/core/minions/budget-meter.ts';
+import { BudgetExceededError } from '../../src/core/spend-log.ts';
+
+const reserve = (engine: PGLiteEngine, options: Parameters<typeof reserveEffect>[1]) =>
+  Effect.runPromise(reserveEffect(engine, options));
+const settle = (
+  engine: PGLiteEngine,
+  reservationId: string,
+  actualCents: number,
+  operation?: string,
+) => Effect.runPromise(settleEffect(engine, reservationId, actualCents, operation));
+const sweep = (engine: PGLiteEngine) =>
+  Effect.runPromise(sweepExpiredReservations(engine));
+const getClientDailyCapCents = (engine: PGLiteEngine, clientId: string) =>
+  Effect.runPromise(getClientDailyCapCentsEffect(engine, clientId));
 
 let engine: PGLiteEngine;
 
@@ -158,7 +172,7 @@ describe('minions/budget-meter (v0.38 Slice 2 — D3 reserve-then-settle)', () =
          VALUES ('00000000-0000-0000-0000-000000000001', 'alice', 50, 'm', 'p', 'pending', $1)`,
         [expired],
       );
-      const n = await sweepExpiredReservations(engine);
+      const n = await sweep(engine);
       expect(n).toBe(1);
       const rows = await engine.executeRaw<Record<string, unknown>>(
         `SELECT status FROM mcp_spend_reservations WHERE reservation_id = '00000000-0000-0000-0000-000000000001'`,
@@ -172,7 +186,7 @@ describe('minions/budget-meter (v0.38 Slice 2 — D3 reserve-then-settle)', () =
         clientId: 'alice', estimatedCents: 50, capCents: 500,
         model: 'm', provider: 'p',
       });
-      const n = await sweepExpiredReservations(engine);
+      const n = await sweep(engine);
       expect(n).toBe(0);
       const rows = await engine.executeRaw<Record<string, unknown>>(
         `SELECT status FROM mcp_spend_reservations WHERE reservation_id = $1`,

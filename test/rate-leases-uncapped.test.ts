@@ -18,10 +18,18 @@
  */
 
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
+import { Effect } from 'effect';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { MinionQueue } from '../src/core/minions/queue.ts';
-import { acquireLease, renewLease } from '../src/core/minions/rate-leases.ts';
+import {
+  acquireLease as acquireLeaseEffect,
+  renewLease as renewLeaseEffect,
+} from '../src/core/minions/rate-leases.ts';
 import { resolveLeaseCap } from '../src/core/minions/handlers/subagent.ts';
+const acquireLease = (...args: Parameters<typeof acquireLeaseEffect>) =>
+  Effect.runPromise(acquireLeaseEffect(...args));
+const renewLease = (engine: PGLiteEngine, leaseId: number, ttlMs?: number) =>
+  Effect.runPromise(renewLeaseEffect(engine, leaseId, ttlMs));
 
 describe('resolveLeaseCap (pure)', () => {
   test('undefined returns default 32 (was 8 pre-v0.41)', () => {

@@ -1723,7 +1723,7 @@ export class GbrainImport extends Context.Service<GbrainImport, GbrainImportServ
  * Foreign adapter for the legacy database driver. Domain callers consume
  * GbrainImport; only runtime composition and tests may supply a raw engine.
  */
-export function makeGbrainImport(engine: BrainEngine): GbrainImportService {
+function buildGbrainImport(engine: BrainEngine): GbrainImportService {
   return GbrainImport.of({
     importFromContent: (...args) => importFromContentUnsafe(engine, ...args),
     importFromFile: (...args) => importFromFileUnsafe(engine, ...args),
@@ -1740,7 +1740,7 @@ export function makeGbrainImport(engine: BrainEngine): GbrainImportService {
 export function makeGbrainImportLayerFromEngine(
   engine: BrainEngine,
 ): Layer.Layer<GbrainImport> {
-  return Layer.succeed(GbrainImport, makeGbrainImport(engine));
+  return Layer.succeed(GbrainImport, buildGbrainImport(engine));
 }
 
 export const importFromContent = Effect.fn('GbrainImport.importFromContent')(

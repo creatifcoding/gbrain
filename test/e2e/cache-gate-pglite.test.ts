@@ -21,7 +21,8 @@
 
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
 import { Effect } from 'effect';
-import { makeBrainSql } from '../../src/core/effect/sql.ts';
+import { makeBrainStorageLayerFromEngine } from '../../src/core/effect/storage-layer.ts';
+import { BrainSql } from '../../src/core/effect/services.ts';
 import { DEFAULT_EMBEDDING_DIMENSIONS } from '../../src/core/ai/defaults.ts';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { resetPgliteState } from '../helpers/reset-pglite.ts';
@@ -54,12 +55,18 @@ function fakeMeta(): HybridSearchMeta {
 describe('cache gate end-to-end (PGLite)', () => {
   let engine: PGLiteEngine;
   let cache: SemanticQueryCache;
+  const sqlFor = () =>
+    Effect.runPromise(
+      Effect.gen(function*() {
+        return yield* BrainSql;
+      }).pipe(Effect.provide(makeBrainStorageLayerFromEngine(engine))),
+    );
 
   beforeAll(async () => {
     engine = new PGLiteEngine();
     await engine.connect({});
     await engine.initSchema();
-    cache = new SemanticQueryCache(makeBrainSql(engine));
+    cache = new SemanticQueryCache(await sqlFor());
   });
 
   afterAll(async () => {

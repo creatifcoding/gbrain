@@ -2,7 +2,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:tes
 import { Effect } from 'effect';
 
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
-import { makeMinionQueueService, type MinionQueueEffectService } from '../src/core/minions/effect-services.ts';
+import { MinionQueueService, makeMinionQueueLayer, type MinionQueueEffectService } from '../src/core/minions/effect-services.ts'
 import { MinionWaitError, waitForCompletion, __testing } from '../src/core/minions/wait-for-completion.ts';
 
 let engine: PGLiteEngine;
@@ -12,7 +12,7 @@ beforeAll(async () => {
   engine = new PGLiteEngine();
   await engine.connect({ database_url: '' });
   await engine.initSchema();
-  queue = makeMinionQueueService(engine);
+  queue = await Effect.runPromise(Effect.gen(function* () { return yield* MinionQueueService; }).pipe(Effect.provide(makeMinionQueueLayer(engine))));
 }, 60_000);
 
 afterAll(async () => {

@@ -5,12 +5,10 @@ import { MIGRATIONS } from '../migrate.ts';
 
 import { BrainEngineError } from './errors.ts';
 import {
-  makeBrainMigrations,
   makeBrainMigrationsLayer,
   type BrainMigrationPlan,
   type BrainMigrationPlanStep,
 } from './migrations.ts';
-import type { BrainReservedSessionService } from './services.ts';
 
 type LegacyMigration = (typeof MIGRATIONS)[number];
 type LegacyHandler = NonNullable<LegacyMigration['handler']>;
@@ -74,17 +72,6 @@ export const brainProductionMigrationPlan = nonEmptyPlan(
     .sort((left, right) => left.version - right.version),
 );
 
-/** Constructs the production migration service for an already-owned engine. */
-export function makeBrainProductionMigrations(
-  engine: BrainEngine,
-  reservedSession: BrainReservedSessionService,
-) {
-  return makeBrainMigrations(
-    { plan: brainProductionMigrationPlan },
-    engine,
-    reservedSession,
-  );
-}
 
 /** Builds the concrete production migration service from the full registry. */
 export function makeBrainProductionMigrationsLayer() {

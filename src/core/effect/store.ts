@@ -31,7 +31,7 @@ const domainEffect = <A>(
  * The driver Promise is confined to this storage boundary; consumers receive
  * only lazy Effects and cannot start work by calling a domain method.
  */
-export function makeBrainStore(engine: BrainEngine): BrainStoreService {
+export function brainStoreFor(engine: BrainEngine): BrainStoreService {
   const cache = new Map<BrainStoreMethodKey, unknown>();
   const target = { kind: engine.kind } as BrainStoreService;
 
@@ -65,6 +65,6 @@ export function makeBrainStore(engine: BrainEngine): BrainStoreService {
 export function makeBrainStoreLayer() {
   return Layer.effect(
     BrainStore,
-    Effect.map(BrainEngineResource, ({ engine }) => makeBrainStore(engine)),
+    Effect.map(BrainEngineResource, ({ engine }) => brainStoreFor(engine)),
   );
 }

@@ -45,7 +45,7 @@ import { buildError, serializeError } from '../core/errors.ts';
 import { VERSION } from '../version.ts';
 import * as db from '../core/db.ts';
 import { sqlQueryForEngine, executeRawJsonb } from '../core/sql-query.ts';
-import { makeMinionQueueService } from '../core/minions/effect-services.ts';
+import { MinionQueueService, makeMinionQueueLayer } from '../core/minions/effect-services.ts'
 import {
   computeContentHash,
   validateIngestionEvent,
@@ -2189,7 +2189,7 @@ async function runServeHttpPromise(
   ]);
 
   // Single Effect-native queue service shared across POST /ingest invocations.
-  const ingestQueue = makeMinionQueueService(engine);
+  const ingestQueue = await Effect.runPromise(Effect.gen(function* () { return yield* MinionQueueService; }).pipe(Effect.provide(makeMinionQueueLayer(engine))));
 
   app.post(
     '/ingest',
@@ -2598,7 +2598,7 @@ async function runServeHttpPromise(
 
       // Submit sync job with priority -10 (above autopilot's 0).
       try {
-        const queue = makeMinionQueueService(engine);
+        const queue = await Effect.runPromise(Effect.gen(function* () { return yield* MinionQueueService; }).pipe(Effect.provide(makeMinionQueueLayer(engine))));
         const job = await Effect.runPromise(queue.add(
           'sync',
           {
